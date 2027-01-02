@@ -12,6 +12,7 @@ import { goesSoon, laterFor } from "./savedKey";
 import { client } from "./session";
 import { openSettings } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
+import { NewRecoveryKey } from "./profiles";
 import { FORGETS_TOLD } from "./shared/storageNames";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -58,6 +59,49 @@ function useForgets() {
   );
 }
 
+/// A new recovery key, then its saving.
+function MakeNew({ first, onClose }: { first: Screen; onClose: () => void }) {
+  const screen = useSyncExternalStore(client.subscribeScreen, client.screen) ?? first;
+  const [made, setMade] = useState(false);
+  if (made) return <SaveIt first={screen} onClose={onClose} />;
+  return <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setMade(true)} onClose={onClose} />;
+}
+
+/// Whether the time `at` (Unix ms) has come, also while the app stays open.
+function useCome(at: number | undefined) {
+  const [, look] = useState(0);
+  const come = at !== undefined && at <= Date.now();
+  useEffect(() => {
+    if (at === undefined || come) return;
+    const timer = setTimeout(() => look((n) => n + 1), Math.min(at - Date.now(), DAY_MS));
+    return () => clearTimeout(timer);
+  });
+  return come;
+}
+
+/// Asks now and then whether the key that was saved is still at hand.
+function useKeyAsk(screen: Screen) {
+  const at = screen.home?.keyAskAt;
+  const due = useCome(at);
+  // Answered, here or on another device: "Later" starts over next time.
+  useEffect(() => {
+    if (at !== undefined && !due) notices.forget("recovery-key-ask");
+  }, [at, due]);
+  useNotice(
+    due && {
+      id: "recovery-key-ask",
+      level: "ask",
+      name: "Recovery key",
+      text: "Do you still have your recovery key? Look where you saved it.",
+      actions: [
+        { label: "Yes", run: () => client.request({ op: "keyAsked" }) },
+        { label: "Make a new one", dialog: (close) => <MakeNew first={screen} onClose={close} /> },
+      ],
+      later: laterFor,
+    },
+  );
+}
+
 /// Puts these in the queue of notices; once, in the app.
 export function RecoveryNotices({ screen }: { screen: Screen }) {
   useNotice(
@@ -79,6 +123,7 @@ export function RecoveryNotices({ screen }: { screen: Screen }) {
     },
   );
   useForgets();
+  useKeyAsk(screen);
   const unsaved = screen.recoveryState === "plain" || screen.recoveryState === "copy";
   const ending = goesSoon(screen);
   // A new key is asked for as the first one was.

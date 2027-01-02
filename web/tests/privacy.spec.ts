@@ -5,6 +5,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { NoticeItem } from "../src/notices";
 import { checksOf, headline, type Facts } from "../src/protection";
+import { keyAskAt } from "../src/shared/keyAsk";
 import type { KeyStoreState, Screen, SignedIn } from "../src/shared/protocol";
 import { STRICT_CHOICES, strictOf } from "../src/shared/strict";
 import { watchConsole } from "./console";
@@ -85,6 +86,15 @@ test("every combination of states gives the right line, unknowns included", () =
   expect(seen).toBe(3 * 6 * 2 * 3 * 2 * 13 * 2 * 3 * 2 * 2 * 4);
   expect(well).toBeGreaterThan(0);
   expect(headline([], []).is).toBe("unknown");
+});
+
+test("the recovery key is asked about 30 days after it was saved, then after 90, then every 180", () => {
+  const day = 86_400_000;
+  const entry = (times: number) => [{ id: "asked" as const, of: "key", times, addedAt: 1000 * day }];
+  expect([0, 1, 2, 3, 9].map((times) => keyAskAt(entry(times), "key")! / day - 1000)).toEqual([30, 90, 180, 180, 180]);
+  // Nothing is known of a key that was never shown to be at hand, such as a new one.
+  expect(keyAskAt(entry(0), "another")).toBeNull();
+  expect(keyAskAt([], "key")).toBeNull();
 });
 
 // -- The page ------------------------------------------------------------------
@@ -173,6 +183,30 @@ for (const [name, says, changed, answers] of [
     await look(page, "166-everything-stricter");
   });
 }
+
+test("the app asks whether the recovery key is still at hand, and takes yes for an answer", async ({ page }) => {
+  await open(page, { home: { ...full, keyAskAt: Date.now() - 1000 } });
+  const asks = page.getByRole("region", { name: "Recovery key", exact: true });
+  await expect(asks).toContainText("Do you still have your recovery key?");
+  await expect(asks.getByRole("button", { name: "Later" })).toBeVisible();
+  await asks.getByRole("button", { name: "Yes" }).click();
+  await expect.poll(() => askedFor(page, "keyAsked")).toHaveLength(1);
+});
+
+test("whoever hasn't the recovery key makes a new one from the question about it", async ({ page }) => {
+  await open(page, { home: { ...full, keyAskAt: Date.now() - 1000 }, recoveryState: "held" });
+  await page.getByRole("region", { name: "Recovery key", exact: true }).getByRole("button", { name: "Make a new one" }).click();
+  const making = page.getByRole("dialog", { name: "New recovery key" });
+  await making.getByLabel("Your current recovery key").fill("the old key");
+  await making.getByRole("button", { name: "Make a new key" }).click();
+  await expect.poll(() => askedFor(page, "changeRecovery")).toEqual([{ op: "changeRecovery", recovery: "the old key" }]);
+  expect(await askedFor(page, "keyAsked")).toEqual([]);
+});
+
+test("the recovery key isn't asked about before its time", async ({ page }) => {
+  await open(page, { home: { ...full, keyAskAt: Date.now() + 86_400_000 } });
+  await expect(page.getByRole("region", { name: "Recovery key", exact: true })).toHaveCount(0);
+});
 
 test("in the Android app the page has what only a phone needs", async ({ page }) => {
   await page.addInitScript(() => {

@@ -79,6 +79,7 @@ export const ORDER = [
   "battery",
   "recovery-key",
   "recovery-key-gone",
+  "recovery-key-ask",
   "lock-left",
   "strict-lock",
   "low-room",
@@ -94,7 +95,7 @@ export const ORDER = [
 
 /// Those that lose nothing by waiting, on a phone, while something else stands
 /// open in the conversation. One about someone else in the account never waits.
-const WAIT = ["forgets-unvisited", "battery", "low-room", "server-trouble", "server-needs-owner", "no-password", "notifications"];
+const WAIT = ["recovery-key-ask", "forgets-unvisited", "battery", "low-room", "server-trouble", "server-needs-owner", "no-password", "notifications"];
 export const canWait = ({ id }: NoticeItem) => WAIT.includes(id.split(":")[0]);
 
 const placeOf = ({ id, place }: NoticeItem) => (ORDER.indexOf(place ?? id.split(":")[0]) + 1 || ORDER.length + 1);

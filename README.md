@@ -88,7 +88,7 @@ and Caddy (for HTTPS).
   password, or link one by QR code from a signed-in device. Remove a lost
   device, change your account's keys with your recovery key, replace the
   recovery key itself, and move your account to another server you belong
-  to.
+  to. The app asks now and then whether you still have your recovery key.
 - **One page for privacy and security.** Its first line says that you're
   protected, or names the one thing to do. "Make this stricter" there lists
   what people at higher risk can hold tighter, each choice with its cost.

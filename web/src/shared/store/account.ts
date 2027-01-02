@@ -9,6 +9,7 @@ import { beforeOpening, isDiskFull, mayDelete, mayOpen, mayStore, saysFull, tore
 import type { QueuedText } from "../saver";
 import type { SignInKept } from "../signins";
 import type { StatusEntry } from "../status";
+import type { KeyAskEntry } from "../keyAsk";
 import type { StrictEntry } from "../strict";
 import type { VaultSeen } from "../vault";
 import { begun, turnOn } from "../turns";
@@ -347,6 +348,8 @@ export interface Saved {
   status?: StatusEntry[];
   /// What the person chose under "Make this stricter", absent until then.
   strict?: StrictEntry[];
+  /// When the account last showed that it has its recovery key (keyAsk.ts).
+  keyasks?: KeyAskEntry[];
   /// This device was signed in to the account, and nothing has shown it yet
   /// that this is the one the recovery key was made for: until the key's own
   /// word does, or the person says that they compared safety numbers, the

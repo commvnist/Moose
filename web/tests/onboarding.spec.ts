@@ -16254,6 +16254,36 @@ test("a stricter choice holds on every device: strangers can't ask to be friends
   }
 });
 
+test("the app asks now and then whether the recovery key is still at hand, and every device knows the answer", async ({ browser }) => {
+  const { page, sql, end } = await oneHome(browser, 160, "ka");
+  try {
+    await savesKey(page);
+    const saved = Date.now();
+    const asks = keyNotice(page).filter({ hasText: "Do you still have your recovery key?" });
+    /// The app opened again, `days` after the key was saved.
+    const after = async (days: number) => {
+      await page.clock.setFixedTime(saved + days * 86_400_000);
+      await page.reload();
+      await expect(page.getByRole("heading", { name: "Quilting", exact: true })).toBeVisible({ timeout: 30_000 });
+    };
+    await after(29);
+    await expect(asks).toHaveCount(0);
+    await after(31);
+    await expect(asks).toBeVisible({ timeout: 30_000 });
+    await screen(page, "150-still-have-the-key");
+    await asks.getByRole("button", { name: "Yes" }).click();
+    await expect(asks).toHaveCount(0, { timeout: 30_000 });
+    // The next time comes 90 days after that answer.
+    await after(89);
+    await expect(asks).toHaveCount(0);
+    await after(92);
+    await expect(asks).toBeVisible({ timeout: 30_000 });
+    expect(sql("SELECT count(*) FROM vault_items WHERE item = 'keyasks'")).toBe("1");
+  } finally {
+    await end();
+  }
+});
+
 test("what happened to the account is told by the home's first answer, though its connection isn't back", async ({ browser }) => {
   const { page, origin, sql, restart, end } = await oneHome(browser, 178, "nd", cuttable);
   try {

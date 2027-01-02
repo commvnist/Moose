@@ -314,6 +314,7 @@ import {
   type KeptEdit,
 } from "./worker/storage";
 import { type Presence, type StatusEntry } from "./shared/status";
+import { keyAskAt, type KeyAskEntry } from "./shared/keyAsk";
 import { STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./shared/strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { unsentWords } from "./shared/unsentWords";
@@ -8562,6 +8563,7 @@ function homeScreen(): HomeScreen | null {
     ...(administersServer(home) && home.needsOwner ? { needsOwner: { owner: home.screen.view!.community!.members.find((m) => m.owner)?.name ?? "" } } : {}),
     ...(passwordKnown === false && !movedTo() ? { noPassword: true } : {}),
     signedOut: signedOut.filter((d) => !info(keysOf(saved!).document).devices.some((l) => l.device === d.device)),
+    ...(keyAsk() ?? {}),
     notice: homeNotice,
   };
 }
@@ -9861,7 +9863,7 @@ async function syncOnce() {
   await syncVault("servers", listing);
 }
 
-type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members" | "status" | "strict";
+type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members" | "status" | "strict" | "keyasks";
 
 /// `items`, the account's vault as its home gave it just now.
 function noteVault(items: VaultItem[]): VaultItem[] {
@@ -9876,7 +9878,7 @@ function noteVault(items: VaultItem[]): VaultItem[] {
 /// In the order a reading takes them: the keys communities open with, then
 /// the conversations, as one another device took off the list is deleted
 /// here however soon this page closes again.
-const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["members", "conversations", "friends", "verified", "blocked", "places", "status", "strict"];
+const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["members", "conversations", "friends", "verified", "blocked", "places", "status", "strict", "keyasks"];
 
 const ENTRY_KEY: Record<Exclude<VaultList, "servers">, string> = {
   friends: "identity",
@@ -9887,6 +9889,7 @@ const ENTRY_KEY: Record<Exclude<VaultList, "servers">, string> = {
   places: "place",
   status: "kind",
   strict: "choice",
+  keyasks: "id",
 };
 
 /// Two copies of a list in one.
@@ -10217,6 +10220,8 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
     const before = strictOf(saved.strict);
     saved.strict = JSON.parse(merged) as StrictEntry[];
     strictChanged(before);
+  } else if (item === "keyasks") {
+    saved.keyasks = JSON.parse(merged) as KeyAskEntry[];
   } else {
     saved.conversations = JSON.parse(merged) as ConversationEntry[];
     // One another device took off the list goes from this one too, with
@@ -13362,6 +13367,7 @@ async function signInWith(
   void syncVault("places");
   void syncVault("status");
   void syncVault("strict");
+  void syncVault("keyasks");
   void syncVault("conversations");
 }
 
@@ -13555,6 +13561,7 @@ const ITEM_NAMES: Record<string, string> = {
   places: "notification choices",
   status: "your status",
   strict: "stricter choices",
+  keyasks: "when you were last asked about your recovery key",
   profile: "your profile's key",
 };
 
@@ -14114,6 +14121,28 @@ function saidHeld() {
   if (saved) saved.recoverySaid = { of: info(keysOf(saved).document).recovery, is: "held" };
 }
 
+/// The public half of the account's recovery key.
+const recoveryNow = () => info(keysOf(saved!).document).recovery;
+
+/// For the screen: when to ask whether the key is still at hand. Not while it
+/// is here unsaved, which is asked for by itself.
+function keyAsk(): { keyAskAt: number } | null {
+  const at = showsRecovery() ? null : keyAskAt(saved?.keyasks ?? [], recoveryNow());
+  return at === null ? null : { keyAskAt: at };
+}
+
+/// How often the account said that it still has the key it has now.
+const timesAsked = () => saved?.keyasks?.find((e) => e.of === recoveryNow())?.times ?? 0;
+
+/// Notes that the account showed just now that it has its recovery key.
+async function noteKeyShown(times: number) {
+  if (!saved) return;
+  const kept = JSON.stringify(saved.keyasks ?? []);
+  saved.keyasks = JSON.parse(mark_entry(kept, "id", "asked", true, Date.now(), JSON.stringify({ of: recoveryNow(), times }))) as KeyAskEntry[];
+  await persist();
+  void syncVault("keyasks");
+}
+
 /// The person says that they saved the recovery key: nothing of it stays.
 async function recoverySaved(key: string) {
   if (!saved) return;
@@ -14135,6 +14164,7 @@ async function recoverySaved(key: string) {
     // What another tab holds on to goes at the next start.
     await changeCopies(() => []).catch(copyFailed);
   }
+  await noteKeyShown(0);
   void tendKey();
 }
 
@@ -14146,6 +14176,7 @@ async function typedRecovery(shown = showsRecovery()) {
     if (!unsavedRecovery()) saved.recovery = null;
     saidHeld();
     await changeCopies(() => []).catch(copyFailed);
+    await noteKeyShown(timesAsked());
   } else if (recoverySays() !== "held") saved.recoverySaid = { of: info(keysOf(saved).document).recovery, is: "typed" };
   await persist();
   push();
@@ -14511,6 +14542,7 @@ async function handOver(port: MessagePort): Promise<boolean> {
     places: saved.places,
     status: saved.status,
     strict: saved.strict,
+    keyasks: saved.keyasks,
     conversations: saved.conversations,
     profileKey: saved.profileKey,
     profile: profilesRead.get(info(keys.document).address)?.profile ?? null,
@@ -14562,12 +14594,12 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 /// The vault of an account made from what a device holds of it, whose seed
 /// is `deviceSeed` and which had `seen` a vault with the same key.
 function sealedLists(vaultKey: string, held: Omit<Handover, "profile"> & Pick<Saved, "cameFrom">, deviceSeed: string, seen?: VaultSeen) {
-  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], status = [], strict = [], conversations, profileKey, members } = held;
+  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], status = [], strict = [], keyasks = [], conversations, profileKey, members } = held;
   return sealedVault(
     vaultKey,
     {
       identity: { identitySeed, document, ...(changedAt ? { changedAt } : {}), ...cameFrom(held) },
-      ...{ servers: list, friends, verified, blocked, places, status, strict, conversations },
+      ...{ servers: list, friends, verified, blocked, places, status, strict, keyasks, conversations },
       ...(profileKey ? { profile: { key: profileKey } } : {}),
       ...(members ? { members } : {}),
     },
@@ -14669,6 +14701,7 @@ function accountMade(admission: Admission) {
   void syncVault("places");
   void syncVault("status");
   void syncVault("strict");
+  void syncVault("keyasks");
   void syncVault("conversations");
 }
 
@@ -16085,6 +16118,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     }
+    case "keyAsked":
+      await noteKeyShown(timesAsked() + 1);
+      push();
+      return null;
     case "strict":
       chooseStrict(request.choices, request.on);
       return null;
