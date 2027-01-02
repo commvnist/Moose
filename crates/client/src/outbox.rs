@@ -31,9 +31,10 @@ use crate::{Outgoing, Queued};
 mod allowance;
 mod ended;
 mod handed_back;
+pub(crate) mod passes;
 pub(crate) mod queues;
-pub(crate) mod reading;
 pub(crate) mod sealed;
+pub(crate) mod wallet;
 
 /// What the outbox may see of the engine. Whether the log differs from the
 /// server's, and whether this member appears offline, are arguments of what
@@ -72,7 +73,7 @@ pub(crate) struct Outbox {
     /// The handle of the newest file asked to be uploaded.
     uploads: u64,
     /// Sealed sending: tokens and requests posted with no session.
-    sealing: sealed::Sealing,
+    sealing: wallet::Sealing,
     /// The pass this device reads files with.
     pass: Option<pb::TokenPayment>,
     /// When that of a conversation is fetched next, Unix ms, while it is due,

@@ -9,15 +9,23 @@
 //! device is about to read one. So it is fetched as soon as the conversation is
 //! open and each time it ends ([`Outbox::pass_tick`]).
 
+use moose_core::community::Id;
+use moose_core::tokens::{self, Blinded, Class};
 use moose_proto::{Message as _, v1 as pb};
 
-use moose_core::tokens::{self, Class};
-
-use super::sealed::WINDOW_MS;
+use super::wallet::WINDOW_MS;
 use super::{Around, Outbox};
 use crate::out::Out;
 use crate::random_below;
 
+/// How long after a READ token was asked for another may be (ms).
+const READ_EVERY_MS: u64 = 3000;
+/// How long after the server gave none another is asked for (ms).
+const READ_REFUSED_MS: u64 = 60_000;
+/// How far this device's clock may be from the server's for files to be read
+/// also while the two are in different hours, seconds: as far as the server
+/// takes what is signed.
+const READ_CLOCK_OFF_SECONDS: u64 = 300;
 /// What a file is asked for with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadPass {
@@ -149,6 +157,99 @@ impl Outbox {
     /// Asks for a READ token by itself.
     pub(super) fn fetch_pass(&mut self, around: &Around<'_>, out: &mut Out) {
         self.fetch_tokens(around, out, vec![(0, Class::Read, 1)]);
+    }
+
+    /// A READ token. `Err(true)` while one is on its way, or it isn't known
+    /// yet whether everybody else gets those of the same rights; `Err(false)`
+    /// where the server gives this member none.
+    pub(crate) fn read_token(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+    ) -> Result<pb::TokenPayment, bool> {
+        const READ: (Id, Class) = (0, Class::Read);
+        if !self.wallet_current(around) {
+            self.sealing.clear_wallet();
+        }
+        let ahead = around
+            .community()
+            .is_none_or(|c| c.rights < self.sealing.rights);
+        if ahead {
+            return Err(true);
+        }
+        if let Some(token) = self.pay(READ.0, READ.1, 1) {
+            return Ok(token);
+        }
+        let refused = self.sealing.read_refused_ms;
+        if refused.is_some_and(|at| around.clock.now_ms < at + READ_REFUSED_MS) {
+            return Err(false);
+        }
+        if !self.is_fetching()
+            && around.session.signed_in()
+            && around.session.member()
+            && around.clock.now_ms >= self.sealing.read_asked_ms + READ_EVERY_MS
+        {
+            self.sealing.read_asked_ms = around.clock.now_ms;
+            self.fetch_pass(around, out);
+        }
+        Err(true)
+    }
+
+    /// The hour that files are read in: the server's, as they are read in no
+    /// other way where a clock is a little off. By it a server could tell
+    /// somebody's reading from everybody else's only as an hour turns, and it
+    /// sees what is read with one pass as it is. `None` where the clock is so
+    /// far off that the hours differ for longer.
+    pub(crate) fn read_hour(&self, around: &Around<'_>) -> Option<u64> {
+        let here = around.clock.now;
+        let servers = around.session.server_clock().at(here);
+        let hour = tokens::period(servers);
+        (servers.abs_diff(here) <= READ_CLOCK_OFF_SECONDS || hour == tokens::period(here))
+            .then_some(hour)
+    }
+
+    /// The pass asked for by itself came, where it is one that everybody else
+    /// gets too.
+    pub(super) fn pass_came(
+        &mut self,
+        around: &Around<'_>,
+        key: &[u8; 32],
+        blinded: Blinded,
+        answer: pb::SendTokens,
+    ) {
+        let (rights, ended, period) = (answer.rights, answer.ended, answer.period);
+        if self.read_hour(around) != Some(period)
+            || around.community().is_none_or(|c| rights < c.rights)
+            || ended != self.sealing.numbers.number()
+        {
+            return;
+        }
+        let Some(issued) = answer.batches.into_iter().next() else {
+            return;
+        };
+        let info = tokens::info(
+            around.session.space(),
+            Class::Read,
+            0,
+            (rights, ended),
+            period,
+        );
+        let got = blinded.finish(key, &info, &issued.evaluated, &issued.proof);
+        let token = got.ok().and_then(|got| got.into_iter().next());
+        // None, or one that could mark who shows it.
+        let Some(token) = token else {
+            self.sealing.read_refused_ms = Some(around.clock.now_ms);
+            return;
+        };
+        self.pass = Some(pb::TokenPayment {
+            rights,
+            ended,
+            period,
+            tokens: vec![pb::SendToken {
+                input: token.input.to_vec(),
+                output: token.output,
+            }],
+        });
     }
 }
 
