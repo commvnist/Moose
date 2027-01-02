@@ -3283,15 +3283,7 @@ async fn store_messages(
         let unkept_control = named && m.control && !copied.state.is_conversation();
         let nameless = named
             && copied.state.is_conversation()
-            && !crate::delivery::keeps_sender(
-                copied
-                    .state
-                    .channels
-                    .get(&m.channel)
-                    .is_some_and(|c| c.slowmode_seconds > 0),
-                ordinary,
-                &m.delete_tag,
-            );
+            && !crate::delivery::keeps_sender(ordinary, &m.delete_tag);
         let (sender_device, send_id) = if nameless {
             let id = crate::delivery::sealed_send_id(&m.send_id, &m.delete_tag);
             (&[][..], id)

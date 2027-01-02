@@ -3,9 +3,9 @@
 // Android package without one, or the plain browser. The app-vs-browser flags
 // keep their existing meaning, independent of which bridge a test stands in.
 
-import type { AppServers } from "../appServers";
 import type { DesktopBridge } from "../desktop";
 import { android, type MooseKeys } from "./android";
+import { serversBridge } from "./androidBridges";
 import { browser } from "./browser";
 import { electron } from "./electron";
 import type { Platform, PlatformEnvironment } from "./types";
@@ -15,9 +15,8 @@ export type { Platform } from "./types";
 const shell = globalThis as {
   mooseDesktop?: DesktopBridge;
   mooseKeys?: MooseKeys;
-  mooseServers?: AppServers;
+  mooseServers?: unknown;
   mooseFinger?: unknown;
-  moosePasskey?: unknown;
   mooseMove?: unknown;
   mooseMoving?: unknown;
   moosePush?: unknown;
@@ -32,12 +31,11 @@ const env: PlatformEnvironment = {
   packaged,
   inApp: packaged || !!desktop || !!phone,
   inPhoneApp: !!phone || (packaged && !desktop),
-  servers: shell.mooseServers ?? desktop?.servers,
+  servers: serversBridge() ?? desktop?.servers,
 };
 const androidShell = !!(
   phone ||
   shell.mooseFinger ||
-  shell.moosePasskey ||
   shell.mooseMove ||
   shell.mooseMoving ||
   shell.moosePush ||

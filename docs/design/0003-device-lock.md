@@ -1,5 +1,7 @@
 # Locking the keys stored on devices
 
+> **Passkeys removed since 0.19.0.** A passkey locks no device any more (R3). A PIN or password does, and on Android a finger or face beside it; each change asks for one of those. What follows on passkeys is how it was.
+
 - Status: approved (2026-12-15, by the owner's "Go with your recommendation", after three review rounds; round 3's last finding fixed as its reviewer recommended)
 - Owner: Nick
 - Approvers: Nick

@@ -139,7 +139,8 @@ server sees is under [Security model](README.md#security-model).
 - **Someone with your unlocked device,** if it was on your account for 30
   days, can ask for a new password. It counts after three days, unless you
   sign in anywhere or cancel it, on that device or another. Each of them says
-  so. Remove a lost device at once, or sign in anywhere with your password.
+  so. Remove a lost device at once, or sign in anywhere with your password
+  and account code.
 - **Suspending more than six times in an hour,** each time for itself: what the
   seventh could send without a name ends with the next time there is room,
   within an hour. Banning the person from the community ends it at once.
@@ -152,10 +153,14 @@ server sees is under [Security model](README.md#security-model).
 - **"No friend requests from strangers"** only hides them. Such a request still
   reaches your home server, and may wake your devices.
 - **An unsaved recovery key** can be read on the unlocked device that made it
-  for 30 days. After that only the password or passkey opens the copy there.
+  for 30 days. After that only the password opens the copy there.
   Someone with the files of that device, if it isn't locked, can then guess at
-  the password, slowed down by the server; whoever runs the server can guess
-  without a limit.
+  the password, slowed down by the server, and together with whoever runs the
+  server without a limit, as such a device also holds the account code.
+- **A password is as strong as its account code** against whoever has only the
+  server or a copy of its data: each guess would have to hold both. Who signs
+  in on the server's website gives that page both, so the code helps only
+  those who use the app.
 - **Keys on Windows, macOS and in browsers** lie beside what they open, unless
   the person sets a lock. On Android and Linux the system keeps them by itself,
   once the app has seen that the account's password opens them too. After
@@ -196,9 +201,8 @@ server sees is under [Security model](README.md#security-model).
   name; the others are still cleaned. What a coder writes into the picture or the sound itself, such as its own
   name, stays, as does the mark of an MP4's kind, which some makers have their
   own of.
-- **Whoever has you type a code** from their screen into "Link a device", or
-  into the page that signs in an app with your passkey, gets into your account.
-  The code shows that nobody stands between the two devices, not whose they
+- **Whoever has you type a code** from their screen into "Link a device"
+  gets into your account. The code shows that nobody stands between the two devices, not whose they
   are. Type one only from a device of yours, and only if you just started that
   there.
 - **A bot's posts** wait without a word in a channel that a server let people

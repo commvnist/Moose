@@ -7,7 +7,6 @@
 
 pub mod account;
 pub use account::{came_back, device_lock, doors, link, operator, places};
-pub mod android;
 pub mod bus;
 pub mod calls;
 pub use calls::{crashed_calls, tickets};
@@ -409,7 +408,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     } else {
         community.first_claim_token().await?
     };
-    let accounts = Accounts::load(&pool, &config.web_origin).await?;
+    let accounts = Accounts::load(&pool).await?;
     let spaces =
         crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let reports = reports::Reports::new(pool.clone(), events.clone());
@@ -503,22 +502,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/gateway", get(gateway::upgrade))
         .route("/healthz", get(health))
         .route(
-            "/v1/account/passkey/register/start",
-            post(account::passkey_register_start),
-        )
-        .route(
-            "/v1/account/passkey/register/finish",
-            post(account::passkey_register_finish),
-        )
-        .route(
-            "/v1/account/passkey/login/start",
-            post(account::passkey_login_start),
-        )
-        .route(
-            "/v1/account/passkey/login/finish",
-            post(account::passkey_login_finish),
-        )
-        .route(
             "/v1/account/password/register/start",
             post(account::password_register_start),
         )
@@ -568,16 +551,6 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/account/password/waiting",
             post(signin::password_waiting),
         )
-        .route("/v1/account/passkeys", get(signin::passkeys))
-        .route(
-            "/v1/account/passkeys/start",
-            post(signin::passkey_add_start),
-        )
-        .route(
-            "/v1/account/passkeys/finish",
-            post(signin::passkey_add_finish),
-        )
-        .route("/v1/account/passkeys/remove", post(signin::passkey_remove))
         .route("/v1/account/devices", get(account::devices))
         .route("/v1/account/remove-device", post(account::remove_device))
         .route("/v1/account/rotate/start", post(account::rotate_start))
@@ -680,7 +653,6 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable())
                 .layer(axum::middleware::map_response(media::any_origin)),
         )
-        .route("/.well-known/assetlinks.json", get(android::links))
         .route(
             "/.well-known/moose/server",
             get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
@@ -890,7 +862,7 @@ pub async fn serve(
         async move {
             let mut tick = tokio::time::interval(Duration::from_secs(3600));
             let mut told: Option<std::time::Instant> = None;
-            let mut senders = senders::Looks::default();
+            let mut named = true;
             let hold_ends = || {
                 let left = expiring.delivery.clock.hold_ends(gateway::now_seconds());
                 left.map(|left| tokio::time::Instant::now() + left)
@@ -978,6 +950,11 @@ pub async fn serve(
                     .await;
                     step("forgetting allowances", allowances::expire(&expiring.pool)).await;
                     step(
+                        "forgetting who wrote where slow mode is on",
+                        delivery::slow::expire(&expiring.pool, gateway::now_seconds()),
+                    )
+                    .await;
+                    step(
                         "forgetting spent send tokens",
                         sealed::expire(&expiring.pool, gateway::now_seconds()),
                     )
@@ -1019,11 +996,6 @@ pub async fn serve(
                 // At time 0 none has waited too long for its message.
                 let now = if likely { gateway::now_seconds() } else { 0 };
                 step("deleting unused files", expiring.media.sweep(now)).await;
-                step(
-                    "forgetting who sent texts a week old",
-                    senders::forget_week_old(&expiring.pool, now),
-                )
-                .await;
                 // They are kept while a conversation here can't be read.
                 if sure {
                     step(
@@ -1038,11 +1010,10 @@ pub async fn serve(
                         tracing::warn!(error = %e, "reading what files outside the community hold failed; retrying tomorrow");
                     }
                 }
-                if senders.due(std::time::Instant::now()) {
-                    match senders::forget(&expiring).await {
-                        Ok(done) => senders.found(done),
+                if named {
+                    match senders::forget(&expiring.pool).await {
+                        Ok(done) => named = !done,
                         Err(e) => {
-                            senders.found(false);
                             tracing::warn!(error = %e, "forgetting who sent what failed; retrying in an hour");
                         }
                     }

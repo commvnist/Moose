@@ -24,7 +24,7 @@ use moose_proto::Message as _;
 use moose_proto::v1 as pb;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use webauthn_rs::prelude::Url;
+use url::Url;
 
 use crate::account::Failure;
 use crate::config::Config;

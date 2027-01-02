@@ -796,8 +796,8 @@ async fn a_new_key_vouches_for_nothing_where_the_account_is_suspended() {
     let r = new_keys_since().await;
     r.hands_in(&r.now, 0, &[], 0).await.unwrap();
     sqlx::query(
-        "INSERT INTO home_accounts (name, identity_key, user_handle, suspended_at)
-         VALUES ('owner', $1, 'owner', now())",
+        "INSERT INTO home_accounts (name, identity_key, suspended_at)
+         VALUES ('owner', $1, now())",
     )
     .bind(r.owner.id().to_vec())
     .execute(&r.server.pool)

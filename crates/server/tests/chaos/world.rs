@@ -577,15 +577,12 @@ impl World {
         .await;
         // An account names an identity the server has seen.
         for human in &self.people {
-            sqlx::query(
-                "INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ($1, $2, $3)",
-            )
-            .bind(&human.name)
-            .bind(human.identity.public().as_bytes().as_slice())
-            .bind(human.name.as_bytes())
-            .execute(&self.hosts[human.home].pool)
-            .await
-            .unwrap();
+            sqlx::query("INSERT INTO home_accounts (name, identity_key) VALUES ($1, $2)")
+                .bind(&human.name)
+                .bind(human.identity.public().as_bytes().as_slice())
+                .execute(&self.hosts[human.home].pool)
+                .await
+                .unwrap();
         }
         self.run(3_000).await;
     }

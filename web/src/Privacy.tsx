@@ -15,7 +15,6 @@ import { AppUpdates } from "./phoneSettings";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { checksOf, headline, type Check, type Fix } from "./protection";
 import type { HomeScreen, Screen, SignedIn, SystemState } from "./shared/protocol";
-import { Passkeys } from "./Passkeys";
 import { CheckRecoveryKey, isUnsaved, RecoverySetting, ReplaceRecoveryKey } from "./recovery";
 import { client } from "./session";
 import { ChangeKeys } from "./changeKeys";
@@ -23,6 +22,7 @@ import { Devices, LinkDevice } from "./devices";
 import { DeviceLock, KeptByBrowser } from "./deviceLock";
 import { LOCK_CHANGED, useRun, type Part } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
+import { AccountCodeSetting } from "./AccountCode";
 import { ChangePassword } from "./SignIn";
 import { StricterDialog, StrictToggle, useLockState } from "./Stricter";
 import { NewRecoveryKey } from "./profiles";
@@ -32,7 +32,7 @@ import { Notice, orSay } from "./ui/Notice";
 
 export type { Part };
 
-type Open = "save" | "check" | "recovery" | "keys" | "password" | "passkeys" | "link" | "stricter" | null;
+type Open = "save" | "check" | "recovery" | "keys" | "password" | "link" | "stricter" | null;
 
 const LOOK_AGAIN_MS = 10_000;
 
@@ -134,26 +134,16 @@ function Standing({ screen, onFix }: { screen: Screen; onFix: (fix: Fix) => void
   );
 }
 
-function GettingBackIn({ home, screen, onOpen }: { home: HomeScreen; screen: Screen; onOpen: (open: Open) => void }) {
+function GettingBackIn({ screen, covered, onOpen }: { screen: Screen; covered: boolean; onOpen: (open: Open) => void }) {
   return (
     <>
-      <Setting
-        name="Password"
-        about={
-          home.noPassword
-            ? "You have none: you sign in with a passkey, which the desktop app and older Android phones can't use."
-            : "What you sign in with on a new device."
-        }
-      >
-        <button type="button" aria-label={home.noPassword ? "Set a password…" : "Change password…"} onClick={() => onOpen("password")}>
-          {home.noPassword ? "Set…" : "Change…"}
+      <Setting name="Password" about="What you sign in with on a new device.">
+        <button type="button" aria-label="Change password…" onClick={() => onOpen("password")}>
+          Change…
         </button>
       </Setting>
-      <Setting name="Passkeys" about="Sign in with your phone, computer or security key.">
-        <button type="button" aria-label="Manage your passkeys…" onClick={() => onOpen("passkeys")}>
-          Manage…
-        </button>
-      </Setting>
+      {/* Hidden again after a dialog over it, which may change it. */}
+      <AccountCodeSetting key={String(covered)} />
       <RecoverySetting
         client={client}
         screen={screen}
@@ -233,7 +223,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
     <>
       <Standing screen={screen} onFix={fix} />
       {heading("keys", "Getting back in")}
-      {home ? <GettingBackIn home={home} screen={screen} onOpen={setOpen} /> : waits}
+      {home ? <GettingBackIn screen={screen} covered={open !== null} onOpen={setOpen} /> : waits}
       <section className="stack" id="privacy-device">
         <DeviceLock />
         <KeptByBrowser />
@@ -266,7 +256,6 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
       {open === "keys" && <ChangeKeys onClose={close} />}
       {open === "link" && <LinkDevice onClose={close} />}
       {open === "password" && home && <ChangePassword home={home} onClose={close} />}
-      {open === "passkeys" && home && <Passkeys home={home} onClose={close} />}
     </>
   );
 }

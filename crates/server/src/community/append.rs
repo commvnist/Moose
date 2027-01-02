@@ -270,6 +270,15 @@ impl CommunityService {
         append: &PendingAppend<'_>,
     ) -> Result<(), Failure> {
         let (applied, next, author, ip) = (append.applied, append.next, append.author, append.ip);
+        let entry = pb::CommunityEntry::decode(append.signed.body.as_slice())
+            .map_err(|_| ApiError::malformed())?;
+        if let Some(Change::EditChannel(edit)) = &entry.change
+            && edit.slowmode_seconds.is_some()
+            && let Some(channel) = next.channels.get(&edit.channel)
+        {
+            let (seconds, now) = (channel.slowmode_seconds, crate::gateway::now_seconds());
+            crate::delivery::slow::interval_set(tx, self.space, edit.channel, seconds, now).await?;
+        }
         match &applied.effect {
             Effect::MemberRemoved { member, banned } => {
                 let key = member.as_bytes().as_slice();
@@ -341,6 +350,7 @@ impl CommunityService {
                 // Nor does a new key bring anybody a new allowance.
                 crate::allowances::pass_on(tx, old, new).await?;
                 crate::sealed::pass_on_free(tx, self.space, old, new).await?;
+                crate::delivery::slow::pass_on(tx, self.space, old, new).await?;
                 for change in [
                     "DELETE FROM commit_pace WHERE space = $3 AND identity = $2 AND $1 <> $2",
                     "UPDATE commit_pace SET identity = $2 WHERE space = $3 AND identity = $1",

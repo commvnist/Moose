@@ -81,55 +81,6 @@ export async function saidIn(message: ConsoleMessage): Promise<string> {
   return Promise.all(parts).then((said) => said.join(" "), () => message.text());
 }
 
-/// Gives `page` a passkey authenticator of its own, with or without the PRF
-/// extension.
-export async function passkeys(page: Page, prf = true) {
-  if (CHROMIUM) {
-    const cdp = await page.context().newCDPSession(page);
-    await cdp.send("WebAuthn.enable");
-    await cdp.send("WebAuthn.addVirtualAuthenticator", {
-      options: {
-        protocol: "ctap2",
-        ctap2Version: "ctap2_1",
-        transport: "internal",
-        hasResidentKey: true,
-        hasUserVerification: true,
-        isUserVerified: true,
-        automaticPresenceSimulation: true,
-        hasPrf: prf,
-      },
-    });
-    return;
-  }
-  // Playwright's authenticator works in every engine but knows no PRF: an
-  // output is made here from the passkey's id and the salt, the same each time.
-  await page.context().credentials.install();
-  await page.context().addInitScript((prf) => {
-    const ours = globalThis as typeof globalThis & { __prf?: true };
-    if (ours.__prf || !navigator.credentials) return;
-    ours.__prf = true;
-    // WebKit built for Linux has no such interface at all.
-    if (typeof PublicKeyCredential === "undefined") Object.assign(globalThis, { PublicKeyCredential: class {} });
-    type Asked = { publicKey?: { extensions?: { prf?: { eval?: { first: BufferSource } } } } };
-    type Made = (PublicKeyCredential & { getClientExtensionResults: () => unknown }) | null;
-    const container = navigator.credentials as unknown as Record<"create" | "get", (asked?: Asked) => Promise<Made>>;
-    for (const call of ["create", "get"] as const) {
-      const plain = container[call].bind(container);
-      container[call] = async (asked) => {
-        const made = await plain(asked);
-        const salt = asked?.publicKey?.extensions?.prf?.eval?.first;
-        if (!made || !salt) return made;
-        const input = new Blob([made.rawId, salt]);
-        const first = await crypto.subtle.digest("SHA-256", await input.arrayBuffer());
-        made.getClientExtensionResults = () => ({ prf: { ...(call === "create" ? { enabled: prf } : {}), ...(prf ? { results: { first } } : {}) } });
-        return made;
-      };
-    }
-  }, prf);
-  // What was added stands from the next page on.
-  if (page.url() !== "about:blank") await page.reload();
-}
-
 /// Deletes what `page`'s site has in IndexedDB, or all it stored, as a
 /// browser does by itself or when asked to, not as the app does.
 export async function deleteStorage(page: Page, origin: string, all = false) {

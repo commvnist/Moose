@@ -3419,7 +3419,7 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
     const others = [await other.changeUnsent("bea", () => "changed"), (await store.written("ada")).drafts];
     const secret = crypto.getRandomValues(new Uint8Array(32));
     const way = { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true } as const;
-    await store.relock(null, { pin: { secret, way }, passkey: null }, false, null, null);
+    await store.relock(null, { pin: { secret, way } }, false, null, null);
     const locked = await Store.open();
     const shut = locked.locked() !== null && !(await readable());
     const names = Object.keys(await raw());

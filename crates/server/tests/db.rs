@@ -439,7 +439,7 @@ async fn times_kept_by_0_13_become_days_and_it_can_go_on_writing_its_own() {
          DELETE FROM _sqlx_migrations WHERE version = 290;
          INSERT INTO identities (identity_key, document, version, recovery_key, address)
              VALUES (repeat('a', 32)::bytea, '', 1, '', 'ada@localhost');
-         INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ('ada', repeat('a', 32)::bytea, 'ada');
+         INSERT INTO home_accounts (name, identity_key) VALUES ('ada', repeat('a', 32)::bytea);
          INSERT INTO account_sessions (token_hash, name, created_at, used_at, expires_at) VALUES
              ('old', 'ada', '2026-12-01 09:10Z', '2026-12-05 11:12Z', '2027-01-04 11:12Z'),
              ('new', 'ada', '2026-12-05 09:10Z', '2026-12-05 11:12Z', '2027-01-04 11:12Z'),

@@ -410,7 +410,7 @@ export type EngineEvent =
   | { type: "deleted"; channel: number; id: number }
   /// A message that can't be opened; `member`, whose device the server says
   /// sent it, by the log.
-  | { type: "unopened"; channel: number; id: number; serverTime: number; member: string | null }
+  | { type: "unopened"; channel: number; id: number; serverTime: number }
   /// Another server took over from a copy that may have lagged: the numbers
   /// of what was kept here count for nothing until `copiedThrough` says up to
   /// which its copy went. Null where that isn't known.
@@ -431,7 +431,6 @@ export type EngineEvent =
   | { type: "reported"; channel: number; id: number; reached: number; moderators: number }
   | { type: "notice"; notice: "hidingChanges" }
   | { type: "notice"; notice: "trackingSenders" }
-  | { type: "notice"; notice: "asksWhoSends" }
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
   | { type: "notice"; notice: "equivocated"; identity: string }
   | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" }

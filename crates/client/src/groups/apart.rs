@@ -69,9 +69,8 @@ pub(crate) struct Unopened {
     /// was put back to a backup, that may be long after.
     ahead: bool,
     pub(crate) key: TextKey,
-    /// As the server says them, for [`GivenUp`].
+    /// As the server says it, for [`GivenUp`].
     server_time: u64,
-    device: Option<PublicKey>,
 }
 
 /// So often the key of a text is asked for before it counts as one that nobody
@@ -84,8 +83,6 @@ const ASKS_BEFORE_GIVING_UP: u32 = 2;
 pub(crate) struct GivenUp {
     pub(crate) id: u64,
     pub(crate) server_time: u64,
-    /// The server's word for who sent it; none for one sent sealed.
-    pub(crate) device: Option<PublicKey>,
 }
 
 impl Unopened {
@@ -106,7 +103,6 @@ impl Unopened {
             ahead,
             key: TextKey::Unknown,
             server_time: m.server_time,
-            device: PublicKey::from_bytes(&m.sender_device).ok(),
         })
     }
 
@@ -121,7 +117,6 @@ impl Unopened {
         (no_more && !self.lacking && !self.ahead).then_some(GivenUp {
             id,
             server_time: self.server_time,
-            device: self.device,
         })
     }
 
@@ -736,7 +731,6 @@ mod tests {
             ahead: false,
             key: TextKey::Unknown,
             server_time: 1_000,
-            device: None,
         }
     }
 

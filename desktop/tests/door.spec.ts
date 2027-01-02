@@ -145,6 +145,50 @@ test("a server is kept once its page says that somebody is signed in, and taken 
   await page.waitForURL(`${origin}/#!${DOOR}`);
 });
 
+test("only the page of a server on the list hears of the others, and opens one or an invite, and nothing else", async () => {
+  type Listed = { mooseDesktop: { servers: { signedIn(): void; called(name: string): void; open(link: string): void; list(heard: (all: unknown) => void): () => void } } };
+  const list = () => page.evaluate(() => new Promise((done) => (globalThis as unknown as Listed).mooseDesktop.servers.list(done)));
+  /// Once the page knows that it has no account, and has said so.
+  const settled = () => expect(page.getByRole("button", { name: "Use another server" })).toBeVisible();
+  const opens = (link: string) => page.evaluate((link) => (globalThis as unknown as Listed).mooseDesktop.servers.open(link), link);
+  const stays = async (at: string) => {
+    await new Promise((done) => setTimeout(done, 300));
+    expect(page.url()).toBe(at);
+  };
+  const other = `http://b.localhost:${new URL(origin).port}`;
+  const first = `${origin}/#!${DOOR}`;
+  expect(page.url()).toBe(first);
+  expect(await list()).toEqual([]);
+  await opens(`${other}/invite#AbC`);
+  await stays(first);
+
+  await settled();
+  await page.evaluate(() => (globalThis as unknown as Listed).mooseDesktop.servers.signedIn());
+  await expect.poll(saved).toEqual([origin]);
+  await page.evaluate(() => (globalThis as unknown as Listed).mooseDesktop.servers.called("Book club"));
+  for (const link of [`${other}/`, `${other}/claim#AbC`, `${other}/friend#AbC`, `${other}/v1/x#AbC`, `${other}/invite`, `${other}/invite?x=1#AbC`, "http://b.example/invite#AbC", "file:///invite#AbC", "javascript:alert(1)//invite#AbC"]) await opens(link);
+  await stays(first);
+  await opens(`${other}/invite#AbC&name=Ada`);
+  await page.waitForURL(`${other}/invite#AbC`);
+  await settled();
+  // Nobody is signed in there yet.
+  expect(await list()).toEqual([]);
+  await page.evaluate(() => (globalThis as unknown as Listed).mooseDesktop.servers.signedIn());
+  await expect.poll(saved).toEqual([other, origin]);
+  expect(await list()).toEqual([{ origin, name: "Book club", news: false }]);
+
+  // A page without an account says so itself: the other servers' pages show it no longer.
+  await opens(`${origin}/`);
+  await page.waitForURL(`${origin}/`);
+  await settled();
+  expect(await list()).toEqual([{ origin: other, name: "", news: false }]);
+  await opens(`${other}/`);
+  await page.waitForURL(`${other}/`);
+  await settled();
+  expect(await list()).toEqual([]);
+  expect(saved()).toEqual([other, origin]);
+});
+
 test("a page that can't be opened is told of without its link", async () => {
   await app.evaluate(({ BrowserWindow, protocol }) => {
     protocol.unhandle("http");

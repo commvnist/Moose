@@ -4,9 +4,18 @@
 // on to the plain address (deploy/Caddyfile); the apps put it at the end of
 // the fragment (desktop/src/setup/routes.js).
 
-import { parseHost, splitDoor } from "./shared/links";
+import { parseHost, splitDoor, splitSuggested } from "./shared/links";
 import { client } from "./session";
 import { quietly } from "./ui/Notice";
+
+/// The name the invite the app was opened at suggests. It goes from the address
+/// at once, so that a copy of that doesn't hold it.
+export const suggestedName = (() => {
+  if (location.pathname !== "/invite" && !/^\/[0-9a-f]{32}\/invite$/.test(location.pathname)) return "";
+  const { rest, name } = splitSuggested(location.hash.slice(1));
+  if (rest !== location.hash.slice(1)) history.replaceState(history.state, "", `${location.pathname}${location.search}#${rest}`);
+  return name;
+})();
 
 const { url, door } = splitDoor(location.href);
 

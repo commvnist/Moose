@@ -598,9 +598,9 @@ message QueuedText {
   uint64 tried_at = 64;
   // The release set it publishes (SendMessage.set).
   bytes set = 65;
-  // It may go signed in where signed sending asks for that: its writer knew
-  // it was on, or agreed since.
-  bool saw_signed = 66;
+  // Its writer agreed that it goes signed in, though the log has no reason
+  // for it.
+  bool agreed_signed = 66;
 }
 
 message QueuedDeletion {

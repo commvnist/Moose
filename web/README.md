@@ -25,13 +25,13 @@ version `deploy/compose.yaml` names, copied from its image), with the first
 server reaching LiveKit's room service through `scripts/e2e-livekit-api.mjs`,
 which a test can make hostile. The test of choosing a call's server starts
 two more servers with a LiveKit each (ports `E2E_PORT`+6 and +7, and the
-first LiveKit's port +10 and +20). The tests drive Chromium with a virtual passkey authenticator and a fake microphone. Each main screen is checked
+first LiveKit's port +10 and +20). The tests drive Chromium with a fake microphone. Each main screen is checked
 against WCAG 2.2 A and AA with axe (`@axe-core/playwright`); `E2E_SHOTS=<folder>`
 saves screenshots of those screens.
 
 The app keeps the messages a device receives in IndexedDB
 (`moose-history`), sealed under the same storage key as the account
-(kept wrapped under a passkey, a PIN or passphrase, or both, once the device is locked;
+(kept wrapped under a PIN or passphrase once the device is locked;
 docs/design/0003-device-lock.md), so a conversation whose server is gone can still be read.
 Message search runs over those kept messages, on the device: servers
 never see what is searched for. Its index is a database of its own

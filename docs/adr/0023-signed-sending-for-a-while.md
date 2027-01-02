@@ -1,10 +1,18 @@
 ---
-status: accepted
+status: superseded
 date: 2027-01-01
 decision-makers: project owner
 ---
 
 # Signed sending for a while
+
+*Superseded on 2027-01-01, before 1.0: signed sending is gone, and no new entry of the log can ask for it. Old entries still replay and change nothing. In its place:*
+
+- *Against somebody who misuses a channel there are [slow mode](0012-moderation-under-end-to-end-encryption.md), the limits by number ([record 0006](0006-reducing-what-servers-can-see.md)) and time-outs. Messages that can't be opened are still told to whoever moderates, who can remove them; nobody is told who sent them.*
+- *A community text that reaches the server signed in is stored at once as a sealed one is, with no sender, so nothing is kept for 7 days. Slow mode goes by a note of its own ([record 0006](0006-reducing-what-servers-can-see.md), "Signed in only").*
+- *Where a server wants to see who writes and the log has no slow mode, the text waits until the person says that it may go so.*
+
+*What follows is the decision as it was.*
 
 ## Context and Problem Statement
 

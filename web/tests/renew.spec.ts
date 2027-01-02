@@ -129,8 +129,8 @@ async function share() {
         await written(history);
         const pin = (digits: boolean) => ({ secret: secrets.pin, way: { ...ways.pin, digits } });
         const remote = kind === "remote" ? home : null;
-        if (kind !== "never") await store.relock(null, { pin: pin(kind !== "passphrase"), passkey: null }, history, remote, remote);
-        if (kind === "off") await store.relock(proof("pin"), { pin: null, passkey: null }, history, null, null);
+        if (kind !== "never") await store.relock(null, { pin: pin(kind !== "passphrase") }, history, remote, remote);
+        if (kind === "off") await store.relock(proof("pin"), { pin: null }, history, null, null);
         await store.save({ home: "here.example" }, []);
         await store.saveQueued([{ text: "queued" }]);
         await store.changeWritten("me", { drafts: { late: { text: "late" } } });
@@ -358,5 +358,5 @@ test("a device set anew asks for the lock's PIN where it has one", async ({ tab 
     const go = async (proof: unknown) => store.startKeeping(ways, await at.seal(), true, null, proof, null).then(() => "moved", (e: Error) => e.message);
     return [await go(null), await go({ kind: "pin", secret: at.secrets.account }), store.isKept(), await go(at.proof("pin")), store.isKept()];
   });
-  expect(said).toEqual(["Enter your current PIN or use your passkey.", "That PIN isn't right.", false, "moved", true]);
+  expect(said).toEqual(["Enter your current PIN or password.", "That PIN isn't right.", false, "moved", true]);
 });

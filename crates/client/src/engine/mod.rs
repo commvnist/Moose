@@ -119,7 +119,6 @@ impl Engine {
                 channel,
                 message: text.id,
                 server_time: text.server_time,
-                device: text.device,
             });
         }
         self.out.take()

@@ -7,16 +7,13 @@ import { client } from "../session";
 import { CopyButton, useCopy } from "../ui/Copy";
 import { useSeen } from "../ui/useSeen";
 import { Notice, orSay, quietly } from "../ui/Notice";
-import { useNoPasskeys } from "../noPasskeys";
-import { Cancelled, passkeysLikely, usePasskey } from "../passkey";
-import { useRun } from "../settingsState";
+import { AccountCodeField } from "../AccountCode";
 import { ForgotPassword, ListsMissing, SignInRecovery } from "../SignIn";
 import { useTypedName } from "../typedName";
-import { forgetLink } from "./route";
 import { useMoveTries, isUnknown, signInAs, SAY_MOVED } from "./accountMoves";
 
 /// Signs this browser in to an account whose home is this server, by
-/// passkey or by name and password. From an invite page, `inviteCode`
+/// name and password. From an invite page, `inviteCode`
 /// joins that invite's community once signed in. `second` when the screen
 /// has another main button.
 /// `own` is the name of the account this device kept, to sign in to again;
@@ -32,16 +29,12 @@ export function SignIn({
   second?: boolean;
   own?: string;
 }) {
-  const [linkingHere, setLinkingHere] = useState<"device" | "passkey" | null>(null);
-  // The password form first, as accounts are made with a password first;
-  // a passkey where this browser likely has one.
-  const [password, setPassword] = useState(true);
-  const [passkeyOffered, setPasskeyOffered] = useState(false);
-  const noPasskeys = useNoPasskeys();
+  const [linkingHere, setLinkingHere] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [forgot, setForgot] = useState(false);
   const [name, setName] = useTypedName(own === undefined ? "sign-in" : null, own);
   const [secret, setSecret] = useState("");
+  const [code, setCode] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   /// What the server left out, where that stopped the sign-in.
@@ -71,44 +64,20 @@ export function SignIn({
   };
 
   useEffect(() => {
-    void passkeysLikely().then(setPasskeyOffered);
     // A linked account whose sign-in didn't finish is offered again.
     client
       .request<{ address: string } | null>({ op: "linkKept" })
-      .then((kept) => kept && setLinkingHere("device"))
+      .then((kept) => kept && setLinkingHere(true))
       .catch((e: Error) => console.warn("couldn't read a kept linked account", e));
   }, []);
 
-  async function withPasskey() {
-    setError(null);
-    try {
-      setBusy("Waiting for your passkey…");
-      const options = await client.request<Parameters<typeof usePasskey>[0]>({ op: "signInPasskeyStart" });
-      const used = await usePasskey(options);
-      setBusy("Signing in…");
-      await client.request({ op: "signInPasskeyFinish", ...used, inviteCode });
-      onDone();
-    } catch (e) {
-      setBusy(null);
-      if (stopped(e)) return;
-      if (e instanceof Cancelled) {
-        setError("The passkey prompt was closed. Try again, or use your password.");
-      } else if (e instanceof WorkerError && e.code === "NO_PRF") {
-        setPassword(true);
-        setError(e.message);
-      } else {
-        setError((e as Error).message);
-      }
-    }
-  }
-
   async function withPassword(event: FormEvent) {
     event.preventDefault();
-    if (!name.trim() || !secret) return;
+    if (!name.trim() || !secret || (!own && !code.trim())) return;
     setError(null);
     setBusy("Signing in…");
     try {
-      await client.request({ op: "signInPassword", name: name.trim(), password: secret, inviteCode });
+      await client.request({ op: "signInPassword", name: name.trim(), password: secret, code, inviteCode });
       onDone();
     } catch (e) {
       setBusy(null);
@@ -124,15 +93,7 @@ export function SignIn({
     return <ListsMissing about={missing} onDone={onDone} onBack={back} />;
   }
   if (linkingHere) {
-    return (
-      <LinkHere
-        byPasskey={linkingHere === "passkey"}
-        inviteCode={inviteCode}
-        onDone={onDone}
-        onBack={() => setLinkingHere(null)}
-        onStopped={stopped}
-      />
-    );
+    return <LinkHere inviteCode={inviteCode} onDone={onDone} onBack={() => setLinkingHere(false)} onStopped={stopped} />;
   }
   if (recovering) {
     return (
@@ -150,54 +111,7 @@ export function SignIn({
     );
   }
   if (forgot) {
-    return (
-      <ForgotPassword
-        passkey={passkeyOffered}
-        onPasskey={() => {
-          setForgot(false);
-          setPassword(false);
-        }}
-        onRecovery={() => setRecovering(true)}
-        onBack={() => setForgot(false)}
-      />
-    );
-  }
-  const lostAll = busy === null && (
-    <button type="button" className="link" onClick={() => setForgot(true)}>
-      Forgot your password?
-    </button>
-  );
-  const fromDevice = busy === null && (
-    <>
-      <button type="button" className="link" onClick={() => setLinkingHere("device")}>
-        Use a signed-in device
-      </button>
-      {noPasskeys && (
-        <button type="button" className="link" onClick={() => setLinkingHere("passkey")}>
-          Use your passkey in the browser
-        </button>
-      )}
-    </>
-  );
-  if (!password) {
-    return (
-      <div className="stack sign-in">
-        {unclear}
-        <button className={second ? "wide" : "primary"} onClick={() => void withPasskey()} disabled={busy !== null}>
-          {busy ?? "Sign in with your passkey"}
-        </button>
-        {error && (
-          <Notice kind="error">{error}</Notice>
-        )}
-        {busy === null && (
-          <button type="button" className="link" onClick={() => setPassword(true)}>
-            Use your password instead
-          </button>
-        )}
-        {fromDevice}
-        {lostAll}
-      </div>
-    );
+    return <ForgotPassword onRecovery={() => setRecovering(true)} onBack={() => setForgot(false)} />;
   }
   return (
     <form onSubmit={withPassword} className="stack sign-in">
@@ -223,19 +137,23 @@ export function SignIn({
           disabled={busy !== null}
         />
       </label>
+      <AccountCodeField value={code} onChange={setCode} disabled={busy !== null} kept={!!own} />
       {error && (
         <Notice kind="error">{error}</Notice>
       )}
-      <button className={second ? "wide" : "primary"} type="submit" disabled={busy !== null || !name.trim() || !secret}>
+      <button className={second ? "wide" : "primary"} type="submit" disabled={busy !== null || !name.trim() || !secret || (!own && !code.trim())}>
         {busy ?? "Sign in"}
       </button>
-      {passkeyOffered && busy === null && (
-        <button type="button" className="link" onClick={() => setPassword(false)}>
-          Sign in with a passkey instead
-        </button>
+      {busy === null && (
+        <>
+          <button type="button" className="link" onClick={() => setLinkingHere(true)}>
+            Use a signed-in device
+          </button>
+          <button type="button" className="link" onClick={() => setForgot(true)}>
+            Forgot your password?
+          </button>
+        </>
       )}
-      {fromDevice}
-      {lostAll}
     </form>
   );
 }
@@ -243,17 +161,12 @@ export function SignIn({
 /// Signs this browser in from a device that is: shows a link and its QR
 /// code to open there, then the code to type there, then the account that
 /// device sent, to confirm before signing in.
-///
-/// `byPasskey`, in the apps: that device is the browser beside it, which
-/// signs this one in with the passkey the app can't use (`PasskeyFor`).
 function LinkHere({
-  byPasskey,
   inviteCode,
   onDone,
   onBack,
   onStopped,
 }: {
-  byPasskey?: boolean;
   inviteCode?: string;
   onDone: () => void;
   onBack: () => void;
@@ -325,7 +238,7 @@ function LinkHere({
       {account ? (
         <>
           <p>
-            {byPasskey ? "Your browser" : "Your other device"} sent the account <strong>{account}</strong>. Sign in to it here?
+            Your other device sent the account <strong>{account}</strong>. Sign in to it here?
           </p>
           <p className="muted">
             Only if it is yours: someone who saw this device's link could send an account of theirs.
@@ -349,24 +262,14 @@ function LinkHere({
         </>
       ) : code ? (
         <>
-          <p>{byPasskey ? "Type this code in your browser:" : "Type this code on your other device:"}</p>
+          <p>Type this code on your other device:</p>
           <p className="link-code" aria-label={`Code ${code.split("").join(" ")}`}>
             {code}
           </p>
           <p className="muted" role="status">
             Waiting for your other device…
           </p>
-          {!byPasskey && <p className="muted">If it doesn't work, update {APP} on the other device first.</p>}
-        </>
-      ) : byPasskey ? (
-        <>
-          <p>Your browser opens {location.host}. Come back here for the code it asks for, then use your passkey there.</p>
-          <button type="button" className="primary" disabled={!shown} onClick={() => window.open(shown!.link.replace("/link#", "/link?by=passkey#"), "_blank")}>
-            Open the browser
-          </button>
-          <p className="muted" role="status">
-            {shown ? "Waiting for your browser…" : "Making a link…"}
-          </p>
+          <p className="muted">If it doesn't work, update {APP} on the other device first.</p>
         </>
       ) : (
         // As tall while the link is made: what stands below doesn't move under
@@ -402,74 +305,5 @@ function LinkHere({
         </button>
       )}
     </div>
-  );
-}
-
-/// In a browser signed in to nothing, opened with the link of an app that
-/// can't use passkeys: signs that app in with one.
-export function PasskeyFor({ link, onBack }: { link: string; onBack: () => void }) {
-  const [code, setCode] = useState("");
-  const [ready, setReady] = useState(false);
-  const [ended, setEnded] = useState(false);
-  const [done, setDone] = useState(false);
-  const { busy, error, run } = useRun();
-  const open = () =>
-    void run(async () => {
-      try {
-        await client.request({ op: "linkOpen", link });
-        setReady(true);
-      } catch (e) {
-        if (e instanceof WorkerError && e.code === "LINK_GONE") setEnded(true);
-        throw e;
-      }
-    });
-  useEffect(() => {
-    // On the next turn, as for `LinkDevice`.
-    const opening = setTimeout(open, 0);
-    return () => clearTimeout(opening);
-  }, []);
-  const signIn = (event: FormEvent) => {
-    event.preventDefault();
-    if (!ready) return open();
-    void run(async () => {
-      try {
-        const { ceremony, options } = await client.request<{ ceremony: string; options: Parameters<typeof usePasskey>[0] }>({ op: "passkeyAsk" });
-        const passkey = await usePasskey(options);
-        await client.request({ op: "linkByPasskey", code, ceremony, passkey });
-        forgetLink();
-        setDone(true);
-      } catch (e) {
-        if (e instanceof WorkerError && e.code === "LINK_ENDED") setEnded(true);
-        if (e instanceof Cancelled) throw new Error("The passkey prompt was closed. Try again.");
-        throw e;
-      }
-    });
-  };
-  if (done) return <p role="status">Now press Sign in in the app. You can close this page.</p>;
-  return (
-    <form className="stack sign-in" onSubmit={signIn}>
-      <p>
-        This signs the Moose app that opened this page in to your account. <strong>Go on only if you just chose this in the app yourself:</strong>{" "}
-        whoever shows you a code to type here gets into your account.
-      </p>
-      <label>
-        <span>The code the app shows</span>
-        <input
-          value={code}
-          onChange={(e) => setCode(e.target.value)}
-          inputMode="numeric"
-          autoComplete="off"
-          disabled={!ready || busy || ended}
-          autoFocus
-        />
-      </label>
-      {error && <Notice kind="error">{error}</Notice>}
-      <button type="submit" className="primary" disabled={busy || ended || (ready ? !code.trim() : !error)}>
-        {ready ? (busy ? "Signing it in…" : "Use your passkey") : error && !ended ? "Try again" : busy ? "Opening…" : "Use your passkey"}
-      </button>
-      <button type="button" className="link" onClick={onBack} disabled={ready && busy}>
-        Back
-      </button>
-    </form>
   );
 }

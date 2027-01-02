@@ -57,7 +57,7 @@ async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeo
     } as unknown as Screen["home"],
     ...more,
   };
-  const lock = { pin: null, passkey: null, idle: 0, remote: false } as unknown as LockState;
+  const lock = { pin: null, idle: 0, remote: false } as unknown as LockState;
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",

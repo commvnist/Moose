@@ -17,8 +17,7 @@ out="$(cd "${2:?usage: scripts/web-files.sh <built app> <folder>}" && pwd)"
 policy="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; \
 connect-src 'self' wss: https:; img-src 'self' data: blob:; media-src blob:; style-src 'self'; \
 font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-features="publickey-credentials-create=(self), publickey-credentials-get=(self), \
-microphone=(self), camera=(self), geolocation=()"
+features="microphone=(self), camera=(self), geolocation=()"
 
 headers() { # headers <path it is sent at> <the file>
     case "$2" in

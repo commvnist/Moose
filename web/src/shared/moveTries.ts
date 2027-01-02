@@ -2,7 +2,8 @@
 // no answer came, or this device failed after a yes. The account may be here
 // all the same, under a name only this device was told. So each try is kept
 // before the server is asked, for whichever page of this server comes next,
-// also once this one or its app was ended: the name, what signs in, and when.
+// also once this one or its app was ended: the name, what signs in, and when,
+// with the account code that a password was made with, which nobody has seen.
 // Never a password.
 //
 // A try goes once the server refuses it, an account's once it is signed in
@@ -24,7 +25,9 @@ export interface MoveTry {
   name: string;
   /// What signs in. "unknown": the server said that the account is here, and
   /// nothing on this device says how that came; `name` is the one wanted now.
-  by: "password" | "passkey" | "unknown";
+  by: "password" | "unknown";
+  /// The account code that goes with that password.
+  code?: string;
   at: number;
 }
 
@@ -69,8 +72,8 @@ async function table<T>(make: boolean, mode: IDBTransactionMode, use: (tries: ID
 }
 
 /// Keeps a try that starts now. Resolves what `dropTry` takes.
-export async function noteTry(of: string, name: string, by: MoveTry["by"]): Promise<string> {
-  const made: MoveTry = { id: crypto.randomUUID(), of, name, by, at: Date.now() };
+export async function noteTry(of: string, name: string, by: MoveTry["by"], code?: string): Promise<string> {
+  const made: MoveTry = { id: crypto.randomUUID(), of, name, by, ...(code ? { code } : {}), at: Date.now() };
   await table(true, "readwrite", (tries) => tries.put(made)).catch((error: unknown) => {
     console.warn("moose: a try to move here isn't kept:", error);
     unkept.push(made);

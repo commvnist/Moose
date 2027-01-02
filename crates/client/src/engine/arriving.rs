@@ -295,7 +295,7 @@ impl Engine {
                     // Deleted before the server that has it now took over.
                     self.delete_gone(&m, &opened);
                 } else if let Some(mut message) = self.opened_content(&m, &opened, false) {
-                    if message.sender == self.identity() && message.counts_for_slow_mode(&m) {
+                    if message.sender == self.identity() && message.counts_for_slow_mode() {
                         self.sent_at(channel, m.server_time);
                     }
                     let words = polls::judged(&message.text, message.poll.as_ref());
@@ -451,6 +451,5 @@ pub(super) fn told_unopened(channel: Id, m: &pb::StoredMessage) -> Event {
         channel,
         message: m.id,
         server_time: m.server_time,
-        device: PublicKey::from_bytes(&m.sender_device).ok(),
     }
 }

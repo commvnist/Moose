@@ -5366,7 +5366,7 @@ fn tags_are_kept_until_given_anew() {
     assert!(log.state.channels[&forum].tags.is_empty());
 }
 
-// -- Signed sending for a while ---------------------------------------------
+// -- `EditChannel.signed_until` of earlier versions -------------------------
 
 fn signed_until(channel: Id, until: u64) -> PbChange {
     PbChange::EditChannel(pb::EditChannel {
@@ -5390,15 +5390,14 @@ fn moderated() -> (Log, Person, Person, Id) {
 }
 
 #[test]
-fn manage_messages_may_turn_on_signed_sending_and_nothing_else() {
+fn an_entry_that_asked_who_sends_replays_and_changes_nothing() {
     let (mut log, owner, mo, room) = moderated();
-    let until = log.time + 3600;
-    let rights = log.state.rights;
-    log.by(&mo, signed_until(room, until));
-    assert_eq!(log.state.channels[&room].signed_until, until);
-    // Tokens from before are refused, as after any change of a channel.
-    assert!(log.state.rights > rights);
-
+    for until in [0, 1, log.time + 3600, u64::MAX] {
+        let before = log.state.channels[&room].clone();
+        log.by(&mo, signed_until(room, until));
+        assert_eq!(log.state.channels[&room], before);
+    }
+    // What else such an entry holds counts, from whoever may change it.
     let with_more = PbChange::EditChannel(pb::EditChannel {
         channel: room,
         signed_until: Some(0),
@@ -5409,82 +5408,38 @@ fn manage_messages_may_turn_on_signed_sending_and_nothing_else() {
         log.try_by(&mo, with_more.clone()),
         Err(EntryError::NotPermitted)
     ));
-    let slower = PbChange::EditChannel(pb::EditChannel {
-        channel: room,
-        slowmode_seconds: Some(5),
-        ..Default::default()
-    });
-    assert!(log.try_by(&mo, slower).is_err());
-    // Manage Channels changes more with it.
     log.by(&owner, with_more);
-    assert_eq!(log.state.channels[&room].signed_until, 0);
+    assert_eq!(log.state.channels[&room].name, "other");
 
+    // Those that never stood don't now either.
     let alice = Person::new();
     log.admit(&owner, &alice);
-    assert!(log.try_by(&alice, signed_until(room, until)).is_err());
-}
-
-#[test]
-fn it_lasts_a_day_at_most() {
-    let (mut log, _, mo, room) = moderated();
-    // `next` stamps the entry 10 seconds after the last.
-    let at = log.time + 10;
-    let most = log.next(&mo.key, signed_until(room, at + MAX_SIGNED_SECONDS));
-    assert!(log.state.check_new(&most).is_ok());
-    for until in [at + MAX_SIGNED_SECONDS + 1, u64::MAX] {
-        let mut copy = log.clone();
-        let longer = sign_entry(
-            &mo.key,
-            log.state.head_sequence + 1,
-            Some(log.state.head_hash),
-            at,
-            signed_until(room, until),
-        );
-        assert!(matches!(
-            copy.state.check_new(&longer),
-            Err(EntryError::Limit(_))
-        ));
-        // Replayed, it is shortened to a day.
-        copy.state.apply(&longer).unwrap();
-        assert_eq!(
-            copy.state.channels[&room].signed_until,
-            at + MAX_SIGNED_SECONDS
-        );
-    }
-}
-
-#[test]
-fn it_ends_by_the_clock() {
-    let (mut log, _, mo, room) = moderated();
-    let until = log.time + 3600;
-    log.by(&mo, signed_until(room, until));
-    assert!(log.state.signed_now(room, until - 1));
-    assert!(!log.state.signed_now(room, until));
-    // 0 ends it early, and a time gone by never starts it.
-    log.by(&mo, signed_until(room, 0));
-    assert!(!log.state.signed_now(room, log.time));
-    log.by(&mo, signed_until(room, 1));
-    assert!(!log.state.signed_now(room, log.time));
-    assert!(!log.state.signed_now(999, 0));
-}
-
-#[test]
-fn a_voice_channel_and_a_conversation_have_none() {
-    let (mut log, owner, _, _) = moderated();
+    assert!(log.try_by(&alice, signed_until(room, 0)).is_err());
     let voice = PbChange::CreateChannel(pb::CreateChannel {
         kind: pb::ChannelKind::Voice as i32,
         name: "talk".into(),
         ..Default::default()
     });
     let voice = log.by(&owner, voice).sequence;
-    let until = log.time + 3600;
     assert!(matches!(
-        log.try_by(&owner, signed_until(voice, until)),
+        log.try_by(&owner, signed_until(voice, 0)),
         Err(EntryError::Invalid(_))
     ));
-
     let mut group = Log::found_kind(&owner, pb::SpaceKind::Group);
     let room = group.by(&owner, channel("room", 0)).sequence;
-    assert!(group.try_by(&owner, signed_until(room, 4600)).is_err());
-    assert!(!group.state.signed_now(room, 1000));
+    assert!(group.try_by(&owner, signed_until(room, 0)).is_err());
+}
+
+#[test]
+fn no_new_entry_asks_who_sends() {
+    let (mut log, owner, mo, room) = moderated();
+    for by in [&owner, &mo] {
+        for until in [0, log.time + 3600] {
+            let entry = log.next(&by.key, signed_until(room, until));
+            assert!(matches!(
+                log.state.check_new(&entry),
+                Err(EntryError::Invalid(_))
+            ));
+        }
+    }
 }

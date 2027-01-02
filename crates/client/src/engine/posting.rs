@@ -92,10 +92,6 @@ impl Engine {
             if let Some(until) = self.outbox.held_until(channel, now_ms) {
                 self.groups.look_by(slot, until);
             }
-            // What waits because of signed sending goes by itself as it ends.
-            if let Some(ms) = self.signed_ends_in(channel) {
-                self.groups.look_by(slot, now_ms.saturating_add(ms));
-            }
         }
         let group = self.groups.group_of(slot);
         let queued = self.slot_channels(slot).into_iter().find(|c| {

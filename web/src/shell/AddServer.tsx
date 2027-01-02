@@ -3,21 +3,37 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { appServers } from "../appServers";
 import { WorkerError } from "../client";
+import { useInCall } from "../calls/live";
 import { client } from "../session";
 import { Dialog } from "../ui/Dialog";
 import { FormEnd } from "../ui/FormEnd";
-import { Notice, quietly, wordsOf } from "../ui/Notice";
+import { Notice, orSay, quietly, wordsOf } from "../ui/Notice";
 import { INVITE_AGAIN_MS, isRefusedInvite, isToWait } from "../shared/refusal";
-import { domainOf, isServer, originOf, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "../shared/links";
+import { behindDoor, domainOf, isServer, originOf, parseInvite, parseServer, parseServerLink, serverName, suggesting, typedUrl } from "../shared/links";
+
+interface Invite {
+  host: string;
+  code: string;
+  door: string | null;
+}
+
+/// Whether this account is at `host` already: at home there, or as a member.
+const isIn = (host: string) => host === location.host || !!client.screen()?.servers.some((s) => s.host.split("!")[0] === host);
+
+/// Has the worker keep the door that `invite` holds, if any.
+const keepDoor = ({ host, door }: Invite) => (door ? client.request({ op: "door", host, door }) : Promise.resolve());
 
 /// Joining a server from an invite link someone sent.
 export function AddServer({ waits, onClose }: { waits: string | null; onClose: () => void }) {
   const [link, setLink] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [invite, setInvite] = useState<{ host: string; code: string } | null>(null);
+  const [invite, setInvite] = useState<Invite | null>(null);
+  /// The invite is to be joined by with the account at hand.
+  const [joins, setJoins] = useState(false);
   /// A server's bare address, which joins nothing.
   const [bare, setBare] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
+  if (invite && !joins) return <OtherServer invite={invite} onJoin={() => orSay(keepDoor(invite).then(() => setJoins(true)))} onClose={onClose} />;
   if (invite) return <JoinDialog host={invite.host} code={invite.code} waits={waits} onClose={onClose} />;
   async function next(event: FormEvent) {
     event.preventDefault();
@@ -40,7 +56,6 @@ export function AddServer({ waits, onClose }: { waits: string | null; onClose: (
       return;
     }
     const parsed = parseInvite(typedUrl(link));
-    if (parsed?.door) await client.request({ op: "door", host: parsed.host, door: parsed.door });
     if (!parsed) {
       const server = parseServer(link) ?? domainOf(link);
       if (server) {
@@ -57,6 +72,10 @@ export function AddServer({ waits, onClose }: { waits: string | null; onClose: (
       setError(`That isn't an invite link. They look like ${location.protocol}//chat.example/invite#…`);
       return;
     }
+    if (isIn(parsed.host)) {
+      await keepDoor(parsed);
+      setJoins(true);
+    }
     setInvite(parsed);
   }
   return (
@@ -71,7 +90,7 @@ export function AddServer({ waits, onClose }: { waits: string | null; onClose: (
         )}
         {bare && (
           <Notice kind="info">
-            {bare} is a server's address. To join a community there with the account you have, you need an invite link from
+            {bare} is a server's address. To join a community there, you need an invite link from
             someone in it, like {originOf(bare)}/invite#…{" "}
             {appServers ? (
               <>
@@ -94,6 +113,47 @@ export function AddServer({ waits, onClose }: { waits: string | null; onClose: (
         )}
         <FormEnd action="Continue" busy={asking && "Looking for it…"} disabled={!link.trim()} onCancel={onClose} />
       </form>
+    </Dialog>
+  );
+}
+
+/// An invite to a server this account isn't at. An account of its own is made
+/// there, on that server's own page. Until the person says otherwise nothing
+/// is asked of it, as each request names the server this page is of.
+function OtherServer({ invite, onJoin, onClose }: { invite: Invite; onJoin: () => void; onClose: () => void }) {
+  const inCall = useInCall();
+  const domain = serverName(invite.host);
+  const name = client.screen()?.home?.displayName ?? "";
+  const plain = `${originOf(invite.host)}/invite#${invite.code}`;
+  const link = suggesting(invite.door ? behindDoor(plain, invite.door) : plain, name);
+  return (
+    <Dialog title="An invite to another server" onClose={onClose}>
+      <div className="stack">
+        <p>
+          <strong>{domain}</strong> is another server. You'll have an account of its own there, beside the one here.
+        </p>
+        <p className="muted">
+          {domain} isn't told of this account.{name && ` Your name, ${name}, is filled in there, and you can change it.`}
+          {appServers && inCall && " Opening it ends the call you're in."}
+        </p>
+        {!appServers && (
+          <a className="to-app" href={link} target="_blank" rel="noopener noreferrer" data-autofocus>
+            Open {domain} in a new tab
+          </a>
+        )}
+        <button type="button" className="link start" onClick={onJoin}>
+          Join with the account you have
+        </button>
+        {appServers ? (
+          <FormEnd action={`Open ${domain}`} onAction={() => appServers!.open(link)} onCancel={onClose} />
+        ) : (
+          <div className="actions">
+            <button type="button" onClick={onClose}>
+              Close
+            </button>
+          </div>
+        )}
+      </div>
     </Dialog>
   );
 }

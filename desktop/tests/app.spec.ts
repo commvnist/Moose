@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
 import { DOMAIN_B, PORT, PORT_B } from "../playwright.config";
+import { accountCode } from "./keyring";
 
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
@@ -233,6 +234,7 @@ test.describe.serial("the desktop app", () => {
   });
 
   test("someone with an account signs in on another device by their server's name", async () => {
+    const code = await accountCode(erin.page);
     const { app, page } = await launch(mkdtempSync(path.join(tmpdir(), "moose-second-")));
     try {
       await page.getByLabel("Server address or link").fill(ORIGIN_B);
@@ -244,6 +246,7 @@ test.describe.serial("the desktop app", () => {
       await page.getByRole("button", { name: "Continue" }).click();
       await page.getByLabel("Your name here").fill(erinsName);
       await page.getByLabel("Password", { exact: true }).fill("battery staple horse");
+      await page.getByLabel("Account code", { exact: true }).fill(code);
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(page.getByRole("button", { name: /^Book club/ })).toBeVisible({ timeout: 60_000 });
       expect(await entry(page)).toBe(PACKAGED_ENTRY);
@@ -413,6 +416,47 @@ test.describe.serial("the desktop app", () => {
     expect(await entry(owner.page)).toBe(PACKAGED_ENTRY);
   });
 
+  test("each server's page lists the other one, says what is unread there, and opens it", async () => {
+    const { page } = owner;
+    const rail = page.getByRole("navigation", { name: "Servers" });
+    const other = (name: string) => rail.getByRole("button", { name: new RegExp(`^${name}, another server`) });
+    const erins = erin.page.getByRole("textbox", { name: "Message #general" });
+    await expect(other("Chess club")).toBeVisible();
+    // Said while the page isn't looked at, and so unread as it is left.
+    await page.evaluate(() => {
+      document.hasFocus = () => false;
+      window.dispatchEvent(new Event("blur"));
+    });
+    await erins.pressSequentially("@ad");
+    await erins.press("Enter");
+    await erins.pressSequentially("are you there?");
+    await erins.press("Enter");
+    await expect.poll(() => owner.app.evaluate(({ app }) => app.getBadgeCount()), { timeout: 30_000 }).toBe(1);
+    await fileMenu(owner.app, `Open ${new URL(ORIGIN_B).host}`);
+    await expect(page.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
+    await expect(rail.getByRole("button", { name: "Book club, another server, news" })).toBeVisible();
+    await expect(other("Chess club")).toHaveCount(0);
+    await other("Book club").click();
+    await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    expect(new URL(page.url()).origin).toBe(ORIGIN);
+    expect(await entry(page)).toBe(PACKAGED_ENTRY);
+  });
+
+  test("an invite to another server opens that server's page, with the name filled in and the account here as it was", async () => {
+    const { page } = erin;
+    const rail = page.getByRole("navigation", { name: "Servers" });
+    await rail.getByRole("button", { name: "Add a server" }).click();
+    await page.getByLabel("Invite link").fill(inviteB);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: /^Open / }).click();
+    await expect(page.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
+    expect(page.url()).toBe(inviteB);
+    await expect(page.getByLabel("What should people call you?")).toHaveValue("Erin");
+    await fileMenu(erin.app, `Open localhost:${PORT}`);
+    await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    await expect(rail.getByRole("button", { name: /another server/ })).toHaveCount(0);
+  });
+
   test("an account moves its home in a window of its own, and the app opens it there from then on", async () => {
     const { app, page } = erin;
     const rail = page.getByRole("navigation", { name: "Servers" });
@@ -425,6 +469,7 @@ test.describe.serial("the desktop app", () => {
     // Without the http:// it is an invite all the same.
     await adding.getByLabel("Invite link").fill(inviteB.replace("http://", ""));
     await adding.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: "Join with the account you have" }).click();
     await page.getByRole("dialog", { name: "Join Chess club" }).getByRole("button", { name: "Join Chess club" }).click();
     await expect(page.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
     await rail.getByRole("button", { name: /^Home/ }).click();

@@ -55,3 +55,15 @@ export const has = (program: string) => {
     return false;
   }
 };
+
+/// The account code, as the settings of `page`'s app show it; closed again.
+export async function accountCode(page: Page): Promise<string> {
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  if (!(await settings.isVisible())) await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await settings.getByRole("button", { name: "Privacy and security", exact: true }).click();
+  await settings.getByRole("button", { name: "Show account code" }).click();
+  const code = await settings.locator("code.account-code").innerText({ timeout: 30_000 });
+  await settings.getByRole("button", { name: "Close" }).click();
+  await expect(settings).toHaveCount(0);
+  return code;
+}

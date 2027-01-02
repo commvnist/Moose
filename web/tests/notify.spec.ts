@@ -53,7 +53,7 @@ async function open(page: Page, notify: Partial<NotifyState>, how: { keyless?: b
           if (request.op === "notify" && ${how.refuses === true}) return postMessage({ id, reply: { ok: false, message: "This browser couldn't do that just now." } });
           let value = null;
           if (request.op === "init") value = { account: true };
-          if (request.op === "lockState") value = { pin: null, passkey: null, idle: 0, remote: false };
+          if (request.op === "lockState") value = { pin: null, idle: 0, remote: false };
           if (request.op === "pushKey") value = self.keyless ? null : "${KEY}";
           if (request.op === "notify") screen.notify = { ...screen.notify, on: request.on };
           if (request.op === "pushSubscription") screen.notify = { ...screen.notify, push: self.unfound ? { on: false, problem: "Not found." } : request.subscription ? { on: true } : { on: false, problem: request.problem } };

@@ -37,6 +37,7 @@ public class MainActivity extends BridgeActivity {
     private InCall call;
     private HomeNetwork home;
     private MoveWindow move;
+    private ServersBridge others;
     private Runnable closeHung = () -> {};
 
     private final BroadcastReceiver pushNews = new BroadcastReceiver() {
@@ -44,6 +45,13 @@ public class MainActivity extends BridgeActivity {
         public void onReceive(Context context, Intent intent) {
             WebView view = bridge.getWebView();
             if (Routes.isAppPage(view.getUrl())) view.evaluateJavascript("dispatchEvent(new Event('moosepush'))", null);
+        }
+    };
+
+    private final BroadcastReceiver arrivals = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            others.tell();
         }
     };
 
@@ -108,7 +116,38 @@ public class MainActivity extends BridgeActivity {
             // The page learns from its view what the phone's own is, once it goes by that again.
             if (Routes.isAppPage(view.getUrl()) && Themes.take(this, theme)) view.post(() -> getWindow().getDecorView().dispatchConfigurationChanged(getResources().getConfiguration()));
         })), "mooseTheme");
-        view.addJavascriptInterface(new ServersBridge(view::getUrl, client::opened, servers::remember, servers::forget, to -> client.open(view, setupPage(to)), view::post), "mooseServers");
+        others = new ServersBridge(new ServersBridge.View() {
+            @Override
+            public String shown() {
+                return view.getUrl();
+            }
+
+            @Override
+            public boolean opened(String origin) {
+                return client.opened(origin);
+            }
+
+            @Override
+            public void open(String url) {
+                client.open(view, url);
+            }
+
+            @Override
+            public void setup(String text) {
+                client.open(view, setupPage(text));
+            }
+
+            @Override
+            public void run(String script) {
+                view.evaluateJavascript(script, null);
+            }
+
+            @Override
+            public void post(Runnable work) {
+                view.post(work);
+            }
+        }, servers, client::news, client::seen);
+        view.addJavascriptInterface(others, "mooseServers");
         // Capacitor loads the bare setup page whenever the activity is made,
         // also when Android recreates it.
         String signingIn = savedInstanceState == null ? null : savedInstanceState.getString(SIGNING_IN);
@@ -137,8 +176,14 @@ public class MainActivity extends BridgeActivity {
         move.started();
         room.started();
         String shown = Routes.appOrigin(bridge.getWebView().getUrl());
-        if (shown != null) new Notices(this).opened(shown);
+        if (shown != null) {
+            new Notices(this).opened(shown);
+            client.seen(shown);
+        }
+        // What came while the app was out of sight.
+        others.tell();
         ContextCompat.registerReceiver(this, pushNews, new IntentFilter(PushReceiver.NEWS), ContextCompat.RECEIVER_NOT_EXPORTED);
+        ContextCompat.registerReceiver(this, arrivals, new IntentFilter(PushReceiver.ARRIVED), ContextCompat.RECEIVER_NOT_EXPORTED);
         // The microphone may have been allowed in the settings meanwhile.
         call.allowed();
         // It may load the page anew, which would end a move.
@@ -150,6 +195,7 @@ public class MainActivity extends BridgeActivity {
         super.onStop();
         // Out of sight it isn't needed: the page looks again when it is back.
         unregisterReceiver(pushNews);
+        unregisterReceiver(arrivals);
         String shown = Routes.appOrigin(bridge.getWebView().getUrl());
         if (shown != null) client.left(shown);
         room.stopped();

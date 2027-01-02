@@ -542,11 +542,8 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ("requests", "uploader", &["uploader"]),
     (
         "requests",
-        "passkeys",
+        "passwords",
         &[
-            "PasskeyRegisterStart",
-            "PasskeyRegisterFinish",
-            "PasskeyLoginFinish",
             "PasswordRegisterStart",
             "PasswordRegisterFinish",
             "PasswordLoginStart",

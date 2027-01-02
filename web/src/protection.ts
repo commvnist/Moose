@@ -37,8 +37,6 @@ const STORE_TODO: Partial<Record<KeyStoreState, string>> = {
   waits: "Quit Moose and open it again, so your system protects what's stored here.",
   signedOut: "Sign in again, so your system protects what's stored here.",
   password: "Let your system protect what's stored on this device.",
-  own: "Let your system protect what's stored on this device.",
-  noPassword: "Set a device password, so your system can protect what's stored here.",
   room: "Free up some space on this device, so your system can protect what's stored here.",
 };
 

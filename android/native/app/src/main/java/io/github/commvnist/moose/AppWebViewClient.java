@@ -48,7 +48,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
         "X-Content-Type-Options", "nosniff",
         "Referrer-Policy", "no-referrer",
         "Permissions-Policy",
-        "publickey-credentials-create=(self), publickey-credentials-get=(self), microphone=(self), camera=(self), geolocation=()",
+        "microphone=(self), camera=(self), geolocation=()",
         "Cache-Control", "no-cache"
     );
 
@@ -74,7 +74,6 @@ final class AppWebViewClient extends BridgeWebViewClient {
     private final KeyBridge keys;
     private final PushBridge pushes;
     private final FingerBridge finger;
-    private final PasskeyBridge passkeys;
 
     AppWebViewClient(Bridge bridge, Context context, Servers servers, PushBridge.Phone notices, FingerBridge.Phone fingers) {
         super(bridge);
@@ -101,8 +100,6 @@ final class AppWebViewClient extends BridgeWebViewClient {
         pushes.listen(bridge.getWebView());
         finger = new FingerBridge(fingers, appOrigins);
         finger.listen(bridge.getWebView());
-        passkeys = new PasskeyBridge(bridge.getActivity(), appOrigins);
-        passkeys.listen(bridge.getWebView());
     }
 
     private MoveWindow move;
@@ -149,7 +146,6 @@ final class AppWebViewClient extends BridgeWebViewClient {
             keys.listen(view);
             pushes.listen(view);
             finger.listen(view);
-            passkeys.listen(view);
             move.listen(appOrigins);
         }
         view.loadUrl(url);
@@ -264,6 +260,16 @@ final class AppWebViewClient extends BridgeWebViewClient {
     /** What Back does in the page. To be asked for last, so that it comes before what a call does with it. */
     OnBackPressedCallback back() {
         return back;
+    }
+
+    /** The person looks at the page of `origin` again, or it has no account any more. */
+    void seen(String origin) {
+        pushes.seen(origin);
+    }
+
+    /** Whether pushes came for `origin` that its page hasn't shown. */
+    boolean news(String origin) {
+        return pushes.news(origin);
     }
 
     /** The app goes out of sight with the page of `origin`. */

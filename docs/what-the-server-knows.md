@@ -54,12 +54,11 @@ such as your network address and who sends each message signed in.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `home_accounts` | `name`, `identity_key`, `user_handle`, `created_at`, `open_signup` | Who has an account here: the name, the person's public key, a random handle for passkeys, when it was made, and whether by open sign-up. | The account is deleted, also if the person has moved to another server. |
-| `home_accounts` | `opaque_record` | A record that checks the password. It isn't the password, but whoever has it and the server's secret can test guesses. | The password is changed, or with the account. |
+| `home_accounts` | `name`, `identity_key`, `created_at`, `open_signup` | Who has an account here: the name, the person's public key, when it was made, and whether by open sign-up. | The account is deleted, also if the person has moved to another server. |
+| `home_accounts` | `opaque_record` | A record that checks the password. It isn't the password. Whoever has it and the server's secret can test guesses only of the password and the account code together, and the code can't be guessed. | The password is changed, or with the account. |
 | `home_accounts` | `suspended_at`, `suspended_by_ban` | Since when the account is suspended, and whether that came from a ban in the server's community. | The suspension ends, or with the account. |
 | `home_accounts` | `quiet_until` | Until when the person wants no notifications. | That time is over or the person ends it, or with the account. |
 | `home_accounts` | `device_removed_at` | When a device was last taken off the account. | The next one is, or with the account. |
-| `passkeys` | `credential_id`, `name`, `passkey`, `created_at` | The account's passkeys: each one's id, public key and use counter, and when it was added. | It is removed or the account's keys are changed, or with the account. |
 | `vault_items` | `name`, `item`, `ciphertext`, `version` | What an account's devices keep here for each other, such as its keys and saved lists. The content is sealed. The name of each item, its size and how often it changed can be seen. | It is replaced or removed, or with the account. |
 | `profiles` | `name`, `sealed`, `updated_at` | The person's picture, status line and description, sealed and padded to one size, and when they last changed them. | It is replaced, or with the account. |
 | `account_settings` | `name`, `friend_requests`, `dms_at_home` | Whether the person takes friend requests, and whether their direct conversations are to be on this server. | It is changed, or with the account. |
@@ -70,7 +69,7 @@ such as your network address and who sends each message signed in.
 | `sign_in_places` | `name`, `place`, `last_at`, `sealed` | The networks the account signed in from, each as a hash, with the day of the last sign-in. Part of the key to the hash is in a file outside the database and its backups. Whoever has both can find IPv4 addresses by trying them all. | 100 days after the last sign-in from there. Only the last 10 are kept. |
 | `ceremonies` | `id`, `kind`, `name`, `state`, `expires_at` | Sign-ups and sign-ins that are under way, and for which name. | It is finished, or 5 minutes. |
 | `password_requests` | `name`, `instead_of`, `device_key`, `record`, `wrapped`, `asked_at`, `due_at` | A new password asked for by a signed-in device without the old one: which device, when, and when it starts to count. The password itself isn't in it. | It counts, after 3 days, or someone stops it. |
-| `account_notices` | `id`, `name`, `kind`, `session`, `device_key`, `at`, `asked`, `answered_by` | What the account's devices are told of: a changed password, a new passkey, a sign-in. It tells what was done, when, by which device, and which device answered for all. | 180 days, or a change of keys. Only the last 20 sign-ins are kept. |
+| `account_notices` | `id`, `name`, `kind`, `session`, `device_key`, `at`, `asked`, `answered_by` | What the account's devices are told of: a changed password, a sign-in. It tells what was done, when, by which device, and which device answered for all. | 180 days, or a change of keys. Only the last 20 sign-ins are kept. |
 | `account_notices_seen` | `notice`, `session`, `device_key` | Which devices have answered a notice. | With the notice. |
 | `link_relays` | `id`, `created_at` | That a device is being linked, and since when, but not to which account. | 5 minutes. |
 | `link_messages` | `id`, `slot`, `message` | What the two devices tell each other for that, sealed. | The other device has fetched it, or 5 minutes. |
@@ -131,18 +130,16 @@ The content of a message, with the sender's name in it, is sealed. Who sent it
 is stored apart from it, and only for some:
 
 - **Not stored:** messages in direct and group conversations, and texts in a
-  community that the app sent without a name, as it normally does.
-- **Stored for 7 days:** other texts in a community that were sent signed in,
-  as while a moderator requires it or after very many messages.
-- **Stored as long as the message:** texts in a channel with slow mode, all
-  messages in a library, what bots write or pass on for webhooks, lists of
+  community, also those the app sent signed in, as it does in slow mode or
+  after very many messages.
+- **Stored as long as the message:** all messages in a library, what bots write or pass on for webhooks, lists of
   pinned messages, and messages from an app that gives them no mark to delete
   them by.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `messages` | `space`, `channel`, `id`, `thread`, `server_time`, `epoch`, `envelope` | Each message: where, in which thread, when, to the second, and its content, sealed and padded, so that its rough length shows. | It is deleted, its own time or the community's limit is over, its channel is deleted, or with the space. In a conversation that moved away, 7 days after. A deleted one can leave its place without the content, as while it has replies or an open report. |
-| `messages` | `sender_device`, `sender_until` | Which device sent it, which tells who did, and until when that is kept. Empty where it isn't stored, as listed above. | 7 days where a time is set, else with the message. |
+| `messages` | `sender_device` | Which device sent it, which tells who did. Empty where it isn't stored, as listed above. | With the message. |
 | `messages` | `send_id`, `delete_tag`, `deletes`, `deleted_hash`, `expires_at`, `aside_at` | Random numbers and hashes by which a message sent twice is stored once and its sender can delete it. Which messages it deletes, a hash of what a deleted one held, when it disappears, and since when it is set aside because the conversation's new server lacks it. | With the message. One set aside goes after 7 days. |
 | `messages` | `control`, `pins`, `headline`, `release`, `unlisted`, `adds_files` | What kind it is: one that apps send each other about keys, a list of pinned messages, one that changes how a post or item is listed, or a release of files, and whether it adds files to one. | With the message. |
 | `deleted_sends` | `space`, `mark`, `message`, `server_time`, `deleted_at` | That a message was deleted, when it was sent and when it was deleted. Not who sent or deleted it. | 180 days, or with the space. |
@@ -156,7 +153,7 @@ says what they are or are called.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `blobs` | `id`, `space`, `channel`, `message`, `size`, `created_at`, `attached_at`, `received`, `complete`, `removed`, `doomed` | Each file: where it was uploaded, with which message, when, how large it is with its padding, and how much of it has come. | With its message. One that was never sent, 24 hours. |
-| `blobs` | `uploader` | Who uploaded it. Empty for files of conversations, and of messages that keep their sender for 7 days. For a file sent without a name it is a hash of a random secret. Until a conversation's file is sent, it is a mark that only the server's memory can tie to a person. In a library, in a channel with slow mode, and for bots, it is the person's or bot's key. | With the file. |
+| `blobs` | `uploader` | Who uploaded it. Empty for files of conversations, and of messages that were sent signed in and don't keep their sender. For a file sent without a name it is a hash of a random secret. Until a conversation's file is sent, it is a mark that only the server's memory can tie to a person. In a library and for bots it is the person's or bot's key. | With the file. |
 | `blobs` | `token_hash`, `token_expires`, `read_hash`, `file_set`, `release`, `is_list` | Hashes of what an app shows to upload or fetch it, until when uploading goes on, and which files form one release. | With the file. |
 | `file_sets` | `id`, `space`, `channel`, `thread`, `release`, `adds_to`, `opener`, `opened_at`, `touched_at` | A release in a library that is being uploaded: who by, where, since when, and when a file last came. | It is published or given up, after 24 hours without a file, or after 7 days. |
 | `media_usage` | `only_row`, `bytes` | How much room all files take together. | For ever. It names nobody. |
@@ -230,6 +227,7 @@ nobody more.
 |---|---|---|---|
 | `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads or people joining by their invites, and when it will be whole again. Not what they did. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining a day. |
 | `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send without a name, so this tells where they may have written, not that they did. | The hour is over. |
+| `slow_turns` | `mark`, `space`, `channel`, `wrote_at`, `ends_at` | That somebody wrote in a channel with slow mode, when, and when they may again. Not which message, though while it is kept the time can point at one. `mark` is a hash of the member and the channel under the same key, so the database alone doesn't tell who. | The channel's interval is over: 6 hours at most. |
 | `spent_tokens` | `hash`, `period` | That a sending token was used, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
 | `read_passes` | `hash`, `period`, `used` | How much was fetched with a pass for files, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
 | `tokens_ended` | `id`, `number`, `raised_at`, `raised_by_members_at`, `owed_since`, `owed_by_members` | How often all sending tokens were ended at once because somebody lost the right to send, and when lately. Not who it was. | The number for ever. Times older than about an hour go at the next one. |
@@ -297,8 +295,8 @@ written to a disk, and are gone when those restart:
 ### Backups
 
 A backup holds all that is listed above, as it was when the backup was made,
-other than the contents of `allowances`, `free_tokens`, `spent_tokens` and
-`read_passes`. It also holds people's files, sealed as they are on the server,
+other than the contents of `allowances`, `free_tokens`, `slow_turns`,
+`spent_tokens` and `read_passes`. It also holds people's files, sealed as they are on the server,
 and the server's settings. It leaves out the key file for the places people
 signed in from.
 

@@ -48,6 +48,7 @@ const DYNAMIC_TABLES = {
 const OWNERS = {
   allowances: "operations",
   free_tokens: "delivery",
+  slow_turns: "delivery",
   read_passes: "media",
   account_admissions: "account",
   account_member_keys: "account",
@@ -100,7 +101,6 @@ const OWNERS = {
   move_refusals: "federation",
   moves_allowed: "account",
   network_lists: "federation",
-  passkeys: "account",
   password_requests: "account",
   peer_contact: "federation",
   peers: "federation",
@@ -247,7 +247,6 @@ const SHARED = {
     others: {
       bus: "writes its own cross-process setting",
       community: "writes its own community setting",
-      federation: "writes its own sweep setting",
     },
   },
   spaces: {
@@ -272,6 +271,8 @@ const HISTORICAL_SQL = new Set([
   "inbox_items",
   "key_packages",
   "media_usage",
+  // Lets go of the senders that were kept for a while only.
+  "messages",
   "senders_forgotten",
   "sign_in_places",
   "tokens_ended",
