@@ -1,5 +1,7 @@
 # Pinned messages, threads and forum channels
 
+> **Since 0.19.0 no conversation moves or is copied to another server** ([record 0024](../adr/0024-a-server-stands-alone.md)). What follows on that is how it was.
+
 - Status: approved (2026-12-15, by the owner's delegation: "Go with your recommendation", with merge, release and deploy preapproved)
 - Owner: Nick
 - Approvers: Nick

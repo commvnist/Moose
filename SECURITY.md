@@ -92,17 +92,11 @@ server sees is under [Security model](README.md#security-model).
   again under a new one: block them again then.
 - **While somebody appears offline,** their app still writes some things into
   the community's log, with the time: changed devices, keys, name or address,
-  and after a server failed what was lost, such as a removal. For a member from
+  and after a server was put back what was lost, such as a removal. For a member from
   before 0.18 the server may also guess that the text just before the entry
   that ties their key is theirs. It doesn't learn what the text says.
-  While a server is out of reach for 15 minutes or more, their app leaves a
-  report of that every 5 minutes, signed and dated, with the server whose copy
-  it reads. If another server takes over, every member can see the reports that
-  this rests on. The app may sign the takeover itself, in a conversation or
-  where they may manage the server, and in a conversation also a move to a
-  nearer server.
 - **Whoever stole a member's key** from before 0.18, or that of a member whose
-  tie was lost with a failed server, can tie it to themselves first. The
+  tie was lost when a server was put back, can tie it to themselves first. The
   member's app then tells them, and changing their keys ends it.
 - **When you speak in a call.** A steady clock lets a voice's packets go, so
   that sound and silence look alike. A test that knew when there was sound
@@ -219,15 +213,7 @@ server sees is under [Security model](README.md#security-model).
   app says so, also what was done there since by whoever may not, and sends
   nothing there until its user goes on. Whoever was removed can then read along
   until removed again. Members who never saw the removal can't tell.
-  In the time until the apps gave it back, or where their takeover is the first
-  the old server hears of, somebody removed meanwhile may also be able to send a
-  conversation or community from there to a server of theirs. After a restore,
-  have a member who manages it open the app at once, and look at which server it
-  is on.
-- **Copies on other servers.** One that wasn't reached for more than 180 days
-  can bring back messages deleted meanwhile, as servers remember a deletion for
-  that long. A dishonest server that took a community over can withhold a
-  message from the copies too, but can't write one in a member's name.
+  After a restore, have a member who manages it open the app at once.
 - **A member with a changed app** can hold up names or statuses for others for
   up to an hour at a time, or new names for up to three days where nobody has
   the key to the old ones. They can have a channel's encryption start anew, as

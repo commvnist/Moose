@@ -98,10 +98,6 @@ Caddy (for HTTPS).
   With remote wipe on, the device also needs your home server to unlock,
   so removing it from your account, or 10 wrong tries, leaves its data
   unopenable.
-- **Servers that back each other up.** Servers can form a network that
-  keeps encrypted copies of conversations, and of communities that turn
-  it on, so members read them while their server is down, and one whose
-  server is gone carries on at another server of the network.
 - **Offline start.** The web app opens with no network from its saved state.
 
 ## Install a server
@@ -217,9 +213,6 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   devices give those keys back. What was written while devices were apart in the
   encryption comes back by itself for those who were there, once
   somebody who has the key opens the app.
-- **After a server fails, not everything is sent again.** If another server
-  took a conversation over, your app sends again the texts the new one lacks:
-  the newest 200 of each device, without files, reactions and edits.
 - **Link previews** are made only in the desktop app, once you turn them on.
 
 **Being reached**
@@ -449,7 +442,7 @@ machines they can run at once.
   long as the files. It learns which messages change how a post or item is
   listed (a new version, a new title or tags, a post closed or solved), not
   what they change. A poll and each vote are sealed messages: to the server a
-  vote looks like a reaction. Servers that keep copies learn the same.
+  vote looks like a reaction.
 - **When you speak in a call.** Neither the call server nor anyone watching
   the network can tell from your voice's packets when you speak, how loudly
   or what: your app sends as many of one size in silence as in speech, and
@@ -474,7 +467,7 @@ machines they can run at once.
   The app sends a text signed in where slow mode is on, when it is over its
   hourly limit, and when the server gives it no other way. The server then
   sees who sent it as it arrives, and doesn't keep it: it is stored as any
-  other, and backups and copies on other servers don't say who wrote it. In
+  other, and backups don't say who wrote it. In
   slow mode the server notes until when somebody can't write again in that
   channel, under a hash, and deletes that once the time is over. The app says
   so where slow mode is on. A server that wants to see who writes where it is
@@ -483,8 +476,7 @@ machines they can run at once.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't
-  keep it: the stored message, the copies other servers hold and new
-  backups don't say who wrote it. Someone who controls the server while
+  keep it: the stored message and new backups don't say who wrote it. Someone who controls the server while
   you write can still see it.
   So that nobody fills the server's space for files alone, it remembers, in
   memory only, how many megabytes of files each person sent in the last 30

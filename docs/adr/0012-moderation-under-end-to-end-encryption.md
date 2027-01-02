@@ -17,7 +17,7 @@ Communities need automatic filters, slow mode, a gate on new members and a way t
 - The server can't read messages (design 0001, R8) and must not be able to forge or read reports.
 - Every rule must come out the same on every device and the server: one replayed log, one permission function.
 - Only well-supported dependencies (owner, 2026-12-15); none is needed.
-- Older apps, replicas and a rolled-back server must keep replaying any log (ADR 0004: stored data and the wire protocol stay additive), and today's replay refuses an entry kind it doesn't know.
+- Older apps and a rolled-back server must keep replaying any log (ADR 0004: stored data and the wire protocol stay additive), and today's replay refuses an entry kind it doesn't know.
 - A modified client must not get around a rule the honest majority enforces.
 
 ## Considered Options

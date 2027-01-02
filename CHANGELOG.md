@@ -29,6 +29,25 @@ do nothing any more, and the update removes the Valkey container.
   friends for this, they can't help any more: make sure you have your
   recovery key.
 - **Signed sending for a while.** Use slow mode where a channel is misused.
+- **Calls on another server.** A call runs on the server its conversation is on,
+  always. `MOOSE_FEDERATED_CALLS` does nothing any more.
+- **Conversations and communities stay on their server.** They can't be moved to
+  another one, no server keeps copies of another's conversations, and none takes
+  them over when their server is gone. Networks of servers are gone too. While a
+  server is away, people read what their devices kept and can't send. What is on
+  your server is as safe as its backups: have them copied to another machine
+  with `sudo moose backup-copy`. `MOOSE_HUB_MOVES`, `MOOSE_REPLICAS`,
+  `MOOSE_FAILOVER`, `MOOSE_HOST_FOR_MEMBERS`, `MOOSE_ACCOUNTS_FOR_HOSTED`,
+  `MOOSE_NETWORK_SERVERS` and `MOOSE_NETWORK` do nothing any more.
+- **The update deletes the copies** your server kept of other servers'
+  conversations. A conversation that once moved to your server can't be opened
+  any more: start a new one.
+- **Passing traffic on to other servers.** Your app connects to the server a
+  conversation is on, which then sees your network address, rather than through
+  your own. `MOOSE_RELAY` does nothing any more.
+- **Looking people up on servers you don't use.** To add somebody from another
+  server as a friend, your app has to be signed in to that server. Until now
+  your own server asked there for you.
 
 ### Added
 
@@ -62,29 +81,6 @@ do nothing any more, and the update removes the Valkey container.
   another, as one made for you alone would. They also tell you if the version
   you run isn't among those everybody gets. Keep a copy of the list and compare it
   with others: [docs/releases.md](docs/releases.md#the-list-of-all-releases).
-
-### Removed
-
-- **Passkeys.** You sign in with your name, password and account code, or with
-  your recovery key. If yours has only a passkey, set a password before you
-  update: after that only the recovery key signs it in. A device that a passkey locks
-  doesn't open after the update: lock it with a PIN or password first.
-- **Getting an account back through friends.** You get back in with another
-  device that is signed in, your password or your recovery key. If you chose
-  friends for this, they can't help any more: make sure you have your
-  recovery key.
-- **Calls on another server.** A call runs on the server its conversation is on,
-  always. `MOOSE_FEDERATED_CALLS` does nothing any more.
-- **Conversations that move by themselves to a nearer server.** You can still
-  move one by hand, and one whose server is gone still goes on at a copy. Apps
-  no longer time how far servers are, and a server no longer publishes how busy
-  it is.
-- **Passing traffic on to other servers.** Your app connects to the server a
-  conversation is on, which then sees your network address, rather than through
-  your own. `MOOSE_RELAY` does nothing any more.
-- **Looking people up on servers you don't use.** To add somebody from another
-  server as a friend, your app has to be signed in to that server. Until now
-  your own server asked there for you.
 
 ### Changed
 
@@ -131,8 +127,6 @@ do nothing any more, and the update removes the Valkey container.
   online. A changed app could go on for up to an hour before. Where more than
   six accounts are suspended in an hour without a ban, the later ones can still
   take that long.
-- An upload that arrives while a community moves to another server is refused
-  rather than lost.
 - Only a device that reads a voice channel gets into its call.
 
 ## [0.19.0] - 2027-01-02
@@ -1215,7 +1209,7 @@ What Moose can't do now stands in one place, in the
   them chooses it. With copies on, a community whose server can't be reached
   for 15 minutes moves to one of them by itself, for a week at least. **Its
   webhooks and bots don't follow, and don't work again after it moved back.**
-  See [Your server and other servers](docs/other-servers.md).
+  See [Your server and other servers](https://github.com/commvnist/Moose/blob/v0.18.0/docs/other-servers.md).
 - **Owners are asked to make someone they trust an administrator** once others
   have joined, so that the community can go on if they lose their account.
   Private channels pause a week after the owner was last there, until two
@@ -1315,7 +1309,7 @@ What Moose can't do now stands in one place, in the
 - **A takeover is final after a week.** If a server took a community over and
   the old one comes back later than that, both go on, as before. The owner of
   the new server is now told in the app, and
-  [the guide](docs/other-servers.md#when-a-server-is-gone) says what the two
+  [the guide](https://github.com/commvnist/Moose/blob/v0.18.0/docs/other-servers.md#when-a-server-is-gone) says what the two
   owners can do. Within the week, an old server restored from a backup made
   before copies were turned on is told of the takeover until it takes it.
 - **Channels in which nobody could send after
@@ -2393,7 +2387,7 @@ again and install the new apps.
 - **The [hosting guide](docs/self-hosting.md) goes by task now,** with what
   you need before you start, what to do when something is wrong, and a table
   of every setting. What concerns other servers is on
-  [its own page](docs/other-servers.md).
+  [its own page](https://github.com/commvnist/Moose/blob/v0.18.0/docs/other-servers.md).
 - **Updates say what they did:** "Updated: 0.6.2 → 0.7.0", or "Already on
   0.7.0. Nothing changed." The server keeps running while the new version is
   downloaded and your settings are checked with it.
