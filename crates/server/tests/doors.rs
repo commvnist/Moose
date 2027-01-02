@@ -44,10 +44,10 @@ async fn conversation(server: &TestServer, alice: (&Person, &str), bob: (&Person
         kind: pb::SpaceKind::Direct.into(),
         ..Default::default()
     });
-    a.submit(sign_entry(&alice.0.identity, 0, None, now(), found))
+    a.submit(sign_entry(alice.0.signer(), 0, None, now(), found))
         .await
         .unwrap();
-    let entry = a.entry(&alice.0.identity, invite_for(b"code", bob.0)).await;
+    let entry = a.entry(alice.0.signer(), invite_for(b"code", bob.0)).await;
     a.submit(entry).await.unwrap();
     let (mut b, _) = Client::login_with(server, bob.0, bob.0.document_at(bob.1, 1)).await;
     b.open_space(space).await.unwrap();
@@ -56,7 +56,7 @@ async fn conversation(server: &TestServer, alice: (&Person, &str), bob: (&Person
         identity_document: Some(bob.0.document_at(bob.1, 1)),
         ..Default::default()
     });
-    let entry = b.entry(&bob.0.identity, joined).await;
+    let entry = b.entry(bob.0.signer(), joined).await;
     b.submit(entry).await.unwrap();
     space
 }
@@ -126,7 +126,7 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
     make_home_account(&server, &owner, "owner").await;
     let laptop = session(&server, "owner").await;
     session(&server, "owner").await;
-    let entry = client.entry(&owner.identity, invite(b"open")).await;
+    let entry = client.entry(owner.signer(), invite(b"open")).await;
     client.submit(entry).await.unwrap();
     let (_visiting, ready) = Client::login(&server, &Person::new()).await;
     assert_eq!(
@@ -137,12 +137,12 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
     let bot = Person::new();
     let listed = bot.document_at("weather@bot.invalid", 1);
     let card =
-        moose_core::community::sign_card(&bot.identity, listed.clone(), "Weather", [7; 32], &[]);
+        moose_core::community::sign_card(&bot.device, listed.clone(), "Weather", [7; 32], &[]);
     let add = Change::AddBot(pb::AddBot {
         card: Some(card),
         ..Default::default()
     });
-    let entry = client.entry(&owner.identity, add).await;
+    let entry = client.entry(owner.signer(), add).await;
     client.submit(entry).await.unwrap();
     let counts = async |server: &TestServer| checked(server).await[..3].join(", ");
     let outside = "devices: 2, elsewhere: 1, invites: 1";
@@ -181,9 +181,7 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
     let server = server.restart_with(private(FIRST)).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let (mut client, _) = Client::login_with(&server, &owner, owner.document_at(&home, 2)).await;
-    let entry = client
-        .entry(&owner.identity, invite(b"with the door"))
-        .await;
+    let entry = client.entry(owner.signer(), invite(b"with the door")).await;
     client.submit(entry).await.unwrap();
     let one = "devices: 1, elsewhere: 0, invites: 1";
     assert_eq!(counts(&server).await, one);
@@ -212,7 +210,7 @@ async fn the_setup_link_carries_the_door_while_private() {
 async fn someone_banned_gets_no_new_door() {
     let (server, owner, mut client) = founded_with(|c| c.door = Door::parse(FIRST)).await;
     // Bob is a member, and has a conversation with Mallory, who is none.
-    let entry = client.entry(&owner.identity, invite(b"open")).await;
+    let entry = client.entry(owner.signer(), invite(b"open")).await;
     client.submit(entry).await.unwrap();
     let (bob, mallory) = (Person::new(), Person::new());
     let (home, away) = (format!("bob@{DOMAIN}"), format!("mallory@{DOMAIN}"));
@@ -223,7 +221,7 @@ async fn someone_banned_gets_no_new_door() {
         identity_document: Some(bob.document_at(&home, 1)),
         ..Default::default()
     });
-    let entry = at.entry(&bob.identity, joined).await;
+    let entry = at.entry(bob.signer(), joined).await;
     at.submit(entry).await.unwrap();
     let space = conversation(&server, (&bob, &home), (&mallory, &away)).await;
     let door = async |server: &TestServer| -> serde_json::Value {
@@ -245,7 +243,7 @@ async fn someone_banned_gets_no_new_door() {
         member: bob.id().to_vec(),
         ..Default::default()
     });
-    let entry = client.entry(&owner.identity, ban).await;
+    let entry = client.entry(owner.signer(), ban).await;
     client.submit(entry).await.unwrap();
     let server = server.restart_with(|c| c.door = Door::parse(SECOND)).await;
     assert_eq!(door(&server).await["door"], serde_json::Value::Null);
@@ -268,7 +266,7 @@ async fn someone_banned_gets_no_new_door() {
     let unban = Change::Unban(pb::Unban {
         member: bob.id().to_vec(),
     });
-    let entry = client.entry(&owner.identity, unban).await;
+    let entry = client.entry(owner.signer(), unban).await;
     client.submit(entry).await.unwrap();
     assert_eq!(door(&server).await["door"], SECOND);
     assert_eq!(in_conversation(&server).await, SECOND);

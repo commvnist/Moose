@@ -2,8 +2,8 @@
 //!
 //! A community is the result of applying its log, entry by entry, from the
 //! owner's founding entry. [`Community::apply`] accepts an entry only if it
-//! extends the head, is signed by its author, and its author was entitled to
-//! make that change at that point. The server and every client run this same
+//! extends the head, is signed by a device of its author's, and its author was
+//! entitled to make that change at that point. The server and every client run this same
 //! function, so they derive the same roles, channels, members and
 //! permissions, and none of them trusts another's account of it.
 //!
@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::names::{self, KeyId};
 use crate::permissions::{self, Evaluation, Overwrite, Permissions};
-use moose_crypto::keys::{KeyError, PublicKey, Purpose, SigningKey};
+use moose_crypto::keys::{KeyError, PublicKey, Purpose, Signer, SigningKey};
 use moose_identity::identity::{self, IdentityError, KnownIdentity, RecoveryKey};
 
 pub type Hash = [u8; 32];
@@ -70,8 +70,10 @@ pub enum EntryError {
     Malformed,
     #[error("the entry is too large")]
     TooLarge,
-    #[error("the entry's signature does not verify for its author")]
+    #[error("the signature is not that of the device named")]
     BadSignature,
+    #[error("the device that signed this is not, or no longer, one of its account's")]
+    UnlistedDevice,
     #[error("the entry is not the next one: expected sequence {expected}")]
     WrongSequence { expected: u64 },
     #[error("the entry does not follow the current head")]
@@ -567,15 +569,17 @@ pub fn message_number(message_id: &[u8]) -> Option<i64> {
     (number > 0).then_some(number)
 }
 
-/// Decodes and verifies an entry's signature, without judging it against
-/// any state.
+/// Decodes an entry and verifies the signature of the device it names, without
+/// judging it against any state: that the device is the author's, as the entry
+/// says, only a community tells ([`Community::apply`],
+/// [`Community::lists_device`]).
 pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryError> {
     if signed.body.len() > MAX_ENTRY_BYTES {
         return Err(EntryError::TooLarge);
     }
     let entry = decode_entry(&signed.body).ok_or(EntryError::Malformed)?;
     let author = key(&entry.author)?;
-    author
+    key(&entry.device)?
         .verify(Purpose::CommunityEntry, signed)
         .map_err(|e| match e {
             KeyError::BadPublicKey => EntryError::Malformed,
@@ -593,7 +597,7 @@ pub fn decode_entry(body: &[u8]) -> Option<CommunityEntry> {
 
 /// Builds and signs an entry.
 pub fn sign_entry(
-    author: &SigningKey,
+    author: Signer<'_>,
     sequence: u64,
     previous_hash: Option<Hash>,
     created_at: u64,
@@ -611,9 +615,9 @@ pub fn sign_entry(
 }
 
 /// As [`sign_entry`], naming a new names key where there is one, and binding
-/// the member key that signs it by `identity_commitment`; empty for none.
+/// the member key that makes it by `identity_commitment`; empty for none.
 pub fn sign_entry_with(
-    author: &SigningKey,
+    author: Signer<'_>,
     sequence: u64,
     previous_hash: Option<Hash>,
     created_at: u64,
@@ -624,13 +628,16 @@ pub fn sign_entry_with(
     let entry = CommunityEntry {
         sequence,
         previous_hash: previous_hash.map(|h| h.to_vec()).unwrap_or_default(),
-        author: author.public().to_vec(),
+        author: author.account.to_vec(),
+        device: author.device.public().to_vec(),
         created_at,
         change: Some(change),
         names_key,
         identity_commitment,
     };
-    author.sign(Purpose::CommunityEntry, entry.encode_to_vec())
+    author
+        .device
+        .sign(Purpose::CommunityEntry, entry.encode_to_vec())
 }
 
 impl Community {
@@ -665,6 +672,9 @@ impl Community {
             return Err(EntryError::Invalid(
                 "the owner's document is for another identity",
             ));
+        }
+        if identity.document().device(&key(&entry.device)?).is_err() {
+            return Err(EntryError::UnlistedDevice);
         }
         let hash = entry_hash(signed);
         let mut roles = BTreeMap::new();
@@ -769,8 +779,9 @@ impl Community {
         Ok(community)
     }
 
-    /// Checks that an entry extends the head and that its author was
-    /// entitled to make it; if so, applies it. On error nothing changes.
+    /// Checks that an entry extends the head, that a device of its author's
+    /// signed it and that its author was entitled to make it; if so, applies
+    /// it. On error nothing changes.
     ///
     /// Times (invite expiry, timeouts) are judged by the entry's own
     /// `created_at`, which only has to not go backwards here; the server
@@ -788,6 +799,7 @@ impl Community {
         if entry.created_at < self.head_time {
             return Err(EntryError::TimeWentBackwards);
         }
+        self.check_signer(&entry, &author)?;
         let change = entry.change.ok_or(EntryError::Malformed)?;
         let context = Context {
             author,
@@ -995,6 +1007,44 @@ impl Community {
         let document = m.identity.document();
         let listed = document.devices.iter().map(|d| d.device_key);
         listed.filter(|d| !document.revoked.contains(d)).collect()
+    }
+
+    /// Whether `signed`, were it the next entry, is by a device of the author it
+    /// names, whatever else there is to say of it. One that isn't is made up,
+    /// by anybody at all.
+    pub fn is_by_its_author(&self, signed: &Signed) -> bool {
+        open_entry(signed).is_ok_and(|(entry, author)| self.check_signer(&entry, &author).is_ok())
+    }
+
+    /// Refuses an entry whose device isn't its author's where the entry stands:
+    /// by the author's identity document as the record knows it, or as the
+    /// entry itself brings it where that lists the device first (joining, a
+    /// new device, a new key). Never one that the record shows revoked. The
+    /// document an entry brings is verified with the change it belongs to, and
+    /// an entry whose document doesn't hold is refused there.
+    fn check_signer(&self, entry: &CommunityEntry, author: &PublicKey) -> Result<(), EntryError> {
+        let device = key(&entry.device)?;
+        if self.lists_device(author, &device) {
+            return Ok(());
+        }
+        let member = self.members.get(author);
+        let revoked = member.is_some_and(|m| m.identity.document().revoked.contains(&device));
+        let brought = document_in(entry.change.as_ref());
+        if !revoked && brought.is_some_and(|d| identity::says_it_lists(d, author, &device)) {
+            return Ok(());
+        }
+        // Whoever neither is a member nor asks to be one is told that first.
+        if member.is_none() && !matches!(entry.change, Some(PbChange::Join(_))) {
+            return Err(EntryError::NotAMember);
+        }
+        Err(EntryError::UnlistedDevice)
+    }
+
+    /// Whether `member`'s identity document, as this record knows it now, lists
+    /// `device` and doesn't revoke it: whether what it signs is theirs.
+    pub fn lists_device(&self, member: &PublicKey, device: &PublicKey) -> bool {
+        let known = self.members.get(member);
+        known.is_some_and(|m| m.identity.document().device(device).is_ok())
     }
 
     fn revoked_count(&self, member: &PublicKey) -> usize {
@@ -1672,14 +1722,8 @@ impl Community {
     /// Refuses an identity document of a version after which there may be no
     /// next one ([`identity::version_leaps`]), in an entry made at `at`.
     fn check_versions(change: Option<&PbChange>, at: u64) -> Result<(), EntryError> {
-        let document = match change {
-            Some(PbChange::Join(c)) => &c.identity_document,
-            Some(PbChange::UpdateIdentity(c)) => &c.document,
-            Some(PbChange::RotateIdentity(c)) => &c.new_document,
-            _ => return Ok(()),
-        };
         // One that doesn't verify is the replay's to refuse.
-        match document.as_ref().map(identity::verify_document) {
+        match document_in(change).map(identity::verify_document) {
             Some(Ok(d)) if identity::version_leaps(d.version, at) => Err(EntryError::VersionLeaps),
             _ => Ok(()),
         }
@@ -2909,15 +2953,29 @@ struct Context {
     time: u64,
 }
 
-/// Signs an attestation of the head a member holds.
-pub fn sign_attestation(member: &SigningKey, community: &Community, now: u64) -> Signed {
+/// The identity document `change` brings into a log that runs already.
+fn document_in(change: Option<&PbChange>) -> Option<&Signed> {
+    match change? {
+        PbChange::Join(c) => c.identity_document.as_ref(),
+        PbChange::UpdateIdentity(c) => c.document.as_ref(),
+        PbChange::RotateIdentity(c) => c.new_document.as_ref(),
+        _ => None,
+    }
+}
+
+/// Signs an attestation of the head a member's device holds.
+pub fn sign_attestation(member: Signer<'_>, community: &Community, now: u64) -> Signed {
     let attestation = pb::Attestation {
         root_hash: community.root_hash.to_vec(),
         head_sequence: community.head_sequence,
         head_hash: community.head_hash.to_vec(),
         created_at: now,
+        account: member.account.to_vec(),
+        device: member.device.public().to_vec(),
     };
-    member.sign(Purpose::Attestation, attestation.encode_to_vec())
+    member
+        .device
+        .sign(Purpose::Attestation, attestation.encode_to_vec())
 }
 
 /// A verified attestation.
@@ -2926,6 +2984,9 @@ pub struct Attested {
     pub head_sequence: u64,
     pub head_hash: Hash,
     pub created_at: u64,
+    /// The device that signed it. Whether it is the member's is a matter of
+    /// when it is asked ([`Community::lists_device`]).
+    pub device: PublicKey,
 }
 
 /// The key a move to a new one replaces, as its statement says.
@@ -2935,7 +2996,8 @@ pub fn key_replaced(change: &pb::RotateIdentity) -> Option<PublicKey> {
     PublicKey::from_bytes(&named.old_identity_key).ok()
 }
 
-/// Verifies an attestation by a member of `community`.
+/// Verifies an attestation by a member of `community`, signed by the device
+/// it names.
 pub fn verify_attestation(
     community: &Community,
     signer: &PublicKey,
@@ -2949,7 +3011,7 @@ pub fn verify_attestation(
 /// purpose, so a vouch for an old entry never passes as an attestation of
 /// the head the member holds.
 pub fn sign_vouch(
-    member: &SigningKey,
+    member: Signer<'_>,
     community: &Community,
     sequence: u64,
     hash: Hash,
@@ -2960,11 +3022,14 @@ pub fn sign_vouch(
         head_sequence: sequence,
         head_hash: hash.to_vec(),
         created_at: now,
+        account: member.account.to_vec(),
+        device: member.device.public().to_vec(),
     };
-    member.sign(Purpose::Vouch, vouch.encode_to_vec())
+    member.device.sign(Purpose::Vouch, vouch.encode_to_vec())
 }
 
-/// Verifies a vouch by a member of `community`.
+/// Verifies a vouch by a member of `community`, signed by the device it
+/// names.
 pub fn verify_vouch(
     community: &Community,
     signer: &PublicKey,
@@ -2999,10 +3064,14 @@ fn open_head(
     signer: &PublicKey,
     signed: &Signed,
 ) -> Result<Attested, EntryError> {
-    let body = signer
+    let a = pb::Attestation::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
+    let device = key(&a.device)?;
+    device
         .verify(purpose, signed)
         .map_err(|_| EntryError::BadSignature)?;
-    let a = pb::Attestation::decode(body).map_err(|_| EntryError::Malformed)?;
+    if a.account != signer.as_bytes() {
+        return Err(EntryError::Invalid("attestation by another member"));
+    }
     if a.root_hash != community.root_hash {
         return Err(EntryError::Invalid("attestation for another community"));
     }
@@ -3014,6 +3083,7 @@ fn open_head(
             .try_into()
             .map_err(|_| EntryError::Malformed)?,
         created_at: a.created_at,
+        device,
     })
 }
 
@@ -3026,12 +3096,15 @@ pub fn adds_bots(entry: &pb::CommunityEntry) -> bool {
     )
 }
 
-/// Two entries signed by one author over the same predecessor prove that
-/// author equivocated. Returns the author if so.
+/// Two entries signed by one device over the same predecessor prove that it
+/// equivocated, and its author with it. Returns the author if so. One of them
+/// is from the log, which took it as that author's device's: so the other is
+/// theirs too. Two devices of one person may race each other.
 pub fn equivocation(a: &Signed, b: &Signed) -> Option<PublicKey> {
     let (ea, author_a) = open_entry(a).ok()?;
     let (eb, author_b) = open_entry(b).ok()?;
     (author_a == author_b
+        && ea.device == eb.device
         && ea.previous_hash == eb.previous_hash
         && ea.sequence == eb.sequence
         && a.body != b.body)
@@ -3129,6 +3202,14 @@ pub struct BenchmarkLog {
     pub newcomer_certificate: Signed,
 }
 
+/// The device that signs for `person` in a log made up to be measured or
+/// tested, its key found from theirs.
+#[doc(hidden)]
+pub fn first_device(person: &SigningKey) -> SigningKey {
+    let seed = Sha256::digest(person.public().as_bytes());
+    SigningKey::from_seed(&seed.into())
+}
+
 #[doc(hidden)]
 pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, EntryError> {
     use moose_identity::address::Address;
@@ -3157,15 +3238,22 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
     };
     let certificates = |key: &SigningKey, count: usize| {
         let certificate = |n: usize| {
-            let device = SigningKey::generate().public();
-            issue_device_certificate(key, device, "Device", n as u64)
+            let device = match n {
+                0 => first_device(key),
+                _ => SigningKey::generate(),
+            };
+            issue_device_certificate(key, device.public(), "Device", n as u64)
         };
         (0..count).map(certificate).collect::<Vec<_>>()
     };
     let document = |key: &SigningKey| document_listing(key, certificates(key, DEVICES));
     let owner = SigningKey::generate();
+    let owner_signs = first_device(&owner);
     let first = sign_entry(
-        &owner,
+        Signer {
+            account: owner.public(),
+            device: &owner_signs,
+        },
         0,
         None,
         1_000,
@@ -3182,7 +3270,10 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
     let mut log = vec![first];
     let mut add = |state: &mut Community, author: &SigningKey, change: PbChange| {
         let signed = sign_entry(
-            author,
+            Signer {
+                account: author.public(),
+                device: &first_device(author),
+            },
             state.head_sequence + 1,
             Some(state.head_hash),
             1_000 + 10 * log.len() as u64,
@@ -3318,7 +3409,7 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
     }
     // And one more person joins at the end, with one device.
     let newcomer = SigningKey::generate();
-    let newcomer_device = SigningKey::generate();
+    let newcomer_device = first_device(&newcomer);
     let newcomer_certificate =
         issue_device_certificate(&newcomer, newcomer_device.public(), "Laptop", 0);
     let newcomer_document = document_listing(&newcomer, vec![newcomer_certificate.clone()]);

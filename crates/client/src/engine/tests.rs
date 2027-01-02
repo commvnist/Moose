@@ -1,6 +1,7 @@
 //! Tests of the engine as a whole, and what other modules' tests share.
 
 use crate::restoring::lacking::Chosen;
+use crate::signing::{first_certificate, sign_entry};
 use crate::*;
 
 #[test]
@@ -521,7 +522,7 @@ fn an_entry_not_tied_to_its_author_is_dropped_without_failing() {
 #[test]
 fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
     use moose_core::address::Address;
-    use moose_core::community::{invite_code_hash, sign_entry};
+    use moose_core::community::{first_device, invite_code_hash};
     use moose_core::identity::{
         DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
     };
@@ -529,7 +530,8 @@ fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
     use moose_core::report;
     let built = moose_core::community::benchmark_log(3, 10).unwrap();
     // The author joins last, with a device whose key is known here.
-    let (author, device) = (SigningKey::generate(), &SigningKey::generate());
+    let author = SigningKey::generate();
+    let device = &first_device(&author);
     let (mut log, mut state) = (built.log.clone(), built.state.clone());
     let mut add = |by: &SigningKey, change| {
         let at = built.state.members[&built.newcomer.public()].joined_at + 1;
@@ -550,7 +552,7 @@ fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
         recovery: RecoveryKey::generate().public(),
         address: Address::parse("author@home.example").unwrap(),
         display_name: "Author".into(),
-        devices: vec![issue_device_certificate(&author, device.public(), "", 1)],
+        devices: vec![first_certificate(&author)],
         revoked: vec![],
         version: 1,
     };
@@ -645,7 +647,7 @@ fn the_view_is_shown_again_when_the_verification_wait_ends() {
     let built = moose_core::community::benchmark_log(3, 10).unwrap();
     let mut log = built.log.clone();
     let joined = built.state.members[&built.newcomer.public()].joined_at;
-    log.push(moose_core::community::sign_entry(
+    log.push(sign_entry(
         &built.owner,
         built.state.head_sequence + 1,
         Some(built.state.head_hash),
@@ -793,8 +795,8 @@ pub(crate) fn engine() -> Engine {
 /// One whose person has this `recovery` key.
 pub(crate) fn engine_of(recovery: &RecoveryKey) -> Engine {
     let identity = SigningKey::generate();
-    let device = SigningKey::generate();
-    let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
+    let device = moose_core::community::first_device(&identity);
+    let certificate = first_certificate(&identity);
     let document = sign_document(
         &identity,
         &DocumentContent {

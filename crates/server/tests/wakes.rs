@@ -158,7 +158,7 @@ async fn set_wake(
 }
 
 async fn change(client: &mut Client, author: &Person, change: Change) -> u64 {
-    let entry = client.entry(&author.identity, change).await;
+    let entry = client.entry(author.signer(), change).await;
     client.submit(entry).await.unwrap().sequence
 }
 
@@ -877,7 +877,7 @@ async fn an_item_sent_again_rings_no_phone() {
     let post = async || {
         let kind = Kind::FriendRequest;
         let document = alice.document(1, vec![]);
-        let item = sign_item(&alice.identity, document, [1; 16], bob.id(), now(), kind);
+        let item = sign_item(alice.signer(), document, [1; 16], bob.id(), now(), kind);
         let url = format!("http://{}/v1/inbox/bob", server.addr);
         let posted = http
             .post(url)

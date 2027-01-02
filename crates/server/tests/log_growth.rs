@@ -26,13 +26,7 @@ impl Writer<'_> {
     async fn signed(&self, by: &Person, made: u64, change: Change) -> Signed {
         let head = self.server.app.community.head().await.unwrap();
         let previous = head.hash.try_into().unwrap();
-        sign_entry(
-            &by.identity,
-            head.sequence + 1,
-            Some(previous),
-            made,
-            change,
-        )
+        sign_entry(by.signer(), head.sequence + 1, Some(previous), made, change)
     }
 
     async fn submit(
@@ -88,6 +82,11 @@ fn overlong(of: &Person, n: usize) -> Change {
     })
 }
 
+/// What lists the device that signs for `person`.
+fn laptop_of(person: &Person) -> Signed {
+    issue_device_certificate(&person.identity, person.device.public(), "x", 1)
+}
+
 /// A document near the longest there is (8 KiB).
 fn long_document(person: &Person, version: u64) -> Signed {
     sign_document(
@@ -96,7 +95,7 @@ fn long_document(person: &Person, version: u64) -> Signed {
             recovery: person.recovery.public(),
             address: Address::parse("someone@home.example").unwrap(),
             display_name: "x".repeat(7_500),
-            devices: vec![],
+            devices: vec![laptop_of(person)],
             revoked: vec![],
             version,
         },
@@ -137,16 +136,16 @@ async fn a_field_longer_than_it_seals_is_refused_when_new_and_read_when_old() {
     .joined(&owner)
     .await;
     let (mut at_bob, _) = Client::login(&server, &bob).await;
-    let entry = at_bob.entry(&bob.identity, overlong(&bob, 0)).await;
+    let entry = at_bob.entry(bob.signer(), overlong(&bob, 0)).await;
     let refused = at_bob.submit(entry.clone()).await;
     let refused = refused.expect_err("16 KB for a nickname was taken");
     assert_eq!(code(&refused), ErrorCode::EntryRefused);
-    let longest = at_bob.entry(&bob.identity, nickname(&bob, 0)).await;
+    let longest = at_bob.entry(bob.signer(), nickname(&bob, 0)).await;
     at_bob.submit(longest).await.unwrap();
 
     // One taken before there was a limit still opens, here and for members.
     let root = entry_hash(&at_bob.entries().await.unwrap()[0]);
-    let old = at_bob.entry(&bob.identity, overlong(&bob, 1)).await;
+    let old = at_bob.entry(bob.signer(), overlong(&bob, 1)).await;
     let sequence = at_bob.head().await.sequence + 1;
     store(&server, sequence, std::slice::from_ref(&old)).await;
     let server = server.restart().await;
@@ -325,7 +324,7 @@ async fn many_accounts_together_grow_the_log_only_so_fast() {
         });
         let previous = head.hash.try_into().unwrap();
         let at = head.sequence + 1;
-        let entry = sign_entry(&last.identity, at, Some(previous), began, change);
+        let entry = sign_entry(last.signer(), at, Some(previous), began, change);
         (head.sequence, head.hash) = (at, entry_hash(&entry).to_vec());
         entries.push(entry);
     }
@@ -443,7 +442,7 @@ fn new_key(
         recovery: recovery.public(),
         address: Address::parse("someone@home.example").unwrap(),
         display_name: "x".repeat(name_bytes),
-        devices: vec![],
+        devices: vec![laptop_of(&next)],
         revoked: vec![],
         version,
     };
@@ -950,7 +949,7 @@ async fn a_thief_s_long_document_holds_up_no_one_s_recovery() {
         recovery: member.recovery.public(),
         address: Address::parse("someone@home.example").unwrap(),
         display_name: "x".into(),
-        devices: vec![],
+        devices: vec![laptop_of(member)],
         revoked: (0..100).map(|_| SigningKey::generate().public()).collect(),
         version: 2,
     };
@@ -962,7 +961,7 @@ async fn a_thief_s_long_document_holds_up_no_one_s_recovery() {
     spend_all(&writer, &prepared).await;
 
     let next = Person::new();
-    let certificate = issue_device_certificate(&next.identity, next.device.public(), "x", 1);
+    let certificate = laptop_of(&next);
     let (statement, new) = rotate_identity(
         &member.recovery,
         &document,

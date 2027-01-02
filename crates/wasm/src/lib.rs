@@ -4256,14 +4256,15 @@ mod tests {
     #[test]
     fn who_views_a_channel_is_the_same_where_channels_share_their_overwrites() {
         use moose_core::community::{Bot, Category, ChannelKind, EVERYONE, sign_entry};
-        let owner = SigningKey::generate();
+        let (owner, device) = (SigningKey::generate(), SigningKey::generate());
+        let certificate = issue_device_certificate(&owner, device.public(), "Laptop", 1);
         let document = sign_document(
             &owner,
             &DocumentContent {
                 recovery: RecoveryKey::generate().public(),
                 address: Address::parse("someone@home.example").unwrap(),
                 display_name: "Someone".into(),
-                devices: vec![],
+                devices: vec![certificate],
                 revoked: vec![],
                 version: 1,
             },
@@ -4273,7 +4274,11 @@ mod tests {
             owner_document: Some(document),
             ..Default::default()
         });
-        let (mut c, _) = Community::found(&sign_entry(&owner, 0, None, 1000, found)).unwrap();
+        let signer = moose_core::keys::Signer {
+            account: owner.public(),
+            device: &device,
+        };
+        let (mut c, _) = Community::found(&sign_entry(signer, 0, None, 1000, found)).unwrap();
         let now = 5_000;
         let mut role = c.roles[&EVERYONE].clone();
         role.permissions = Permissions::NONE;

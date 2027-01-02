@@ -1,8 +1,9 @@
 syntax = "proto3";
 
 // The signed community log. Every change to a community is an entry signed
-// by the identity key of the member who made it, over its content and the
-// previous entry's hash. The server and every client replay the log with the
+// by a device of the member who made it, over its content and the previous
+// entry's hash. It counts where the member's identity document, as the log
+// knows it there, lists that device and doesn't revoke it. The server and every client replay the log with the
 // same rules (moose-core `community`), so no party trusts another's account
 // of who may do what.
 package moose.v1;
@@ -12,8 +13,9 @@ import "moose/v1/identity.proto";
 message CommunityEntry {
   uint64 sequence = 1;       // 0 for the founding entry, then +1
   bytes previous_hash = 2;   // SHA-256 of the previous entry's signed body; empty at 0
-  bytes author = 3;          // identity key that signed this entry
+  bytes author = 3;          // identity key of the member who made this entry
   uint64 created_at = 4;     // Unix seconds, as the author's clock saw it
+  bytes device = 5;          // key of the author's device that signed this entry
   oneof change {
     Found found = 10;
     SetCommunity set_community = 11;
@@ -482,22 +484,25 @@ enum MoveReason {
   MOVE_REASON_FAILOVER = 2;
 }
 
-// Signed by a member's identity key: the head of the log they hold.
+// Signed by a member's device: the head of the log it holds.
 message Attestation {
   bytes root_hash = 1;
   uint64 head_sequence = 2;
   bytes head_hash = 3;
   uint64 created_at = 4;
+  bytes account = 5;         // the member's identity key
+  bytes device = 6;          // the key that signs this
 }
 
-// A bot's own description of itself, signed by its identity key (purpose
-// moose.v1 bot-card): what an admin pastes to add it. Only the bot can
-// make one, so an admin adds exactly the keys the bot holds.
+// A bot's own description of itself, signed by a device its document lists
+// (purpose moose.v1 bot-card): what an admin pastes to add it. Only the bot
+// can make one, so an admin adds exactly the keys the bot holds.
 message BotCard {
   Signed identity_document = 1;
   string name = 2;                  // 1 to 32 characters, shown with a Bot badge
   bytes command_key = 3;            // X25519 public key commands are sealed to, 32 bytes
   repeated BotCommand commands = 4; // at most 25, names distinct
+  bytes device = 6;                 // the key that signs this card
 }
 
 message BotCommand {

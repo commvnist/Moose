@@ -91,11 +91,7 @@ impl Engine {
             // Only devices the log lists can read channels, and a change
             // another device made (a new or removed device) reaches this
             // log from whichever of the identity's devices connects.
-            let document = self.keys.document.clone();
-            let asked = Asked::from(Change::UpdateIdentity(pb::UpdateIdentity {
-                document: Some(document),
-            }));
-            self.changes_mut().push_front(asked);
+            self.queue_document();
         } else {
             self.publish_once_listed();
         }
@@ -162,9 +158,10 @@ impl Engine {
         };
         let effect = match applied {
             Ok(effect) => effect,
-            // Not tied to its author (no valid key, or its signature
-            // fails): dropped, as a made-up entry stops no one.
-            Err(_) if moose_core::community::open_entry(entry).is_err() => return Vec::new(),
+            // Not tied to its author (no valid key, its signature fails, or a
+            // device that isn't theirs made it): dropped, as a made-up entry
+            // stops no one.
+            Err(_) if !self.is_by_its_author(entry) => return Vec::new(),
             Err(e) => {
                 // One on top of another log, which is told of by itself.
                 if !self.log_differs() {
@@ -336,6 +333,16 @@ impl Engine {
         }
         self.tell_restored();
         self.fail(None, REMOVED);
+    }
+
+    fn is_by_its_author(&self, entry: &Signed) -> bool {
+        match &self.replay.community {
+            Some(c) => c.is_by_its_author(entry),
+            None => !matches!(
+                Community::found(entry),
+                Err(EntryError::UnlistedDevice | EntryError::BadSignature | EntryError::Malformed)
+            ),
+        }
     }
 
     fn refused_entry(&mut self, e: EntryError) {

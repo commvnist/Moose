@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::spoiling::Spoiling;
 use super::*;
+use moose_crypto::keys::Signer;
 use moose_identity::address::Address;
 use moose_identity::identity::verify_device_certificate;
 use moose_identity::identity::{
@@ -16,7 +17,7 @@ use openmls_traits::OpenMlsProvider;
 /// A person with one device.
 struct Person {
     identity: SigningKey,
-    device_seed: [u8; 32],
+    device: SigningKey,
     certificate: Signed,
     recovery: RecoveryKey,
 }
@@ -28,7 +29,7 @@ impl Person {
         let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
         Self {
             identity,
-            device_seed: device.to_seed(),
+            device,
             certificate,
             recovery: RecoveryKey::generate(),
         }
@@ -38,13 +39,21 @@ impl Person {
         self.identity.public()
     }
 
+    /// Signs as this person's device.
+    fn signer(&self) -> Signer<'_> {
+        Signer {
+            account: self.id(),
+            device: &self.device,
+        }
+    }
+
     fn device_key(&self) -> PublicKey {
-        SigningKey::from_seed(&self.device_seed).public()
+        self.device.public()
     }
 
     fn device(&self) -> Device {
         Device::new(
-            SigningKey::from_seed(&self.device_seed),
+            SigningKey::from_seed(&self.device.to_seed()),
             self.certificate.clone(),
         )
         .unwrap()
@@ -77,7 +86,7 @@ impl Log {
             owner_document: Some(owner.document()),
             ..Default::default()
         });
-        let first = sign_entry(&owner.identity, 0, None, 1000, change);
+        let first = sign_entry(owner.signer(), 0, None, 1000, change);
         let (state, _) = Community::found(&first).unwrap();
         Log { state, time: 1000 }
     }
@@ -85,7 +94,7 @@ impl Log {
     fn by(&mut self, author: &Person, change: Change) -> Applied {
         self.time += 10;
         let signed = sign_entry(
-            &author.identity,
+            author.signer(),
             self.state.head_sequence + 1,
             Some(self.state.head_hash),
             self.time,
@@ -97,7 +106,7 @@ impl Log {
     /// Whether the log would take `change` by `author` next.
     fn accepts(&self, author: &Person, change: &Change) -> bool {
         let signed = sign_entry(
-            &author.identity,
+            author.signer(),
             self.state.head_sequence + 1,
             Some(self.state.head_hash),
             self.time + 10,
@@ -707,7 +716,7 @@ fn a_changed_misdirected_or_misattributed_envelope_does_not_open() {
         &key,
         &1u64.to_be_bytes(),
         epoch,
-        &SigningKey::from_seed(&bob.device_seed),
+        &bob.device,
         &owner.certificate,
         text("I am the owner"),
     );
@@ -2113,7 +2122,7 @@ fn a_key_package_whose_certificate_names_another_identity_is_not_added() {
     // Mallory certifies bob's device key under her own identity (she
     // learnt the seed here only to build the package; the point is the
     // certificate's identity).
-    let bob_key = SigningKey::from_seed(&bob.device_seed);
+    let bob_key = SigningKey::from_seed(&bob.device.to_seed());
     let certificate = issue_device_certificate(&mallory.identity, bob_key.public(), "Stolen", 1);
     let impostor = Device::new(bob_key, certificate).unwrap();
     let package = impostor.key_package().unwrap();
@@ -2385,7 +2394,7 @@ fn a_live_message_names_its_key_twice() {
     let mut plain = pb::Sealed::decode(plain.as_slice()).unwrap();
     let mut body = pb::SealedBody::decode(plain.body.unwrap().body.as_slice()).unwrap();
     body.key_commitment.clear();
-    let signer = SigningKey::from_seed(&bob.device_seed);
+    let signer = SigningKey::from_seed(&bob.device.to_seed());
     plain.body = Some(signer.sign(Purpose::Message, body.encode_to_vec()));
     let unnamed = enveloped(&plain.encode_to_vec(), bob_group.name(), epoch, key);
     let unnamed = marked(&unnamed, key);
@@ -2465,7 +2474,7 @@ fn a_live_message_opens_only_at_a_head_the_log_allows_the_current_epoch_and_from
         &current_key,
         &1u64.to_be_bytes(),
         epoch,
-        &SigningKey::from_seed(&bob.device_seed),
+        &bob.device,
         &bob.certificate,
         text("let me in"),
     );
@@ -2632,7 +2641,7 @@ fn a_live_message_whose_certificate_names_another_identity_for_a_members_device_
         &confirmed(owner_group.epoch_keys())[&epoch],
         &1u64.to_be_bytes(),
         epoch,
-        &SigningKey::from_seed(&bob.device_seed),
+        &bob.device,
         &certificate,
         text("from another identity"),
     );
@@ -3231,7 +3240,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
     let mut rotated = Person {
         certificate: issue_device_certificate(&new_identity, new_device.public(), "Phone", 2),
         identity: new_identity,
-        device_seed: new_device.to_seed(),
+        device: new_device,
         recovery: std::mem::replace(&mut carol.recovery, RecoveryKey::generate()),
     };
     let statement = moose_identity::identity::sign_rotation(
@@ -3266,7 +3275,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
     let thief = Person {
         certificate: issue_device_certificate(&thief_identity, thief_device.public(), "Phone", 3),
         identity: thief_identity,
-        device_seed: thief_device.to_seed(),
+        device: thief_device,
         recovery: std::mem::replace(&mut rotated.recovery, RecoveryKey::generate()),
     };
     track(
@@ -4287,13 +4296,7 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
                 13 => {
                     let bot = &bots[bots.len() - 1];
                     Change::AddBot(pb::AddBot {
-                        card: Some(sign_card(
-                            &bot.identity,
-                            bot.document(),
-                            "Bot",
-                            [7; 32],
-                            &[],
-                        )),
+                        card: Some(sign_card(&bot.device, bot.document(), "Bot", [7; 32], &[])),
                         grants,
                     })
                 }
@@ -4491,7 +4494,8 @@ fn a_device_stays_with_whoever_listed_it_first() {
 
             // A new key comes with a new device, and revokes the one before.
             let new = SigningKey::generate();
-            let next_device = SigningKey::generate().public();
+            let laptop = SigningKey::generate();
+            let next_device = laptop.public();
             let certificate = issue_device_certificate(&new, next_device, "Laptop", 3);
             let (statement, document) = moose_identity::identity::rotate_identity(
                 &alice.recovery,
@@ -4507,6 +4511,7 @@ fn a_device_stays_with_whoever_listed_it_first() {
             });
             let alice = Person {
                 identity: new,
+                device: laptop,
                 ..alice
             };
             then(&mut log, &alice, changes, next_device, Some(alice.id()));
@@ -5213,9 +5218,7 @@ fn key_package_with_init_key(person: &Person, init_key: &[u8]) -> Vec<u8> {
     content.extend_from_slice(label);
     content.extend(mls_size(forged.len()));
     content.extend_from_slice(&forged);
-    let signature = DeviceSigner(&SigningKey::from_seed(&person.device_seed))
-        .sign(&content)
-        .unwrap();
+    let signature = DeviceSigner(&person.device).sign(&content).unwrap();
     let mut out = header.to_vec();
     out.extend(forged);
     out.extend(mls_size(signature.len()));
@@ -5258,9 +5261,7 @@ fn sign_with_label(person: &Person, label: &[u8], content: &[u8]) -> Vec<u8> {
     signed.extend_from_slice(label);
     signed.extend(mls_size(content.len()));
     signed.extend_from_slice(content);
-    let signature = DeviceSigner(&SigningKey::from_seed(&person.device_seed))
-        .sign(&signed)
-        .unwrap();
+    let signature = DeviceSigner(&person.device).sign(&signed).unwrap();
     let mut out = mls_size(signature.len());
     out.extend_from_slice(&signature);
     out

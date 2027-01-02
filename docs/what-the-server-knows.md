@@ -96,7 +96,8 @@ Each community and conversation has a log of signed changes, which the server
 goes by and passes on to every member. Nothing is ever taken out of it, so it
 also holds who was a member once.
 
-Each entry says who made the change, when, and what it was. Readable in it
+Each entry says who made the change, on which of their devices, when, and what
+it was. Readable in it
 are: founding, joining and leaving, kicks, bans and time-outs; each member's
 signed document, with their address and display name unless they joined under a
 key made for that community, as apps before 0.19 did; members' roles, and what each role may do; each channel's kind,
@@ -107,7 +108,7 @@ name of the server's own community. Other names, topics and reasons are sealed.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `governance_log` | `space`, `sequence`, `hash`, `entry`, `appended_at` | The log: every change, as described above, and when it was stored. | With the space. An entry is never deleted alone. |
-| `attestations` | `space`, `signer`, `head_sequence`, `created_at`, `attestation` | How far into the log each member's app last said it was, and when. | A newer one takes its place, the member leaves or changes their keys, or with the space. |
+| `attestations` | `space`, `signer`, `head_sequence`, `created_at`, `attestation` | How far into the log each member's app last said it was, when, and on which device. | A newer one takes its place, the member leaves or changes their keys, or with the space. |
 | `member_statuses` | `space`, `member`, `joined`, `hidden`, `sealed`, `tag` | Whether a member appears offline, and the status they set, sealed. | It is changed, the member leaves, or with the space. |
 | `member_presence` | `space`, `identity_key`, `prefix`, `last_seen` | Only where `MOOSE_NETWORK_BANS` is on: from which network each member last signed in or joined, as an IPv4 address or the first half of an IPv6 one, and when. Else the table is empty. | The network for 30 days. The member's key and the time stay after that, also when they have left, until their account here or the space is deleted. All of it goes when the setting is turned off and the server starts. |
 | `ban_prefixes` | `space`, `id`, `prefix`, `ban_sequence`, `expires_at` | Only where that setting is on: the network of a banned person, and which entry banned them. | 30 days. |

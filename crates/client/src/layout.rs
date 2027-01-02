@@ -141,17 +141,8 @@ pub(crate) struct Seen<'a> {
 impl Seen<'_> {
     /// The log's document of this identity lists this device.
     pub(crate) fn lists_this_device(&self) -> bool {
-        self.replay
-            .community
-            .as_ref()
-            .and_then(|c| c.members.get(&self.me))
-            .is_some_and(|m| {
-                m.identity
-                    .document()
-                    .devices
-                    .iter()
-                    .any(|d| d.device_key == self.device)
-            })
+        let c = self.replay.community.as_ref();
+        c.is_some_and(|c| c.lists_device(&self.me, &self.device))
     }
 
     /// Whether text channels share groups by readers here.
@@ -301,30 +292,24 @@ mod tests {
     use std::collections::BTreeMap;
 
     use moose_core::address::Address;
-    use moose_core::community::{Effect, sign_entry};
-    use moose_core::identity::{
-        DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
-    };
+    use moose_core::community::{Effect, first_device};
+    use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
     use moose_core::keys::SigningKey;
     use moose_proto::v1::community_entry::Change;
 
     use super::*;
+    use crate::signing::{first_certificate, sign_entry};
 
     /// A community of one with two text channels, replayed by a tracker that
     /// starts at its head, as one that skips a long log does.
-    fn started_part_way(
-        owner: &SigningKey,
-        device: PublicKey,
-        mode: GroupMode,
-    ) -> (Layout, Replay, [Id; 2]) {
-        let certificate = issue_device_certificate(owner, device, "Laptop", 1);
+    fn started_part_way(owner: &SigningKey, mode: GroupMode) -> (Layout, Replay, [Id; 2]) {
         let document = sign_document(
             owner,
             &DocumentContent {
                 recovery: RecoveryKey::generate().public(),
                 address: Address::parse("someone@home.example").unwrap(),
                 display_name: "Someone".into(),
-                devices: vec![certificate],
+                devices: vec![first_certificate(owner)],
                 revoked: vec![],
                 version: 1,
             },
@@ -377,9 +362,8 @@ mod tests {
     #[test]
     fn a_channel_is_in_no_shared_group_until_the_groups_have_their_names() {
         let owner = SigningKey::generate();
-        let (me, device) = (owner.public(), SigningKey::generate().public());
-        let (mut layout, replay, [first, second]) =
-            started_part_way(&owner, device, GroupMode::Shared);
+        let (me, device) = (owner.public(), first_device(&owner).public());
+        let (mut layout, replay, [first, second]) = started_part_way(&owner, GroupMode::Shared);
         let sequence = replay.community.as_ref().unwrap().head_sequence;
         let here = seen(&layout, &replay, me, device);
         let slot = here.slot_of(first).expect("a group");
@@ -417,9 +401,8 @@ mod tests {
     #[test]
     fn without_shared_groups_each_channel_is_its_own() {
         let owner = SigningKey::generate();
-        let (me, device) = (owner.public(), SigningKey::generate().public());
-        let (layout, replay, [first, second]) =
-            started_part_way(&owner, device, GroupMode::PerChannel);
+        let (me, device) = (owner.public(), first_device(&owner).public());
+        let (layout, replay, [first, second]) = started_part_way(&owner, GroupMode::PerChannel);
         let here = seen(&layout, &replay, me, device);
         assert_eq!(here.slot_of(second), Some(second));
         assert_eq!(here.slot_channels(second), [second]);

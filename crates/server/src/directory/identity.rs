@@ -547,6 +547,22 @@ pub(crate) async fn stored_document(
     .transpose()
 }
 
+/// Whether the newest document known of `identity`, the one stored here or one
+/// of `others`, lists `device` and doesn't revoke it.
+pub(crate) async fn lists_device(
+    pool: &PgPool,
+    identity: &PublicKey,
+    device: &PublicKey,
+    others: impl Iterator<Item = &Document>,
+) -> Result<bool, ServerError> {
+    let stored = stored_document(pool, identity).await?;
+    let stored = stored.and_then(|signed| identity::verify_document(&signed).ok());
+    let others = others.filter(|d| d.identity_key == *identity);
+    let newest = [others.max_by_key(|d| d.version), stored.as_ref()];
+    let newest = newest.into_iter().flatten().max_by_key(|d| d.version);
+    Ok(newest.is_some_and(|d| d.device(device).is_ok()))
+}
+
 /// Stores a document unless a newer version is already stored. Returns
 /// whether the stored row changed. `over` is the encoded document this one
 /// was checked against (empty if none was stored): another stored since

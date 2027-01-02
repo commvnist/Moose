@@ -7,7 +7,7 @@
 
 use moose_core::identity::{Held, verify_document};
 use moose_core::inbox::{ID_BYTES, Kind, open_item, sign_item};
-use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::keys::{PublicKey, Signer, SigningKey};
 use moose_proto::Message as _;
 use moose_proto::v1 as pb;
 use moose_proto::v1::Signed;
@@ -68,8 +68,8 @@ fn kind_json(kind: &Kind) -> Value {
 }
 
 /// An item to post to `recipient`'s inbox (`recipient` its identity
-/// key, base64url), from the identity `identity` holds (the JSON a
-/// [`crate::Session`] takes), sent now. `id` is 16 random bytes
+/// key, base64url), from the identity and device `identity` holds (the JSON
+/// a [`crate::Session`] takes), sent now. `id` is 16 random bytes
 /// (base64url) kept across retries. Returns the encoded `Signed`,
 /// base64url, as the inbox's `item` field takes it.
 #[wasm_bindgen]
@@ -81,7 +81,14 @@ pub fn inbox_item(
     kind: &str,
 ) -> Result<String, JsError> {
     let identity: Value = serde_json::from_str(identity).map_err(err)?;
-    let seed = key32(identity["identitySeed"].as_str().unwrap_or_default())?;
+    let key = |of: &str| {
+        key32(identity[of].as_str().unwrap_or_default()).map(|seed| SigningKey::from_seed(&seed))
+    };
+    let device = key("deviceSeed")?;
+    let signer = Signer {
+        account: key("identitySeed")?.public(),
+        device: &device,
+    };
     let document =
         Signed::decode(unb64(identity["document"].as_str().unwrap_or_default())?.as_slice())
             .map_err(err)?;
@@ -91,7 +98,7 @@ pub fn inbox_item(
     let recipient = PublicKey::from_bytes(&unb64(recipient)?).map_err(err)?;
     let kind = kind_of(&serde_json::from_str(kind).map_err(err)?)?;
     let signed = sign_item(
-        &SigningKey::from_seed(&seed),
+        signer,
         document,
         id,
         recipient,

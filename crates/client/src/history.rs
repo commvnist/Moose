@@ -12,7 +12,7 @@
 //! catch-up, [`Waiting`] of what trust or the person let go.
 
 use moose_core::community::{Community, Id};
-use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::keys::{PublicKey, Signer};
 use moose_proto::v1::{self as pb, client_frame::Request};
 
 use crate::groups::Groups;
@@ -48,8 +48,8 @@ pub(crate) fn text_waits_for_person(
 pub(crate) struct Around<'a> {
     me: PublicKey,
     device: PublicKey,
-    /// This identity's key: what it attests and vouches for is signed with it.
-    identity: &'a SigningKey,
+    /// This device, which signs what it attests and vouches for.
+    signer: Signer<'a>,
     session: &'a Session,
     replay: &'a Replay,
     groups: &'a Groups,
@@ -70,7 +70,7 @@ impl<'a> Around<'a> {
         Self {
             me: keys.identity.public(),
             device: keys.device.public(),
-            identity: &keys.identity,
+            signer: keys.signer(),
             session,
             replay,
             groups,
@@ -81,6 +81,12 @@ impl<'a> Around<'a> {
 
     fn community(&self) -> Option<&'a Community> {
         self.replay.community.as_ref()
+    }
+
+    /// Whether the log lists this device.
+    fn listed(&self) -> bool {
+        let c = self.community();
+        c.is_some_and(|c| c.lists_device(&self.me, &self.device))
     }
 }
 
@@ -206,13 +212,15 @@ impl History {
 
 #[cfg(test)]
 mod tests {
-    use moose_core::community::{BenchmarkLog, benchmark_log, sign_entry};
+    use moose_core::community::{BenchmarkLog, benchmark_log};
+    use moose_core::keys::SigningKey;
     use moose_core::secrets::Secrets;
     use moose_e2ee::encryption::ReaderTracker;
     use moose_proto::v1::community_entry::Change;
 
     use super::catch_up::MEMBER_ANSWER_WAIT_MS;
     use super::*;
+    use crate::signing::sign_entry;
     use crate::{Event, Intent, Notice};
 
     const NOW: u64 = 1_800_000_000;

@@ -239,11 +239,11 @@ async fn an_address_that_leads_inside_is_never_reached() {
 async fn administrators_are_told_after_a_week_that_the_owner_is_needed_and_no_more() {
     let (at, _heard) = address(200, String::new()).await;
     let (server, mut at_owner, owner) = full_for("6 days", true, &at).await;
-    let entry = at_owner.entry(&owner.identity, invite(b"welcome")).await;
+    let entry = at_owner.entry(owner.signer(), invite(b"welcome")).await;
     at_owner.submit(entry).await.unwrap();
     let bob = Person::new();
     let (mut at_bob, _) = Client::login(&server, &bob).await;
-    let entry = at_bob.entry(&bob.identity, join(&bob, b"welcome")).await;
+    let entry = at_bob.entry(bob.signer(), join(&bob, b"welcome")).await;
     at_bob.submit(entry).await.unwrap();
     let ask = || Request::GetHostState(pb::GetHostState {});
     let refused = at_bob.request(ask()).await.unwrap_err();
@@ -254,13 +254,13 @@ async fn administrators_are_told_after_a_week_that_the_owner_is_needed_and_no_mo
         permissions: Permissions::ADMINISTRATOR.0,
         ..Default::default()
     });
-    let entry = at_owner.entry(&owner.identity, role).await;
+    let entry = at_owner.entry(owner.signer(), role).await;
     let role = at_owner.submit(entry).await.unwrap().sequence;
     let give = Change::SetMemberRoles(pb::SetMemberRoles {
         member: bob.id().to_vec(),
         roles: vec![role],
     });
-    let entry = at_owner.entry(&owner.identity, give).await;
+    let entry = at_owner.entry(owner.signer(), give).await;
     at_owner.submit(entry).await.unwrap();
     for (since, needed) in [("6 days", false), ("8 days", true)] {
         sqlx::query("UPDATE host_troubles SET since = now() - $1::text::interval")
@@ -301,24 +301,24 @@ async fn the_owner_alone_asks_the_machine_for_one_of_two_things() {
         c.host_asked = Some(folder.join("asked"));
     })
     .await;
-    let entry = at_owner.entry(&owner.identity, invite(b"welcome")).await;
+    let entry = at_owner.entry(owner.signer(), invite(b"welcome")).await;
     at_owner.submit(entry).await.unwrap();
     let bob = Person::new();
     let (mut at_bob, _) = Client::login(&server, &bob).await;
-    let entry = at_bob.entry(&bob.identity, join(&bob, b"welcome")).await;
+    let entry = at_bob.entry(bob.signer(), join(&bob, b"welcome")).await;
     at_bob.submit(entry).await.unwrap();
     let role = Change::CreateRole(pb::CreateRole {
         name: "admin".into(),
         permissions: Permissions::ADMINISTRATOR.0,
         ..Default::default()
     });
-    let entry = at_owner.entry(&owner.identity, role).await;
+    let entry = at_owner.entry(owner.signer(), role).await;
     let role = at_owner.submit(entry).await.unwrap().sequence;
     let give = Change::SetMemberRoles(pb::SetMemberRoles {
         member: bob.id().to_vec(),
         roles: vec![role],
     });
-    let entry = at_owner.entry(&owner.identity, give).await;
+    let entry = at_owner.entry(owner.signer(), give).await;
     at_owner.submit(entry).await.unwrap();
 
     let ask = |wish: i32| Request::AskHost(pb::AskHost { wish });

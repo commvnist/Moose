@@ -1,7 +1,7 @@
 //! When names may be written anew, by what names are lent and no engine.
 
 use moose_core::address::Address;
-use moose_core::community::sign_entry;
+use moose_core::community::first_device;
 use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
 use moose_core::keys::SigningKey;
 use moose_core::secrets::Secrets;
@@ -13,6 +13,7 @@ use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::out::Clock;
 use crate::session::Session;
+use crate::signing::sign_entry;
 
 /// `owner`'s document, listing `devices`.
 fn document(owner: &SigningKey, devices: &[PublicKey]) -> Signed {
@@ -34,7 +35,7 @@ fn document(owner: &SigningKey, devices: &[PublicKey]) -> Signed {
 #[test]
 fn an_only_member_gives_names_up_by_what_the_engine_found() {
     let owner = SigningKey::generate();
-    let (me, device) = (owner.public(), SigningKey::generate().public());
+    let (me, device) = (owner.public(), first_device(&owner).public());
     let listed = document(&owner, &[device]);
     let (_, id) = names::new_key(Secrets::first(owner.to_seed()).newest());
     let found = Change::Found(pb::Found {

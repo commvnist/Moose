@@ -8,11 +8,12 @@ package moose.v1;
 import "moose/v1/community.proto";
 import "moose/v1/identity.proto";
 
-// Signed by the sender's identity key (context "moose.v1 inbox-item").
+// Signed by a device of the sender (context "moose.v1 inbox-item").
 message InboxItem {
   // 16 random bytes, kept across retries so the server stores one item.
   bytes id = 1;
-  // The sender's identity document; its identity key signs this item.
+  // The sender's identity document, which lists the device that signs this
+  // item.
   Signed sender_document = 2;
   // The recipient's identity key, 32 bytes.
   bytes recipient = 3;
@@ -24,6 +25,8 @@ message InboxItem {
     ConversationInvite conversation_invite = 7;
   }
   reserved 8;
+  // The key of the sender's device that signs this item.
+  bytes device = 9;
 }
 
 message FriendRequest {

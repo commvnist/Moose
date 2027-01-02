@@ -51,7 +51,7 @@ async fn founded_with_invite(code: &[u8], max_uses: u32) -> (TestServer, Person,
         max_uses,
         ..Default::default()
     });
-    let entry = client.entry(&owner.identity, change).await;
+    let entry = client.entry(owner.signer(), change).await;
     client.submit(entry).await.unwrap();
     (server, owner, client)
 }
@@ -1152,7 +1152,7 @@ async fn accounts_made_with_a_members_invites_count_as_who_they_brought() {
     let mallory = Person::new();
     let (mut theirs, _) = Client::login(&server, &mallory).await;
     for change in [join(&mallory, b"welcome"), invite(b"mine")] {
-        let entry = theirs.entry(&mallory.identity, change).await;
+        let entry = theirs.entry(mallory.signer(), change).await;
         theirs.submit(entry).await.unwrap();
     }
     let http = Http::new(&server);
@@ -1186,7 +1186,7 @@ async fn accounts_made_with_a_members_invites_count_as_who_they_brought() {
             code_hash: invite_code_hash(b"mine").to_vec(),
         });
         assert_eq!(client.request(preview).await.is_ok(), comes);
-        let entry = client.entry(&person.identity, join(person, b"mine")).await;
+        let entry = client.entry(person.signer(), join(person, b"mine")).await;
         assert_eq!(client.submit(entry).await.is_ok(), comes);
     }
 }
@@ -1485,7 +1485,7 @@ async fn a_conversation_invite_neither_makes_an_account_nor_shows_the_conversati
         .unwrap();
     let bob = Person::new();
     let entry = client
-        .entry(&owner.identity, invite_for(b"for-bob", &bob))
+        .entry(owner.signer(), invite_for(b"for-bob", &bob))
         .await;
     client.submit(entry).await.unwrap();
 
@@ -1506,7 +1506,7 @@ async fn a_community_invite_naming_someone_makes_no_account() {
     let (server, owner, mut client) = founded_with_invite(b"welcome", 0).await;
     let bob = Person::new();
     let entry = client
-        .entry(&owner.identity, invite_for(b"bound", &bob))
+        .entry(owner.signer(), invite_for(b"bound", &bob))
         .await;
     client.submit(entry).await.unwrap();
     let http = Http::new(&server);
@@ -1598,26 +1598,18 @@ async fn signed_document(http: &Http, name: &str) -> pb::Signed {
 /// before it.
 #[tokio::test]
 async fn a_document_with_a_shortened_list_of_removed_devices_is_taken() {
-    use moose_core::identity::{add_device, next_document, revoke_device};
+    use moose_core::identity::{add_device, next_document};
     let server = server().await;
     let http = Http::new(&server);
     let owner = Person::new();
     let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
     let token = made.body["token"].as_str().unwrap().to_string();
-    let first = signed_document(&http, "owner").await;
-    let full = next_document(&owner.identity, &first, |content| {
-        for _ in 0..100 {
-            revoke_device(content, &SigningKey::generate().public());
-        }
-    })
-    .unwrap();
-    // As many renewals left it.
-    sqlx::query("UPDATE identities SET document = $1, version = 2 WHERE identity_key = $2")
-        .bind(full.encode_to_vec())
-        .bind(owner.id().to_vec())
-        .execute(&server.pool)
-        .await
-        .unwrap();
+    let off: Vec<_> = (0..100).map(|_| SigningKey::generate().public()).collect();
+    let by = By::Password("owner", "pw");
+    let taken = taking_off(&http, &token, &owner, &off, by).await;
+    assert_eq!(taken.status, 204, "{:?}", taken.body);
+    let full = signed_document(&http, "owner").await;
+    assert_eq!(served_document(&http, "owner").await.revoked.len(), 100);
     let phone = SigningKey::generate().public();
     let added = next_document(&owner.identity, &full, |content| {
         add_device(
@@ -1681,7 +1673,11 @@ async fn the_home_stores_its_identity_document_one_version_at_a_time() {
         (400, "MALFORMED"),
         "{refused:?}"
     );
-    let third = document_listing(&owner, &address, 3, &[phone], &owner.recovery);
+    // Nor one without another device, which a renewal alone takes off.
+    let without = document_listing(&owner, &address, 3, &[], &owner.recovery);
+    let refused = put_identity(&http, &token, &without).await;
+    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+    let third = document_listing(&owner, &address, 3, &[phone, tablet], &owner.recovery);
     assert_eq!(put_identity(&http, "AAAA", &third).await.status, 401);
 
     assert_eq!(served_document(&http, "owner").await.version, 2);
@@ -1988,7 +1984,7 @@ async fn community_with(member: &Person) -> TestServer {
     let (server, _owner, _client) = founded_with_invite(b"welcome", 0).await;
     let (mut client, _) = Client::login(&server, member).await;
     let entry = client
-        .entry(&member.identity, join(member, b"welcome"))
+        .entry(member.signer(), join(member, b"welcome"))
         .await;
     client.submit(entry).await.unwrap();
     sqlx::query("DELETE FROM home_accounts WHERE identity_key = $1")
@@ -2343,9 +2339,7 @@ async fn an_account_answers_only_to_the_recovery_key_its_own_document_names() {
         device: SigningKey::from_seed(&alice.device.to_seed()),
         recovery: RecoveryKey::generate(),
     };
-    let entry = client
-        .entry(&other.identity, join(&other, b"welcome"))
-        .await;
+    let entry = client.entry(other.signer(), join(&other, b"welcome")).await;
     client.submit(entry).await.unwrap();
 
     // That recovery key doesn't become the account's by signing in, and
@@ -2710,7 +2704,7 @@ async fn a_refused_device_is_shown_the_document_that_leaves_it_out() {
         identity_document: Some(listing.clone()),
         ..Default::default()
     });
-    let entry = client.entry(&alice.identity, joined).await;
+    let entry = client.entry(other.signer(), joined).await;
     client.submit(entry).await.unwrap();
     let away = moose_core::identity::next_document(&alice.identity, &listing, |c| {
         c.address = Address::parse("alice@elsewhere.example").unwrap();
@@ -2720,7 +2714,7 @@ async fn a_refused_device_is_shown_the_document_that_leaves_it_out() {
     let update = Change::UpdateIdentity(pb::UpdateIdentity {
         document: Some(away.clone()),
     });
-    let entry = client.entry(&alice.identity, update).await;
+    let entry = client.entry(other.signer(), update).await;
     client.submit(entry).await.unwrap();
 
     let (_, refused) = Client::login_with(&server, &alice, listing).await;
@@ -3261,7 +3255,7 @@ async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
         statement: Some(statement),
         new_document: Some(away),
     });
-    let entry = owner_client.entry(&renewed.identity, rotate.clone()).await;
+    let entry = owner_client.entry(renewed.signer(), rotate.clone()).await;
     let refused = stranger.submit(entry).await.unwrap_err();
     assert!(refused.message.contains("suspended"), "{refused:?}");
 
@@ -3292,7 +3286,7 @@ async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
     assert_eq!(http.get_as("/v1/account/me", &token).await.status, 401);
     // Changed in the community's log alone, a key is still hers.
     operator::resume(&server.pool, "ada").await.unwrap();
-    let entry = owner_client.entry(&renewed.identity, rotate).await;
+    let entry = owner_client.entry(renewed.signer(), rotate).await;
     stranger.submit(entry).await.unwrap();
     operator::suspend(&server.pool, "ada").await.unwrap();
     assert!(stranger.closes().await, "the new key's connection");
@@ -3337,14 +3331,14 @@ async fn what_a_suspended_or_deleted_account_signs_is_not_passed_on() {
         statement: Some(statement),
         new_document: Some(document),
     });
-    let entry = client.entry(&owner.identity, rotate).await;
+    let entry = client.entry(owner.signer(), rotate).await;
     renewed.submit(entry).await.unwrap();
 
     let (mut passing, _) = Client::login(&server, &bob).await;
     let head = passing.head().await;
     let signed = |head: &pb::Head, at: u64, change: Change| {
         let before = Some(head.hash.clone().try_into().unwrap());
-        sign_entry(&owner.identity, head.sequence + 1, before, at, change)
+        sign_entry(owner.signer(), head.sequence + 1, before, at, change)
     };
     let relay = |entry: &Signed, sequence: u64| {
         let attestation = pb::Attestation {
@@ -3352,12 +3346,14 @@ async fn what_a_suspended_or_deleted_account_signs_is_not_passed_on() {
             head_sequence: sequence,
             head_hash: entry_hash(entry).to_vec(),
             created_at: now(),
+            account: bob.id().to_vec(),
+            device: bob.device.public().to_vec(),
         };
         let attestation = attestation.encode_to_vec();
         pb::Relay {
             replaced: vec![],
             attester: bob.id().to_vec(),
-            attestation: Some(bob.identity.sign(Purpose::Vouch, attestation)),
+            attestation: Some(bob.device.sign(Purpose::Vouch, attestation)),
         }
     };
     let before = signed(&head, now(), invite(b"before"));
@@ -3420,7 +3416,7 @@ async fn joins(server: &TestServer, person: &Person, document: Signed) {
         identity_document: Some(document),
         ..Default::default()
     });
-    let entry = client.entry(&person.identity, join).await;
+    let entry = client.entry(person.signer(), join).await;
     client.submit(entry).await.unwrap();
 }
 
@@ -4128,30 +4124,32 @@ async fn a_suspended_account_is_not_offered_the_community_and_does_not_take_it()
     };
 
     operator::suspend(&server.pool, "ada").await.unwrap();
-    let entry = client.entry(&owner.identity, offer(&log)).await;
+    let entry = client.entry(owner.signer(), offer(&log)).await;
     let refused = client.submit(entry).await.unwrap_err();
     assert!(refused.message.starts_with("Their account"), "{refused:?}");
 
     // Offered before, and accepted after, by way of a member.
     operator::resume(&server.pool, "ada").await.unwrap();
-    let entry = client.entry(&owner.identity, offer(&log)).await;
+    let entry = client.entry(owner.signer(), offer(&log)).await;
     client.submit(entry).await.unwrap();
     operator::suspend(&server.pool, "ada").await.unwrap();
     let from = owner.id().to_vec();
     let take_over = Change::TakeOver(pb::TakeOver { from });
-    let entry = client.entry(&ada.identity, take_over).await;
+    let entry = client.entry(ada.signer(), take_over).await;
     let attestation = pb::Attestation {
         root_hash: root,
         head_sequence: client.head().await.sequence + 1,
         head_hash: entry_hash(&entry).to_vec(),
         created_at: now(),
+        account: owner.id().to_vec(),
+        device: owner.device.public().to_vec(),
     };
     let relay = pb::Relay {
         replaced: vec![],
         attester: owner.id().to_vec(),
         attestation: Some(
             owner
-                .identity
+                .device
                 .sign(Purpose::Vouch, attestation.encode_to_vec()),
         ),
     };

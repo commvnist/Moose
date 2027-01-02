@@ -68,7 +68,7 @@ use moose_core::community::{
 };
 use moose_core::deletion::{self, MAX_DELETIONS};
 use moose_core::identity::Document;
-use moose_core::keys::{PublicKey, Purpose, SigningKey};
+use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
 use moose_core::names as core_names;
 use moose_core::names::{KeyId, NamesKey};
 use moose_core::permissions::Permissions;
@@ -355,6 +355,33 @@ pub struct Keys {
 }
 
 impl Keys {
+    /// This device, signing for its account.
+    pub(crate) fn signer(&self) -> Signer<'_> {
+        Signer {
+            account: self.identity.public(),
+            device: &self.device,
+        }
+    }
+
+    /// Brings this device's own document into `c`, a copy of the log to judge a
+    /// change on, where `c` doesn't list the device: in the log too it goes
+    /// before whatever else the device signs. Where `c` doesn't take it, it
+    /// takes nothing else of this device either.
+    pub(crate) fn list_in(&self, c: &mut Community, at: u64) {
+        if c.lists_device(&self.identity.public(), &self.device.public()) {
+            return;
+        }
+        let document = Some(self.document.clone());
+        let listing = sign_entry(
+            self.signer(),
+            c.head_sequence + 1,
+            Some(c.head_hash),
+            at,
+            Change::UpdateIdentity(pb::UpdateIdentity { document }),
+        );
+        let _ = c.apply(&listing);
+    }
+
     /// Takes the certificate the document lists this device under, where it
     /// was issued anew: one from before 0.14 names the device to whoever sees
     /// a key package or a message of it. Returns whether it is another.
@@ -1779,3 +1806,5 @@ thread_local! {
 mod cut_short;
 #[cfg(test)]
 mod replies_tests;
+#[cfg(test)]
+mod signing;

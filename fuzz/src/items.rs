@@ -147,7 +147,8 @@ pub fn items(data: &[u8]) {
     }
 }
 
-/// An inbox item, signed by the identity its document names.
+/// An inbox item, signed by the first device of whom its document names,
+/// which it names where it names none.
 pub fn signed_item(bytes: &[u8]) -> Signed {
     let mut signed = Signed {
         body: bytes.to_vec(),
@@ -160,7 +161,10 @@ pub fn signed_item(bytes: &[u8]) -> Signed {
         && let Some(sender) = people::person(&named.identity_key)
     {
         people::document(document);
-        signed = sender.key.sign(Purpose::InboxItem, item.encode_to_vec());
+        if item.device.is_empty() {
+            item.device = sender.device.public().to_vec();
+        }
+        signed = sender.device.sign(Purpose::InboxItem, item.encode_to_vec());
     }
     signed
 }

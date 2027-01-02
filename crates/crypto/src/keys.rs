@@ -3,7 +3,7 @@
 //! Every signature binds a fixed context string for its kind, so a signature
 //! made for one kind of message can never be replayed as another.
 
-use ed25519_dalek::{Signature, Signer};
+use ed25519_dalek::{Signature, Signer as _};
 use moose_proto::v1::Signed;
 use rand_core::RngCore;
 
@@ -341,6 +341,15 @@ impl SigningKey {
         signed.second = self.0.sign(&bytes).to_bytes().to_vec();
         Some(signed)
     }
+}
+
+/// Who signs what an account says to others: the device whose key signs, and
+/// the account it signs for. Whether the device is the account's, those who
+/// read it look up in the account's identity document.
+#[derive(Clone, Copy, Debug)]
+pub struct Signer<'a> {
+    pub account: PublicKey,
+    pub device: &'a SigningKey,
 }
 
 impl std::fmt::Debug for SigningKey {

@@ -374,12 +374,13 @@ impl State {
     }
 
     /// The bot's card, as the code an admin pastes to add it: its
-    /// identity document, name, command key and commands, signed by it.
+    /// identity document, name, command key and commands, signed by its
+    /// device.
     pub fn card(&self) -> String {
-        let (identity, _, command, _, document, _) = self.parts().expect("checked at load");
+        let (_, device, command, _, document, _) = self.parts().expect("checked at load");
         B64.encode(
             sign_card(
-                &identity,
+                &device,
                 document,
                 &self.saved.name,
                 command.public(),
@@ -1269,7 +1270,8 @@ mod tests {
     /// Whoever holds a member key writes the name in its document themselves.
     #[test]
     fn a_program_is_given_the_logs_name_for_an_identity_and_not_for_a_member_key() {
-        use moose_core::community::{invite_code_hash, sign_entry};
+        use moose_core::community::{first_device, invite_code_hash, sign_entry};
+        use moose_core::keys::Signer;
         use moose_core::member;
         use moose_proto::v1::{self as pb, community_entry::Change};
         let document = |key: &SigningKey, name: &str, address: String| {
@@ -1277,7 +1279,12 @@ mod tests {
                 recovery: RecoveryKey::generate().public(),
                 address: Address::parse(&address).unwrap(),
                 display_name: name.into(),
-                devices: vec![],
+                devices: vec![issue_device_certificate(
+                    key,
+                    first_device(key).public(),
+                    "Laptop",
+                    1,
+                )],
                 revoked: vec![],
                 version: 1,
             };
@@ -1288,7 +1295,11 @@ mod tests {
         let mut log: Vec<Signed> = Vec::new();
         let mut write = |by: &SigningKey, change| {
             let head = log.last().map(moose_core::community::entry_hash);
-            log.push(sign_entry(by, log.len() as u64, head, 1_000, change));
+            let signer = Signer {
+                account: by.public(),
+                device: &first_device(by),
+            };
+            log.push(sign_entry(signer, log.len() as u64, head, 1_000, change));
         };
         let found = pb::Found {
             name: "Friends".into(),

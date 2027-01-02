@@ -7207,6 +7207,7 @@ async function inboxOnce() {
     changed ||= changes;
   };
   type Opened = {
+    device: string;
     sender: string;
     senderHex: string;
     address: string;

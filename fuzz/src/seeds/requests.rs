@@ -45,6 +45,7 @@ pub fn requests() -> Seeds {
         recipient: people()[1].id(),
         sent_at: NOW,
         kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {})),
+        device: me.device.public().to_vec(),
     };
     let packages = pb::PublishKeyPackages {
         packages: vec![vec![1; 40]],

@@ -210,7 +210,7 @@ async fn takes_right(server: &TestServer, owner: &Person, who: &Person, voice: u
         deny: Permissions::CONNECT.0,
     };
     let entry = Change::SetOverwrite(overwrite);
-    let entry = admin.entry(&owner.identity, entry).await;
+    let entry = admin.entry(owner.signer(), entry).await;
     admin.submit(entry).await.unwrap();
 }
 
@@ -333,7 +333,7 @@ async fn two_devices_of_one_person_are_in_a_call_as_two() {
         let document = Some(document);
         Change::UpdateIdentity(pb::UpdateIdentity { document })
     };
-    let entry = raw.entry(&bob.identity, update(listed.clone())).await;
+    let entry = raw.entry(bob.signer(), update(listed.clone())).await;
     raw.submit(entry).await.unwrap();
     let keys = keys_for(&bob, &second, listed);
     let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
@@ -345,7 +345,7 @@ async fn two_devices_of_one_person_are_in_a_call_as_two() {
     assert_eq!(whose(&peers[0]), [bobs, bobs]);
 
     let entry = update(document_listing(&bob, &[&bob.device], 3));
-    let entry = raw.entry(&bob.identity, entry).await;
+    let entry = raw.entry(bob.signer(), entry).await;
     let head = raw.submit(entry).await.unwrap().sequence;
     let (still, off) = peers.split_at_mut(2);
     for peer in still.iter_mut() {
@@ -427,7 +427,7 @@ async fn flooded_by(attackers: usize) {
         let person = Person::new();
         let mut client = Client::login(&server, &person).await.0;
         let entry = client
-            .entry(&person.identity, join(&person, b"welcome"))
+            .entry(person.signer(), join(&person, b"welcome"))
             .await;
         client.submit(entry).await.unwrap();
         room.push(person.device.public());

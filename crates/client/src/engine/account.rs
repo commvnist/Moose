@@ -153,7 +153,7 @@ impl Engine {
             _ => return,
         };
         let entry = sign_entry_with(
-            &self.keys.identity,
+            self.keys.signer(),
             head.sequence + 1,
             Some(previous),
             self.session
@@ -168,7 +168,7 @@ impl Engine {
     pub(super) fn sign_founding(&self, found: Change) -> Signed {
         let commitment = self.own_commitment();
         sign_entry_with(
-            &self.keys.identity,
+            self.keys.signer(),
             0,
             None,
             self.out.clock.now,
@@ -369,6 +369,16 @@ impl Engine {
         match logged {
             Some(version) => !self.log_lists_this_device() || version < self.document_version(),
             None => false,
+        }
+    }
+
+    /// Queues this device's own document ahead of every other change, unless
+    /// it waits already.
+    pub(super) fn queue_document(&mut self) {
+        if !self.out.requests.queued_identity_update() {
+            let document = Some(self.keys.document.clone());
+            let change = Change::UpdateIdentity(pb::UpdateIdentity { document });
+            self.changes_mut().push_front(Asked::from(change));
         }
     }
 

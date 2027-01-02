@@ -17,7 +17,7 @@ use moose_server::requests_table::{self, Who};
 // -- Helpers ----------------------------------------------------------------
 
 async fn change(client: &mut Client, author: &Person, change: Change) -> Result<u64, pb::Error> {
-    let entry = client.entry(&author.identity, change).await;
+    let entry = client.entry(author.signer(), change).await;
     client.submit(entry).await.map(|accepted| accepted.sequence)
 }
 
@@ -285,7 +285,7 @@ async fn joins_that_a_member_hands_on_count_too() {
     change(theirs, mallory, invite(b"mine")).await.unwrap();
     for n in 0..11 {
         let person = Person::new();
-        let entry = theirs.entry(&person.identity, join(&person, b"mine")).await;
+        let entry = theirs.entry(person.signer(), join(&person, b"mine")).await;
         let named = pb::CommunityEntry::decode(entry.body.as_slice()).unwrap();
         let relay = vouch(mallory, &root, named.sequence, &entry);
         let handed = theirs

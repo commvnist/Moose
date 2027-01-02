@@ -412,7 +412,7 @@ impl Run {
                             (people::person(&a.signer), &mut a.attestation)
                         && signed.signature.is_empty()
                     {
-                        *signed = who.key.sign(Purpose::Attestation, signed.body.clone());
+                        *signed = who.device.sign(Purpose::Attestation, signed.body.clone());
                     }
                     self.world.send(0, Frame::Event(event));
                 }

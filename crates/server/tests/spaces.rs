@@ -18,13 +18,13 @@ async fn group_with_bob() -> (TestServer, Person, Client, Person, Client, u64) {
         .await
         .unwrap();
     let bob = Person::new();
-    let entry = a.entry(&alice.identity, invite_for(b"for-bob", &bob)).await;
+    let entry = a.entry(alice.signer(), invite_for(b"for-bob", &bob)).await;
     a.submit(entry).await.unwrap();
     let (mut b, ready) = Client::login(&server, &bob).await;
     assert!(!ready.member, "Bob is no member of the community");
     let ready = b.open_space(space).await.unwrap();
     assert!(!ready.member && !ready.needs_founding);
-    let entry = b.entry(&bob.identity, join(&bob, b"for-bob")).await;
+    let entry = b.entry(bob.signer(), join(&bob, b"for-bob")).await;
     b.submit(entry).await.unwrap();
     (server, alice, a, bob, b, space)
 }
@@ -109,7 +109,7 @@ async fn a_space_is_reached_only_once_opened_and_keeps_its_log_and_events_apart(
     // which opened only the community, hears nothing of Bob leaving.
     let (mut a2, _) = Client::login(&server, &_alice).await;
     b.space = space;
-    let leave = b.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
+    let leave = b.entry(bob.signer(), Change::Leave(pb::Leave {})).await;
     b.submit(leave).await.unwrap();
     a.event_where(|e| matches!(e, pb::event::Event::EntryAppended(_)).then_some(()))
         .await;
@@ -126,7 +126,7 @@ async fn a_space_is_reached_only_once_opened_and_keeps_its_log_and_events_apart(
 #[tokio::test]
 async fn the_owner_may_leave_a_conversation_and_the_sweep_deletes_it_once_empty() {
     let (server, alice, mut a, bob, mut b, space) = group_with_bob().await;
-    let leave = a.entry(&alice.identity, Change::Leave(pb::Leave {})).await;
+    let leave = a.entry(alice.signer(), Change::Leave(pb::Leave {})).await;
     a.submit(leave).await.unwrap();
     // Bob, now its owner, keeps reading it: Found, invite, join, leave.
     assert_eq!(b.entries().await.unwrap().len(), 4);
@@ -140,7 +140,7 @@ async fn the_owner_may_leave_a_conversation_and_the_sweep_deletes_it_once_empty(
             .expect("spaces readable")
             .is_some()
     );
-    let leave = b.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
+    let leave = b.entry(bob.signer(), Change::Leave(pb::Leave {})).await;
     b.submit(leave).await.unwrap();
     server.app.spaces.sweep(true).await.unwrap();
     assert!(
@@ -299,7 +299,7 @@ async fn a_spaces_history_holds_only_its_own_messages() {
         name: "chat".into(),
         ..Default::default()
     });
-    let entry = a.entry(&alice.identity, create).await;
+    let entry = a.entry(alice.signer(), create).await;
     let channel = a.submit(entry).await.unwrap().sequence;
     // The same channel number holds a message in the community too.
     for (in_space, envelope) in [
@@ -347,7 +347,7 @@ async fn a_community_ban_leaves_the_banned_persons_conversations_going() {
         member: bob.id().to_vec(),
         reason: "spam".into(),
     });
-    let entry = a.entry(&alice.identity, ban).await;
+    let entry = a.entry(alice.signer(), ban).await;
     a.submit(entry).await.unwrap();
     b.space = 0;
     let refused = b
@@ -429,7 +429,7 @@ async fn the_sweep_waits_for_a_write_under_way_and_later_writes_find_the_space_g
     let (server, alice, mut a, bob, mut b, space) = group_with_bob().await;
     for (client, person) in [(&mut a, &alice), (&mut b, &bob)] {
         let leave = client
-            .entry(&person.identity, Change::Leave(pb::Leave {}))
+            .entry(person.signer(), Change::Leave(pb::Leave {}))
             .await;
         client.submit(leave).await.unwrap();
     }
@@ -471,7 +471,7 @@ async fn a_member_who_may_name_a_group_sets_no_retention_for_it() {
         permissions: Some(Permissions::EVERYONE_DEFAULT.0 | Permissions::MANAGE_SERVER.0),
         ..Default::default()
     });
-    let entry = a.entry(&alice.identity, grant).await;
+    let entry = a.entry(alice.signer(), grant).await;
     a.submit(entry).await.unwrap();
     let retention = || {
         Change::SetCommunity(pb::SetCommunity {
@@ -479,18 +479,18 @@ async fn a_member_who_may_name_a_group_sets_no_retention_for_it() {
             ..Default::default()
         })
     };
-    let own = b.entry(&bob.identity, retention()).await;
+    let own = b.entry(bob.signer(), retention()).await;
     assert_eq!(
         code(&b.submit(own).await.unwrap_err()),
         ErrorCode::EntryRefused
     );
     let state = Community::replay(&b.entries().await.unwrap()).unwrap();
-    let vouched = b.entry(&alice.identity, retention()).await;
+    let vouched = b.entry(alice.signer(), retention()).await;
     let relay = pb::Relay {
         replaced: vec![],
         attester: bob.id().to_vec(),
         attestation: Some(moose_core::community::sign_vouch(
-            &bob.identity,
+            bob.signer(),
             &state,
             state.head_sequence + 1,
             entry_hash(&vouched),
@@ -505,7 +505,7 @@ async fn a_member_who_may_name_a_group_sets_no_retention_for_it() {
         name: Some("Hike".into()),
         ..Default::default()
     });
-    let entry = b.entry(&bob.identity, rename).await;
+    let entry = b.entry(bob.signer(), rename).await;
     b.submit(entry).await.unwrap();
 }
 
@@ -616,7 +616,7 @@ async fn text_channel(a: &mut Client, alice: &Person, slowmode_seconds: u32) -> 
         slowmode_seconds,
         ..Default::default()
     });
-    let entry = a.entry(&alice.identity, create).await;
+    let entry = a.entry(alice.signer(), create).await;
     a.submit(entry).await.unwrap().sequence
 }
 
@@ -1154,9 +1154,9 @@ fn holding(held: &[(&'static str, i64)]) -> Vec<&'static str> {
 /// to delete, and one of Alice's to keep.
 async fn two_filled() -> (TestServer, u64, u64) {
     let (server, alice, mut a, bob, mut b, gone) = group_with_bob().await;
-    let leave = a.entry(&alice.identity, Change::Leave(pb::Leave {})).await;
+    let leave = a.entry(alice.signer(), Change::Leave(pb::Leave {})).await;
     a.submit(leave).await.unwrap();
-    let leave = b.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
+    let leave = b.entry(bob.signer(), Change::Leave(pb::Leave {})).await;
     b.submit(leave).await.unwrap();
     let kept = a.create_space(pb::SpaceKind::Group).await.unwrap();
     a.open_space(kept).await.unwrap();

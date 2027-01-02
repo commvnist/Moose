@@ -26,7 +26,7 @@ async fn channel(person: &Person, client: &mut Client) -> u64 {
         name: "general".into(),
         ..Default::default()
     });
-    let entry = client.entry(&person.identity, change).await;
+    let entry = client.entry(person.signer(), change).await;
     client.submit(entry).await.unwrap().sequence
 }
 
@@ -188,12 +188,12 @@ async fn chat(
     let (mut hosts, channel) = own_conversation(server, host, name).await;
     let space = hosts.space;
     let entry = hosts
-        .entry(&host.identity, invite_for(name.as_bytes(), guest))
+        .entry(host.signer(), invite_for(name.as_bytes(), guest))
         .await;
     hosts.submit(entry).await.unwrap();
     guests.open_space(space).await.unwrap();
     let entry = guests
-        .entry(&guest.identity, join(guest, name.as_bytes()))
+        .entry(guest.signer(), join(guest, name.as_bytes()))
         .await;
     guests.submit(entry).await.unwrap();
     let epoch = start_group(&mut hosts, host, channel).await;
@@ -209,12 +209,12 @@ async fn chat(
 async fn member(server: &TestServer, owner: &Person, community: &mut Client) -> (Person, Client) {
     let person = Person::new();
     let entry = community
-        .entry(&owner.identity, invite_for(b"member", &person))
+        .entry(owner.signer(), invite_for(b"member", &person))
         .await;
     community.submit(entry).await.unwrap();
     let (mut client, _) = Client::login(server, &person).await;
     let entry = client
-        .entry(&person.identity, join(&person, b"member"))
+        .entry(person.signer(), join(&person, b"member"))
         .await;
     client.submit(entry).await.unwrap();
     (person, client)
@@ -556,7 +556,7 @@ async fn deleting_a_message_of_one_s_own_gives_the_room_of_its_files_back() {
     // By a moderator's entry.
     let entry = hosts
         .entry(
-            &host.identity,
+            host.signer(),
             Change::DeleteMessage(pb::DeleteMessage {
                 channel: chat.channel,
                 message_id: third.to_be_bytes().to_vec(),
@@ -669,7 +669,7 @@ async fn files_that_are_gone_count_for_no_more_than_conversations_hold() {
             channel: chat.channel,
             message_id: id.to_be_bytes().to_vec(),
         });
-        let entry = hosts.entry(&host.identity, gone).await;
+        let entry = hosts.entry(host.signer(), gone).await;
         hosts.submit(entry).await.unwrap();
     }
     server.app.media.sweep(now_seconds()).await.unwrap();

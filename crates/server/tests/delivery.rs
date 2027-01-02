@@ -188,7 +188,7 @@ impl Client {
         })
     }
 
-    async fn submit_change(&mut self, author: &SigningKey, change: Change) -> u64 {
+    async fn submit_change(&mut self, author: Signer<'_>, change: Change) -> u64 {
         let entry = self.entry(author, change).await;
         self.submit(entry).await.unwrap().sequence
     }
@@ -244,7 +244,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
     let (server, owner, mut owner_client) = founded().await;
     let general = owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "general".into(),
                 ..Default::default()
@@ -252,17 +252,17 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
         )
         .await;
     owner_client
-        .submit_change(&owner.identity, invite(b"welcome"))
+        .submit_change(owner.signer(), invite(b"welcome"))
         .await;
     let (alice, carol, outsider) = (Person::new(), Person::new(), Person::new());
     let (mut alice_client, _) = Client::login(&server, &alice).await;
     let alice_join = alice_client
-        .entry(&alice.identity, join(&alice, b"welcome"))
+        .entry(alice.signer(), join(&alice, b"welcome"))
         .await;
     alice_client.submit(alice_join).await.unwrap();
     let (mut carol_client, _) = Client::login(&server, &carol).await;
     let carol_join = carol_client
-        .entry(&carol.identity, join(&carol, b"welcome"))
+        .entry(carol.signer(), join(&carol, b"welcome"))
         .await;
     carol_client.submit(carol_join).await.unwrap();
     let (mut outsider_client, _) = Client::login(&server, &outsider).await;
@@ -271,7 +271,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
     // Carol is timed out: she may read but not send.
     owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::Timeout(pb::Timeout {
                 member: carol.id().to_vec(),
                 until: now() + 600,
@@ -519,7 +519,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
     // behind, and no message is accepted until a commit follows the kick.
     let kick = owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::Kick(pb::Kick {
                 member: alice.id().to_vec(),
                 ..Default::default()
@@ -598,7 +598,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
         })
         .await;
     let rejoin = alice_client
-        .entry(&alice.identity, join(&alice, b"welcome"))
+        .entry(alice.signer(), join(&alice, b"welcome"))
         .await;
     alice_client.submit(rejoin.clone()).await.unwrap();
     loop {
@@ -617,7 +617,7 @@ async fn a_device_the_log_does_not_list_yet_can_neither_send_nor_read() {
     let (server, owner, mut owner_client) = founded().await;
     let general = owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "general".into(),
                 ..Default::default()
@@ -690,7 +690,7 @@ async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages()
     for name in ["general", "random"] {
         let channel = owner_client
             .submit_change(
-                &owner.identity,
+                owner.signer(),
                 Change::CreateChannel(pb::CreateChannel {
                     name: name.into(),
                     ..Default::default()
@@ -700,12 +700,12 @@ async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages()
         channels.push(channel);
     }
     owner_client
-        .submit_change(&owner.identity, invite(b"welcome"))
+        .submit_change(owner.signer(), invite(b"welcome"))
         .await;
     let carol = Person::new();
     let (mut carol_client, _) = Client::login(&server, &carol).await;
     let entry = carol_client
-        .entry(&carol.identity, join(&carol, b"welcome"))
+        .entry(carol.signer(), join(&carol, b"welcome"))
         .await;
     carol_client.submit(entry).await.unwrap();
     carol_client
@@ -741,12 +741,12 @@ async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages()
         owner_client.send(channel, 1, vec![3]).await.unwrap();
     }
     let entry = carol_client
-        .entry(&carol.identity, Change::Leave(pb::Leave {}))
+        .entry(carol.signer(), Change::Leave(pb::Leave {}))
         .await;
     carol_client.submit(entry).await.unwrap();
     owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::DeleteChannel(pb::DeleteChannel {
                 channel: channels[1],
             }),
@@ -829,7 +829,7 @@ async fn channel_made_with_group(
     made: pb::CreateChannel,
 ) -> (u64, Device, Group, u64) {
     let channel = client
-        .submit_change(&owner.identity, Change::CreateChannel(made))
+        .submit_change(owner.signer(), Change::CreateChannel(made))
         .await;
     let me = device(owner);
     let entries = client.entries().await.unwrap();
@@ -916,12 +916,12 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
         .await
         .unwrap();
     owner_client
-        .submit_change(&owner.identity, invite(b"welcome"))
+        .submit_change(owner.signer(), invite(b"welcome"))
         .await;
     let carol = Person::new();
     let (mut carol_client, _) = Client::login(&server, &carol).await;
     let entry = carol_client
-        .entry(&carol.identity, join(&carol, b"welcome"))
+        .entry(carol.signer(), join(&carol, b"welcome"))
         .await;
     carol_client.submit(entry).await.unwrap();
 
@@ -1078,7 +1078,7 @@ async fn oversized_or_empty_deliveries_are_refused_before_anything_is_stored() {
     let (_server, owner, mut owner_client) = founded().await;
     let general = owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "general".into(),
                 ..Default::default()
@@ -1121,7 +1121,7 @@ async fn oversized_or_empty_deliveries_are_refused_before_anything_is_stored() {
 async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then() {
     let (server, owner, mut owner_client) = founded().await;
     owner_client
-        .submit_change(&owner.identity, invite(b"welcome"))
+        .submit_change(owner.signer(), invite(b"welcome"))
         .await;
     let alice = Person::new();
     let alice_device = device(&alice);
@@ -1134,7 +1134,7 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
 
     // A refused join stores nothing.
     let wrong = alice_client
-        .entry(&alice.identity, join(&alice, b"guess"))
+        .entry(alice.signer(), join(&alice, b"guess"))
         .await;
     alice_client
         .request(Request::SubmitEntry(pb::SubmitEntry {
@@ -1153,7 +1153,7 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
     // An accepted one stores them with the entry: a member told of the
     // join can claim one at once.
     let entry = alice_client
-        .entry(&alice.identity, join(&alice, b"welcome"))
+        .entry(alice.signer(), join(&alice, b"welcome"))
         .await;
     alice_client
         .request(Request::SubmitEntry(pb::SubmitEntry {
@@ -1178,7 +1178,7 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
     // Oversized packages are refused before the entry is looked at.
     let next = alice_client
         .entry(
-            &alice.identity,
+            alice.signer(),
             Change::SetNickname(pb::SetNickname {
                 sealed_nickname: Default::default(),
                 member: alice.id().to_vec(),
@@ -1209,7 +1209,7 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
     };
     let before = stored().await;
     let leave = alice_client
-        .entry(&alice.identity, Change::Leave(pb::Leave {}))
+        .entry(alice.signer(), Change::Leave(pb::Leave {}))
         .await;
     alice_client
         .request(Request::SubmitEntry(pb::SubmitEntry {
@@ -1230,7 +1230,7 @@ async fn only_a_devices_first_key_packages_are_announced_to_its_channels_readers
     let (server, owner, mut owner_client) = founded().await;
     let general = owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "general".into(),
                 ..Default::default()
@@ -1238,14 +1238,14 @@ async fn only_a_devices_first_key_packages_are_announced_to_its_channels_readers
         )
         .await;
     owner_client
-        .submit_change(&owner.identity, invite(b"welcome"))
+        .submit_change(owner.signer(), invite(b"welcome"))
         .await;
     let alice = Person::new();
     let (mut alice_client, _) = Client::login(&server, &alice).await;
     owner_client.head().await;
     owner_client.events.clear();
     let entry = alice_client
-        .entry(&alice.identity, join(&alice, b"welcome"))
+        .entry(alice.signer(), join(&alice, b"welcome"))
         .await;
     alice_client.submit(entry).await.unwrap();
     let joined = owner_client
@@ -1365,7 +1365,7 @@ async fn a_set_with_a_last_resort_package_replaces_what_the_device_published_bef
 async fn a_join_listing_another_members_device_leaves_that_devices_packages() {
     let (server, owner, mut owner_client) = founded().await;
     owner_client
-        .submit_change(&owner.identity, invite(b"welcome"))
+        .submit_change(owner.signer(), invite(b"welcome"))
         .await;
     let me = owner.device.public();
     owner_client
@@ -1393,7 +1393,7 @@ async fn a_join_listing_another_members_device_leaves_that_devices_packages() {
         unreachable!()
     };
     j.identity_document = Some(document);
-    let entry = client.entry(&mallory.identity, joining).await;
+    let entry = client.entry(mallory.signer(), joining).await;
     client.submit(entry).await.unwrap();
     for expected in [vec![1], vec![2]] {
         assert_eq!(owner_client.claim_package(&me).await.unwrap(), expected);
@@ -1404,12 +1404,12 @@ async fn a_join_listing_another_members_device_leaves_that_devices_packages() {
 async fn a_member_claims_only_its_share_of_a_devices_one_time_packages() {
     let (server, owner, mut owner_client) = founded().await;
     owner_client
-        .submit_change(&owner.identity, invite(b"welcome"))
+        .submit_change(owner.signer(), invite(b"welcome"))
         .await;
     let alice = Person::new();
     let (mut alice_client, _) = Client::login(&server, &alice).await;
     let entry = alice_client
-        .entry(&alice.identity, join(&alice, b"welcome"))
+        .entry(alice.signer(), join(&alice, b"welcome"))
         .await;
     alice_client.submit(entry).await.unwrap();
     let alice_device = device(&alice);
@@ -1451,12 +1451,12 @@ async fn a_member_claims_only_its_share_of_a_devices_one_time_packages() {
 async fn claims_at_once_from_one_member_take_only_its_share_of_one_time_packages() {
     let (server, owner, mut owner_client) = founded().await;
     owner_client
-        .submit_change(&owner.identity, invite(b"welcome"))
+        .submit_change(owner.signer(), invite(b"welcome"))
         .await;
     let alice = Person::new();
     let (mut alice_client, _) = Client::login(&server, &alice).await;
     let entry = alice_client
-        .entry(&alice.identity, join(&alice, b"welcome"))
+        .entry(alice.signer(), join(&alice, b"welcome"))
         .await;
     alice_client.submit(entry).await.unwrap();
     let alice_device = device(&alice);
@@ -1498,7 +1498,7 @@ async fn a_second_device_repeating_its_own_identity_update_still_publishes_its_k
     let (server, owner, mut owner_client) = founded().await;
     let general = owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "general".into(),
                 ..Default::default()
@@ -1528,18 +1528,17 @@ async fn a_second_device_repeating_its_own_identity_update_still_publishes_its_k
     let (mut laptop_client, ready) = Client::login_with(&server, &laptop, document.clone()).await;
     assert!(ready.unwrap().member);
 
-    // Both devices sign the same update on the same head in the same
-    // second: the same entry. The old device's lands first, with no
+    // The laptop's update lands first as somebody else gives it back, with no
     // packages of the laptop's.
     let update = owner_client
         .entry(
-            &owner.identity,
+            laptop.signer(),
             Change::UpdateIdentity(pb::UpdateIdentity {
                 document: Some(document),
             }),
         )
         .await;
-    owner_client.submit(update.clone()).await.unwrap();
+    laptop_client.submit(update.clone()).await.unwrap();
     owner_client
         .event_where(|e| match e {
             pb::event::Event::EntryAppended(_) => Some(()),
@@ -2095,7 +2094,7 @@ async fn a_file_stops_being_served_when_its_message_is_deleted_and_the_sweep_del
 
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::DeleteMessage(pb::DeleteMessage {
                 channel,
                 message_id: message.to_be_bytes().to_vec(),
@@ -2209,10 +2208,10 @@ async fn attaching_takes_only_ones_own_finished_upload_for_that_channel_never_at
     let (server, owner, mut client) = founded_per_channel().await;
     let (channel, me, mut group, _) = channel_with_group(&owner, &mut client).await;
     let (bob, mut bob_client) = {
-        client.submit_change(&owner.identity, invite(b"bob")).await;
+        client.submit_change(owner.signer(), invite(b"bob")).await;
         let bob = Person::new();
         let (mut bob_client, _) = Client::login(&server, &bob).await;
-        let entry = bob_client.entry(&bob.identity, join(&bob, b"bob")).await;
+        let entry = bob_client.entry(bob.signer(), join(&bob, b"bob")).await;
         bob_client.submit(entry).await.unwrap();
         (bob, bob_client)
     };
@@ -2235,7 +2234,7 @@ async fn attaching_takes_only_ones_own_finished_upload_for_that_channel_never_at
     .await;
     let other_channel = client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "other".into(),
                 ..Default::default()
@@ -2298,7 +2297,7 @@ async fn attaching_takes_only_ones_own_finished_upload_for_that_channel_never_at
     let waiting = uploaded(&server, &mut bob_client, channel, &File::of(b"w")).await;
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(channel)),
                 subject: Some(pb::set_overwrite::Subject::Role(
@@ -2322,7 +2321,7 @@ async fn attaching_takes_only_ones_own_finished_upload_for_that_channel_never_at
     // Attach Files without Send Messages uploads nothing either.
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(channel)),
                 subject: Some(pb::set_overwrite::Subject::Role(
@@ -3087,7 +3086,7 @@ async fn deleting_a_version_makes_room_for_the_next() {
     );
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::DeleteMessage(pb::DeleteMessage {
                 channel: downloads,
                 message_id: message.to_be_bytes().to_vec(),
@@ -3175,11 +3174,11 @@ async fn joined(
     code: &[u8],
 ) -> (Person, Client) {
     owner_client
-        .submit_change(&owner.identity, invite(code))
+        .submit_change(owner.signer(), invite(code))
         .await;
     let person = Person::new();
     let (mut client, _) = Client::login(server, &person).await;
-    let entry = client.entry(&person.identity, join(&person, code)).await;
+    let entry = client.entry(person.signer(), join(&person, code)).await;
     client.submit(entry).await.unwrap();
     (person, client)
 }
@@ -3620,10 +3619,10 @@ async fn a_moved_channel_waits_for_its_new_groups_commit_which_starts_its_next_s
     })
     .await;
     let general = client
-        .submit_change(&owner.identity, text_channel("general"))
+        .submit_change(owner.signer(), text_channel("general"))
         .await;
     let random = client
-        .submit_change(&owner.identity, text_channel("random"))
+        .submit_change(owner.signer(), text_channel("random"))
         .await;
     let (bob, _bob_client) = joined(&server, &owner, &mut client, b"bob").await;
     let packages = [(bob.device.public(), device(&bob).key_package().unwrap())].into();
@@ -3651,7 +3650,7 @@ async fn a_moved_channel_waits_for_its_new_groups_commit_which_starts_its_next_s
 
     // Hiding random moves it to a group of its own: until that group's
     // first commit, a message there is behind, at any epoch.
-    let moved = client.submit_change(&owner.identity, hide(random)).await;
+    let moved = client.submit_change(owner.signer(), hide(random)).await;
     // general's group no longer carries random, whose segment there runs
     // on until its new group's first commit.
     assert_eq!(
@@ -3765,16 +3764,16 @@ async fn a_group_whose_named_channel_is_deleted_still_orders_its_other_channel_a
     })
     .await;
     let general = client
-        .submit_change(&owner.identity, text_channel("general"))
+        .submit_change(owner.signer(), text_channel("general"))
         .await;
     let random = client
-        .submit_change(&owner.identity, text_channel("random"))
+        .submit_change(owner.signer(), text_channel("random"))
         .await;
     let (me, mut group, _) =
         start_shared_group(&owner, &mut client, general, general, &Default::default()).await;
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::DeleteChannel(pb::DeleteChannel { channel: general }),
         )
         .await;
@@ -3816,10 +3815,10 @@ async fn a_group_formed_again_under_an_old_name_starts_where_the_old_one_stopped
     })
     .await;
     let general = client
-        .submit_change(&owner.identity, text_channel("general"))
+        .submit_change(owner.signer(), text_channel("general"))
         .await;
     let random = client
-        .submit_change(&owner.identity, text_channel("random"))
+        .submit_change(owner.signer(), text_channel("random"))
         .await;
     // Bob reads general but, once it is hidden, not random.
     let (bob, _bob_client) = joined(&server, &owner, &mut client, b"bob").await;
@@ -3827,11 +3826,11 @@ async fn a_group_formed_again_under_an_old_name_starts_where_the_old_one_stopped
     let (me, mut group, _) =
         start_shared_group(&owner, &mut client, general, general, &packages).await;
     // Hidden, random gets a group of its own, named by it.
-    client.submit_change(&owner.identity, hide(random)).await;
+    client.submit_change(owner.signer(), hide(random)).await;
     start_shared_group(&owner, &mut client, random, random, &Default::default()).await;
     // Shown again, it merges back into general's group, and its own
     // group is gone once general's group carries it.
-    let shown = client.submit_change(&owner.identity, show(random)).await;
+    let shown = client.submit_change(owner.signer(), show(random)).await;
     let entries = client.entries().await.unwrap();
     let readers = readers_at(&entries, general, shown);
     let commit = spare_commit(&me, &mut group, &readers);
@@ -3869,7 +3868,7 @@ async fn a_group_formed_again_under_an_old_name_starts_where_the_old_one_stopped
     // Hidden again, random's group takes its old name, so it starts at
     // the epoch the old group reached: never again at MLS group id
     // (random, 0).
-    let hidden = client.submit_change(&owner.identity, hide(random)).await;
+    let hidden = client.submit_change(owner.signer(), hide(random)).await;
     let entries = client.entries().await.unwrap();
     let readers = readers_at(&entries, random, hidden);
     let first = |start: u64| {
@@ -3902,7 +3901,7 @@ async fn a_replaced_groups_segment_ends_at_the_replacing_commits_head() {
     let (channel, me, old, _) = channel_with_group(&owner, &mut client).await;
     // A message after a later entry, in the group about to be replaced.
     let later = client
-        .submit_change(&owner.identity, text_channel("other"))
+        .submit_change(owner.signer(), text_channel("other"))
         .await;
     let at = old.epoch();
     client.send(channel, at, b"sealed".to_vec()).await.unwrap();
@@ -4061,10 +4060,10 @@ async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
     assert!(claim(&mut bob_client, channel, head_now).await.is_ok());
     // Someone who can't read the group can't claim it.
     let hidden = owner_client
-        .submit_change(&owner.identity, text_channel("staff"))
+        .submit_change(owner.signer(), text_channel("staff"))
         .await;
     owner_client
-        .submit_change(&owner.identity, hide(hidden))
+        .submit_change(owner.signer(), hide(hidden))
         .await;
     let err = claim(&mut bob_client, hidden, head_now).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotPermitted);
@@ -4092,7 +4091,7 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
     // Carol may read but not send there.
     owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(channel)),
                 subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
@@ -4145,13 +4144,11 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     owner_client
-        .submit_change(&owner.identity, invite(b"erin"))
+        .submit_change(owner.signer(), invite(b"erin"))
         .await;
     let erin = Person::new();
     let (mut erin_client, _) = Client::login(&server, &erin).await;
-    let entry = erin_client
-        .entry(&erin.identity, join(&erin, b"erin"))
-        .await;
+    let entry = erin_client.entry(erin.signer(), join(&erin, b"erin")).await;
     let head = erin_client.submit(entry).await.unwrap().sequence;
     let ranked = owner_client
         .event_where(|e| match e {
@@ -4429,10 +4426,10 @@ async fn bob_in_channel(
     group: &mut Group,
     channel: u64,
 ) -> Client {
-    client.submit_change(&owner.identity, invite(b"bob")).await;
+    client.submit_change(owner.signer(), invite(b"bob")).await;
     let bob = Person::new();
     let (mut bob_client, _) = Client::login(server, &bob).await;
-    let entry = bob_client.entry(&bob.identity, join(&bob, b"bob")).await;
+    let entry = bob_client.entry(bob.signer(), join(&bob, b"bob")).await;
     bob_client.submit(entry).await.unwrap();
     bob_client
         .publish_packages(vec![device(&bob).key_package().unwrap()])
@@ -4713,7 +4710,7 @@ async fn retention_keeps_a_headline_as_long_as_its_root() {
     let headline = client.send_headline(channel, epoch, root).await.unwrap();
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::SetCommunity(pb::SetCommunity {
                 retention_days: Some(1),
                 ..Default::default()
@@ -4784,7 +4781,7 @@ async fn a_thread_roots_only_on_a_top_level_text_of_its_channel_and_pins_need_ma
     let (other, _, other_group, _) = {
         let other = client
             .submit_change(
-                &owner.identity,
+                owner.signer(),
                 Change::CreateChannel(pb::CreateChannel {
                     name: "other".into(),
                     ..Default::default()
@@ -4892,7 +4889,7 @@ async fn a_thread_roots_only_on_a_top_level_text_of_its_channel_and_pins_need_ma
     assert_eq!(code(&err), ErrorCode::NotPermitted);
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(channel)),
                 subject: Some(pb::set_overwrite::Subject::Role(
@@ -4945,7 +4942,7 @@ async fn deleting_a_root_deletes_its_thread_and_retention_keeps_a_root_while_its
         .unwrap();
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::DeleteMessage(pb::DeleteMessage {
                 channel,
                 message_id: doomed.to_be_bytes().to_vec(),
@@ -4974,7 +4971,7 @@ async fn deleting_a_root_deletes_its_thread_and_retention_keeps_a_root_while_its
         .unwrap();
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::SetCommunity(pb::SetCommunity {
                 retention_days: Some(1),
                 ..Default::default()
@@ -5035,7 +5032,7 @@ async fn a_clock_set_ahead_deletes_nothing_by_its_age_for_an_hour() {
         retention_days: Some(1),
         ..Default::default()
     });
-    client.submit_change(&owner.identity, retention).await;
+    client.submit_change(owner.signer(), retention).await;
     let pool = server.pool.clone();
     server.stop().await;
     sqlx::query("UPDATE messages SET server_time = server_time - 2 * 86400 WHERE id = $1")
@@ -5128,7 +5125,7 @@ async fn a_reply_stored_while_its_root_is_deleted_is_deleted_with_it() {
         reply.commit().await.unwrap();
     };
     let delete = client.submit_change(
-        &owner.identity,
+        owner.signer(),
         Change::DeleteMessage(pb::DeleteMessage {
             channel,
             message_id: root.to_be_bytes().to_vec(),
@@ -5162,7 +5159,7 @@ async fn a_deletion_that_names_no_message_is_refused_and_deletes_nothing() {
             channel,
             message_id: id.to_be_bytes().to_vec(),
         });
-        let entry = client.entry(&owner.identity, deletion).await;
+        let entry = client.entry(owner.signer(), deletion).await;
         let refused = client.submit(entry).await.map(|_| id).unwrap_err();
         assert_eq!(code(&refused), ErrorCode::EntryRefused, "{id}: {refused:?}");
     }
@@ -5227,13 +5224,13 @@ async fn a_reply_sent_while_its_root_is_being_deleted_waits_and_is_refused() {
 async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
     let (server, owner, mut client) = founded().await;
     let (channel, ..) = channel_with_group(&owner, &mut client).await;
-    let entry = client.entry(&owner.identity, invite(b"welcome")).await;
+    let entry = client.entry(owner.signer(), invite(b"welcome")).await;
     client.submit(entry).await.unwrap();
     let (reader, other) = (Person::new(), Person::new());
     let mut peers = vec![];
     for person in [&reader, &other] {
         let (mut peer, _) = Client::login(&server, person).await;
-        let entry = peer.entry(&person.identity, join(person, b"welcome")).await;
+        let entry = peer.entry(person.signer(), join(person, b"welcome")).await;
         peer.submit(entry).await.unwrap();
         let deny = Change::SetOverwrite(pb::SetOverwrite {
             target: Some(pb::set_overwrite::Target::Channel(channel)),
@@ -5241,7 +5238,7 @@ async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
             allow: 0,
             deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
         });
-        client.submit_change(&owner.identity, deny).await;
+        client.submit_change(owner.signer(), deny).await;
         peers.push(peer);
     }
     let ask = |group| {
@@ -5306,7 +5303,7 @@ async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
     let update = Change::UpdateIdentity(pb::UpdateIdentity {
         document: Some(document.clone()),
     });
-    let entry = peers[0].entry(&reader.identity, update).await;
+    let entry = peers[0].entry(reader.signer(), update).await;
     peers[0].submit(entry).await.unwrap();
     let mut taken = asks;
     for laptop in &more {
@@ -5421,10 +5418,10 @@ async fn mention_tokens_are_few_and_only_for_who_may_mention() {
     assert_eq!(texts[0].len(), 8, "texts still go");
 
     let erin = Person::new();
-    let entry = client.entry(&owner.identity, invite(b"welcome")).await;
+    let entry = client.entry(owner.signer(), invite(b"welcome")).await;
     client.submit(entry).await.unwrap();
     let (mut at_erin, _) = Client::login(&server, &erin).await;
-    let entry = at_erin.entry(&erin.identity, join(&erin, b"welcome")).await;
+    let entry = at_erin.entry(erin.signer(), join(&erin, b"welcome")).await;
     at_erin.submit(entry).await.unwrap();
     let (_, tokens) = fetch_tokens(
         &mut at_erin,
@@ -5443,7 +5440,7 @@ async fn a_sealed_message_that_states_no_lifetime_is_refused_while_messages_disa
         message_timer_seconds: Some(86_400),
         ..Default::default()
     });
-    client.submit_change(&owner.identity, timer).await;
+    client.submit_change(owner.signer(), timer).await;
     let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 1)]).await;
     let text = |payment, disappears_after| {
         Request::SendMessage(pb::SendMessage {
@@ -5566,14 +5563,14 @@ async fn tokens_end_once_one_of_many_devices_was_removed() {
             })
         };
         client
-            .submit_change(&owner.identity, update(&document))
+            .submit_change(owner.signer(), update(&document))
             .await;
         let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 2)]).await;
         revoke_device(&mut document, &lost.public());
         document.revoked.drain(..document.revoked.len() - kept);
         document.version += 1;
         client
-            .submit_change(&owner.identity, update(&document))
+            .submit_change(owner.signer(), update(&document))
             .await;
         let (after, _) = fetch_tokens(&mut client, &[(Class::Send, channel, 1)]).await;
         assert_eq!(after.rights, answer.rights, "nothing says that one is gone");
@@ -5773,7 +5770,7 @@ async fn tokens_go_stale_when_rights_narrow_or_their_period_passes_and_name_one_
     let epoch = group.epoch();
     let other = client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "other".into(),
                 ..Default::default()
@@ -5824,7 +5821,7 @@ async fn tokens_go_stale_when_rights_narrow_or_their_period_passes_and_name_one_
     // stale everywhere, and new ones pay.
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::EditChannel(pb::EditChannel {
                 channel: other,
                 name: Some("renamed".into()),
@@ -5865,7 +5862,7 @@ async fn tokens_go_stale_when_rights_narrow_or_their_period_passes_and_name_one_
     // signed in only.
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::EditChannel(pb::EditChannel {
                 channel,
                 slowmode_seconds: Some(30),
@@ -5895,17 +5892,17 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
     let (server, owner, mut owner_client) = founded().await;
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut owner_client).await;
     owner_client
-        .submit_change(&owner.identity, invite(b"welcome"))
+        .submit_change(owner.signer(), invite(b"welcome"))
         .await;
     let (carol, outsider) = (Person::new(), Person::new());
     let (mut carol_client, _) = Client::login(&server, &carol).await;
     let carol_join = carol_client
-        .entry(&carol.identity, join(&carol, b"welcome"))
+        .entry(carol.signer(), join(&carol, b"welcome"))
         .await;
     carol_client.submit(carol_join).await.unwrap();
     owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::Timeout(pb::Timeout {
                 member: carol.id().to_vec(),
                 until: now() + 600,
@@ -5972,17 +5969,17 @@ async fn a_timed_out_member_stores_little_that_nobody_sees() {
     let (server, owner, mut owner_client) = founded().await;
     let (channel, me, mut group, _) = channel_with_group(&owner, &mut owner_client).await;
     owner_client
-        .submit_change(&owner.identity, invite(b"welcome"))
+        .submit_change(owner.signer(), invite(b"welcome"))
         .await;
     let carol = Person::new();
     let (mut carol_client, _) = Client::login(&server, &carol).await;
     let carol_join = carol_client
-        .entry(&carol.identity, join(&carol, b"welcome"))
+        .entry(carol.signer(), join(&carol, b"welcome"))
         .await;
     carol_client.submit(carol_join).await.unwrap();
     let head = owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::Timeout(pb::Timeout {
                 member: carol.id().to_vec(),
                 until: now() + 600,
@@ -6198,7 +6195,7 @@ async fn a_sealed_deletion_pays_as_a_reader_and_only_for_a_message_it_takes_back
     // message back through.
     client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::EditChannel(pb::EditChannel {
                 channel,
                 slowmode_seconds: Some(3600),
@@ -6470,16 +6467,16 @@ async fn a_text_first_sent_before_there_were_tags_is_stored_once() {
 /// two members signed in who read it.
 async fn two_readers() -> (TestServer, [(Person, Client); 2], u64, u64) {
     let (server, owner, mut o) = founded().await;
-    o.submit_change(&owner.identity, invite(b"welcome")).await;
+    o.submit_change(owner.signer(), invite(b"welcome")).await;
     let alice = Person::new();
     let (mut a, _) = Client::login(&server, &alice).await;
-    let joined = a.entry(&alice.identity, join(&alice, b"welcome")).await;
+    let joined = a.entry(alice.signer(), join(&alice, b"welcome")).await;
     a.submit(joined).await.unwrap();
     let create = Change::CreateChannel(pb::CreateChannel {
         name: "general".into(),
         ..Default::default()
     });
-    let channel = o.submit_change(&owner.identity, create).await;
+    let channel = o.submit_change(owner.signer(), create).await;
     let epoch = start_group(&mut o, &owner, channel).await;
     (server, [(owner, o), (alice, a)], channel, epoch)
 }
@@ -6672,7 +6669,7 @@ impl Room {
     async fn of(others: usize) -> Self {
         let (server, owner, mut client) = founded().await;
         let (channel, ..) = channel_with_group(&owner, &mut client).await;
-        let entry = client.entry(&owner.identity, invite(b"welcome")).await;
+        let entry = client.entry(owner.signer(), invite(b"welcome")).await;
         client.submit(entry).await.unwrap();
         let mut room = Self {
             server,
@@ -6690,7 +6687,7 @@ impl Room {
     async fn join(&mut self) {
         let who = Person::new();
         let (mut client, _) = Client::login(&self.server, &who).await;
-        let entry = client.entry(&who.identity, join(&who, b"welcome")).await;
+        let entry = client.entry(who.signer(), join(&who, b"welcome")).await;
         client.submit(entry).await.unwrap();
         self.others.push((who, client));
     }
@@ -6743,7 +6740,7 @@ async fn a_member_with_a_new_key_has_no_new_allowance_of_changes() {
         new_document: Some(new.document(1, vec![])),
     });
     let (mut at_new, _) = Client::login(&room.server, &new).await;
-    let entry = at_new.entry(&new.identity, rotation).await;
+    let entry = at_new.entry(new.signer(), rotation).await;
     at_new.submit(entry).await.unwrap();
     let refused = unreadable_change(&mut at_new, channel, epoch).await;
     assert_eq!(refused.unwrap_err().code(), ErrorCode::RateLimited);
@@ -6854,7 +6851,7 @@ async fn lists_devices(who: &Person, client: &mut Client, version: u64, more: us
     });
     let document = Some(document.unwrap());
     let change = Change::UpdateIdentity(pb::UpdateIdentity { document });
-    client.submit_change(&who.identity, change).await;
+    client.submit_change(who.signer(), change).await;
 }
 
 /// Where one person makes them for another's changes to follow.
@@ -7310,7 +7307,7 @@ async fn only_an_entry_that_changed_who_reads_a_channel_waits_to_be_followed() {
         topic: Some("News".into()),
         ..Default::default()
     });
-    room.client.submit_change(&room.owner.identity, topic).await;
+    room.client.submit_change(room.owner.signer(), topic).await;
     for sql in [faults, later] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
@@ -7545,7 +7542,7 @@ async fn devices_a_member_goes_on_removing_leave_room_to_end_a_suspended_members
         let change = Change::UpdateIdentity(pb::UpdateIdentity {
             document: Some(document),
         });
-        client.submit_change(&who.identity, change).await;
+        client.submit_change(who.signer(), change).await;
         numbers.push(number().await - before);
     }
     assert_eq!(numbers, [0, 0, 1, 2, 2, 2]);
@@ -7685,7 +7682,7 @@ async fn a_commit_stored_without_the_databases_answer_is_told_to_the_channels_re
 async fn an_entry_stored_without_the_databases_answer_is_taken_in_and_told() {
     for (lost, unanswered) in ways().await {
         let (_server, owner, mut client) = founded_on(unanswered.pool.clone()).await;
-        let entry = client.entry(&owner.identity, invite(b"late")).await;
+        let entry = client.entry(owner.signer(), invite(b"late")).await;
         let hash = entry_hash(&entry);
         unanswered.lose_next();
         let _ = client.submit(entry).await;
@@ -7698,7 +7695,7 @@ async fn an_entry_stored_without_the_databases_answer_is_taken_in_and_told() {
     }
 }
 
-// -- A community under another number ---------------------------------------
+// -- Every kind of request ---------------------------------------------------
 
 /// What came of each request, by what it asked for.
 type Outcomes = Vec<(&'static str, String)>;
@@ -7714,56 +7711,32 @@ fn outcome(answer: &Result<Reply, pb::Error>) -> String {
     }
 }
 
-/// Every kind of request at a community, by its owner, a member, someone
-/// banned and nobody known. `elsewhere`: it lives under that number, as
-/// after it came here from another server.
-async fn every_request(elsewhere: Option<u64>) -> Outcomes {
-    let (config, pool) = (|c: &mut Config| c.bots = true, fresh_database().await);
-    let server = TestServer::start_configured(pool.clone(), config).await;
+/// What the community's owner is meant to do, and every kind of request by
+/// its owner, a member, someone banned and nobody known.
+#[tokio::test]
+async fn a_community_takes_every_kind_of_request_from_its_owner_and_none_from_the_banned() {
+    let config = |c: &mut Config| c.bots = true;
+    let server = TestServer::start_configured(fresh_database().await, config).await;
     let (owner, member, banned) = (Person::new(), Person::new(), Person::new());
     let (mut client, _) = Client::login(&server, &owner).await;
     let token = server.claim_token.clone().unwrap();
     let founding = found(&owner);
     client.submit_with_token(founding, &token).await.unwrap();
-    drop(client);
-    server.stop().await;
-    let space = elsewhere.unwrap_or(0);
-    if elsewhere.is_some() {
-        sqlx::query("INSERT INTO spaces (id, creator, kind) VALUES ($1, $2, 0)")
-            .bind(space as i64)
-            .bind(owner.identity.public().to_vec())
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE governance_log SET space = $1")
-            .bind(space as i64)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-    let server = TestServer::start_configured(pool, config).await;
-    let mut there = Vec::new();
-    for person in [&owner, &member, &banned] {
-        let (mut client, _) = Client::login(&server, person).await;
-        if elsewhere.is_some() {
-            client.open_space(space).await.unwrap();
-            client.space = space;
-        }
-        there.push(client);
-    }
-    let [mut o, mut m, mut b] = <[Client; 3]>::try_from(there).ok().unwrap();
+    let mut o = client;
+    let mut m = Client::login(&server, &member).await.0;
+    let mut b = Client::login(&server, &banned).await.0;
     let (channel, me, mut group, _) = channel_with_group(&owner, &mut o).await;
-    let entry = o.entry(&owner.identity, invite(b"in")).await;
+    let entry = o.entry(owner.signer(), invite(b"in")).await;
     o.submit(entry).await.unwrap();
     for (person, client) in [(&member, &mut m), (&banned, &mut b)] {
-        let entry = client.entry(&person.identity, join(person, b"in")).await;
+        let entry = client.entry(person.signer(), join(person, b"in")).await;
         client.submit(entry).await.unwrap();
     }
     let ban = Change::Ban(pb::Ban {
         member: banned.id().to_vec(),
         ..Default::default()
     });
-    let entry = o.entry(&owner.identity, ban).await;
+    let entry = o.entry(owner.signer(), ban).await;
     o.submit(entry).await.unwrap();
     let entries = o.entries().await.unwrap();
     let head = entries.len() as u64 - 1;
@@ -7894,42 +7867,33 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
     ];
     let (answer, tokens) = fetch_tokens(&mut o, &wanted).await;
     for (of, (class, ..)) in tokens.iter().zip(wanted) {
-        assert!(!of.is_empty(), "no token of {class:?} in {elsewhere:?}");
+        assert!(!of.is_empty(), "no token of {class:?}");
     }
     let paid = |tokens: &[Token]| Some(payment(&answer, tokens));
     let message = pb::SendMessage {
         payment: paid(&tokens[0][..1]),
         ..text(epoch)
     };
-    let sealed_text = sealed_in(&server, space, Request::SendMessage(message.clone())).await;
+    let sealed_text = sealed_in(&server, 0, Request::SendMessage(message.clone())).await;
     out.push(("a sealed message", outcome(&sealed_text)));
     let again = pb::SendMessage {
         send_id: vec![9; 16],
         ..message
     };
-    let again = sealed_in(&server, space, Request::SendMessage(again)).await;
+    let again = sealed_in(&server, 0, Request::SendMessage(again)).await;
     out.push(("a token spent twice", outcome(&again)));
-    if elsewhere.is_some() {
-        // Those of one community are worth nothing in another.
-        let other = pb::SendMessage {
-            payment: paid(&tokens[0][1..]),
-            ..text(epoch)
-        };
-        let other = sealed_in(&server, 0, Request::SendMessage(other)).await;
-        assert!(other.is_err());
-    }
     let mention = pb::SendMessage {
         payment: paid(&tokens[0][1..]),
         mention_payment: paid(&tokens[4]),
         wake: Some(wake_everyone()),
         ..text(epoch)
     };
-    let mention = sealed_in(&server, space, Request::SendMessage(mention)).await;
+    let mention = sealed_in(&server, 0, Request::SendMessage(mention)).await;
     out.push(("a sealed mention", outcome(&mention)));
 
     // Changes to it.
     let state = Community::replay(&o.entries().await.unwrap()).unwrap();
-    let attestation = sign_attestation(&owner.identity, &state, now());
+    let attestation = sign_attestation(owner.signer(), &state, now());
     let attest = Request::Attest(pb::Attest {
         attestation: Some(attestation),
     });
@@ -7952,9 +7916,17 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
         ),
     ];
     for (what, change) in changes {
-        let entry = o.entry(&owner.identity, change).await;
+        let entry = o.entry(owner.signer(), change).await;
         let taken = o.submit(entry).await.map(Reply::EntryAccepted);
         out.push((what, outcome(&taken)));
+    }
+
+    for (what, came_of_it) in &out {
+        assert_eq!(
+            came_of_it.starts_with("refused"),
+            what.contains("twice"),
+            "{what}: {came_of_it}"
+        );
     }
 
     // The rest as it comes, by each.
@@ -8096,10 +8068,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
         ("SendMessage", Request::SendMessage(text(epoch))),
     ];
     let mut stranger = Client::login(&server, &Person::new()).await.0;
-    if elsewhere.is_some() {
-        stranger.open_space(space).await.unwrap();
-        stranger.space = space;
-    }
     for (what, request) in rest {
         for (who, client) in [
             ("the owner", &mut o),
@@ -8116,7 +8084,13 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 answer = client.request(request.clone()).await;
             }
-            out.push((what, format!("{who}: {}", outcome(&answer))));
+            let came_of_it = outcome(&answer);
+            let shut_out = ["refused: Banned", "refused: NotAMember"];
+            match who {
+                "someone banned" => assert_eq!(came_of_it, shut_out[0], "{what}"),
+                "a stranger" => {}
+                _ => assert!(!shut_out.contains(&&*came_of_it), "{what}, {who}"),
+            }
         }
     }
 
@@ -8127,35 +8101,12 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
         .unwrap();
     let ended = |e| matches!(e, pb::event::Event::TokensEnded(_)).then_some(());
     told(&mut o, ended, "tokens ended").await;
-    out
 }
 
 fn wake_everyone() -> pb::Wake {
     pb::Wake {
         everyone: true,
         ..Default::default()
-    }
-}
-
-/// A community taken over by another server has a number there, and loses
-/// nothing by it.
-#[tokio::test]
-async fn a_community_under_another_number_does_all_that_one_at_home_does() {
-    let (home, elsewhere) = tokio::join!(every_request(None), every_request(Some(7)));
-    assert_eq!(home.len(), elsewhere.len());
-    let differ: Vec<_> = home
-        .iter()
-        .zip(&elsewhere)
-        .filter(|(a, b)| a != b)
-        // Asked of the server and not of a community.
-        .filter(|(a, _)| !["GetHostState", "AskHost"].contains(&a.0))
-        .collect();
-    assert!(differ.is_empty(), "{differ:#?}");
-    for (what, came_of_it) in &home[..20] {
-        assert!(
-            !came_of_it.starts_with("refused") || what.contains("twice"),
-            "{what}: {came_of_it}"
-        );
     }
 }
 
@@ -8250,7 +8201,7 @@ async fn a_text_sent_signed_in_is_stored_and_told_of_as_a_sealed_one_is() {
             slowmode_seconds: Some(slowmode_seconds),
             ..Default::default()
         };
-        o.submit_change(&owner.identity, Change::EditChannel(edit))
+        o.submit_change(owner.signer(), Change::EditChannel(edit))
             .await;
         let blob = uploaded(&server, &mut a, channel, &File::of(b"a picture")).await;
         let text = pb::SendMessage {

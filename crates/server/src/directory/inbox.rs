@@ -4,9 +4,10 @@
 //! each user's settings.
 //!
 //! JSON over HTTPS. Binary fields are unpadded base64url. The server
-//! checks who sent an item, that they have an account here, and that it is
-//! for the named account and recent; the recipient's app checks the sender's
-//! address against their document here before showing it.
+//! checks who sent an item, that they have an account here which lists the
+//! device that signed it, and that it is for the named account and recent;
+//! the recipient's app checks the sender's address against their document
+//! here before showing it.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -140,7 +141,7 @@ pub(crate) fn read_posted(body: &Posted, now: u64) -> Result<(Signed, Item), Fai
         moose_identity::inbox::InboxError::Signature(_)
         | moose_identity::inbox::InboxError::Document(_) => refused(
             ErrorCode::BadSignature,
-            "That item isn't signed by the identity it names.",
+            "That item isn't signed by a device of the account it names.",
         ),
         moose_identity::inbox::InboxError::Malformed => {
             Failure::bad_request("That isn't an inbox item.")
@@ -188,6 +189,14 @@ pub async fn post(
         return Err(refused(
             ErrorCode::NotPermitted,
             "You need an account on this server to write to someone here.",
+        ));
+    }
+    // The item brings a document that lists its device, maybe an old one.
+    let documents = (known.iter().map(|k| k.document())).chain([&item.sender]);
+    if !crate::identity::lists_device(&app.pool, &sender, &item.device, documents).await? {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "The device that sent this is no longer one of its account's.",
         ));
     }
 

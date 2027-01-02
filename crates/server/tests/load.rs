@@ -83,7 +83,7 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
     .await;
     let entry = owner_client
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "general".into(),
                 ..Default::default()
@@ -91,7 +91,7 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
         )
         .await;
     let general = owner_client.submit(entry).await.unwrap().sequence;
-    let entry = owner_client.entry(&owner.identity, invite(b"load")).await;
+    let entry = owner_client.entry(owner.signer(), invite(b"load")).await;
     owner_client.submit(entry).await.unwrap();
     drop(owner_client);
 
@@ -108,7 +108,7 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
         )
         .await;
         ready.unwrap();
-        let entry = client.entry(&person.identity, join(&person, b"load")).await;
+        let entry = client.entry(person.signer(), join(&person, b"load")).await;
         client.submit(entry).await.unwrap();
         let package = device(&person).key_package().unwrap();
         client
@@ -379,11 +379,11 @@ async fn members_fetch_tokens(server: TestServer, owner: Person, mut owner_clien
             name: format!("room-{n}"),
             ..Default::default()
         });
-        let entry = owner_client.entry(&owner.identity, change).await;
+        let entry = owner_client.entry(owner.signer(), change).await;
         ids.push(owner_client.submit(entry).await.unwrap().sequence);
     }
     let general = ids[0];
-    let entry = owner_client.entry(&owner.identity, invite(b"load")).await;
+    let entry = owner_client.entry(owner.signer(), invite(b"load")).await;
     owner_client.submit(entry).await.unwrap();
     // What an app asks for (crates/client/src/outbox/sealed.rs), at most eight kinds
     // a request, and those for mentions in one of their own.
@@ -429,7 +429,7 @@ async fn members_fetch_tokens(server: TestServer, owner: Person, mut owner_clien
         let at = address(index);
         let (mut client, ready) = Client::login_from(&server, &person, document, Some(&at)).await;
         ready.unwrap();
-        let entry = client.entry(&person.identity, join(&person, b"load")).await;
+        let entry = client.entry(person.signer(), join(&person, b"load")).await;
         client.submit(entry).await.unwrap();
         let (mut sink, mut stream) = client.socket.split();
         let (arrivals, answers, refusals) = (arrivals.clone(), answers.clone(), refusals.clone());

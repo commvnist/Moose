@@ -484,7 +484,7 @@ impl History {
         };
         let until_ms = around.clock.now_ms + GIVEN_BACK_WAIT_MS;
         let vouch = sign_vouch(
-            around.identity,
+            around.signer,
             community,
             h.sequence,
             h.hash,
