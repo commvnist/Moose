@@ -8,15 +8,13 @@ import { useRun } from "../settingsState";
 import { notingFirst } from "../keep";
 import { serverName } from "../shared/links";
 import { clearBrowser } from "../notify";
-import type { Screen } from "../shared/protocol";
 
 /// What this device keeps of an account from before its server was set up
 /// anew, and how to be rid of it. `next`: the setup or invite link to go on
 /// with, if one was opened.
-export function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; next: string | null; onKeep: () => void; keep: string }) {
+export function StartFresh({ next, onKeep, keep }: { next: string | null; onKeep: () => void; keep: string }) {
   const { busy, error, run } = useRun();
   const [waits, waitForIt] = useOnceLeft(() => begin());
-  const joined = screen.server?.confirmed ? (screen.server.name ?? serverName(screen.host)) : null;
   const fresh = async () => {
     await notingFirst(() => client.request({ op: "signOutHere", anyway: true })).then(begin, onceLeft(waitForIt));
   };
@@ -36,11 +34,6 @@ export function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; nex
             ? ". Then you set up your new community."
             : ". Then you join with your invite link."}
       </p>
-      {joined && (
-        <Notice kind="warning" still>
-          You joined {joined} with the old account too. Starting fresh gives up your place there.
-        </Notice>
-      )}
       {error && <Notice kind="error">{error}</Notice>}
       <Leaving />
       <div className="row">
@@ -58,17 +51,7 @@ export function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; nex
 /// Shown in place of the app until the person says what becomes of the old
 /// account. Nothing is deleted before: it may hold the only copy of its
 /// messages.
-export function StartedOver({
-  screen,
-  leftHere,
-  next,
-  onKeep,
-}: {
-  screen: Screen;
-  leftHere: boolean;
-  next: string | null;
-  onKeep: () => void;
-}) {
+export function StartedOver({ leftHere, next, onKeep }: { leftHere: boolean; next: string | null; onKeep: () => void }) {
   return (
     <Centered>
       <Logo />
@@ -78,7 +61,7 @@ export function StartedOver({
           ? "Your old account isn't on it any more."
           : "Your old account and community aren't on it any more. Nobody removed you."}
       </p>
-      <StartFresh screen={screen} next={next} onKeep={onKeep} keep="Look at the old one" />
+      <StartFresh next={next} onKeep={onKeep} keep="Look at the old one" />
     </Centered>
   );
 }

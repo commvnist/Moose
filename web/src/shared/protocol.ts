@@ -1434,8 +1434,7 @@ export interface Screen {
   /// making it again at a home that doesn't have it any more.
   signIn: "again" | "anew" | null;
   /// The home was set up anew since it had this account, so nothing of the
-  /// account is there and it can't come back with a backup. Not while the
-  /// account is a member of the community there now: it joined that since.
+  /// account is there and it can't come back with a backup.
   startedOver: boolean;
   notice: string | null;
   /// Why the join under way here isn't through yet, while it is tried again.
