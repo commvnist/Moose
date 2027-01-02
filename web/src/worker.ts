@@ -8597,7 +8597,8 @@ function copyEnds(told = false) {
 }
 
 function copyEndUntold(): boolean {
-  if (ownInfo(saved!).waiting) return false;
+  // An account that is gone from here has nothing to tell.
+  if (!saved || ownInfo(saved).waiting) return false;
   return copyEnded()?.told === false && !showsRecovery() && recoverySays() !== "held";
 }
 
