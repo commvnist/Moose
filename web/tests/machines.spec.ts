@@ -2,6 +2,7 @@
 // that is nearly full, and whom a channel waits for: which words when, and
 // the built app with a stand-in for its worker.
 
+import { readFileSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 import { hostLines } from "../src/hostLines";
 import { heardState, putAway, stillAway, toTell, troubles } from "../src/shared/host";
@@ -20,6 +21,7 @@ const well: HostState = {
   ...{ backupFailed: null, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: false, updateFailed: null, updateStuck: 0, undone: 0, gap: null, diskUsed: 40, libraryUsed: 0, libraryMost: 0 },
   ...{ copied: 0, away: false, nightly: true, encrypted: false, backupAt: "03:30", backupWeeks: 4, calls: "ok", held: false, notice: false, blindSince: 0 },
   ...{ offer: "", offerDue: 0, updateDays: 3, callNights: 0, hears: true, backupAsked: false, updateAsked: false, askedNothing: 0, certificateEnds: 0 },
+  ...{ backupEvery: 0, backupRests: 0, copyEvery: 0, updateAt: "", moved: false, changing: null, ill: null, quietSince: 0, releaseHides: "", releaseMissing: "" },
 };
 const failed = { at: at("2026-12-23T03:40:58Z"), reason: "disk-full" };
 const all: HostState = {
@@ -98,6 +100,36 @@ test("what was put away stays so until something new is wrong", () => {
   expect(next(full(91), stillAway(full(80), disk))).toBe("disk");
   const fuller = putAway(full(96), disk, toTell(full(96), disk)!);
   expect(next(full(92), fuller)).toBeNull();
+});
+
+test("what moose-host notes is told and shown as it is meant", () => {
+  // The server's tests read the same file, and crates/host writes what it is made of.
+  const told = JSON.parse(readFileSync(new URL("data/host-told.json", import.meta.url), "utf8")) as HostState;
+  expect(heardState(told)).toEqual(told);
+  expect(kinds(told)).toEqual(["hides", "missing", "ill", "backup", "stale", "disk", "certificate", "undone", "update", "blind", "copy", "newer"]);
+  const more = { ...told, changing: { since: told.now - 900, what: "restore" }, quietSince: told.now - 7_200 };
+  expect(kinds(more).slice(0, 5)).toEqual(["hides", "missing", "quiet", "changing", "ill"]);
+  for (const { text } of troubles(more)) expect(text).toMatch(/`sudo moose [a-z -]+`$/);
+  const said = (h: HostState) => Object.fromEntries(hostLines(h).map((l) => [l.id, `${l.name}: ${l.text}`]));
+  const lines = said(told);
+  expect(lines.nightly).toBe("Every hour: It is backed up by itself. A backup takes so long here that 5 hours lie between two.");
+  expect(lines.kept).toBe("Backups are kept: All of a day, one a day for a week, and one a week for 8 weeks.");
+  expect(lines.copies).toBe("Copies elsewhere: Backups don't get to your other machine: it couldn't be reached.");
+  expect(lines.updates).toContain("They install themselves at 03:30 by the server's clock, 3 days after");
+  expect(lines.ill).toMatch(/it doesn't answer at its own address\.$/);
+  for (const { command } of hostLines({ ...more, moved: true })) expect(command).toMatch(/^sudo moose [\w :@./=…-]+$/);
+
+  const fine = { ...well, backupAt: "", backupEvery: 2, copyEvery: 6, updateAt: "03:30" };
+  expect([kinds(fine), hostLines(fine).filter((l) => l.wrong)]).toEqual([[], []]);
+  expect(said(fine).nightly).toBe("Every 2 hours: It is backed up by itself.");
+  expect(said(fine).copies).toBe("Copies elsewhere: None has got to your other machine yet.");
+  expect(said({ ...fine, backupEvery: 0, nightly: false }).nightly).toBe("By itself: It isn't backed up by itself.");
+  // A word that isn't known says nothing.
+  const none = heardState({});
+  for (const v of ["`sudo sh`", "constructor", 7, null]) {
+    const lasts = { since: 9, what: v };
+    expect(heardState({ changing: lasts, ill: lasts, updateAt: v, releaseHides: v, releaseMissing: v, moved: v, quietSince: v === 7 ? 1.5 : v }), String(v)).toEqual(none);
+  }
 });
 
 test("the page of a server says how each thing stands, with its command, and nothing that isn't known", () => {

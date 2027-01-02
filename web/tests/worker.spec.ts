@@ -4250,7 +4250,8 @@ test("an account that owns its server's community is told how the machine does, 
   const shown = () => app.worker.evaluate(() => (globalThis as any).inside.homeScreen()?.hostState ?? null);
   const state = { now: 9, written: 8, backup: 7, stale: false, backupFailed: { at: 6, reason: "disk-full" }, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: true, updateFailed: null, updateStuck: 0, undone: 0, gap: null, diskUsed: 40, libraryUsed: 0, libraryMost: 0,
     ...{ copied: 0, away: false, nightly: true, encrypted: false, backupAt: "03:30", backupWeeks: 4, calls: "ok", held: false, notice: false, blindSince: 0 },
-    ...{ offer: "0.11.1", offerDue: 5, updateDays: 3, callNights: 0, hears: true, backupAsked: false, updateAsked: false, askedNothing: 0, certificateEnds: 0 } };
+    ...{ offer: "0.11.1", offerDue: 5, updateDays: 3, callNights: 0, hears: true, backupAsked: false, updateAsked: false, askedNothing: 0, certificateEnds: 0 },
+    ...{ backupEvery: 0, backupRests: 0, copyEvery: 0, updateAt: "", moved: false, changing: null, ill: null, quietSince: 0, releaseHides: "", releaseMissing: "" } };
   await as(false);
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await says(app, HOME, { space: "", events: [{ type: "hostState", ...state }] });

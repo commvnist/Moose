@@ -38,7 +38,7 @@ const CERTIFICATE: &str = "certificate";
 /// Over by itself, so administrators aren't told that the owner is needed.
 const CLOCK: &str = "clock";
 /// Each kind, and the sentence the address gets.
-const KINDS: [(&str, &str); 8] = [
+const KINDS: [(&str, &str); 13] = [
     (
         "backup",
         "Your Moose server has no fresh backup. To see why, type on the server: sudo moose doctor",
@@ -58,6 +58,26 @@ const KINDS: [(&str, &str); 8] = [
     (
         "late",
         "A new version has been out for more than a week and hasn't installed itself on your Moose server. To install it, type on the server: sudo moose update",
+    ),
+    (
+        "copy",
+        "The backups of your Moose server don't get to your other machine. To see why, type on the server: sudo moose doctor",
+    ),
+    (
+        "change",
+        "A change of your Moose server is half done. It goes on by itself; to see how the server is now, type on the server: sudo moose doctor",
+    ),
+    (
+        "part",
+        "A part of your Moose server isn't well. To see which and what helps, type on the server: sudo moose doctor",
+    ),
+    (
+        "quiet",
+        "Nothing looks after your Moose server any more: it makes no backups and installs no new versions. To see why, type on the server: sudo moose doctor",
+    ),
+    (
+        "release",
+        "A release of Moose that your server was offered, or the one it runs, isn't what others get. Install none until you know more. To see what was found, type on the server: sudo moose doctor",
     ),
     (
         CERTIFICATE,
@@ -91,7 +111,14 @@ fn kinds(state: &pb::HostState, far_ahead: bool, before: &[String]) -> Vec<&'sta
         "update" => state.update_failed_at > 0 || state.update_stuck > 0,
         "blind" => state.blind_since != 0 && state.blind_since + BLIND_SECONDS <= state.now,
         // Where versions install themselves, a newer one is named only then.
-        "late" => state.updates_at_night && !state.newer.is_empty(),
+        "late" => state.updates_at_night && !state.held && !state.newer.is_empty(),
+        // A machine that copies each night tries again only the next one.
+        "copy" => state.copy_every > 0 && state.copy_failed.is_some(),
+        "change" => state.changing_since != 0,
+        // Of calls the server says it itself.
+        "part" => state.ill_since != 0 && state.ill != "calls",
+        "quiet" => state.quiet_since != 0,
+        "release" => !state.release_hides.is_empty() || !state.release_missing.is_empty(),
         CERTIFICATE => state.certificate_ends != 0,
         CLOCK => far_ahead,
         _ => state.calls == "down",
@@ -261,5 +288,61 @@ pub(crate) async fn needs_owner(app: &App) -> pb::HostState {
             false
         }),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_thing_wrong_with_a_machine_looked_after_each_minute_has_its_words() {
+        let fine = || pb::HostState {
+            copy_every: 1,
+            ..Default::default()
+        };
+        let failed = Some(pb::HostFailure::default());
+        let ill = |what: &str| pb::HostState {
+            ill_since: 1,
+            ill: what.into(),
+            ..fine()
+        };
+        for (state, told) in [
+            (fine(), vec![]),
+            (
+                pb::HostState {
+                    copy_failed: failed.clone(),
+                    ..fine()
+                },
+                vec!["copy"],
+            ),
+            (
+                pb::HostState {
+                    copy_failed: failed,
+                    copy_every: 0,
+                    ..fine()
+                },
+                vec![],
+            ),
+            (
+                pb::HostState {
+                    changing_since: 1,
+                    ..fine()
+                },
+                vec!["change"],
+            ),
+            (ill("database"), vec!["part"]),
+            (ill("calls"), vec![]),
+            (
+                pb::HostState {
+                    quiet_since: 1,
+                    release_missing: "1.0.0".into(),
+                    ..fine()
+                },
+                vec!["quiet", "release"],
+            ),
+        ] {
+            assert_eq!(kinds(&state, false, &[]), told, "{state:?}");
+        }
     }
 }

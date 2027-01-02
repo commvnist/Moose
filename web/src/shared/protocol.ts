@@ -1741,6 +1741,25 @@ export interface HostState {
   askedNothing: number;
   /// When the certificate ends, once it should have been renewed and wasn't.
   certificateEnds: number;
+  /// Of a machine that looks after its server each minute: every how many hours
+  /// it backs up, how many lie between two where one takes very long, every how
+  /// many hours it copies them, and the time of day it installs versions at.
+  /// 0 and "" elsewhere, or where it doesn't.
+  backupEvery: number;
+  backupRests: number;
+  copyEvery: number;
+  updateAt: string;
+  /// The server went to another machine.
+  moved: boolean;
+  /// A change that is half done, a part that isn't well, and since when nothing
+  /// looks after the machine.
+  changing: { since: number; what: string } | null;
+  ill: { since: number; what: string } | null;
+  quietSince: number;
+  /// A release on offer that hides another from this server, and the one it runs
+  /// where that isn't among those everybody gets.
+  releaseHides: string;
+  releaseMissing: string;
 }
 
 export interface Friend {

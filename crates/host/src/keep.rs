@@ -23,6 +23,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const DAY: u64 = 86_400;
 const DAYS: usize = 7;
 
+/// So many weeks one backup of each week stays.
+pub fn weeks(settings: &BTreeMap<String, Secret>) -> u64 {
+    backup::number(settings, "MOOSE_BACKUP_WEEKS", (1, 104), 4)
+}
+
 /// Why a backup stays. Those further down go first where room is short.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stays {
@@ -124,7 +129,7 @@ pub fn clear(
     }
     // What is copied elsewhere just now stays until that is done.
     let reading = copies::reading(machine)?.and(all.restoring);
-    let weeks = backup::number(settings, "MOOSE_BACKUP_WEEKS", (1, 104), 4) as usize;
+    let weeks = weeks(settings) as usize;
     let of = |whole: &[Backup]| {
         let all: Vec<One> = whole
             .iter()
