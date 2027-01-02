@@ -1442,6 +1442,8 @@ test("an edited title is found by search, the old one isn't", async ({ tab }) =>
     is.keep(is.post(2, { title: "Tandems", text: "for sale", edit: { target: 1 }, targetRef: "ref1" }));
     await is.written();
     const finds = async (word: string) => (await is.history.search([{ ...is.place, channels: [1] }], word, 9, () => true)).hits.map((h: any) => [h.id, h.title]);
+    // The index takes what was written a moment later.
+    for (let i = 0; i < 1000 && (await finds("tandems")).length === 0; i++) await new Promise((done) => setTimeout(done, 10));
     return [await finds("tandems"), await finds("bicycles")];
   });
   expect(found).toEqual([[[1, "Tandems"]], []]);
