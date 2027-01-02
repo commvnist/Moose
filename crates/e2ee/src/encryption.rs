@@ -303,8 +303,6 @@ pub struct Device {
     token_key: Option<[u8; 32]>,
     /// The number that ends tokens, as the server told it, carried likewise.
     tokens_ended: Option<u64>,
-    /// The number that ends passes for lines, likewise.
-    lines_ended: Option<u64>,
     /// The number of the account secret that deletes the next sealed body's
     /// message.
     secret: u64,
@@ -332,7 +330,6 @@ impl Device {
             disappears_after: 0,
             token_key: None,
             tokens_ended: None,
-            lines_ended: None,
             secret: 0,
         })
     }
@@ -369,23 +366,16 @@ impl Device {
         self.tokens_ended = Some(number);
     }
 
-    /// Carries `number`, by which the server ended the passes for lines of
-    /// before.
-    pub fn carry_lines_ended(&mut self, number: u64) {
-        self.lines_ended = Some(number);
-    }
-
     /// Has bodies sealed from now on name the account secret `number` as the
     /// one that deletes them.
     pub fn carry_secret(&mut self, number: u64) {
         self.secret = number;
     }
 
-    /// Carries none of these until the next is known.
+    /// Carries neither until the next is known.
     pub fn carry_no_token_key(&mut self) {
         self.token_key = None;
         self.tokens_ended = None;
-        self.lines_ended = None;
     }
 
     pub fn identity(&self) -> PublicKey {
@@ -1175,7 +1165,6 @@ impl Device {
                 .unwrap_or_default(),
             disappears_after: self.disappears_after,
             tokens_ended: self.tokens_ended,
-            lines_ended: self.lines_ended,
             secret: self.secret,
             room: vec![0; SENDER_BYTES.saturating_sub(beside).max(128)],
         };
@@ -1905,8 +1894,6 @@ pub struct Opened {
     pub token_key: Option<[u8; 32]>,
     /// The number that ends tokens, as the sender's server told it.
     pub tokens_ended: Option<u64>,
-    /// The number that ends passes for lines, likewise.
-    pub lines_ended: Option<u64>,
     /// The number of the sender's account secret that deletes it; 0 where it
     /// doesn't say.
     pub secret: u64,
@@ -2633,7 +2620,6 @@ impl Group {
             newest_names_key: checked.newest_names_key,
             token_key: checked.token_key,
             tokens_ended: checked.tokens_ended,
-            lines_ended: checked.lines_ended,
             secret: checked.secret,
             disappears_after: checked.disappears_after,
         })

@@ -183,7 +183,7 @@ async fn invites_of(community: &CommunityService, now: u64) -> Vec<i64> {
     let works = |c: &Community| {
         let invites = c.invites.values().filter(|i| {
             !i.revoked
-                && !c.is_late(i, now)
+                && (i.expires_at == 0 || i.expires_at >= now)
                 && (i.max_uses == 0 || i.uses < i.max_uses)
                 && !c.maker_out(i)
         });

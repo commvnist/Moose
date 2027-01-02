@@ -372,7 +372,7 @@ async fn members_use_up_nothing_that_a_suspension_needs() {
     .await
     .unwrap();
     let number = async || -> i64 {
-        sqlx::query_scalar("SELECT number FROM tokens_ended WHERE id = 1")
+        sqlx::query_scalar("SELECT number FROM tokens_ended")
             .fetch_one(pool)
             .await
             .unwrap()

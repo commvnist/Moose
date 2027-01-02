@@ -134,9 +134,7 @@ fn kind(change: &PbChange) -> &'static str {
         PbChange::AddBot(_) => "add_bot",
         PbChange::EditBot(_) => "edit_bot",
         PbChange::RemoveBot(_) => "remove_bot",
-        // Of masks alone, which have no power over accounts.
-        PbChange::MaskDevices(_)
-        | PbChange::HubMove(_)
+        PbChange::HubMove(_)
         | PbChange::ReplicaSet(_)
         | PbChange::LostBranch(_)
         | PbChange::CreateWebhook(_)

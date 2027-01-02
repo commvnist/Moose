@@ -83,7 +83,7 @@ pub(crate) fn naming(
         // Each device has a tag of its own, which the two sides of a direct
         // conversation so don't share.
         let others = || c.members.iter().filter(|(id, _)| *id != me);
-        let devices = others().flat_map(|(_, m)| m.account.devices());
+        let devices = others().flat_map(|(_, m)| m.account.devices().keys());
         let devices = devices.map(|device| Who::Device(*device.as_bytes()));
         let named = others().map(|(id, _)| *id.as_bytes()).filter(|id| {
             named.is_some_and(|named| named.everyone || named.identities.contains(id))

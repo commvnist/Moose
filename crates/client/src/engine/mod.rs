@@ -19,9 +19,6 @@ mod history;
 mod joining;
 #[cfg(test)]
 mod kept_back_tests;
-mod line;
-#[cfg(test)]
-mod line_tests;
 #[cfg(test)]
 mod links_tests;
 mod log;
@@ -68,8 +65,6 @@ pub struct Engine {
     presence: crate::presence::Presence,
     /// The outbox: sealed sending, and slow mode.
     outbox: crate::outbox::Outbox,
-    /// The connection that says no account.
-    line: crate::line::Line,
     /// Waking closed apps, and being woken.
     wake: crate::wake::Wake,
     /// Which group each channel is in.
@@ -105,7 +100,6 @@ impl Engine {
             names: Default::default(),
             presence: Default::default(),
             outbox: Default::default(),
-            line: Default::default(),
             wake: Default::default(),
             layout: Layout::new(GroupMode::PerChannel),
             messages: Default::default(),

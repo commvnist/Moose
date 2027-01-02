@@ -10,7 +10,6 @@ pub mod group;
 pub mod hub;
 pub mod items;
 pub mod log;
-pub mod masks;
 pub mod messages;
 pub mod mutate;
 pub mod patch;

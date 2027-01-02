@@ -399,6 +399,47 @@ async fn a_conversation_members_new_steps_reach_the_conversation() {
     }
 }
 
+/// The others hear it at once, and the log lists the device no more as soon as
+/// one of the account's own says so.
+#[tokio::test]
+async fn a_device_taken_off_is_out_of_the_account_s_conversations() {
+    let (server, _alice, mut a, mut bob, mut b, space) = group_with_bob().await;
+    let known = bob.state.steps().len();
+    let phone = bob.another_device();
+    let adds = Change::Account(bob.state.to_proto(known));
+    let entry = b.entry(bob.signer(), adds).await;
+    b.submit(entry).await.unwrap();
+    let (mut lost, _) = Client::login(&server, &phone).await;
+    assert!(lost.open_space(space).await.unwrap().member);
+    let off = phone.device.public();
+    let (who, service) = (bob.id(), server.app.spaces.get(space).await);
+    let service = service.unwrap().unwrap();
+    let lists = async || service.inspect(|c| c.lists_device(&who, &off)).await;
+    assert_eq!(lists().await, Some(true));
+
+    let known = bob.state.steps().len();
+    bob.renew(&[off]);
+    b.give_steps(bob.account()).await.unwrap();
+    assert!(lost.closes().await, "its connection");
+    // That it was let in may come before.
+    loop {
+        if let Frame::Event(e) = a.frame().await
+            && let Some(pb::event::Event::AccountSteps(told)) = e.event
+            && told.steps == bob.state.signed_after(known)
+        {
+            assert_eq!(told.account, who.to_vec());
+            assert_eq!(a.frame_spaces.last(), Some(&space));
+            break;
+        }
+    }
+    let takes_off = Change::Account(bob.state.to_proto(known));
+    let entry = b.entry(bob.signer(), takes_off).await;
+    b.submit(entry).await.unwrap();
+    assert_eq!(lists().await, Some(false));
+    let (_, again) = Client::login_giving(&server, &phone, vec![]).await;
+    assert_eq!(code(&again.unwrap_err()), ErrorCode::DeviceRevoked);
+}
+
 #[tokio::test]
 async fn the_community_hears_nothing_of_who_signs_in_for_conversations() {
     let (server, _alice, mut a, bob, b, space) = group_with_bob().await;

@@ -5,11 +5,10 @@
 
 pub use moose_crypto::{chance, keys, tokens, wake};
 pub use moose_e2ee::{
-    attachment, bot_commands, call_keys, encryption, links, masks, names, report, status, told,
+    attachment, bot_commands, call_keys, encryption, links, names, report, status, told,
 };
 pub use moose_identity::{
-    account, address, chain, details, device_lock, inbox, link, pieces, proof, qr, recovery,
-    secrets, ways,
+    account, address, chain, details, device_lock, inbox, link, pieces, qr, recovery, secrets, ways,
 };
 pub use moose_log::{automod, community, deletion, gossip, permissions, sets, wait};
 

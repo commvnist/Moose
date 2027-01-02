@@ -9,9 +9,7 @@ use std::sync::Arc;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 
-use super::{
-    Behind, ChannelKind, Community, Context, Effect, EntryError, Id, Member, check_text, key,
-};
+use super::{ChannelKind, Community, Context, Effect, EntryError, Id, Member, check_text, key};
 use crate::permissions::Permissions;
 use moose_crypto::keys::{PublicKey, Purpose, SigningKey};
 use moose_identity::chain::AccountState;
@@ -272,7 +270,6 @@ impl Community {
             None => Arc::new(card.account),
         };
         Self::signed_card(&account, signed)?;
-        let account = Behind::Account(account);
         self.check_devices(&account)?;
         if self.members.len() >= self.member_limit() {
             return Err(EntryError::Limit("members"));

@@ -184,8 +184,7 @@ impl Community {
     }
 
     /// Whether `change` by `author`, made next at `time`, counts only with their
-    /// second signature. False too where it doesn't count at all, or where members go by
-    /// masks.
+    /// second signature. False too where it doesn't count at all.
     pub fn needs_second(&self, author: &PublicKey, change: &PbChange, time: u64) -> bool {
         self.clone().would_need_second(author, change, time)
     }
@@ -193,9 +192,6 @@ impl Community {
     /// As [`Self::needs_second`], without a copy of the state, which is dear in a
     /// large community: the change is made here and undone.
     pub fn would_need_second(&mut self, author: &PublicKey, change: &PbChange, time: u64) -> bool {
-        if self.masks.is_some() {
-            return false;
-        }
         let was = self.begin();
         let needs = self.make(author, change, time).is_ok() && self.gave_power(&was);
         self.undo(was);
@@ -206,6 +202,6 @@ impl Community {
     /// here, for what they sign at `at`.
     pub fn is_way(&self, who: &PublicKey, way: &PublicKey, at: u64) -> bool {
         let member = self.members.get(who);
-        member.is_some_and(|m| m.account.is_way(way, at))
+        member.is_some_and(|m| m.account.which_way(way, at).is_some())
     }
 }

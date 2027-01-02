@@ -27,6 +27,7 @@
 //! device ever gets, and after a while each goes on as if it weren't there:
 //! `newest_never_came`.
 
+use moose_core::chain::AccountState;
 use moose_core::community::Community;
 use moose_core::keys::PublicKey;
 use moose_core::names::{self, KeyId, NamesKeys};
@@ -538,10 +539,11 @@ impl Names {
     fn is_alone(around: &Around<'_>, c: &Community, standing: Standing) -> bool {
         let me = around.me();
         let device = around.device();
+        let only = |account: &AccountState| account.devices().keys().eq([&device]);
         // One listed since, which the log doesn't hold yet, counts too.
         c.members.keys().eq([&me])
-            && c.members[&me].account.devices().eq([&device])
-            && around.account.devices().keys().eq([&device])
+            && only(&c.members[&me].account)
+            && only(around.account)
             && standing.alone
     }
 }

@@ -28,7 +28,6 @@ pub mod files;
 pub mod home;
 pub mod inbox;
 pub mod kept;
-pub mod line;
 pub mod restore;
 pub mod sets;
 pub mod tags;
@@ -435,8 +434,6 @@ pub struct Client {
     pub space: u64,
     /// The space of every frame received, in order.
     pub frame_spaces: Vec<u64>,
-    /// What a line said of itself and its spaces ([`line`]), with the space.
-    pub line_said: Vec<(u64, Frame)>,
     /// Said as it signs in (`Auth.says_got`).
     pub says_got: bool,
     /// Whoever signs in without an account is made one first.
@@ -474,38 +471,33 @@ impl Client {
         server: &TestServer,
         header: Option<(&'static str, &str)>,
     ) -> (Self, pb::Challenge) {
-        let mut client = Client::connect(server, "/v1/gateway", header.as_slice()).await;
-        let Frame::Challenge(challenge) = client.frame().await else {
-            panic!("expected a challenge first")
-        };
-        (client, challenge)
-    }
-
-    async fn connect(server: &TestServer, path: &str, headers: &[(&'static str, &str)]) -> Self {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let mut request = format!("ws://{}{path}", server.addr)
+        let mut request = format!("ws://{}/v1/gateway", server.addr)
             .into_client_request()
             .unwrap();
-        for &(name, value) in headers {
+        if let Some((name, value)) = header {
             request.headers_mut().insert(name, value.parse().unwrap());
         }
         // In a box, so that no caller's stack has to hold all of it.
         let connects = Box::pin(tokio_tungstenite::connect_async(request));
         let (socket, _) = connects.await.unwrap();
-        Client {
+        let mut client = Client {
             socket,
             next_id: 1,
             events: Vec::new(),
             space: 0,
             frame_spaces: Vec::new(),
-            line_said: Vec::new(),
             says_got: false,
             makes_account: true,
             passes: Default::default(),
             secrets: None,
             addr: server.addr,
             pool: server.pool.clone(),
-        }
+        };
+        let Frame::Challenge(challenge) = client.frame().await else {
+            panic!("expected a challenge first")
+        };
+        (client, challenge)
     }
 
     /// Signs in with the person's device, or hears why not.
@@ -753,10 +745,6 @@ impl Client {
                     };
                 }
                 Frame::Event(e) => self.events.push(e),
-                said @ (Frame::LineOld(_) | Frame::SpaceClosed(_)) => {
-                    let space = *self.frame_spaces.last().unwrap();
-                    self.line_said.push((space, said));
-                }
                 other => panic!("unexpected frame {other:?}"),
             }
         }
@@ -1233,7 +1221,6 @@ pub fn found_conversation(owner: &Person, kind: pb::SpaceKind) -> Signed {
         name: "Chat".into(),
         steps: owner.state.signed(),
         kind: kind.into(),
-        ..Default::default()
     });
     sign_entry(owner.signer(), 0, None, now(), change)
 }
@@ -1300,7 +1287,7 @@ pub async fn read_pass(server: &TestServer) -> String {
         .fetch_one(&server.pool)
         .await
         .unwrap();
-    let ended: i64 = sqlx::query_scalar("SELECT number FROM tokens_ended WHERE id = 1")
+    let ended: i64 = sqlx::query_scalar("SELECT number FROM tokens_ended")
         .fetch_one(&server.pool)
         .await
         .unwrap();

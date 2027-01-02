@@ -2,14 +2,13 @@
 //! construction, and the changes those tests write into it.
 
 use moose_crypto::keys::{PublicKey, Purpose, Signer, SigningKey};
-use moose_identity::proof::{DAY, day_of};
 pub use moose_identity::testing::Person;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change as PbChange};
 
 use crate::community::{
-    Applied, Community, EntryError, Hash, Id, invite_code_hash, invite_code_key, invite_proof,
-    mask_consent, open_entry, sign_approved, sign_entry, sign_entry_with, sign_founding,
+    Applied, Community, EntryError, Hash, Id, invite_code_hash, open_entry, sign_approved,
+    sign_entry,
 };
 use crate::names::SEALED_OWN_NAME;
 
@@ -35,7 +34,6 @@ impl Log {
             name: "Friends".into(),
             steps: owner.state.signed(),
             kind: kind as i32,
-            ..Default::default()
         });
         let first = sign_entry(owner.signer(), 0, None, 1000, change);
         let (state, _) = Community::found(&first).unwrap();
@@ -262,179 +260,5 @@ pub fn with_step(author: &Person, entry: &Signed, step: pb::NamesKeyStep) -> Sig
             .sign_second(Purpose::CommunityEntry, signed)
             .unwrap(),
         false => signed,
-    }
-}
-
-pub fn sign_entry_with_step(
-    author: Signer<'_>,
-    sequence: u64,
-    head_hash: Option<[u8; 32]>,
-    at: u64,
-    change: PbChange,
-    step: pb::NamesKeyStep,
-) -> Signed {
-    sign_entry_with(author, sequence, head_hash, at, change, Some(step))
-}
-
-/// Somebody in a conversation by a mask: its root and its keys there.
-pub struct Masked {
-    pub mask: PublicKey,
-    pub root: SigningKey,
-    /// The key of the device that signs for them.
-    pub key: SigningKey,
-}
-
-impl Masked {
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
-        let (root, key) = (SigningKey::generate(), SigningKey::generate());
-        Self {
-            mask: root.public(),
-            root,
-            key,
-        }
-    }
-
-    /// `key` as `mask` lists it where `space` founded the conversation.
-    pub fn listing(
-        space: &PublicKey,
-        mask: &PublicKey,
-        key: &SigningKey,
-        sealed_proof: Vec<u8>,
-    ) -> pb::MaskDevice {
-        pb::MaskDevice {
-            key: key.public().to_vec(),
-            consent: mask_consent(space, mask, key),
-            sealed_proof,
-        }
-    }
-}
-
-/// The code of the invite for `who` after `others`.
-fn code(who: &PublicKey, others: usize) -> Vec<u8> {
-    [who.to_vec(), others.to_be_bytes().to_vec()].concat()
-}
-
-/// As long as the shortest sealed proof, and nothing in it.
-pub fn no_proof() -> Vec<u8> {
-    vec![0; 8 + 24 + 1024 + 16]
-}
-
-impl Log {
-    /// A conversation that `owner` founds by their mask, with a names key whose
-    /// id is `names_key_id`.
-    pub fn found_masked(owner: &Masked, kind: pb::SpaceKind, names_key_id: [u8; 16]) -> Self {
-        Self::found_proven(owner, kind, names_key_id, no_proof())
-    }
-
-    /// The same, with a proof of whose mask it is.
-    pub fn found_proven(
-        owner: &Masked,
-        kind: pb::SpaceKind,
-        names_key_id: [u8; 16],
-        sealed_proof: Vec<u8>,
-    ) -> Self {
-        let found = pb::Found {
-            kind: kind as i32,
-            name: "Friends".into(),
-            names_key_id: names_key_id.to_vec(),
-            root: owner.mask.to_vec(),
-            devices: vec![Masked::listing(
-                &owner.mask,
-                &owner.mask,
-                &owner.key,
-                sealed_proof,
-            )],
-            ..Default::default()
-        };
-        let signer = Signer {
-            account: owner.mask,
-            device: &owner.key,
-        };
-        let first = sign_founding(signer, &owner.root, 1000, found);
-        let (state, _) = Community::found(&first).unwrap();
-        Log {
-            entries: vec![first],
-            state,
-            time: 1000,
-        }
-    }
-
-    /// The next entry, by `key` for `mask`, approved by `root` if there is one.
-    pub fn next_masked(
-        &mut self,
-        mask: &PublicKey,
-        key: &SigningKey,
-        root: Option<&SigningKey>,
-        change: PbChange,
-    ) -> Signed {
-        self.time += 10;
-        sign_approved(
-            Signer {
-                account: *mask,
-                device: key,
-            },
-            root.map(|root| (root, &self.state.root_hash)),
-            self.state.head_sequence + 1,
-            Some(self.state.head_hash),
-            self.state.dated(self.time),
-            change,
-            None,
-        )
-    }
-
-    /// Takes that entry, if it stands.
-    pub fn try_masked(
-        &mut self,
-        mask: &PublicKey,
-        key: &SigningKey,
-        root: Option<&SigningKey>,
-        change: PbChange,
-    ) -> Result<Applied, EntryError> {
-        let signed = self.next_masked(mask, key, root, change);
-        let applied = self.state.apply(&signed)?;
-        self.entries.push(signed);
-        Ok(applied)
-    }
-
-    /// How `key` is listed for `mask` here.
-    pub fn listing(&self, mask: &PublicKey, key: &SigningKey) -> pb::MaskDevice {
-        let space = self.state.mask_space().expect("the members go by masks");
-        Masked::listing(space, mask, key, no_proof())
-    }
-
-    /// `who`'s proof of the code of the last invite, by [`Self::joining`], if they
-    /// join next.
-    pub fn code_proof(&self, who: &PublicKey) -> Vec<u8> {
-        let (root, head) = (self.state.root_hash, self.state.head_hash);
-        invite_proof(&code(who, self.state.invites.len() - 1), &root, who, &head)
-    }
-
-    /// An invite by `inviter`, and the join by it that is next.
-    pub fn joining(&mut self, inviter: &Masked, who: &Masked) -> PbChange {
-        let code = code(&who.mask, self.state.invites.len());
-        let invite = PbChange::CreateInvite(pb::CreateInvite {
-            code_hash: invite_code_hash(&code).to_vec(),
-            code_key: invite_code_key(&code).public().to_vec(),
-            expires_at: day_of(self.time) + 7 * DAY,
-            max_uses: 1,
-            ..Default::default()
-        });
-        self.try_masked(&inviter.mask, &inviter.key, None, invite)
-            .unwrap();
-        PbChange::Join(pb::Join {
-            code_proof: self.code_proof(&who.mask),
-            code_hash: invite_code_hash(&code).to_vec(),
-            root: who.mask.to_vec(),
-            devices: vec![self.listing(&who.mask, &who.key)],
-            ..Default::default()
-        })
-    }
-
-    /// Adds `who` by an invite of `inviter`.
-    pub fn admit_masked(&mut self, inviter: &Masked, who: &Masked) {
-        let join = self.joining(inviter, who);
-        self.try_masked(&who.mask, &who.key, Some(&who.root), join)
-            .unwrap();
     }
 }

@@ -25,14 +25,13 @@ fn bots_off() -> ApiError {
 }
 
 /// Answers one request about `community`'s space (the community, or a
-/// conversation the connection opened). `ip` is where it comes from, and
-/// nothing on a line, where that is noted with nobody.
+/// conversation the connection opened).
 pub(super) async fn handle(
     app: &Arc<App>,
     community: &CommunityService,
     to: To,
     session: &Session,
-    ip: Option<IpAddr>,
+    ip: IpAddr,
     id: u64,
     request: Option<Request>,
 ) -> WsMessage {
@@ -50,9 +49,6 @@ pub(super) async fn handle(
         Request::OpenSpace(_) => to.error(id, &ApiError::malformed(), "open space handled above"),
         Request::SubmitCommitPart(_) => {
             to.error(id, &ApiError::malformed(), "commit part handled above")
-        }
-        Request::OpenLine(_) | Request::OpenSpaces(_) => {
-            to.error(id, &ApiError::malformed(), "for a line alone")
         }
         Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => {
             to.error(id, &ApiError::malformed(), "a release set signed in")
@@ -216,7 +212,7 @@ pub(super) async fn handle(
                     &s.claim_token,
                     s.relay.as_ref(),
                     s.key_packages.as_ref(),
-                    ip.filter(|_| app.config.network_bans),
+                    app.config.network_bans.then_some(ip),
                     now_seconds(),
                 )
                 .await;

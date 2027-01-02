@@ -1676,7 +1676,7 @@ async fn a_second_device_lists_itself_and_reads_what_follows() {
     )
     .await;
     let listed = &phone.engine.community().unwrap().members[&alice.id()];
-    assert_eq!(listed.account.devices().count(), 2);
+    assert_eq!(listed.account.devices().len(), 2);
 
     owner_peer.engine.send_text(general, "to both", now_ms());
     let (_, from_phone, from_laptop) = tokio::join!(
@@ -1771,7 +1771,7 @@ async fn steps_the_log_took_from_another_device_are_not_sent_again() {
         "the laptop's own update is dropped, not refused: {failed:?}"
     );
     let logged = &laptop.engine.community().unwrap().members[&alice.id()];
-    assert_eq!(logged.account.known().unwrap().head(), alice.state.head());
+    assert_eq!(logged.account.head(), alice.state.head());
     let _ = owner;
 }
 
@@ -7576,7 +7576,12 @@ async fn a_member_back_on_a_new_device_reads_what_follows_and_the_old_one_nothin
         .unwrap();
     assert_eq!(start, 0);
     let c = moved.engine.community().unwrap();
-    let listed: Vec<PublicKey> = c.members[&alice.id()].account.devices().copied().collect();
+    let listed: Vec<PublicKey> = c.members[&alice.id()]
+        .account
+        .devices()
+        .keys()
+        .copied()
+        .collect();
     assert_eq!(listed, [alice.device.public()]);
     // The old device hears that it was taken off, by the steps that say so.
     alongside(&mut owner_peer, taken_off(&mut laptop, &alice)).await;

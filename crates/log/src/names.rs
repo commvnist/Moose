@@ -39,11 +39,8 @@ pub const MAX_OLDER: usize = 4;
 pub const NONCE: usize = 24;
 pub const TAG: usize = 16;
 pub const MIN_PLAIN: usize = 32;
-/// What the proof of whose a mask is is padded to: the last has room for a chain
-/// of steps as long as they get, in an entry of the largest size.
-pub const PROOF_PLAIN: [usize; 5] = [1024, 4 * 1024, 16 * 1024, 64 * 1024, 120 * 1024];
 /// The longest name of a person, in characters.
-pub const MAX_OWN_NAME: usize = moose_identity::proof::MAX_NAME;
+pub const MAX_OWN_NAME: usize = 32;
 /// What a person's name is padded to, whatever its length: room for the
 /// longest, of four bytes a character, and its length.
 const OWN_NAME_PLAIN: usize = 4 + 4 * MAX_OWN_NAME;
@@ -145,15 +142,6 @@ pub enum Field {
     Status,
     /// The name of one of a forum's tags.
     TagName,
-    /// Whose a mask is: a `MaskProof` ([`crate::community::masks`]).
-    Proof,
-}
-
-/// Whether a sealed proof has this length.
-pub fn is_sealed_proof(len: usize) -> bool {
-    PROOF_PLAIN
-        .iter()
-        .any(|plain| CHECK + NONCE + plain + TAG == len)
 }
 
 impl Field {
@@ -171,13 +159,11 @@ impl Field {
             Field::OlderKey => b"moose.v1 name older-key",
             Field::Status => b"moose.v1 name status",
             Field::TagName => b"moose.v1 name tag",
-            Field::Proof => b"moose.v1 name proof",
         }
     }
 
     /// The most characters a shown value of this field may hold, as the
-    /// log's limits for the plain field; none for keys, statuses, rules and
-    /// proofs,
+    /// log's limits for the plain field; none for keys, statuses and rules,
     /// which are bytes.
     pub fn max_chars(self) -> Option<usize> {
         match self {
@@ -187,7 +173,7 @@ impl Field {
             Field::ChannelTopic | Field::BanReason | Field::Reason => Some(1024),
             Field::Nickname => Some(MAX_OWN_NAME),
             Field::TagName => Some(30),
-            Field::OlderKey | Field::Status | Field::Automod | Field::Proof => None,
+            Field::OlderKey | Field::Status | Field::Automod => None,
         }
     }
 
@@ -196,7 +182,6 @@ impl Field {
     pub fn max_sealed(self) -> Option<usize> {
         let bytes = match self {
             Field::OlderKey => 32,
-            Field::Proof => PROOF_PLAIN[PROOF_PLAIN.len() - 1] - 4,
             Field::Automod => MAX_AUTOMOD_BYTES,
             _ => 4 * self.max_chars()?,
         };
@@ -207,10 +192,6 @@ impl Field {
     /// Statuses are all of one size, and so are people's names, so none is
     /// told by it.
     pub fn padded(self, len: usize) -> usize {
-        if self == Field::Proof {
-            let fits = PROOF_PLAIN.into_iter().find(|plain| 4 + len <= *plain);
-            return fits.unwrap_or(4 + len);
-        }
         let least = match self {
             Field::Nickname => return OWN_NAME_PLAIN.max(4 + len),
             Field::Automod if 4 + len > AUTOMOD_PLAIN[1] => {
