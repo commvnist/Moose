@@ -234,8 +234,6 @@ async fn a_clock_that_is_ahead_forgets_no_post_and_nothing_that_was_used() {
             "INSERT INTO webhook_posts (webhook, channel, content, received_at)
              VALUES (9, 1, 'waits', $1)",
             "INSERT INTO spent_tokens (hash, period) SELECT sha256('spent'), 1 WHERE $1::bigint > 0",
-            "INSERT INTO relay_nonces (nonce, until)
-             SELECT substr(sha256('nonce'), 1, 16), to_timestamp($1::bigint)",
         ] {
             sqlx::query(stored)
                 .bind(old as i64)
@@ -244,7 +242,7 @@ async fn a_clock_that_is_ahead_forgets_no_post_and_nothing_that_was_used() {
                 .unwrap();
         }
         let server = TestServer::start_on(pool).await;
-        for table in ["webhook_posts", "spent_tokens", "relay_nonces"] {
+        for table in ["webhook_posts", "spent_tokens"] {
             let count = format!("SELECT count(*) FROM {table}");
             let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
                 .fetch_one(&server.pool)
@@ -321,8 +319,6 @@ async fn a_clock_ahead_for_hours_deletes_only_what_people_count_on_going() {
         for old in [
             "UPDATE messages SET expires_at = 1 WHERE expires_at IS NOT NULL",
             "INSERT INTO spent_tokens (hash, period) VALUES (sha256('spent'), 1)",
-            "INSERT INTO relay_nonces (nonce, until)
-             VALUES (substr(sha256('nonce'), 1, 16), to_timestamp(1))",
             "INSERT INTO link_relays (id, created_at)
              VALUES (substr(sha256('link'), 1, 16), to_timestamp(1))",
         ] {
@@ -334,7 +330,7 @@ async fn a_clock_ahead_for_hours_deletes_only_what_people_count_on_going() {
         assert_eq!(stored(&server, id).await, None, "{what}");
         // What the upkeep at the start left, or once more after it knew.
         let server = server.restart().await;
-        for table in ["spent_tokens", "relay_nonces", "link_relays"] {
+        for table in ["spent_tokens", "link_relays"] {
             let count = format!("SELECT count(*) FROM {table}");
             let there: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
                 .fetch_one(&server.pool)

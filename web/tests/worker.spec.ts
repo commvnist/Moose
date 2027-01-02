@@ -49,9 +49,8 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 /// import() from a test's own code in a worker crashes the page in Firefox.
 const INSIDE = `
 import * as stores from "./shared/store";
-import { placeConversation } from "./worker/placing";
 import { readProfile } from "./worker/profiles";
-globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, readyForAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, signInWith, placeConversation, sealedLists, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
+globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, readyForAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, signInWith, sealedLists, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
@@ -4253,31 +4252,18 @@ test("a conversation isn't moved to another server while a call goes on in it", 
     app.worker.evaluate(
       async ([home, room, [call]]) => {
         const { inside } = globalThis as any;
-        const c = inside.conns.get(home);
-        const s = c.spaces.get(room);
+        const s = inside.conns.get(home).spaces.get(room);
         const person = { id: "ana", name: "Ana", nickname: "", address: "ana@there.example" };
         const channel = { id: 1, kind: "text", canView: true, voice: (call?.who ?? []).map((identity) => ({ identity, device: identity })), callStarted: call ? Date.now() - call.began : null };
         const lists = { categories: [], roles: [], webhooks: [], bans: [], invited: [], automod: [], replicaServers: [] };
         s.screen.view = { member: true, me: "me", community: { ...lists, name: "", channels: [channel], members: [person] } };
         s.screen.messages = { 1: [{ serverTime: Date.now() / 1000 }] };
-        let asked = 0;
-        const own: Record<string, unknown> = {
-          root_hash: () => "root",
-          measure_due: () => false,
-          hub_contenders: () => JSON.stringify(["there.example"]),
-          hub_choice: () => void asked++,
-        };
-        const { session } = s;
-        s.session = new Proxy(session, { get: (at, name) => own[name as string] ?? at[name] });
-        await inside.placeConversation(c, s, async () => null);
-        const refused = await inside.serve({ op: "moveConversation", key: room, to: "nowhere.example" }).catch((e: Error) => e.message);
-        s.session = session;
-        return { asked, refused };
+        return inside.serve({ op: "moveConversation", key: room, to: "nowhere.example" }).catch((e: Error) => e.message);
       },
       [HOME, ROOM, calls] as const,
     );
-  const moves = { asked: 1, refused: "A conversation moves only to the home of one of its members." };
-  const waits = { asked: 0, refused: "There's a call here now. Move the conversation once the call is over." };
+  const moves = "A conversation moves only to the home of one of its members.";
+  const waits = "There's a call here now. Move the conversation once the call is over.";
   expect(await tries()).toEqual(moves);
   expect(await tries({ who: ["ana", "bea"], began: 3_600_000 })).toEqual(waits);
   expect(await tries({ who: ["ana", "me"], began: 3_600_000 })).toEqual(waits);
@@ -5062,12 +5048,6 @@ test("an app that got a message tells its server so, where this device has a wak
   await wake("all", ROOM);
   await gets(...message);
   await quiet(2);
-  // Not for what comes from another server through this one.
-  await gets(0x2a, 0x07, ...message);
-  await quiet(2);
-  await app.worker.evaluate(([home, room]) => ((globalThis as any).inside.conns.get(home).spaces.get(room).relayed = true), [HOME, ROOM] as const);
-  await gets(...message);
-  await quiet(2);
 });
 
 test("what a community followed at another server says is kept, shown at the next start, and goes when it is due", async ({ context }) => {
@@ -5760,29 +5740,27 @@ test("a community whose server is back before a copy is found goes on there", as
   await expect.poll(() => connections(app, COPY), { timeout: 15_000 }).toBe(2);
 });
 
-/// A conversation another server hosts, which the home relays.
+/// A conversation another server hosts.
 const FAR = "far.example/7";
-/// The app with `FAR` open, relayed, and what it sends its home from then on.
-async function relayed(context: BrowserContext) {
-  await device(context, false, {
-    spaces: { [FAR]: { snapshot: snapshotOf("7"), intent: null, invites: [], replica: { host: HOME, space: "5" } } },
-  });
+/// The app with `FAR` open, and what it sends that server from then on.
+async function far(context: BrowserContext) {
+  await device(context, false, { spaces: { [FAR]: { snapshot: snapshotOf("7"), intent: null, invites: [] } } });
   const app = await tab(context);
-  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: false }] });
+  await says(app, "far.example", { space: "", events: [{ type: "signedIn", member: false }] });
   await app.worker.evaluate(() => (globalThis as any).sockets.forEach((s: any) => (s.readyState = 1)));
-  const sent = () => app.worker.evaluate((home) => (globalThis as any).sockets.findLast((s: any) => s.host === home).sent ?? [], HOME);
+  const sent = () => app.worker.evaluate(() => (globalThis as any).sockets.findLast((s: any) => s.host === "far.example").sent ?? []);
   return { app, sent };
 }
 
-test("a call in a conversation relayed through the home goes over the home's connection", async ({ context }) => {
-  const { app, sent } = await relayed(context);
+test("a call in a conversation goes over the connection to its server", async ({ context }) => {
+  const { app, sent } = await far(context);
   await ask(app, { op: "joinCall", where: FAR, channel: 1 });
   await ask(app, { op: "leaveCall", where: FAR, channel: 1 });
   await expect.poll(sent).toEqual(['{"joins":"7"}', '{"leaves":"7"}']);
 });
 
-test("a conversation relayed through the home can name the servers in a network with its own", async ({ context }) => {
-  const { app, sent } = await relayed(context);
+test("a conversation can name the servers in a network with its own", async ({ context }) => {
+  const { app, sent } = await far(context);
   await app.worker.evaluate(() => {
     globalThis.fetch = (url) =>
       Promise.resolve(String(url).endsWith("//far.example/v1/network") ? Response.json({ servers: ["peer.example"] }) : new Response(null, { status: 404 }));

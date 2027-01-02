@@ -29,20 +29,6 @@ impl Engine {
                 })
         {
             self.keep(kept_for(&request));
-            if self.relaying() {
-                if goes_by_relay(&request) {
-                    self.send_relayed(pending, request, 0);
-                } else {
-                    let refused = pb::Error {
-                        code: ErrorCode::Malformed.into(),
-                        message: NOT_BY_RELAY.into(),
-                        ..Default::default()
-                    };
-                    // Nothing came that could be wrong.
-                    let _ = self.failed(pending, refused);
-                }
-                continue;
-            }
             if let (true, Request::SubmitCommit(commit)) = (in_parts(&request), &request) {
                 let bytes = commit.encode_to_vec();
                 self.send_part(Box::new((pending, request)), bytes, 0);
@@ -81,7 +67,6 @@ impl Engine {
     pub(crate) fn goes_again(&self, pending: &Pending, request: &Request, e: &pb::Error) -> bool {
         let at = Standing {
             member: self.member(),
-            relaying: self.relaying(),
             catches_up: self.history.catches_up(),
             giving_back: self.giving_back(),
         };

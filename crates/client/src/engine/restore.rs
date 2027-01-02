@@ -86,7 +86,6 @@ impl Engine {
             shared_groups: self.shared(),
             names_at: if names.is_empty() { 0 } else { names_at },
             names,
-            measurements: self.presence.measured.saved(),
             deletions_whole: true,
             introduced: self.presence.statuses.introduced(),
             statuses_seen: self.presence.statuses.statuses_seen(),
@@ -230,8 +229,6 @@ impl Engine {
             .out
             .requests
             .restore_changes_landed(std::mem::take(&mut state.changes_landed));
-        engine.presence.measured =
-            presence::Measured::restore(std::mem::take(&mut state.measurements), 0);
         engine
             .messages
             .restore_sent(std::mem::take(&mut state.sent));

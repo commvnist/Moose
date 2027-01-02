@@ -405,7 +405,6 @@ impl Outbox {
     pub(crate) fn seals_deletions(&self, around: &Around<'_>, channel: Id) -> bool {
         let s = &self.sealing;
         s.on && !s.refused
-            && !around.session.relaying()
             && !around.session.is_reading()
             && around
                 .community()
@@ -947,8 +946,7 @@ impl Outbox {
         let sealing = &self.sealing;
         let on =
             sealing.on && !sealing.refused && around.session.signed_in() && around.session.member();
-        on && !around.session.relaying()
-            && !around.session.is_reading()
+        on && !around.session.is_reading()
             && around
                 .community()
                 .map_or(around.session.space() == 0, |c| !c.is_conversation())

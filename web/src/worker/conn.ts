@@ -230,19 +230,8 @@ export interface Space extends Wakeful {
   /// conversation.
   of: string | null;
   /// Read from the replica at `host` (its connection's) while its hub,
-  /// this host and space, can't be reached; or, with `relayed`, reached
-  /// through that replica, this account's home.
+  /// this host and space, can't be reached.
   reading: { host: string; space: string } | null;
-  /// With `reading`: sent to and heard from the hub through the home,
-  /// which relays it, rather than read from the home's copy alone.
-  relayed: boolean;
-  /// When relaying it last failed, so it isn't tried again at once.
-  relayFailedAt: number;
-  /// Servers a placement move of this conversation failed to since this
-  /// device last shared its round trips: passed over like a full server
-  /// until it shares them again, an hour on, so a server that refuses
-  /// moves isn't asked again every round.
-  placementFailed: Set<string>;
 }
 
 /// A community's or conversation's session, as its kept messages need it.
@@ -357,7 +346,6 @@ export type EngineEvent =
   | { type: "replicaProgress"; from: string; space: string; stage: "copying" | "ready" | "hub"; to: string }
   | { type: "replicaRefused"; from: string; space: string; message: string }
   | ({ type: "hostState"; needsOwner?: boolean } & HostState)
-  | { type: "relayEnded"; reason: string }
   | { type: "inboxChanged" }
   | { type: "changed" }
   | { type: "ready"; channel: number }
@@ -440,7 +428,6 @@ export type EngineEvent =
   | { type: "deviceRevoked" }
   | { type: "keysChanged"; statement: string }
   | { type: "memberKeysChanged"; old: string; new: string }
-  | { type: "callTicket"; channel: number; via: string; redeem: string }
   | CallEvent;
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what
@@ -461,7 +448,7 @@ export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "
 };
 
 /// Where conversation `s`'s hub is: the server and space of its
-/// connection, unless it is read from or relayed through the home.
+/// connection, unless it is read from a replica.
 export function hubOf(s: Space): { host: string; space: string } {
   return s.reading ?? { host: s.host, space: s.space };
 }
@@ -491,7 +478,7 @@ export function numbered(k: Keeper, h: SearchHit, m: KeptMessage): true {
 
 /// Whether conversation `s` is read from a replica, and sends nothing.
 export function readOnly(s: Space): boolean {
-  return s.reading !== null && !s.relayed;
+  return s.reading !== null;
 }
 
 /// Whether `s` is `c`'s own community, handed over to be read from a copy

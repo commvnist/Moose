@@ -1660,75 +1660,13 @@ impl Session {
     }
 
     /// Signs and submits the move of this conversation to `domain`, where
-    /// its copy is ready as `space`, made by hand or (`placement`) by
-    /// `hub_choice`: a `moved` event follows once it lands, a
-    /// `moveRefused` one if it doesn't.
-    pub fn move_hub(
-        &mut self,
-        domain: &str,
-        space: &str,
-        placement: bool,
-        now_ms: f64,
-    ) -> Result<bool, JsError> {
+    /// its copy is ready as `space`: a `moved` event follows once it lands,
+    /// a `moveRefused` one if it doesn't.
+    pub fn move_hub(&mut self, domain: &str, space: &str, now_ms: f64) -> Result<bool, JsError> {
         let space: u64 = space
             .parse()
             .map_err(|_| JsError::new("a space is a decimal number"))?;
-        let reason = if placement {
-            pb::MoveReason::Placement
-        } else {
-            pb::MoveReason::Manual
-        };
-        Ok(self
-            .changing()
-            .move_hub(domain, space, reason, now_ms as u64))
-    }
-
-    /// Whether this device is due to share its round trips with this
-    /// conversation's members: it hasn't in the last hour.
-    pub fn measure_due(&self, now_ms: f64) -> bool {
-        self.engine.measure_due(now_ms as u64)
-    }
-
-    /// Shares this device's round trips, JSON `[[domain, ms], ...]`, to the
-    /// conversation's hub and the servers it may move to, with its members
-    /// (only they can read them).
-    pub fn measure(&mut self, round_trips: &str, now_ms: f64) -> Result<(), JsError> {
-        let round_trips: Vec<(String, u32)> = serde_json::from_str(round_trips).map_err(err)?;
-        self.changing().measure(&round_trips, now_ms as u64);
-        Ok(())
-    }
-
-    /// Of `candidates` (JSON `[domain, ...]`), those placement would move
-    /// the conversation to but for their load cards, as JSON.
-    pub fn hub_contenders(&self, candidates: &str, now_ms: f64) -> Result<String, JsError> {
-        let candidates: Vec<String> = serde_json::from_str(candidates).map_err(err)?;
-        Ok(json!(self.engine.hub_contenders(&candidates, now_ms as u64)).to_string())
-    }
-
-    /// The server this device should move the conversation to now, by the
-    /// verified load cards `loads` (JSON `[{domain, at, cpuSparePct}]`,
-    /// as `load_card` reads them), if it is this device's turn.
-    pub fn hub_choice(
-        &self,
-        candidates: &str,
-        loads: &str,
-        now_ms: f64,
-    ) -> Result<Option<String>, JsError> {
-        let candidates: Vec<String> = serde_json::from_str(candidates).map_err(err)?;
-        let loads: Vec<Value> = serde_json::from_str(loads).map_err(err)?;
-        let loads: Vec<(String, moose_core::placement::Load)> = loads
-            .iter()
-            .filter_map(|l| {
-                Some((
-                    l.get("domain")?.as_str()?.to_owned(),
-                    moose_core::placement::Load {
-                        at: l.get("at")?.as_u64()?,
-                        cpu_spare_pct: u32::try_from(l.get("cpuSparePct")?.as_u64()?).ok()?,
-                    },
-                ))
-            })
-            .collect();
-        Ok(self.engine.hub_choice(&candidates, &loads, now_ms as u64))
+        Ok(self.changing().move_hub(domain, space, now_ms as u64))
     }
 
     /// While reading a copy of this conversation (its home's replica, or
@@ -1792,20 +1730,8 @@ impl Session {
         self.changing().read_at(domain, space).map_err(err)
     }
 
-    /// Reaches this conversation's hub through this device's home
-    /// `domain`, which keeps its replica `space`, sending as well as
-    /// reading: open it on the home's connection next; `relayEnded` says
-    /// when the relay ends, and `back_to_hub` returns.
-    pub fn relay_through(&mut self, domain: &str, space: &str) -> Result<(), JsError> {
-        let space: u64 = space
-            .parse()
-            .map_err(|_| JsError::new("a space is a decimal number"))?;
-        self.changing().relay_through(domain, space).map_err(err)
-    }
-
-    /// Stops reading a replica, or relaying through the home: send this
-    /// session's frames on the connection it was on, then open it on its
-    /// hub's connection. False when neither.
+    /// Stops reading a replica: open this session on its hub's connection
+    /// next. False when it reads none.
     pub fn back_to_hub(&mut self) -> bool {
         self.changing().back_to_hub()
     }
@@ -2702,13 +2628,11 @@ impl Session {
         Ok(())
     }
 
-    /// Joins `channel`'s call, preferring `via`'s LiveKit (a server's
-    /// name; this server's own for none other): a `callToken` event
-    /// follows, or a `callTicket` to redeem at the server the call is
-    /// held on, then `callKeys` events with the keys to put into the
-    /// keyring, in that order, and `callPeople` ones.
-    pub fn join_call(&mut self, channel: f64, via: &str, now_ms: f64) {
-        self.changing().join_call(channel as Id, via, now_ms as u64);
+    /// Joins `channel`'s call: a `callToken` event follows, then `callKeys`
+    /// events with the keys to put into the keyring, in that order, and
+    /// `callPeople` ones.
+    pub fn join_call(&mut self, channel: f64, now_ms: f64) {
+        self.changing().join_call(channel as Id, now_ms as u64);
     }
 
     /// The app has no connection to the call's room for now.
@@ -4395,7 +4319,6 @@ fn event_json(event: &Event) -> Value {
             },
             "to": to.to_string(),
         }),
-        Event::RelayEnded { reason } => json!({"type": "relayEnded", "reason": reason}),
         Event::ReplicaRefused {
             from,
             space,
@@ -4428,13 +4351,6 @@ fn event_json(event: &Event) -> Value {
             room,
         } => {
             json!({"type": "callToken", "channel": channel, "url": url, "token": token, "room": room})
-        }
-        Event::CallTicket {
-            channel,
-            via,
-            redeem,
-        } => {
-            json!({"type": "callTicket", "channel": channel, "via": via, "redeem": b64(redeem)})
         }
         // Devices as LiveKit names its participants (unpadded base64url);
         // keys likewise.

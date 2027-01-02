@@ -5425,7 +5425,6 @@ mod tests {
         let asked = r.requests().into_iter();
         let posts = |q: &Request| matches!(q, Request::GetWebhookPosts(_));
         assert_eq!(asked.filter(|(_, q)| posts(q)).count(), 1);
-        assert!(r.e.relay_through("home.example", 9).is_err());
     }
 
     /// What another server took over may lack the texts that were there: the

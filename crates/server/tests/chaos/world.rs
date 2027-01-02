@@ -109,7 +109,6 @@ const TOLD_WITHIN_MS: u64 = 10 * 60 * 1000;
 /// As worker.ts has them.
 const REPLICA_ASK_MS: u64 = 10 * 60 * 1000;
 const READ_REPLICA_AFTER_MS: u64 = 5_000;
-const RELAY_AGAIN_MS: u64 = 10 * 60 * 1000;
 const FAILOVER_AFTER_MS: u64 = 15 * 60 * 1000;
 const FAILOVER_AGAIN_MS: u64 = 5 * 60 * 1000;
 
@@ -1055,7 +1054,7 @@ impl World {
     // -- Conversations on other servers ------------------------------------
 
     /// What the app does by itself for conversations hosted elsewhere
-    /// (worker.ts: `askReplica`, `relay`, `readReplica`, `failOver`).
+    /// (worker.ts: `askReplica`, `readReplica`, `failOver`).
     fn tend(&mut self, device: usize) {
         if self.hosts.len() == 1 {
             return;
@@ -1086,26 +1085,9 @@ impl World {
                         .engine
                         .ask_replica(&domains[hub], hub_space, root, now);
                 }
-                // The community's own server is connected to anyway.
-                let s = &mut d.seats[i];
-                if let Some(copy) = s.replica
-                    && hub != 0
-                    && now >= s.relay_failed_at + RELAY_AGAIN_MS
-                    && s.engine.relay_through(&domains[home], copy).is_ok()
-                {
-                    s.reading = Some((hub, hub_space));
-                    s.relayed = true;
-                    d.move_seat(i, home, copy);
-                    continue;
-                }
             }
             let s = &d.seats[i];
-            if s.relayed && unreachable(d, home, READ_REPLICA_AFTER_MS) {
-                d.unrelay(i, true);
-            } else if s.reading.is_none()
-                && hub != home
-                && unreachable(d, hub, READ_REPLICA_AFTER_MS)
-            {
+            if s.reading.is_none() && hub != home && unreachable(d, hub, READ_REPLICA_AFTER_MS) {
                 if let Some(copy) = s.replica
                     && d.lines[home].lost_at.is_none()
                     && d.seats[i].engine.read_at(&domains[home], copy).is_ok()
@@ -1215,16 +1197,13 @@ impl World {
             d.seats[seat].shown.clear();
             d.seats[seat].gone.clear();
         } else {
-            if d.seats[seat].relayed {
-                d.unrelay(seat, false);
-            }
             if let Err(e) = d.seats[seat].engine.move_to(domain, space) {
                 self.tell(format!("{name} can't follow {place} to {domain}: {e:?}"));
                 return;
             }
         }
         let s = &mut d.seats[seat];
-        (s.reading, s.relayed, s.replica, s.replica_asked) = (None, false, None, 0);
+        (s.reading, s.replica, s.replica_asked) = (None, None, 0);
         d.move_seat(seat, to, space);
         if won && space == 0 {
             // The app starts it anew there (web/src/worker.ts, `start`).
@@ -1409,7 +1388,6 @@ impl World {
                 to,
             } => {
                 if let Some(seat) = self.known_as(i, &from, space) {
-                    let home = s_host(&self.devices[i], &self.people);
                     let s = &mut self.devices[i].seats[seat];
                     match stage {
                         MoveStage::Copying => {
@@ -1417,9 +1395,6 @@ impl World {
                         }
                         MoveStage::Ready => s.replica = Some(to),
                         MoveStage::Moved => s.replica = None,
-                    }
-                    if stage == MoveStage::Moved && s.relayed && s.host == home {
-                        self.devices[i].unrelay(seat, false);
                     }
                 }
             }
@@ -1431,12 +1406,7 @@ impl World {
                 self.tell(format!("{name}'s home keeps no copy: {message}"));
                 if let Some(seat) = self.known_as(i, &from, space) {
                     self.devices[i].seats[seat].replica = None;
-                    self.devices[i].unrelay(seat, false);
                 }
-            }
-            Event::RelayEnded { reason } => {
-                self.tell(format!("{name}'s relay ends: {reason}"));
-                self.devices[i].unrelay(seat, true);
             }
             Event::MoveProgress {
                 from,
@@ -1455,7 +1425,7 @@ impl World {
                             moving.again_at = u64::MAX;
                             let domain = self.hosts[moving.to].domain.clone();
                             let engine = &mut self.devices[i].seats[seat].engine;
-                            if !engine.move_hub(&domain, to, pb::MoveReason::Manual, now) {
+                            if !engine.move_hub(&domain, to, now) {
                                 self.moves.remove(&(number, place));
                             }
                         }
@@ -1617,10 +1587,6 @@ impl World {
         }
         out
     }
-}
-
-fn s_host(device: &Device, people: &[Human]) -> usize {
-    people[device.person].home
 }
 
 pub fn reference_of(seat: &Seat, channel: u64, id: u64) -> Reference {

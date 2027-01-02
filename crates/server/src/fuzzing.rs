@@ -14,7 +14,7 @@ use crate::peer::{self, PeerHeader};
 use crate::webhooks::Posted;
 use crate::{
     account, calls, device_lock, doors, failover, gateway, identity, inbox, link, media, moves,
-    network, push, relay, sealed, servers, status, tickets,
+    network, push, sealed, servers, status,
 };
 
 fn with(name: HeaderName, value: &[u8]) -> Option<HeaderMap> {
@@ -22,12 +22,11 @@ fn with(name: HeaderName, value: &[u8]) -> Option<HeaderMap> {
     Some(HeaderMap::from_iter([(name, value)]))
 }
 
-/// The server a request's `Moose-Peer` header names, as each of the two
-/// that read it gives it.
-pub fn peer_header(value: &[u8]) -> Option<(Host, Option<Host>)> {
+/// The server a request's `Moose-Peer` header names.
+pub fn peer_header(value: &[u8]) -> Option<Host> {
     let headers = with(HeaderName::from_static(peer::HEADER), value)?;
     let read = PeerHeader::read(&headers, IpAddr::V4(Ipv4Addr::LOCALHOST)).ok()?;
-    Some((read.from().clone(), peer::named(&headers)))
+    Some(read.from().clone())
 }
 
 /// The hash of the session token an `Authorization` header carries.
@@ -93,19 +92,6 @@ pub fn network_list(signed: &[u8], id: &str, key: &PublicKey) -> Option<usize> {
         .map(|held| held.servers.len())
 }
 
-/// The device that signed a relayed request for `space` at `here`, and what
-/// it asked.
-pub fn relayed(
-    body: &[u8],
-    here: &Host,
-    space: u64,
-    now: u64,
-) -> Option<(PublicKey, pb::ClientFrame)> {
-    relay::asked(body, here, space, now)
-        .ok()
-        .map(|a| (a.device, a.frame))
-}
-
 pub fn sized(part: &pb::SubmitCommitPart, each: usize) -> bool {
     gateway::sized(part, each)
 }
@@ -124,13 +110,6 @@ pub fn copied(
         .take_while(|e| copy.take(e, max_bytes).is_ok());
     let taken = taken.count();
     (taken, copy.state)
-}
-
-/// Whose ticket a `RedeemTicket` sent to `here` presents: the identity, the
-/// device and the issuer.
-pub fn ticket(body: &[u8], here: &Host, now: u64) -> Option<(PublicKey, PublicKey, Host)> {
-    let read = tickets::read_presented(body, here, now).ok()?;
-    Some((read.identity, read.device, read.issuer))
 }
 
 /// The identity and the device `auth` signs in with.
@@ -203,14 +182,13 @@ pub fn quiet_ends(body: &[u8]) -> Option<i64> {
     serde_json::from_slice::<account::Quiet>(body).ok()?.ends()
 }
 
-/// Whether a copier and a relay each read `body`, which came with `status`,
-/// as another server's refusal.
-pub fn refusals(status: u16, body: &[u8], retry_after: Option<u64>) -> Option<[bool; 2]> {
+/// Whether a copier reads `body`, which came with `status`, as another
+/// server's refusal.
+pub fn refused(status: u16, body: &[u8], retry_after: Option<u64>) -> Option<bool> {
     let status = reqwest::StatusCode::from_u16(status).ok()?;
     let pulled = peer::refusal(status, body, retry_after);
     let _ = moves::later(&pulled);
-    let refused = matches!(pulled, peer::PullError::Refused { .. });
-    Some([refused, relay::refusal(body).is_some()])
+    Some(matches!(pulled, peer::PullError::Refused { .. }))
 }
 
 /// Who sent the item an inbox's post holds.

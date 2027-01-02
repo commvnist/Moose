@@ -295,7 +295,7 @@ it: without it, the friend couldn't answer. With it, the friend's app reaches
 your server as anyone with the link does. A new link reaches friends the next
 time your people's apps are open, while the old one still works. Someone from
 elsewhere who wants to add one of your people first needs the link, pasted
-under "Add a server", or your member adds them instead.
+under "Add a server".
 
 So a new link doesn't shut out your people's friends. If one of them gave the
 link away, whoever has them as a friend must remove or block them first, and
@@ -1067,12 +1067,10 @@ backup is made. They are kept in `/opt/moose/.env`.
 | `MOOSE_PUBLIC_IP` | where the name points | The address apps send calls to: this machine's public one |
 | `MOOSE_HUB_MOVES` | `true` | Whether conversations may move between this server and others |
 | `MOOSE_REPLICAS` | `true` | Whether this server keeps copies of its members' conversations on other servers |
-| `MOOSE_RELAY` | `true` | Whether members' traffic to those conversations goes through this server |
 | `MOOSE_FAILOVER` | `true` | Whether a conversation may go on here when its own server is gone |
 | `MOOSE_HOST_FOR_MEMBERS` | `false` | Whether conversations between members without an account here may move here |
 | `MOOSE_ACCOUNTS_FOR_HOSTED` | `true` | Whether people invited to a community that moved here may make an account |
 | `MOOSE_CALLS_ON_443` | `no`; `yes` on servers installed since 0.16 | Whether [calls also work on networks that allow only web pages](#calls-on-restricted-networks) |
-| `MOOSE_FEDERATED_CALLS` | `true` | Whether calls may use another server's call service, and others this one's |
 | `MOOSE_NETWORK_SERVERS` |  | The other servers of a network this server keeps, with commas between |
 | `MOOSE_NETWORK` |  | The invite of a network this server joined |
 | `MOOSE_GROUP_MODE` | `shared` | How channels are encrypted: shared, or per-channel if sharing must be off |
@@ -1392,11 +1390,7 @@ vanishes without closing its connection, as a phone that is switched off or
 loses its network does, the server notices after the next message for it and
 wakes it within about half a minute. It takes up to two minutes when the
 device still answers but the app sleeps. What waits for this is kept in
-memory only, so a restart of the server drops it. In a conversation on another
-server that the app reaches through yours, as it normally does
-(`MOOSE_RELAY`), a phone that loses its connection counts as connected for up
-to two minutes. Messages sent in that time may not notify it; the next one
-after it does. A message from another server
+memory only, so a restart of the server drops it. A message from another server
 that comes just as yours restarts may wake nobody either; it is there once the
 app is opened.
 

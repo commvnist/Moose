@@ -418,12 +418,10 @@ MOOSE_NOTICE_URL||An https address of yours that is told when something is wrong
 MOOSE_PUBLIC_IP||The address apps send calls to: this machine's public one
 MOOSE_HUB_MOVES|true|Whether conversations may move between this server and others
 MOOSE_REPLICAS|true|Whether this server keeps copies of its members' conversations on other servers
-MOOSE_RELAY|true|Whether members' traffic to those conversations goes through this server
 MOOSE_FAILOVER|true|Whether a conversation may go on here when its own server is gone
 MOOSE_HOST_FOR_MEMBERS|false|Whether conversations between members without an account here may move here
 MOOSE_ACCOUNTS_FOR_HOSTED|true|Whether people invited to a community that moved here may make an account
 MOOSE_CALLS_ON_443||Whether calls also work on networks that allow only web pages (yes or no)
-MOOSE_FEDERATED_CALLS|true|Whether calls may use another server's call service, and others this one's
 MOOSE_NETWORK_SERVERS||The other servers of a network this server keeps, with commas between
 MOOSE_NETWORK||The invite of a network this server joined
 MOOSE_GROUP_MODE|shared|How channels are encrypted: shared, or per-channel if sharing must be off

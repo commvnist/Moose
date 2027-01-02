@@ -48,6 +48,18 @@ do nothing any more, and the update removes the Valkey container.
   device that is signed in, your password or your recovery key. If you chose
   friends for this, they can't help any more: make sure you have your
   recovery key.
+- **Calls on another server.** A call runs on the server its conversation is on,
+  always. `MOOSE_FEDERATED_CALLS` does nothing any more.
+- **Conversations that move by themselves to a nearer server.** You can still
+  move one by hand, and one whose server is gone still goes on at a copy. Apps
+  no longer time how far servers are, and a server no longer publishes how busy
+  it is.
+- **Passing traffic on to other servers.** Your app connects to the server a
+  conversation is on, which then sees your network address, rather than through
+  your own. `MOOSE_RELAY` does nothing any more.
+- **Looking people up on servers you don't use.** To add somebody from another
+  server as a friend, your app has to be signed in to that server. Until now
+  your own server asked there for you.
 
 ### Changed
 

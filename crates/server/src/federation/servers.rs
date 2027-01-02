@@ -1,6 +1,5 @@
 //! This server as other servers and apps see it: its server key, the card
-//! that publishes it, the probe apps time their round trips with, and
-//! reading other servers' cards.
+//! that publishes it, and reading other servers' cards.
 //!
 //! The key is made on the first start and kept in the database, so every
 //! process serving the domain signs with the same one. A card read from
@@ -9,12 +8,12 @@
 //! 0002's rules for fetching what another server publishes).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::State;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt as _;
 use moose_crypto::keys::{PublicKey, Purpose, SigningKey};
@@ -26,14 +25,12 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use url::Url;
 
-use crate::account::Failure;
+use crate::App;
 use crate::config::Config;
 use crate::doors::{Door, Give};
 use crate::error::ServerError;
-use crate::gateway::client_ip;
 use crate::limits::{Episodes, Limiter, Places};
 use crate::public_only::PublicOnly;
-use crate::{App, community};
 
 /// How long a card read from another server is used before it is read
 /// again: as long as its server says it may be cached.
@@ -58,65 +55,11 @@ const PEER_KEPT_DAYS: i32 = 90;
 const KEYS_EVERY: Duration = Duration::from_secs(3600);
 const KEYS_AT_ONCE: usize = 8;
 
-/// How often the load card is measured and signed again.
-pub const LOAD_EVERY: Duration = Duration::from_secs(60);
-
 /// This server's key and card.
 pub struct ServerIdentity {
     key: SigningKey,
     /// The signed card, as served.
     card: axum::body::Bytes,
-    domain: String,
-    /// The signed load card, as served, and the CPU time this process had
-    /// used when it was measured.
-    load: Mutex<(axum::body::Bytes, CpuSample)>,
-}
-
-/// The CPU time this process had used, in nanoseconds, at an instant;
-/// `None` where the system doesn't say.
-#[derive(Clone, Copy)]
-struct CpuSample {
-    at: Instant,
-    used_ns: Option<u64>,
-}
-
-impl CpuSample {
-    fn now() -> Self {
-        Self {
-            at: Instant::now(),
-            used_ns: cpu_used_ns(),
-        }
-    }
-}
-
-/// The CPU time every thread of this process has used, in nanoseconds:
-/// user and system time from Linux's `/proc/self/stat`; `None` elsewhere.
-fn cpu_used_ns() -> Option<u64> {
-    // Clock ticks per second (USER_HZ, `getconf CLK_TCK`): 100 on x86-64 and Arm, where the server runs; reading sysconf would need a dependency the server doesn't have.
-    const TICKS_PER_SECOND: u64 = 100;
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    // The command name, field 2, is in parentheses and may hold spaces or
-    // parentheses itself, so fields are counted from after the last ')'.
-    // That text starts at field 3, so utime (14) and stime (15) are the
-    // 12th and 13th words.
-    let mut fields = stat
-        .get(stat.rfind(')')? + 1..)?
-        .split_whitespace()
-        .skip(11);
-    let user: u64 = fields.next()?.parse().ok()?;
-    let system: u64 = fields.next()?.parse().ok()?;
-    Some((user + system) * (1_000_000_000 / TICKS_PER_SECOND))
-}
-
-/// The share of `cpus` CPUs, in percent, left unused by a process that
-/// used `used_ns` of CPU time over `wall_ns`.
-fn cpu_spare_pct(used_ns: u64, wall_ns: u64, cpus: u64) -> u32 {
-    let capacity = u128::from(wall_ns) * u128::from(cpus.max(1));
-    if capacity == 0 {
-        return 100;
-    }
-    let busy = (u128::from(used_ns) * 100 / capacity).min(100);
-    100 - busy as u32
 }
 
 impl ServerIdentity {
@@ -149,7 +92,6 @@ impl ServerIdentity {
             accepts: Some(pb::ServerAccepts {
                 hosting: true,
                 replicas: config.replicas,
-                calls: config.federated_calls && config.livekit.is_some(),
                 members: config.hub_moves && config.host_for_members,
                 community_copies: config.replicas,
                 friends_doors: true,
@@ -160,51 +102,7 @@ impl ServerIdentity {
             .sign(Purpose::ServerCard, card.encode_to_vec())
             .encode_to_vec()
             .into();
-        // Until the first measurement, a second after start, none is spare.
-        let unmeasured = pb::LoadCard {
-            domain: config.domain.to_string(),
-            at: crate::gateway::now_seconds(),
-            cpu_spare_pct: 0,
-        };
-        let unmeasured = key
-            .sign(Purpose::LoadCard, unmeasured.encode_to_vec())
-            .encode_to_vec()
-            .into();
-        Ok(Self {
-            key,
-            card,
-            domain: config.domain.to_string(),
-            load: Mutex::new((unmeasured, CpuSample::now())),
-        })
-    }
-
-    /// Measures the CPU this process used since the last measurement and
-    /// signs a new load card with it. Where the system doesn't tell this
-    /// process's CPU time, the card says none is spare, so apps never
-    /// choose this server for a conversation by a load it can't see.
-    pub fn measure_load(&self) {
-        let now = CpuSample::now();
-        let mut load = self.load.lock().expect("load lock");
-        let last = load.1;
-        let spare = match (now.used_ns, last.used_ns) {
-            (Some(used), Some(before)) => {
-                let wall = now.at.duration_since(last.at).as_nanos();
-                let cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
-                cpu_spare_pct(
-                    used.saturating_sub(before),
-                    u64::try_from(wall).unwrap_or(u64::MAX),
-                    cpus,
-                )
-            }
-            _ => 0,
-        };
-        let card = pb::LoadCard {
-            domain: self.domain.clone(),
-            at: crate::gateway::now_seconds(),
-            cpu_spare_pct: spare,
-        };
-        let signed = self.key.sign(Purpose::LoadCard, card.encode_to_vec());
-        *load = (signed.encode_to_vec().into(), now);
+        Ok(Self { key, card })
     }
 
     pub fn public(&self) -> PublicKey {
@@ -235,40 +133,6 @@ pub async fn card(State(app): State<Arc<App>>) -> Response {
         app.server.card.clone(),
     )
         .into_response()
-}
-
-/// `GET /.well-known/moose/load`: this server's signed load card, as
-/// measured in the last minute. Any site may read it.
-pub async fn load_card(State(app): State<Arc<App>>) -> Response {
-    let card = app.server.load.lock().expect("load lock").0.clone();
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/x-protobuf"),
-            (header::CACHE_CONTROL, "max-age=60"),
-        ],
-        card,
-    )
-        .into_response()
-}
-
-/// `GET /v1/probe`: nothing, as fast as possible, for an app timing its
-/// round trip here. Nothing of the caller is kept or logged beyond its
-/// network's rate limit, held in memory.
-pub async fn probe(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Result<Response, Failure> {
-    let ip = client_ip(app.config.behind_proxy, peer, &headers);
-    app.network_limits
-        .take(&community::prefix(ip), Instant::now())
-        .map_err(Failure::limited)?;
-    Ok((
-        StatusCode::NO_CONTENT,
-        [(header::CACHE_CONTROL, "no-store")],
-    )
-        .into_response())
 }
 
 /// A failure reading another server's card.
@@ -317,7 +181,6 @@ pub struct Peers {
     /// slowly keeps no more than these waiting.
     waiting: Arc<Places<Host>>,
     strangers: Strangers,
-    people: People,
 }
 
 /// A door a request gave as its sender's, and that sender.
@@ -374,16 +237,6 @@ fn astray(response: &reqwest::Response) -> bool {
 const WAITING_FOR_ONE: usize = 50;
 const WAITING_OF_ONE: usize = 100;
 const WAITING: usize = 1000;
-/// And of one person this server serves, for the server of a call.
-const WAITING_OF_PERSON: usize = 5;
-
-/// What people this server serves, who showed who they are, may make it
-/// read: apart from strangers, so that none of those holds up their calls.
-struct People {
-    by_person: Limiter<[u8; 32]>,
-    waiting: Arc<Places<[u8; 32]>>,
-}
-
 /// What requests that nothing yet shows to be from a server may make this
 /// one read: cards of names it never read one from. The wide network keeps
 /// one hoster's customer from using up what there is for everyone.
@@ -468,11 +321,6 @@ impl Peers {
             reading: Mutex::default(),
             waiting: Places::new(WAITING_FOR_ONE, WAITING),
             strangers: Strangers::default(),
-            people: People {
-                // One for each unknown server whose call somebody joins.
-                by_person: Limiter::new(1.0 / 60.0, 10.0),
-                waiting: Places::new(WAITING_OF_PERSON, WAITING),
-            },
         }
     }
 
@@ -489,19 +337,6 @@ impl Peers {
     ) -> Result<PublicKey, NoKey> {
         let within = |now| self.strangers.may_have_read(ip, now);
         let waits = || self.strangers.waiting.take(crate::community::site(ip));
-        self.key_within(domain, again, waits, within).await
-    }
-
-    /// As [`Peers::key`], for `person`, whom this server serves and who
-    /// showed it, within what one person may have read and waiting.
-    pub async fn key_for_person(
-        &self,
-        domain: &Host,
-        again: bool,
-        person: &PublicKey,
-    ) -> Result<PublicKey, NoKey> {
-        let waits = || self.people.waiting.take(*person.as_bytes());
-        let within = |now| self.people.by_person.take(person.as_bytes(), now);
         self.key_within(domain, again, waits, within).await
     }
 
@@ -916,32 +751,6 @@ impl Peers {
         Ok((response.status(), body))
     }
 
-    /// As [`Peers::post`], for an answer that streams: the response once
-    /// its head came within `timeout`, its body read by the caller, for at
-    /// most `lasting`.
-    pub async fn post_streaming(
-        &self,
-        domain: &Host,
-        path: &str,
-        (signature, give): (&str, Give<'_>),
-        body: Vec<u8>,
-        timeout: Duration,
-        lasting: Duration,
-    ) -> Result<reqwest::Response, String> {
-        let body = axum::body::Bytes::from(body);
-        let door = self.door_for(domain, give).await;
-        let request = |client: &reqwest::Client, url| {
-            self.signed(client.post(url), signature, door)
-                .header(header::CONTENT_TYPE, "application/x-protobuf")
-                .body(body.clone())
-                .timeout(lasting)
-        };
-        tokio::time::timeout(timeout, self.ask(domain, path, request))
-            .await
-            .map_err(|_| format!("it didn't answer within {timeout:?}"))?
-            .map_err(said)
-    }
-
     /// `GET path` at `domain`, unsigned, under the same fetch rules as
     /// [`Peers::get`]: what a server publishes to anyone.
     pub async fn get_public(
@@ -956,32 +765,8 @@ impl Peers {
         body_within(answer, max_bytes).await
     }
 
-    /// As [`Peers::get_public`], and through `door` where that server isn't
-    /// reached as this one knows it; `None` where something other than Moose
-    /// answered. The door isn't kept: only an app here vouches for it.
-    pub(crate) async fn get_published(
-        &self,
-        domain: &Host,
-        path: &str,
-        door: Option<&Door>,
-        timeout: Duration,
-        max_bytes: usize,
-    ) -> Result<Option<Answer>, String> {
-        let request = |client: &reqwest::Client, url| client.get(url).timeout(timeout);
-        let mut answer = self.ask(domain, path, request).await;
-        if answer.as_ref().is_ok_and(astray)
-            && let Some(door) = door
-        {
-            let (client, url) = self.locate(domain, path, Some(door));
-            answer = request(client, url).send().await;
-        }
-        if answer.as_ref().is_ok_and(astray) {
-            return Ok(None);
-        }
-        body_within(answer, max_bytes).await.map(Some)
-    }
-
-    async fn read(&self, domain: &Host) -> Result<Card, String> {
+    /// `domain`'s card, read now.
+    pub(crate) async fn read(&self, domain: &Host) -> Result<Card, String> {
         let answer = self.ask(domain, CARD_PATH, |client, url| client.get(url));
         card_of(answer.await, domain).await
     }
@@ -1242,7 +1027,7 @@ mod tests {
         // Never answers.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let names: Vec<Host> = (0..4)
+        let names: Vec<Host> = (0..3)
             .map(|n| Host::parse(&format!("n{n}.example")).unwrap())
             .collect();
         let peers = Peers::new(
@@ -1250,7 +1035,7 @@ mod tests {
             None,
         );
         let key = SigningKey::generate().public();
-        for name in &names[..3] {
+        for name in &names {
             let card = Card {
                 key,
                 networks: vec![],
@@ -1269,13 +1054,6 @@ mod tests {
             .iter()
             .filter(|a| matches!(a, Err(NoKey::Limited(_))));
         assert_eq!(refused.count(), 5);
-        // Nor does one person have many wait, whom this server serves.
-        let asks = (0..WAITING_OF_PERSON + 2).map(|_| peers.key_for_person(&names[3], false, &key));
-        let answers = futures_util::future::join_all(asks).await;
-        let refused = answers
-            .iter()
-            .filter(|a| matches!(a, Err(NoKey::Limited(_))));
-        assert_eq!(refused.count(), 2);
     }
 
     /// Whether anything connects to `listener` within 200 ms.
@@ -1328,15 +1106,6 @@ mod tests {
         errors.push(peers.key(&domain, false).await.unwrap_err().to_string());
         let posted = peers.post(&domain, "/v1/x", ("", Give::Nothing), Vec::new(), within, 5);
         errors.push(posted.await.unwrap_err());
-        let streamed = peers.post_streaming(
-            &domain,
-            "/v1/x",
-            ("", Give::Nothing),
-            Vec::new(),
-            within,
-            within,
-        );
-        errors.push(streamed.await.unwrap_err());
         for error in errors {
             for told in ["far.example", "/v1/x", &address.port().to_string()] {
                 assert!(!error.contains(told), "{error}");
@@ -1367,39 +1136,5 @@ mod tests {
             .await;
         assert!(!reached(&inside).await, "the server followed the answer");
         assert_eq!(answer.ok().map(|a| a.status.as_u16()), Some(307));
-    }
-
-    #[test]
-    fn spare_cpu_is_the_share_of_every_cpu_left_unused() {
-        let second = 1_000_000_000;
-        // Half a second of one CPU's time in a second, on four CPUs.
-        assert_eq!(cpu_spare_pct(second / 2, second, 4), 88);
-        // Busier than all four: none spare.
-        assert_eq!(cpu_spare_pct(5 * second, second, 4), 0);
-        assert_eq!(cpu_spare_pct(0, 0, 4), 100);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn cpu_time_counts_every_thread_of_the_process() {
-        let before = cpu_used_ns().expect("Linux reports CPU time");
-        // As long as it takes to be given that much: a busy machine may give
-        // a thread a tenth of the time that passes.
-        let mine = || {
-            let told = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
-            let used = told.split_whitespace().next().unwrap();
-            used.parse::<u64>().unwrap()
-        };
-        let work = move || {
-            while mine() < 300_000_000 {
-                std::hint::black_box(0u64);
-            }
-        };
-        std::thread::spawn(work).join().unwrap();
-        let used = cpu_used_ns().unwrap() - before;
-        assert!(
-            used >= 280_000_000,
-            "{used} ns counted for 300 ms of another thread's work"
-        );
     }
 }

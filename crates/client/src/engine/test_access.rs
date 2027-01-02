@@ -128,11 +128,6 @@ impl Engine {
         self.out.requests.set_reads_only(self.session.is_reading());
     }
 
-    pub(crate) fn set_relaying_state(&mut self, relaying: bool) {
-        self.session.seem_relaying(relaying);
-        self.out.requests.set_reads_only(self.session.is_reading());
-    }
-
     pub(crate) fn set_published(&mut self, published: bool) {
         self.session.set_published(published);
     }

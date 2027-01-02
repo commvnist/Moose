@@ -252,7 +252,6 @@ import {
   lost,
   LOST,
   lostIn,
-  mayTime,
   active,
   setActive,
   atHome,
@@ -282,9 +281,7 @@ import {
   sentOn,
   eachSaysTheOther,
 } from "./worker/conn";
-import { timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
-import { startPlacing } from "./worker/placing";
 import { askForCopies, backToHub, closeIfIdle, copyAnswered, neededFor, openedForCopy } from "./worker/copies";
 import { askReplica, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
@@ -326,13 +323,13 @@ import { P } from "./shared/permissions";
 import { noAnswer, refusalOf } from "./shared/refusal";
 import { SignIns, type Ordered } from "./shared/signins";
 import { ONE_AT_A_TIME } from "./shared/turns";
-import { ShutOut, anyDoorOf, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, spare, takeWays, waysOf } from "./shared/ways";
+import { ShutOut, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, spare, takeWays, waysOf } from "./shared/ways";
 import { account, Unknown, lookUp, documentAt, answerOf, knownHeld, confirmed, unconfirmed, unanswered, confirmedNow, verified, confirmedVersion, HOME_TIMEOUT_MS, LOOK_BACK_MS, ACCOUNT_TIMEOUT_MS, begun, limitOf, allow, refusal, forgetContact, noteFriend, setFriend } from "./worker/friends";
 import { MOVE_TIMEOUT_MS, ASK_TIMEOUT_MS, unreached, moveWaits, moveWaitsFor, notMoved, within, otherHomes, followMove, joinSpaceAt, giveWay, moveConversation } from "./worker/moving";
 import { viewing, readTimer, marksOf, markSeen, badges, conversationBadge, startReading, setViewing, setReadTimer } from "./worker/reading";
 
 // Before anything else runs: what features call upwards.
-join({ tellFriends, syncInbox, viewOf: (session) => viewsSvc.viewOf(session), keepChoice, syncVault, settleStatuses: () => statuses.settle(), wakeAnew: (key, s) => notices.wake(key, s, true), api, admissionBody, published, authed, persist, push, after, afterSpace, flush, lookAnew, startSpace, callHolds, connAt, connFor, close, returnCommunity: (c, s) => returnCommunity(c, s, start), readFrom, unrelay });
+join({ tellFriends, syncInbox, viewOf: (session) => viewsSvc.viewOf(session), keepChoice, syncVault, settleStatuses: () => statuses.settle(), wakeAnew: (key, s) => notices.wake(key, s, true), api, admissionBody, published, authed, persist, push, after, afterSpace, flush, lookAnew, startSpace, callHolds, connAt, connFor, close, returnCommunity: (c, s) => returnCommunity(c, s, start), readFrom });
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -2442,129 +2439,13 @@ async function postSealed(c: Conn, session: Session, request: Sealed, goesOn: ()
   then();
 }
 
-/// Hands a call's event to the page, which holds LiveKit's room; a ticket
-/// for a call held on another server is redeemed there first.
+/// Hands a call's event to the page, which holds LiveKit's room.
 function callEvent(where: string, event: EngineEvent): boolean {
   if (event.type === "callToken" || event.type === "callKeys" || event.type === "callPeople" || event.type === "callLeft") {
-    if (event.type === "callLeft") callRetried.delete(`${where}#${event.channel}`);
     postMessage({ type: "call", where, event } satisfies Push);
     return true;
   }
-  if (event.type === "callTicket") {
-    void redeemTicket(where, event);
-    return true;
-  }
   return false;
-}
-
-// -- Choosing a call's server -------------------------------------------------
-
-/// How much nearer another server must be than the conversation's host
-/// for the call to go there: within it, the host serves as before.
-const CALL_SERVER_MARGIN_MS = 10;
-
-/// Calls whose ticket was refused once and were asked for again at their
-/// host, by `where#channel`.
-const callRetried = new Set<string>();
-
-/// As `timeServer`, null too when the server doesn't run calls for
-/// others.
-async function callServerRoundTrip(origin: string, domain: string): Promise<number | null> {
-  const timed = await timeServer(origin, domain);
-  return timed?.calls ? timed.ms : null;
-}
-
-/// The server whose LiveKit `channel`'s call at `where` should use, by
-/// this device's round trips: the conversation's host, or the one
-/// answering sooner by more than the margin of the homes of its members
-/// (that `mayTime` allows) that serve every one of them and the host's network peers (as it last
-/// listed them) that its log names to keep copies. A call under way, or a
-/// community's, stays with its host, which names the server it already
-/// uses.
-async function chooseCallServer(where: string, channel: number): Promise<string> {
-  const space = where.includes("/") ? findSpace(where) : null;
-  const host = space ? hubOf(space).host : (conns.get(where)?.community?.host ?? where);
-  const hub = serverName(host);
-  const view = space?.screen.view;
-  if (!view?.community) return hub;
-  if (view.community.channels.find((c) => c.id === channel)?.voice.length) return hub;
-  const members = view.community.members;
-  /// Whether `domain` serves `member`: its home, or a member of the
-  /// server's own community, as this device's copy of that community's
-  /// log says.
-  const serves = (domain: string, member: { id: string; address: string }) => {
-    if (domainOf(member.address) === domain) return true;
-    const there = conns.get(hostNaming(conns.keys(), domain) ?? "");
-    return there?.screen.view?.community?.members.some((m) => m.id === member.id) ?? false;
-  };
-  const homes = new Set(members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null && d !== hub));
-  const candidates = [...homes].filter((home) => mayTime(home) && members.every((m) => serves(home, m)));
-  // A peer redeems the host's tickets for anyone, so it needn't serve them.
-  const keepers = view.community.replicaServers;
-  for (const peer of networkOf(host)) {
-    if (peer !== hub && keepers.includes(peer) && !candidates.includes(peer)) candidates.push(peer);
-  }
-  if (candidates.length === 0) return hub;
-  const [atHub, ...elsewhere] = await Promise.all([
-    callServerRoundTrip(originOf(host), hub),
-    ...candidates.map((home) => callServerRoundTrip(originOf(home), home)),
-  ]);
-  let best: { domain: string; ms: number } | null = null;
-  candidates.forEach((domain, i) => {
-    const ms = elsewhere[i];
-    if (ms !== null && (best === null || ms < best.ms)) best = { domain, ms };
-  });
-  const chosen = best as { domain: string; ms: number } | null;
-  if (!chosen) return hub;
-  if (atHub !== null && chosen.ms + CALL_SERVER_MARGIN_MS >= atHub) return hub;
-  return chosen.domain;
-}
-
-/// Presents a call's ticket at the server holding the call and hands its
-/// LiveKit token to the page. Refused there, the call is asked for once
-/// more at its host, which may name its own LiveKit; refused again, it
-/// ends with the reason.
-async function redeemTicket(where: string, event: { channel: number; via: string; redeem: string }) {
-  const key = `${where}#${event.channel}`;
-  const end = (message: string) => {
-    callRetried.delete(key);
-    const sending = sessionOf(where);
-    sending?.session.leave_call(event.channel, Date.now());
-    sending?.flush();
-    postMessage({ type: "call", where, event: { type: "callLeft", channel: event.channel, message } } satisfies Push);
-  };
-  const again = (message: string) => {
-    const sending = sessionOf(where);
-    if (callRetried.has(key) || !sending) return end(message);
-    callRetried.add(key);
-    sending.session.join_call(event.channel, serverName(sending.host), Date.now());
-    sending.flush();
-  };
-  let response: Response;
-  try {
-    response = await fetch(`${originOf(event.via)}/v1/calls/ticket`, {
-      method: "POST",
-      headers: { "content-type": "application/x-protobuf" },
-      body: unb64(event.redeem) as BufferSource,
-      signal: AbortSignal.timeout(CARD_TIMEOUT_MS),
-    });
-  } catch {
-    return again(`This call is on ${event.via}, which can't be reached right now.`);
-  }
-  if (!response.ok) {
-    const refusal = (await response.json().catch(() => null)) as { code?: string; message?: string } | null;
-    const message = refusal?.message ?? noAnswer(event.via, response.status);
-    if (refusal?.code === "TICKET_NOT_SERVED" || refusal?.code === "UNAVAILABLE") return again(message);
-    return end(message);
-  }
-  const token = (await response.json().catch(() => null)) as { livekit_url: string; token: string; room: string } | null;
-  if (!token) return again(`${event.via} gave no answer that could be read.`);
-  callRetried.delete(key);
-  postMessage({
-    type: "call",
-    where,
-    event: { type: "callToken", channel: event.channel, url: token.livekit_url, token: token.token, room: token.room },
-  } satisfies Push);
 }
 
 /// What a community's session tells of the community: none comes from a
@@ -2720,7 +2601,6 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         // another community there doesn't start it; the home's own
         // connection does, even one signed in with a member key (after a
         // move home to a community known by one, there may be no other).
-        if (c.via === null && c.host === saved?.home) relayAll();
         if (c.via === null && c.host === saved?.home) {
           void askHomesDoor().catch((error: unknown) => console.warn("moose: the home didn't say its door:", error));
           void syncInbox();
@@ -2752,10 +2632,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           c.keeping.splice(asked, 1)[0].done(event);
           break;
         }
-        if (!copyAnswered(c, event)) {
-          const s = replicaAnswered(c, event);
-          if (s) relay(s);
-        }
+        if (!copyAnswered(c, event)) replicaAnswered(c, event);
         break;
       }
       case "wakeRefused":
@@ -5517,9 +5394,6 @@ function hostCommunity(
     moving: null,
     of: c.host,
     reading: null,
-    relayed: false,
-    relayFailedAt: 0,
-    placementFailed: new Set(),
   };
   c.community = s;
   if (c.member && at.host === c.host) {
@@ -5577,7 +5451,6 @@ function followCommunity(c: Conn, domain: string, space: string) {
   const session = engineOf(c);
   if (!host || !kept || !session) return;
   const s = c.community;
-  if (s?.relayed) return;
   try {
     session.move_to(domain, space);
   } catch (e) {
@@ -7223,9 +7096,6 @@ function openSpace(key: string) {
     moving: null,
     of: null,
     reading: null,
-    relayed: false,
-    relayFailedAt: 0,
-    placementFailed: new Set(),
   };
   c.spaces.set(key, s);
   startSpace(c, s, kept.snapshot ? restore(key, kept.snapshot, host) : null, kept.intent);
@@ -7400,12 +7270,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         if (!readOnly(s)) {
           if (!event.member && kept?.intent && kept.intent !== s.began) {
             // Saved before the join landed, or invited again since this
-            // session began: join with the intent kept, at the group's own
-            // server, as the home relays only for members.
-            if (s.relayed) {
-              unrelay(c, s, true);
-              return;
-            }
+            // session began: join with the intent kept.
             // Invites a member had still to send ended with that membership.
             if (kept.intent.includes('"join"')) kept.invites = [];
             startSpace(c, s, null, kept.intent);
@@ -7428,10 +7293,6 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
             // The invite sent when the connection dropped is lost, and the
             // others may wait in the session still, where resuming would
             // add them twice. One restored from what it saves holds none.
-            if (s.relayed) {
-              unrelay(c, s, true);
-              return;
-            }
             startSpace(c, s, restore(s.key, b64(s.session!.snapshot()), c.host), kept.intent);
             return;
           }
@@ -7528,9 +7389,6 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         break;
       case "superseded":
         giveWay(c, s, event.domain, event.space);
-        return;
-      case "relayEnded":
-        unrelay(c, s, true);
         return;
       case "moveRefused":
         s.moving?.({ message: event.message, again: event.again });
@@ -8513,53 +8371,16 @@ function heardScreen(): HomeScreen["heardMove"] {
 
 // -- Friends and the inbox ------------------------------------------------------
 
-/// Reads under way through the home, and those waiting for a place: a
-/// community's profiles are all wanted at once.
-let viaHome = 0;
-const viaHomeNext: (() => void)[] = [];
-const VIA_HOME_AT_ONCE = 6;
-/// Whether the home says that a server is away, or gives or denies what was
-/// asked of it.
-async function answerOfHome(response: Response): Promise<"away" | "answer"> {
-  const type = response.headers.get("content-type") ?? "";
-  // Only its own 404 says that nobody has the name.
-  if (response.ok || (response.status === 404 ? type.startsWith("application/json") : response.status < 500)) return "answer";
-  // Caddy answers so too while the home itself is away.
-  const said = (await response
-    .clone()
-    .json()
-    .catch(() => null)) as { code?: string } | null;
-  if (response.status === 502 && said?.code === "UNAVAILABLE") return "away";
-  throw new Problem("Your server can't be reached right now. Try again in a moment.");
-}
-
-/// What `domain`'s server publishes of `name`: from it, where this device
-/// deals with it, else through the home. Null where that server is away.
-/// Throws where the one asked doesn't answer.
+/// What `domain`'s server publishes of `name`; null for a server that this
+/// device doesn't deal with. Throws where the one asked doesn't answer.
 /// `fresh`: past every cache.
 async function published(domain: string, what: "id" | "profile" | "rotation", name: string, fresh = false): Promise<Response | null> {
-  const path = `${what}/${encodeURIComponent(name)}`;
-  const from = (host: string) =>
-    fetch(`${host && originOf(host)}/.well-known/moose/${path}`, {
-      cache: what !== "id" ? "no-store" : fresh ? "reload" : "default",
-      signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
-    });
-  const known = domain === serverName(saved!.home) ? "" : knownHost(domain);
-  if (known !== null) return from(known);
-  if (viaHome >= VIA_HOME_AT_ONCE) await new Promise<void>((next) => viaHomeNext.push(next));
-  else viaHome++;
-  try {
-    // Whoever asks from a private server gave its door along, which the home
-    // needs to get in there.
-    const door = anyDoorOf(domain);
-    const response = await account("GET", `/v1/account/elsewhere/${domain}/${path}`, undefined, door ? { "moose-door-there": door } : {});
-    if (what === "rotation") return response.status === 200 || response.status === 204 ? response : null;
-    return (await answerOfHome(response)) === "away" ? null : response;
-  } finally {
-    const next = viaHomeNext.shift();
-    if (next) next();
-    else viaHome--;
-  }
+  const host = domain === serverName(saved!.home) ? "" : knownHost(domain);
+  if (host === null) return null;
+  return fetch(`${host && originOf(host)}/.well-known/moose/${what}/${encodeURIComponent(name)}`, {
+    cache: what !== "id" ? "no-store" : fresh ? "reload" : "default",
+    signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+  });
 }
 
 // -- Friends whose keys or homes change ------------------------------------------
@@ -8840,8 +8661,6 @@ async function livesAt(friend: FriendEntry, home: string): Promise<boolean> {
   return false;
 }
 
-startPlacing();
-
 // -- Keeping connections alive -------------------------------------------------
 
 startFailingOver();
@@ -8965,10 +8784,9 @@ const SPEAK_AFTER_MS = 1000;
 let speakTimer: ReturnType<typeof setTimeout> | undefined;
 
 /// Whether this device has a wake set at `c`'s server: others needn't know
-/// that its app runs. For a conversation relayed through `c` it is set at
-/// that one's own server.
+/// that its app runs.
 const wokenOver = (c: Conn) =>
-  [c, ...[...c.spaces.values()].filter((s) => !s.relayed)].some(
+  [c, ...c.spaces.values()].some(
     (k) => k.wakeAsked && !["due", "failed", "none"].includes(k.wakeAsked),
   );
 
@@ -8977,8 +8795,7 @@ function speak() {
   sayWhere((c) => c.gotAt >= c.sentAt);
 }
 
-/// Whether a ServerFrame (gateway.proto) is the event of a message. One
-/// passed on from a conversation's own server isn't: no wake waits for it.
+/// Whether a ServerFrame (gateway.proto) is the event of a message.
 function tellsOfMessage(frame: Uint8Array): boolean {
   if (frame[0] !== 0x1a) return false; // event
   let at = 1;
@@ -8998,84 +8815,6 @@ setInterval(() => {
   if (slept) networkBack();
   else keepOpen();
 }, TICK_MS);
-
-// -- Relaying through the home ------------------------------------------------------
-
-/// How long after relaying a conversation failed it is tried again.
-const RELAY_AGAIN_MS = 10 * 60 * 1000;
-
-/// Reaches conversation `s` through this account's home, which keeps its
-/// replica, rather than at its hub: unless the device keeps a connection
-/// to the hub for its community anyway, or relaying it failed lately.
-/// The hub's connection closes once nothing else uses it.
-function relay(s: Space) {
-  const replica = saved?.spaces[s.key]?.replica;
-  const home = saved && spaceConn(saved.home);
-  if (
-    !saved ||
-    !replica ||
-    !home?.signedIn ||
-    replica.host !== saved.home ||
-    !s.session ||
-    s.reading ||
-    s.moving ||
-    s.host === saved.home ||
-    saved.servers[s.host] ||
-    Date.now() - s.relayFailedAt < RELAY_AGAIN_MS
-  ) {
-    return;
-  }
-  try {
-    s.session.relay_through(serverName(replica.host), replica.space);
-  } catch {
-    return;
-  }
-  const hub = connOf(s);
-  hub?.spaces.delete(s.key);
-  if (s.wakeTimer) clearTimeout(s.wakeTimer);
-  s.wakeTimer = null;
-  s.reading = { host: s.host, space: s.space };
-  s.relayed = true;
-  s.host = replica.host;
-  s.space = replica.space;
-  home.spaces.set(s.key, s);
-  s.session.open_space(Date.now());
-  afterSpace(home, s);
-  if (hub && !neededFor(hub) && !saved.servers[hub.host]) close(hub);
-  push();
-}
-
-/// Relays every conversation that can be, once the home signed in.
-function relayAll() {
-  for (const c of allConns()) {
-    for (const s of [...c.spaces.values()]) relay(s);
-  }
-}
-
-/// Stops relaying conversation `s` through the home `home`, and reaches
-/// its hub directly: after the relay ended (`failed`, so it isn't tried
-/// again for a while), or once the home keeps no replica of it.
-function unrelay(home: Conn, s: Space, failed: boolean) {
-  if (!s.relayed || !s.session?.back_to_hub()) return;
-  // The relay's end goes to the home before the session leaves it.
-  afterSpace(home, s);
-  if (s.wakeTimer) clearTimeout(s.wakeTimer);
-  s.wakeTimer = null;
-  home.spaces.delete(s.key);
-  const hub = s.reading!;
-  s.host = hub.host;
-  s.space = hub.space;
-  s.reading = null;
-  s.relayed = false;
-  if (failed) s.relayFailedAt = Date.now();
-  const to = connAt(s, hub.host);
-  to.spaces.set(s.key, s);
-  if (to.signedIn) {
-    s.session.open_space(Date.now());
-    afterSpace(to, s);
-  }
-  push();
-}
 
 /// Turns copies of conversation `key` on its members' homes on or off.
 function setReplicas(key: string, on: boolean) {
@@ -12468,9 +12207,9 @@ async function dropPendingUnlessFor(name: string) {
 /// a Problem the person can act on.
 ///
 /// Where this device's own sign-in has ended, it is renewed first.
-async function authed(token: string, method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Response> {
+async function authed(token: string, method: string, path: string, body?: unknown): Promise<Response> {
   const own = signInsHere.current(token);
-  const response = await sentAs(own, method, path, body, headers);
+  const response = await sentAs(own, method, path, body);
   if (noticesDue && response.ok && own === saved?.token) {
     void readNotices();
   }
@@ -12480,7 +12219,7 @@ async function authed(token: string, method: string, path: string, body?: unknow
   if (said?.code && said.code !== "NOT_AUTHENTICATED") return response;
   // A renewal shows this device's key.
   const again = async (next: string) =>
-    path === PROOF_PATH ? new Response(null, { status: 204 }) : sentAs(next, method, path, body, headers);
+    path === PROOF_PATH ? new Response(null, { status: 204 }) : sentAs(next, method, path, body);
   if (own !== saved?.token) {
     // Renewed while this was on its way, which ended the one it went with.
     const since = signInsHere.current(own);
@@ -12549,7 +12288,7 @@ function unsigned(path: string, body: unknown): Promise<Response> {
 const TEND_MS = 6 * 3600 * 1000;
 signInsHere.watch(TEND_MS);
 
-async function sentAs(token: string, method: string, path: string, body: unknown, headers: Record<string, string>): Promise<Response> {
+async function sentAs(token: string, method: string, path: string, body: unknown): Promise<Response> {
   try {
     // Bytes go as they are; anything else as JSON.
     const raw = body instanceof Uint8Array;
@@ -12558,7 +12297,6 @@ async function sentAs(token: string, method: string, path: string, body: unknown
         method,
         headers: {
           authorization: `Bearer ${token}`,
-          ...headers,
           ...(body ? { "content-type": raw ? "application/octet-stream" : "application/json" } : {}),
         },
         body: raw ? (body as Uint8Array<ArrayBuffer>) : body ? JSON.stringify(body) : undefined,
@@ -15009,12 +14747,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "callUnseen":
     case "callBlind":
     case "leaveCall": {
-      // Measured before the session is read, since measuring takes round
-      // trips.
-      const via = request.op === "joinCall" ? await chooseCallServer(request.where, request.channel) : "";
       const at = sessionOf(request.where);
       if (!at) throw new Problem("Not connected yet. Try again in a moment.");
-      if (request.op === "joinCall") at.session.join_call(request.channel, via, Date.now());
+      if (request.op === "joinCall") at.session.join_call(request.channel, Date.now());
       else if (request.op === "callRoom") at.session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
       else if (request.op === "callUnseen") at.session.call_room_unseen(request.channel);
       else if (request.op === "callBlind") at.session.call_blind(request.channel, request.device, request.blind, Date.now());

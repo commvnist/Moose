@@ -15,7 +15,6 @@ use common::kept::*;
 use common::*;
 use moose_core::account::Suite;
 use moose_core::address::Host;
-use moose_server::config::LiveKitConfig;
 use moose_server::gateway::now_seconds;
 use opaque_ke::ClientRegistration;
 use serde_json::{Value, json};
@@ -1119,8 +1118,6 @@ enum Bad {
     Endless,
     /// Nothing: how often it is asked for message ids is counted.
     Counted(&'static AtomicUsize),
-    /// Sends a relay stream all but the end of the largest frame.
-    HalfFrame(&'static AtomicUsize),
     /// Refuses the first five requests for files for now, naming a second to
     /// wait.
     Busy(&'static AtomicUsize),
@@ -1225,19 +1222,6 @@ async fn passed_on(inbound: TcpStream, target: SocketAddr, bad: Bad) -> std::io:
                 to_client.lock().await.write_all(answer.as_bytes()).await?;
                 continue;
             }
-            Bad::HalfFrame(written) if line.contains("/listen") => {
-                let mut out = to_client.lock().await;
-                out.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2000000000\r\n\r\n")
-                    .await?;
-                out.write_all(&(16u32 * 1024 * 1024).to_be_bytes()).await?;
-                for _ in 0..15 {
-                    out.write_all(&vec![7u8; 1024 * 1024]).await?;
-                }
-                drop(out);
-                written.fetch_add(1, Ordering::SeqCst);
-                while from_client.read(&mut buf).await? > 0 {}
-                return Ok(());
-            }
             _ => {}
         }
         to_server.write_all(&buf[..n]).await?;
@@ -1247,14 +1231,6 @@ async fn passed_on(inbound: TcpStream, target: SocketAddr, bad: Bad) -> std::io:
 /// a.example, one server for each `bad` (m0.example and so on), and
 /// b.example, which reaches each of those through its front.
 async fn with_bad(bad: &[Bad]) -> Vec<TestServer> {
-    with_bad_and(bad, |_| {}).await
-}
-
-/// As [`with_bad`], with b.example configured by `configure`.
-async fn with_bad_and(
-    bad: &[Bad],
-    configure: impl Fn(&mut moose_server::config::Config),
-) -> Vec<TestServer> {
     let names: Vec<String> = (0..bad.len()).map(|n| format!("m{n}.example")).collect();
     let mut domains = vec!["a.example"];
     domains.extend(names.iter().map(String::as_str));
@@ -1267,7 +1243,6 @@ async fn with_bad_and(
     let last = domains.len() - 1;
     let all = servers_each(&domains, |n, _, c| {
         if n == last {
-            configure(c);
             for (name, addr) in names.iter().zip(&at) {
                 let url = format!("http://{addr}").parse().unwrap();
                 c.peer_origins.insert(Host::parse(name).unwrap(), url);
@@ -1980,65 +1955,6 @@ async fn a_copy_takes_only_the_groups_its_log_knows() {
     assert!(held.is_empty(), "{} of them are held", held.len());
 }
 
-// -- Relayed conversations ----------------------------------------------------
-
-#[tokio::test]
-async fn one_person_s_relays_hold_little_memory_and_no_unfinished_frame() {
-    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
-    let all = with_bad_and(&[Bad::HalfFrame(&WRITTEN)], |c| {
-        // The frames, which never end, are given ten seconds.
-        c.slowest_link_bytes_per_second = 1 << 30;
-    })
-    .await;
-    let (m, b) = (&all[1], &all[2]);
-    let bad = conversation(m, pb::SpaceKind::Group).await;
-    let mut bob = at_home(b, &bad.bob, "bob@b.example").await;
-    let copy = until_kept(&mut bob, "m0.example", bad.space, &bad.root).await;
-    let mut relays = Vec::new();
-    for _ in 0..8 {
-        let document = bad.bob.document_at("bob@b.example", 1);
-        let (mut client, _) = Client::login_with(b, &bad.bob, document).await;
-        let request = pb::HubRequest {
-            hub: "m0.example".into(),
-            space: bad.space,
-            frame: Some(pb::ClientFrame {
-                request_id: 5,
-                space: bad.space,
-                request: Some(Request::OpenSpace(pb::OpenSpace::default())),
-            }),
-            time: now(),
-            nonce: moose_server::random_bytes::<16>().to_vec(),
-            device_key: bad.bob.device.public().to_vec(),
-        };
-        let signed = bad
-            .bob
-            .device
-            .sign(Purpose::HubRequest, request.encode_to_vec());
-        let frame = pb::ClientFrame {
-            request_id: 5,
-            space: copy,
-            request: Some(Request::ToHub(pb::ToHub {
-                request: Some(signed),
-                ..Default::default()
-            })),
-        };
-        let frame = WsMessage::Binary(frame.encode_to_vec().into());
-        client.socket.send(frame).await.unwrap();
-        relays.push(client);
-    }
-    until("two frames being taken in", || async {
-        WRITTEN.load(Ordering::SeqCst) >= 2
-    })
-    .await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    assert_eq!(WRITTEN.load(Ordering::SeqCst), 2, "frames taken in at once");
-    // Those two end for the others' turn.
-    until("more of them having their turn", || async {
-        WRITTEN.load(Ordering::SeqCst) >= 4
-    })
-    .await;
-}
-
 /// A copy checks a hub's list of message ids once for what it holds, also
 /// where the newest of them was deleted there since.
 #[tokio::test]
@@ -2104,7 +2020,7 @@ async fn one_network_has_few_requests_waiting_for_an_unknown_server() {
     .await;
     let http = reqwest::Client::new();
     let ask = async |n: usize| {
-        http.post(url(&server, "/v1/peer/spaces/1/submit"))
+        http.get(url(&server, "/v1/peer/heads?spaces=1"))
             .header("x-forwarded-for", format!("2a00:1450:4001:ab0{}::1", n % 8))
             .header("moose-peer", format!("slow.example {} AAAA", now()))
             .send()
@@ -2374,75 +2290,4 @@ async fn one_site_makes_three_accounts_an_hour_however_many_networks_it_has() {
     }
     assert!((100..=101).contains(&made), "{made} from one hoster");
     assert_eq!(sign_up("2a02::1".into(), "someone".into()).await, 200);
-}
-
-#[tokio::test]
-async fn a_call_ticket_has_another_server_asked_only_for_who_showed_who_they_are() {
-    let (addr, asked, _) = victims().await;
-    let server = TestServer::start_configured(fresh_database().await, |c| {
-        know_victims(c, addr);
-        c.federated_calls = true;
-        c.livekit = Some(LiveKitConfig {
-            public_url: "ws://livekit.invalid".into(),
-            api_url: "http://127.0.0.1:9".into(),
-            api_key: "moose".into(),
-            api_secret: "a-test-secret-of-at-least-32-chars".into(),
-        });
-    })
-    .await;
-    let (alice, bob, mallory) = (Person::new(), Person::new(), Person::new());
-    for (person, name) in [(&alice, "alice"), (&bob, "bob")] {
-        Client::login(&server, person).await;
-        make_home_account(&server, person, name).await;
-    }
-    let here = server.app.config.domain.to_string();
-    // A ticket for `person` and `device` that names server `n`, whose key
-    // nobody here has yet.
-    let redeem = async |person: &Person, device: &SigningKey, n: usize| {
-        let ticket = pb::CallTicket {
-            issuer: format!("victim{n}.example"),
-            via: here.clone(),
-            space: 1,
-            channel: 1,
-            identity: person.id().to_vec(),
-            device: device.public().to_vec(),
-            publish: vec![],
-            expires: now() + 60,
-        };
-        let presentation = pb::TicketPresentation {
-            ticket: Some(
-                mallory
-                    .identity
-                    .sign(Purpose::CallTicket, ticket.encode_to_vec()),
-            ),
-            via: here.clone(),
-            time: now(),
-            nonce: moose_server::random_bytes::<16>().to_vec(),
-        };
-        let body = pb::RedeemTicket {
-            presentation: Some(
-                device.sign(Purpose::TicketPresentation, presentation.encode_to_vec()),
-            ),
-            identity_document: Some(person.document(1, vec![])),
-        };
-        reqwest::Client::new()
-            .post(url(&server, "/v1/calls/ticket"))
-            .body(body.encode_to_vec())
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16()
-    };
-    // Mallory names Alice, whose document anyone may have.
-    assert_eq!(redeem(&alice, &mallory.device, 0).await, 403);
-    assert_eq!(asked.load(Ordering::SeqCst), 0);
-    // Alice has ten servers asked, and then waits; Bob doesn't.
-    for n in 0..10 {
-        assert_eq!(redeem(&alice, &alice.device, n).await, 503);
-    }
-    assert_eq!(redeem(&alice, &alice.device, 10).await, 429);
-    assert_eq!(asked.load(Ordering::SeqCst), 10);
-    assert_eq!(redeem(&bob, &bob.device, 10).await, 503);
-    assert_eq!(asked.load(Ordering::SeqCst), 11);
 }

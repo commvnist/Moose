@@ -22,7 +22,6 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
 use futures_util::task::AtomicWaker;
 use http_body::{Frame, SizeHint};
-use moose_identity::address::Host;
 use moose_proto::v1::ErrorCode;
 
 use crate::account::Failure;
@@ -30,7 +29,6 @@ use crate::community::site;
 use crate::gateway::client_ip;
 use crate::limits::Episodes;
 use crate::metered::{Allowance, Allowances};
-use crate::{peer, relay};
 
 /// What may be under way at once, in one process.
 #[derive(Clone, Copy)]
@@ -42,9 +40,6 @@ pub struct Most {
     /// Bytes of bodies held in memory, for one network and for all.
     pub bytes_of_one: usize,
     pub bytes_of_all: usize,
-    /// And of the largest relayed bodies (`relay::SMALL_BODY`), apart from
-    /// those.
-    pub bytes_relayed: usize,
     /// How long a body may take, beyond the time its length needs at
     /// `SLOWEST`. Files are left out: they are stored as they arrive.
     pub body_within: Duration,
@@ -58,8 +53,6 @@ pub const MOST: Most = Most {
     of_all: 5000,
     bytes_of_one: 64 * 1024 * 1024,
     bytes_of_all: 128 * 1024 * 1024,
-    // Two of the largest there are.
-    bytes_relayed: 2 * relay::MAX_RELAYED_BYTES,
     body_within: Duration::from_secs(60),
     settled: Duration::from_secs(10),
 };
@@ -72,26 +65,14 @@ const PIECE: usize = 64 * 1024;
 /// Where a request is: only those that wait for the client can end early.
 /// One being worked on ends by itself soon, and where it may wait for long,
 /// how many do at once has a limit of its own, all of them together below
-/// `Most::of_all`: for another server's card (`servers`), for large replies
-/// (`relay::Relaying::place_to_wait`), for a move's new server
-/// (`App::move_checks`) and for a device being linked (`link`).
+/// `Most::of_all`: for another server's card (`servers`), for a move's new
+/// server (`App::move_checks`) and for a device being linked (`link`).
 const ARRIVING: u8 = 0;
 const WORKED_ON: u8 = 1;
 const ANSWERED: u8 = 2;
 
-/// Whose a large relayed body is: of a home whose members here were relayed
-/// from this very network before, by its name, or else of the network it
-/// comes from, whichever server it names.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum RelayedBy {
-    Home(Host),
-    Stranger(String),
-}
-
 struct One {
     site: String,
-    /// For a large relayed body, counted apart.
-    relayed: Option<RelayedBy>,
     since: Instant,
     stage: AtomicU8,
     /// Bytes of its body and its answer that went through lately.
@@ -165,8 +146,6 @@ struct Table {
     /// Requests and bytes held of each network.
     sites: HashMap<String, (usize, u64)>,
     held: u64,
-    /// Bytes held of large relayed bodies.
-    relayed: HashMap<RelayedBy, u64>,
     next: u64,
 }
 
@@ -177,16 +156,7 @@ impl Table {
 
     fn remove(&mut self, id: u64) -> Option<Arc<One>> {
         let one = self.all.remove(&id)?;
-        let mut held = one.held.load(Ordering::Relaxed);
-        if let Some(by) = &one.relayed {
-            if let Some(theirs) = self.relayed.get_mut(by) {
-                *theirs -= held;
-                if *theirs == 0 {
-                    self.relayed.remove(by);
-                }
-            }
-            held = 0;
-        }
+        let held = one.held.load(Ordering::Relaxed);
         self.held -= held;
         if let Some(of) = self.sites.get_mut(&one.site) {
             of.0 -= 1;
@@ -200,20 +170,13 @@ impl Table {
 
     /// Ends the request with the lowest `rank` among `site`'s, or among
     /// all; false if none waits for its client.
-    fn end_lowest<const N: usize>(
-        &mut self,
-        site: Option<&str>,
-        rank: impl Fn(&One) -> Option<[f64; N]>,
-    ) -> bool {
+    fn end_lowest(&mut self, site: Option<&str>, rank: impl Fn(&One) -> Option<f64>) -> bool {
         let lowest = self
             .all
             .iter()
             .filter(|(_, one)| site.is_none_or(|s| s == one.site) && one.waits_for_client())
             .filter_map(|(id, one)| Some((*id, rank(one)?)))
-            .min_by(|a, b| {
-                let each = a.1.iter().zip(&b.1).map(|(a, b)| a.total_cmp(b));
-                each.fold(std::cmp::Ordering::Equal, std::cmp::Ordering::then)
-            });
+            .min_by(|a, b| a.1.total_cmp(&b.1));
         let Some((id, _)) = lowest else {
             return false;
         };
@@ -230,23 +193,16 @@ pub struct Underway {
     most: Most,
     behind_proxy: bool,
     allowances: Arc<Allowances>,
-    homes: Arc<relay::Homes>,
     told: Episodes<&'static str>,
 }
 
 impl Underway {
-    pub fn new(
-        most: Most,
-        behind_proxy: bool,
-        allowances: Arc<Allowances>,
-        homes: Arc<relay::Homes>,
-    ) -> Arc<Self> {
+    pub fn new(most: Most, behind_proxy: bool, allowances: Arc<Allowances>) -> Arc<Self> {
         Arc::new(Self {
             table: Mutex::default(),
             most,
             behind_proxy,
             allowances,
-            homes,
             told: Episodes::default(),
         })
     }
@@ -264,11 +220,10 @@ impl Underway {
     fn begin(
         self: &Arc<Self>,
         site: String,
-        relayed: Option<RelayedBy>,
         connection: Option<Arc<Allowance>>,
     ) -> Option<Arc<Place>> {
         let now = Instant::now();
-        let speed = |one: &One| Some([one.speed(now, self.most.settled)]);
+        let speed = |one: &One| Some(one.speed(now, self.most.settled));
         let mut table = self.table.lock().expect("requests lock");
         let full = |table: &Table| {
             if table.of(&site).0 >= self.most.of_one {
@@ -288,7 +243,6 @@ impl Underway {
         }
         let one = Arc::new(One {
             site: site.clone(),
-            relayed,
             since: now,
             stage: AtomicU8::new(ARRIVING),
             moved: Mutex::new(Moved {
@@ -346,34 +300,13 @@ impl Place {
         let now = Instant::now();
         let weight = |one: &One| {
             let weight = one.weight(now);
-            (weight > 0.0 && one.relayed.is_none()).then_some([-weight])
+            (weight > 0.0).then_some(-weight)
         };
         let mut table = underway.table.lock().expect("requests lock");
         if !table.all.contains_key(&self.id) {
             return;
         }
         self.one.held.fetch_add(bytes, Ordering::Relaxed);
-        if let Some(by) = &self.one.relayed {
-            *table.relayed.entry(by.clone()).or_default() += bytes;
-            while table.relayed.values().sum::<u64>() > underway.most.bytes_relayed as u64 {
-                underway
-                    .warn("large changes relayed by other servers hold as much memory as they may");
-                // Strangers before homes known here, then whoever holds the
-                // most of it, and of theirs what held the most for longest.
-                let theirs = table.relayed.clone();
-                let rank = |one: &One| {
-                    let by = one.relayed.as_ref()?;
-                    let known = matches!(by, RelayedBy::Home(_));
-                    let held = theirs.get(by).copied().unwrap_or(0) as f64;
-                    let weight = one.weight(now);
-                    (weight > 0.0).then_some([f64::from(u8::from(known)), -held, -weight])
-                };
-                if !table.end_lowest(None, rank) {
-                    break;
-                }
-            }
-            return;
-        }
         table.held += bytes;
         if let Some(of) = table.sites.get_mut(&self.one.site) {
             of.1 += bytes;
@@ -515,11 +448,10 @@ fn is_file(path: &str) -> bool {
     path.starts_with("/v1/media/")
 }
 
-/// A conversation's stream to a member's home, which is open for as long as
-/// the member is here and has limits of its own (`relay::Streams`), or a
-/// phone's line, likewise (`push_line::Lines`).
+/// A phone's line, which is open for as long as the phone listens and has
+/// limits of its own (`push_line::Lines`).
 fn is_stream(path: &str) -> bool {
-    path == "/v1/push/listen" || (path.starts_with("/v1/peer/spaces/") && path.ends_with("/listen"))
+    path == "/v1/push/listen"
 }
 
 /// Whether `path` is answered at once whatever else is under way: whether
@@ -545,14 +477,7 @@ pub async fn limited(underway: Arc<Underway>, request: Request, next: Next) -> R
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse().ok());
-    let relayed =
-        (path.starts_with("/v1/peer/") && length > Some(relay::SMALL_BODY as u64)).then(|| {
-            match peer::named(request.headers()) {
-                Some(home) if underway.homes.know(&home, &site) => RelayedBy::Home(home),
-                _ => RelayedBy::Stranger(site.clone()),
-            }
-        });
-    let Some(place) = underway.begin(site, relayed, underway.allowances.of(&peer)) else {
+    let Some(place) = underway.begin(site, underway.allowances.of(&peer)) else {
         if is_brief(request.uri().path()) {
             return next.run(request).await;
         }
@@ -668,7 +593,6 @@ mod tests {
         of_all: 5,
         bytes_of_one: 100_000,
         bytes_of_all: 200_000,
-        bytes_relayed: 0,
         body_within: Duration::from_secs(600),
         settled: Duration::from_millis(300),
     };
@@ -679,7 +603,7 @@ mod tests {
         let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = inner.local_addr().unwrap();
         let allowances = Arc::<Allowances>::default();
-        let underway = Underway::new(most, true, allowances.clone(), Arc::default());
+        let underway = Underway::new(most, true, allowances.clone());
         let app = Router::new()
             .route(
                 "/",

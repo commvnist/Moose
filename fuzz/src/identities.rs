@@ -1,10 +1,10 @@
 //! Identity documents, device certificates, rotations and recovery changes.
 
+use moose_crypto::keys::Purpose;
 use moose_identity::identity::{
     Compared, Held, KnownIdentity, compare, device_starts, fork_winner, merge_fork,
     verify_device_certificate, verify_document, verify_rotation,
 };
-use moose_crypto::keys::Purpose;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 

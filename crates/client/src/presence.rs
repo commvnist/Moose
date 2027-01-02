@@ -1,6 +1,5 @@
 //! Members' statuses in this place: what the others say of themselves, and
-//! what the app has this member say; and the round trips the member devices
-//! shared, kept to place a conversation's hub ([`moose_core::placement`]).
+//! what the app has this member say.
 //!
 //! The app keeps the person's choice for all their devices and gives it here
 //! once it has read it ([`crate::Engine::set_status`]); this module brings what the
@@ -8,7 +7,7 @@
 //! devices one posts. Whether the member appears offline is the server's to
 //! keep, since it tells the others who is connected.
 //!
-//! The statuses, the rows and measurements they are kept in, and what this
+//! The statuses, the rows they are kept in, and what this
 //! connection read or posted are private here. What they are read and posted
 //! by is lent to them ([`Around`]), and what they ask and tell goes to
 //! [`Out`]. The engine's part is in `engine/presence.rs`.
@@ -30,9 +29,6 @@ use crate::out::{Clock, Out};
 use crate::random_below;
 use crate::session::Session;
 use crate::{Event, Keep, Pending};
-pub(crate) use placement::Measured;
-
-mod placement;
 
 /// How many held statuses one request names.
 const PAGE: usize = 500;
@@ -120,12 +116,10 @@ impl Around<'_> {
     }
 }
 
-/// Who is there, what the members say of themselves, and the round trips
-/// their devices shared.
+/// Who is there and what the members say of themselves.
 #[derive(Default)]
 pub(crate) struct Presence {
     online: Online,
-    pub(crate) measured: Measured,
     pub(crate) statuses: Box<Statuses>,
 }
 
@@ -505,17 +499,9 @@ impl Statuses {
     }
 
     /// Signed in.
-    pub(crate) fn statuses_ready(
-        &mut self,
-        now_ms: u64,
-        relaying: bool,
-        served: bool,
-        hidden: bool,
-    ) {
-        // What the home that passes this on says is of itself; the hub's
-        // refusal tells where it keeps none.
-        self.served = served || relaying;
-        self.hidden = (served && !relaying).then_some(hidden);
+    pub(crate) fn statuses_ready(&mut self, now_ms: u64, served: bool, hidden: bool) {
+        self.served = served;
+        self.hidden = served.then_some(hidden);
         self.since = Some(now_ms);
     }
 
@@ -1371,7 +1357,7 @@ mod tests {
         let mut statuses = Statuses::default();
         statuses.use_statuses();
         let (now, later) = (5_000, 5_000 + UNDECIDED_MS);
-        statuses.statuses_ready(now, false, true, false);
+        statuses.statuses_ready(now, true, false);
         assert_eq!(statuses.appears_offline(now), None);
         assert_eq!(statuses.statuses_undecided_until(now), Some(later));
         assert_eq!(statuses.appears_offline(later), Some(false));

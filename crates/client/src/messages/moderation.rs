@@ -463,8 +463,7 @@ impl Messages {
         device: &SigningKey,
         out: &mut Out,
     ) {
-        // One's own server passes on nothing of reports.
-        if self.moderation.key_sent || around.session.relaying() {
+        if self.moderation.key_sent {
             return;
         }
         self.moderation.key_sent = true;
@@ -480,9 +479,6 @@ impl Messages {
     pub(crate) fn fetch_reports(&mut self, around: &Around<'_>, out: &mut Out, again: bool) {
         let asked = self.moderation.reports_asked;
         if !around.session.signed_in() || !around.moderates() || (asked && !again) {
-            return;
-        }
-        if around.session.relaying() && !again {
             return;
         }
         self.moderation.reports_asked = true;

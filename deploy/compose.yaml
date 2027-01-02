@@ -83,9 +83,6 @@ services:
       MOOSE_PRIVATE: ${MOOSE_PRIVATE:-false}
       MOOSE_DOOR: ${MOOSE_DOOR:?run sudo moose update, which sets it}
       MOOSE_DOOR_BEFORE: ${MOOSE_DOOR_BEFORE:-${MOOSE_DOOR}}
-      # Whether calls may run on a nearer server, and this one's call
-      # service for others' calls.
-      MOOSE_FEDERATED_CALLS: ${MOOSE_FEDERATED_CALLS:-true}
       # Whether conversations may move between this server and members'
       # home servers.
       MOOSE_HUB_MOVES: ${MOOSE_HUB_MOVES:-true}
@@ -95,10 +92,6 @@ services:
       # Whether this server keeps copies of conversations hosted elsewhere
       # for its accounts, and serves its own to members' home servers.
       MOOSE_REPLICAS: ${MOOSE_REPLICAS:-true}
-      # Whether this server passes its accounts' traffic for conversations
-      # it keeps copies of on to the servers hosting them, and takes what
-      # other servers pass on for their own accounts.
-      MOOSE_RELAY: ${MOOSE_RELAY:-true}
       # Whether a member at home here may take a conversation over to this
       # server's copy once its server has been out of reach for 15 minutes.
       MOOSE_FAILOVER: ${MOOSE_FAILOVER:-true}

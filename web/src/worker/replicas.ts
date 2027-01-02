@@ -9,7 +9,7 @@ import type { Session } from "../wasm/moose_wasm.js";
 import { hubOf, readOnly, type Conn, type EngineEvent, type Space } from "./conn";
 import { seekCopy } from "./copies";
 import { hub as up } from "./hub";
-import { allConns, connOf, conns, saved, spaceConn } from "./state";
+import { allConns, conns, saved, spaceConn } from "./state";
 
 /// Makes a connection's own community anew (`hostCommunity` of worker.ts).
 type HostCommunity = (c: Conn, at: { host: string; space: string }, restored: Session | null, intent: string | null, moving: Session | null) => void;
@@ -21,7 +21,7 @@ const REPLICA_ASK_MS = 10 * 60 * 1000;
 
 /// How long a conversation's server stays unreachable before its history
 /// is read from the replica: a dropped connection is usually back sooner.
-export const READ_REPLICA_AFTER_MS = 5_000;
+const READ_REPLICA_AFTER_MS = 5_000;
 
 /// When each conversation's replica was last asked for, by key.
 const replicaAsked = new Map<string, number>();
@@ -40,7 +40,6 @@ export function askReplica(s: Space, again = false) {
       delete kept.replica;
       void up.persist();
     }
-    if (s.relayed) up.unrelay(connOf(s)!, s, false);
     return;
   }
   const home = spaceConn(saved.home);
@@ -52,9 +51,8 @@ export function askReplica(s: Space, again = false) {
 }
 
 /// The home's answer to `askReplica`: the replica is kept once complete,
-/// asked for again while it is copied, and forgotten if refused. Returns the
-/// conversation to relay, once its copy is complete.
-export function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replicaProgress" | "replicaRefused" }>): Space | undefined {
+/// asked for again while it is copied, and forgotten if refused.
+export function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replicaProgress" | "replicaRefused" }>) {
   if (!saved) return;
   const s = allConns()
     .flatMap((c) => [...c.spaces.values()])
@@ -66,7 +64,6 @@ export function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: 
       delete kept.replica;
       void up.persist();
     }
-    if (s.relayed) up.unrelay(connOf(s)!, s, false);
   } else if (event.stage === "copying") {
     setTimeout(() => askReplica(s, true), 2_000);
   } else {
@@ -75,7 +72,6 @@ export function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: 
       void up.persist();
       up.push();
     }
-    return s;
   }
 }
 

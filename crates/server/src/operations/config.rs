@@ -156,11 +156,6 @@ pub struct Config {
     /// Whether nobody gets in without the door (`MOOSE_PRIVATE`), so that
     /// links carry it. Caddy sees to it that nobody does.
     pub private: bool,
-    /// Whether calls may run on another server's call service, and this
-    /// one's on others' behalf (`MOOSE_FEDERATED_CALLS`, default on):
-    /// off, every call of this server's spaces uses its own LiveKit, and
-    /// no other server's ticket is redeemed here.
-    pub federated_calls: bool,
     /// Whether conversations may move between this server and others
     /// (`MOOSE_HUB_MOVES`, default on): off, no other server's request
     /// is answered, no conversation moves here, and none hosted here
@@ -181,9 +176,8 @@ pub struct Config {
     /// Whether a conversation may move here when none of its members has
     /// an account here but every one is a member of this server's
     /// community (`MOOSE_HOST_FOR_MEMBERS`, default off), so members who
-    /// share it can talk through it when it is nearest them all. It costs
-    /// this server's bandwidth and storage for people it isn't home to.
-    /// Needs `hub_moves`.
+    /// share it can talk through it. It costs this server's bandwidth
+    /// and storage for people it isn't home to. Needs `hub_moves`.
     pub host_for_members: bool,
     /// Whether anyone may make an account here without an invite
     /// (`MOOSE_OPEN_SIGNUP`, default off), once the server's owner has
@@ -203,13 +197,6 @@ pub struct Config {
     /// hosted here only by a move to the copy this server keeps of it for
     /// its network; its founding server admits no one by it after that.
     pub accounts_for_hosted: bool,
-    /// Whether this server passes its home accounts' requests for
-    /// conversations it keeps replicas of on to their hubs, and takes
-    /// requests other servers relay for their own accounts in the
-    /// conversations it hosts (`MOOSE_RELAY`, default on). Off, devices
-    /// reach those hubs directly. Relaying for its own accounts needs
-    /// `replicas`.
-    pub relay: bool,
     /// Whether a member may fail a conversation over to its replica here
     /// once its hub has been out of reach from here for `failover_after`
     /// (`MOOSE_FAILOVER`, default on). Off, such moves are refused here,
@@ -380,14 +367,12 @@ impl Config {
             .into();
         let livekit = livekit(&lookup)?;
         let (door, door_before, private) = private_mode(&lookup)?;
-        let federated_calls = switch(&lookup, "MOOSE_FEDERATED_CALLS", true)?;
         let hub_moves = switch(&lookup, "MOOSE_HUB_MOVES", true)?;
         let replicas = switch(&lookup, "MOOSE_REPLICAS", true)?;
         let host_for_members = switch(&lookup, "MOOSE_HOST_FOR_MEMBERS", false)?;
         let open_signup = switch(&lookup, "MOOSE_OPEN_SIGNUP", false)?;
         let network_bans = switch(&lookup, "MOOSE_NETWORK_BANS", false)?;
         let accounts_for_hosted = switch(&lookup, "MOOSE_ACCOUNTS_FOR_HOSTED", true)?;
-        let relay = switch(&lookup, "MOOSE_RELAY", true)?;
         let failover = switch(&lookup, "MOOSE_FAILOVER", true)?;
         let bots = switch(&lookup, "MOOSE_BOTS", false)?;
         let peer_origins = peer_origins(&lookup)?;
@@ -456,14 +441,12 @@ impl Config {
             door,
             door_before,
             private,
-            federated_calls,
             hub_moves,
             replicas,
             host_for_members,
             open_signup,
             network_bans,
             accounts_for_hosted,
-            relay,
             failover,
             bots,
             failover_after: std::time::Duration::from_secs(
@@ -736,10 +719,8 @@ mod tests {
         assert!(!config.behind_proxy);
         assert_eq!(config.web_origin.as_str(), "https://chat.example.org/");
         assert!(config.livekit.is_none());
-        assert!(config.federated_calls);
         assert!(config.hub_moves);
         assert!(config.replicas);
-        assert!(config.relay);
         assert!(config.peer_origins.is_empty());
         assert_eq!(config.max_file_mb, 100);
         assert_eq!(config.max_library_file_mb, 2000);
@@ -949,7 +930,7 @@ mod tests {
     }
 
     #[test]
-    fn federated_calls_turn_off_and_peer_origins_name_a_server_and_its_origin() {
+    fn peer_origins_name_a_server_and_its_origin() {
         let with = |pairs: &[(&'static str, &'static str)]| {
             let mut all = vec![
                 ("MOOSE_DOMAIN", "a.example"),
@@ -958,22 +939,6 @@ mod tests {
             all.extend_from_slice(pairs);
             Config::from_lookup(lookup(&all))
         };
-        assert!(
-            !with(&[("MOOSE_FEDERATED_CALLS", "false")])
-                .unwrap()
-                .federated_calls
-        );
-        assert!(
-            with(&[("MOOSE_FEDERATED_CALLS", "1")])
-                .unwrap()
-                .federated_calls
-        );
-        let err = with(&[("MOOSE_FEDERATED_CALLS", "maybe")]).unwrap_err();
-        assert!(
-            err.to_string()
-                .starts_with("MOOSE_FEDERATED_CALLS is invalid")
-        );
-
         let config = with(&[(
             "MOOSE_PEER_ORIGINS",
             "B.example=http://127.0.0.1:8092, c.example=https://c.example:8443",

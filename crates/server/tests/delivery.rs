@@ -2537,16 +2537,8 @@ async fn processes_starting_together_on_one_media_folder_all_start() {
     let dir = media_dir();
     let pool = PgPool::connect_lazy("postgres://unused/unused").unwrap();
     for _ in 0..300 {
-        let open = || {
-            moose_server::media::Media::open(
-                pool.clone(),
-                dir.clone(),
-                100,
-                2000,
-                20,
-                [0; 32],
-            )
-        };
+        let open =
+            || moose_server::media::Media::open(pool.clone(), dir.clone(), 100, 2000, 20, [0; 32]);
         let (a, b) = tokio::join!(tokio::spawn(open()), tokio::spawn(open()));
         a.unwrap().unwrap();
         b.unwrap().unwrap();
@@ -8067,13 +8059,7 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
             Request::GetAttestations(Default::default()),
         ),
         ("GetPresence", Request::GetPresence(Default::default())),
-        (
-            "JoinVoice",
-            Request::JoinVoice(pb::JoinVoice {
-                channel,
-                ..Default::default()
-            }),
-        ),
+        ("JoinVoice", Request::JoinVoice(pb::JoinVoice { channel })),
         ("GetVoice", Request::GetVoice(Default::default())),
         ("CreateUpload", Request::CreateUpload(upload)),
         (
@@ -8107,13 +8093,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
             }),
         ),
         ("GetGroups", Request::GetGroups(Default::default())),
-        (
-            "CallPresence",
-            Request::CallPresence(pb::CallPresence {
-                channel,
-                here: true,
-            }),
-        ),
         (
             "SetWake",
             Request::SetWake(pb::SetWake {

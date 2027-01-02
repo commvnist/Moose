@@ -2593,7 +2593,7 @@ pub async fn invite_preview(
 }
 
 /// The browser's check before another origin posts here (an invite code,
-/// an inbox item, a call ticket): any origin may, with a body and no
+/// an inbox item): any origin may, with a body and no
 /// credentials.
 pub async fn invite_preflight() -> impl IntoResponse {
     (

@@ -442,11 +442,6 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::Call(call::PendingCall::Presence),
-            Some(Reply::Ok(Default::default())),
-            false,
-        ),
-        (
             || Pending::Call(call::PendingCall::Keys { channel: 1 }),
             Some(Reply::CallKeysSent(Default::default())),
             false,
