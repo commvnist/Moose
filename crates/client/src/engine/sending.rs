@@ -702,32 +702,6 @@ impl Engine {
         self.pump();
     }
 
-    /// Asks this space's server to wake this device through its home
-    /// (`token` from `POST /v1/push/tokens`) at `level` while
-    /// it isn't connected; an empty token stops it. `channels` and `threads`
-    /// are those chosen here, in place of any given before. Answered only on
-    /// refusal, with [`Event::WakeRefused`].
-    pub fn set_wake(
-        &mut self,
-        token: Vec<u8>,
-        level: pb::WakeLevel,
-        channels: Vec<pb::ChannelWake>,
-        threads: Vec<pb::ThreadWake>,
-        now_ms: u64,
-    ) {
-        self.set_time(now_ms);
-        self.request(
-            Pending::SetWake,
-            Request::SetWake(pb::SetWake {
-                token,
-                level: level as i32,
-                channels,
-                threads,
-            }),
-        );
-        self.pump();
-    }
-
     /// Knows again what attaches the upload `blob`, which an earlier run had
     /// from [`Event::UploadReady`]: for sending or removing it.
     pub fn attaches_with(&mut self, blob: &[u8], secret: Vec<u8>) {

@@ -1,7 +1,7 @@
-//! What it costs the database to find the devices a text wakes: as the
-//! server does it, by a row for each device and community (`push_wakes`), and
-//! in a made-up table of tags, numbers that say nothing by themselves and of
-//! which each device registers some hundreds, in every layout that could do.
+//! What it costs the database to find the devices a text wakes, by tags that
+//! say nothing by themselves and of which each device leaves some hundreds: in
+//! the table the server has (the last layout here, but for a column), and in
+//! every other that could do.
 //!
 //! 3,000 devices of 1,000 accounts; 40 % follow one busy channel, a fifth is
 //! connected. A device has 64, 128, 256 or 512 tags for each of two periods.
@@ -21,9 +21,8 @@ use sqlx::{AssertSqlSafe, Row};
 
 const DEVICES: usize = 3_000;
 const CHANNELS: usize = 50;
-/// Devices that register, and pushes that are sent, at the same time.
+/// Devices that register at the same time.
 const REGISTER: usize = 16;
-const SENDERS: usize = 20;
 const ROUNDS: usize = 100;
 /// What has to be shown to wake by a tag.
 const ANY_TEXT: i16 = 1;
@@ -177,24 +176,10 @@ async fn measure<F: Future<Output = ()>>(
     );
 }
 
-/// Accounts, sessions and subscriptions, and how each device is woken today.
+/// Accounts, sessions and subscriptions.
 async fn fill(pool: &PgPool) {
     let devices: Vec<i64> = (0..DEVICES as i64).collect();
     let hashes: Vec<Vec<u8>> = (0..DEVICES).map(session).collect();
-    let chosen = |device: usize| {
-        let followed = (0..CHANNELS).filter(|c| follows(device, *c));
-        let channels = followed.map(|c| pb::ChannelWake {
-            channel: c as u64 + 1_000,
-            level: pb::WakeLevel::All as i32,
-        });
-        let channels = channels.collect();
-        let wake = pb::SetWake {
-            channels,
-            ..Default::default()
-        };
-        wake.encode_to_vec()
-    };
-    let places: Vec<Vec<u8>> = (0..DEVICES).map(chosen).collect();
     let mut tx = pool.begin().await.unwrap();
     #[rustfmt::skip]
     let tables = [
@@ -203,59 +188,25 @@ async fn fill(pool: &PgPool) {
             "h, 'person-' || d / 3, now() + interval '60 days', d"),
         ("push_subscriptions (session, endpoint, p256dh, auth, updated_at)",
             "h, 'https://push.example/' || repeat(md5(d::text), 5), h || h || '\\x00', substr(h, 1, 16), now()"),
-        ("push_tokens (id, hash, session, created_at)", "substr(h, 1, 8), h, h, now()"),
-        ("push_wakes (space, device, home, token, level, places, updated_at)",
-            "0, h, 'chat.example', substr(h || h, 1, 40), 1, p, now()"),
     ];
     for (into, select) in tables {
         // Of an account only what a wake reads is there.
         let loose = "SET LOCAL session_replication_role = replica";
         sqlx::query(loose).execute(&mut *tx).await.unwrap();
         let insert = format!(
-            "INSERT INTO {into} SELECT {select} FROM unnest($1::bigint[], $2::bytea[], $3::bytea[]) x(d, h, p)"
+            "INSERT INTO {into} SELECT {select} FROM unnest($1::bigint[], $2::bytea[]) x(d, h)"
         );
         let insert = sqlx::query(AssertSqlSafe(insert)).bind(&devices);
-        let insert = insert.bind(&hashes).bind(&places);
+        let insert = insert.bind(&hashes);
         insert.execute(&mut *tx).await.unwrap();
     }
     tx.commit().await.unwrap();
+    // Each layout makes its own.
+    sqlx::query("DROP TABLE wake_tags")
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query("VACUUM ANALYZE").execute(pool).await.unwrap();
-}
-
-/// A text in the busy channel as the server handles it, by the same queries.
-async fn today(pool: &PgPool, woken: &[usize]) {
-    let all = woken.len();
-    eprintln!("today, {all} woken");
-    let sessions: Vec<Vec<u8>> = woken.iter().map(|d| session(*d)).collect();
-    let ids: Vec<Vec<u8>> = sessions.iter().map(|s| s[..8].to_vec()).collect();
-    let (sessions, ids) = (&sessions, &ids);
-    let find = |_| async move {
-        let rows = "SELECT device, home, token, level, places FROM push_wakes WHERE space = 0";
-        let rows = sqlx::query(rows).fetch_all(pool).await.unwrap();
-        assert_eq!(rows.len(), DEVICES);
-        let rows = sqlx::query(
-            "SELECT t.id, t.hash, t.session, s.name, coalesce(a.quiet_until > now(), false)
-             FROM push_tokens t
-             JOIN account_sessions s ON s.token_hash = t.session
-             JOIN home_accounts a ON a.name = s.name
-             WHERE t.id = ANY($1) AND s.expires_at > now()",
-        );
-        let rows = rows.bind(ids).fetch_all(pool).await.unwrap();
-        assert_eq!(rows.len(), all);
-    };
-    measure(pool, "find for one text", (ROUNDS, 1, 1), find).await;
-    measure(pool, "ten texts at once", (ROUNDS, 10, 1), find).await;
-    let send = |n: usize| async move {
-        let row = sqlx::query(
-            "SELECT p.endpoint, p.p256dh, p.auth, coalesce(a.quiet_until > now(), false)
-             FROM push_subscriptions p
-             JOIN account_sessions s ON s.token_hash = p.session
-             JOIN home_accounts a ON a.name = s.name
-             WHERE p.session = $1 AND s.expires_at > now()",
-        );
-        row.bind(&sessions[n]).fetch_one(pool).await.unwrap();
-    };
-    measure(pool, "each push's address", (all, SENDERS, all), send).await;
 }
 
 /// Registers `device`'s tags for `periods`, in place of those before `until`.
@@ -383,9 +334,8 @@ async fn what_waking_by_tags_costs() {
     let pool = moose_server::db::connect(&database).await.unwrap();
     fill(&pool).await;
     let woken = |d: &usize| follows(*d, 0) && !connected(*d) && !lies(*d);
-    let woken: Vec<usize> = (0..DEVICES).filter(woken).collect();
-    today(&pool, &woken).await;
+    let woken = (0..DEVICES).filter(woken).count();
     for layout in &LAYOUTS {
-        by_tags(&pool, layout, woken.len()).await;
+        by_tags(&pool, layout, woken).await;
     }
 }

@@ -37,7 +37,7 @@ use crate::error::ServerError;
 use crate::gateway::client_ip;
 use crate::json::Json;
 use crate::limits::{ClientLimiter, Limiter};
-use crate::push::Kind;
+use crate::push::{Due, Kind};
 use crate::{App, random_bytes, told};
 
 /// What a line's endpoint begins with.
@@ -146,30 +146,38 @@ impl Lines {
     }
 }
 
-/// Keeps a push for the phone of `line` until it has it, and tells the line,
-/// whichever process holds it.
-pub(crate) async fn keep(
-    app: &App,
-    session: &[u8],
-    line: &Line,
-    kind: Kind,
-    place: &[u8],
-) -> Result<(), sqlx::Error> {
+/// Keeps pushes, each for the phone of its line, until it has them, and tells
+/// the lines, whichever process holds them.
+pub(crate) async fn keep(app: &App, pushes: &[(Line, Due)]) -> Result<(), sqlx::Error> {
+    let of = |one: fn(&Due) -> Vec<u8>| pushes.iter().map(|(_, due)| one(due)).collect::<Vec<_>>();
+    let kinds: Vec<&str> = pushes.iter().map(|(_, due)| due.kind.name()).collect();
     let mut tx = app.pool.begin().await?;
+    // One whose subscription went meanwhile is left out, and no other for it.
     sqlx::query(
-        "INSERT INTO push_waiting (session, place, kind, id, at) VALUES ($1, $2, $3, $4, now())
-         ON CONFLICT (session, place, kind) DO UPDATE SET id = $4, at = now()",
+        "INSERT INTO push_waiting (session, place, kind, id, at)
+         SELECT p.session, x.place, x.kind, x.id, now()
+         FROM unnest($1::bytea[], $2::bytea[], $3::text[], $4::bytea[])
+             AS x (session, place, kind, id)
+         JOIN push_subscriptions p ON p.session = x.session
+         ORDER BY p.session
+         FOR KEY SHARE OF p
+         ON CONFLICT (session, place, kind) DO UPDATE SET id = excluded.id, at = now()",
     )
-    .bind(session)
-    .bind(place)
-    .bind(kind.name())
-    .bind(random_bytes::<16>().as_slice())
+    .bind(of(|due| due.session.clone()))
+    .bind(of(|due| {
+        due.tag.map(|tag| tag.to_vec()).unwrap_or_default()
+    }))
+    .bind(kinds)
+    .bind(of(|_| random_bytes::<16>().to_vec()))
     .execute(&mut *tx)
     .await?;
-    let (owner, line) = (app.owned(), *line);
+    let owner = app.owned();
+    let lines: Vec<Line> = pushes.iter().map(|(line, _)| *line).collect();
     told::commit_and_tell(&app.pool, tx, async move {
         if let Some(app) = owner {
-            app.lines.look(&line);
+            for line in &lines {
+                app.lines.look(line);
+            }
         }
     })
     .await

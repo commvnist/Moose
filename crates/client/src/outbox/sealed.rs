@@ -117,12 +117,8 @@ const UPLOAD_REFUSALS: u8 = 2;
 /// How a text goes out.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TextPlan {
-    /// Paid for with tokens of `class`, and one of `mention` for waking those
-    /// it names.
-    Sealed {
-        class: Class,
-        mention: Option<(Id, Class)>,
-    },
+    /// Paid for with tokens of this class.
+    Sealed(Class),
     Signed,
     /// For the tokens being fetched.
     Wait,
@@ -195,6 +191,7 @@ impl Outbox {
             Request::SendMessage(m) => m.send_id.clone(),
             Request::CreateUpload(c) => c.read_hash.clone(),
             Request::RemoveUpload(r) => r.blob.clone(),
+            Request::WakeTags(w) => w.tags.concat(),
             Request::SubmitReport(r) => r.body.clone(),
             Request::OpenSet(o) => o.set.clone(),
             // Whatever is read, as it says the same of the way there.
@@ -389,42 +386,41 @@ impl Outbox {
     }
 
     /// How a text that takes `count` tokens goes out in `channel`, before it
-    /// is sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
-    /// it names.
+    /// is sealed. `files`: it carries some, each uploaded sealed.
     pub(crate) fn text_plan(
         &mut self,
         around: &Around<'_>,
         out: &mut Out,
         channel: Id,
         files: bool,
-        wake: Option<&pb::Wake>,
         count: usize,
     ) -> TextPlan {
         if !self.seals_in(around, channel) {
             return TextPlan::Signed;
         }
         let class = if files { Class::SendFiles } else { Class::Send };
-        let mention = wake.map(|wake| {
-            let all = around
-                .community()
-                .is_some_and(|c| mentions::needs_all(c, wake))
-                && self.may_name_all(around, channel);
-            if all {
-                (channel, Class::MentionAll)
-            } else {
-                (0, Class::Mention)
-            }
-        });
-        let texts = (channel, class, count);
-        let names = mention.map(|(channel, class)| (channel, class, 1));
-        for (channel, class, count) in [Some(texts), names].into_iter().flatten() {
-            match self.held_plan(around, out, channel, class, count) {
-                Some(true) => {}
-                Some(false) => return TextPlan::Signed,
-                None => return TextPlan::Wait,
-            }
+        match self.held_plan(around, out, channel, class, count) {
+            Some(true) => TextPlan::Sealed(class),
+            Some(false) => TextPlan::Signed,
+            None => TextPlan::Wait,
         }
-        TextPlan::Sealed { class, mention }
+    }
+
+    /// As [`crate::Engine::pay_to_wake`].
+    pub(crate) fn pay_to_wake(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        channel: Id,
+        class: Class,
+    ) -> Option<Option<pb::TokenPayment>> {
+        let held = self.held_plan(around, out, channel, class, 1)?;
+        Some(held.then(|| self.pay(channel, class, 1)).flatten())
+    }
+
+    /// The server took none of the tokens it was shown.
+    pub(crate) fn tokens_stale(&mut self) {
+        self.sealing.clear_wallet();
     }
 
     /// Whether this member may mention everyone in `channel`.
@@ -637,6 +633,7 @@ impl Outbox {
             Request::RemoveUpload(r) => !r.attach_secret.is_empty(),
             Request::GetHistory(h) => h.pass.is_some(),
             Request::GetKeyLinks(l) => l.pass.is_some(),
+            Request::WakeTags(w) => w.payment.is_some(),
             Request::SubmitReport(_) | Request::GetProfiles(_) => true,
             Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => true,
             _ => false,
@@ -714,8 +711,8 @@ mod tests {
     impl Engine {
         /// How a short text goes out.
         fn sealed_plan(&mut self, channel: Id) -> Option<bool> {
-            match self.text_plan(channel, false, None, 1) {
-                TextPlan::Sealed { .. } => Some(true),
+            match self.text_plan(channel, false, 1) {
+                TextPlan::Sealed(_) => Some(true),
                 TextPlan::Signed => Some(false),
                 TextPlan::Wait => None,
             }

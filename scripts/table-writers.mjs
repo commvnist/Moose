@@ -90,10 +90,8 @@ const OWNERS = {
   messages: "delivery",
   profiles: "directory",
   push_subscriptions: "notify",
-  push_tokens: "notify",
   push_vapid: "notify",
   push_waiting: "notify",
-  push_wakes: "notify",
   report_copies: "reports",
   report_keys: "reports",
   reports: "reports",
@@ -108,6 +106,7 @@ const OWNERS = {
   token_key: "delivery",
   vault_pieces: "account",
   vault_versions: "account",
+  wake_tags: "notify",
 };
 
 /// Tables written by more than one production service: owner, then each other
@@ -175,10 +174,6 @@ const SHARED = {
       community: "space deletion and member removal cascade",
     },
   },
-  push_wakes: {
-    owner: "notify",
-    others: { account: "operator deletion and devices that leave clear wakes" },
-  },
   reports: {
     owner: "reports",
     others: { delivery: "a deleted message takes its reports" },
@@ -214,6 +209,8 @@ const HISTORICAL_SQL = new Set([
   "inbox_items",
   "key_packages",
   "media_usage",
+  // Lets go of pushes that waited under what no phone knows now.
+  "push_waiting",
   // Lets go of the senders that were kept for a while only, and of copies
   // of other servers' conversations.
   "messages",

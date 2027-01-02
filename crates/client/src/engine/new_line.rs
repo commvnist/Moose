@@ -84,6 +84,7 @@ impl Engine {
         self.open_channel = before.open_channel;
         self.outbox.goes_on_as(&mut before.outbox);
         self.line.goes_on_as(&before.line);
+        self.wake = std::mem::take(&mut before.wake);
         self.history.goes_on_as(&before.history);
         self.presence.goes_on_as(&before.presence);
     }

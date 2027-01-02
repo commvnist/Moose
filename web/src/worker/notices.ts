@@ -1,36 +1,39 @@
 // Notifications: levels by place, what notifies a device, unread and mention
-// badges' source levels, and the push subscription each place asks its server
-// for. It owns the place-choice cache, the set of wakes refused and the push
-// names it keeps for the service worker, with the threads written in or looked
-// up. It reads state.ts and the features it needs, calls upwards through the
+// badges' source levels, and the tags this device is woken by while the app is
+// closed. It owns the place-choice cache, those tags with the names they are
+// shown by, which the service worker reads, and the threads written in or
+// looked up. It reads state.ts and the features it needs, calls upwards through the
 // hub, and never depends on the page.
 
 import { APP } from "../shared/name";
-import { b64, unb64 } from "../shared/bytes";
 import { serverName } from "../shared/links";
 import { plain } from "../shared/markdown";
-import { FOR_GOOD, isMuted, levelIn, NO_PLACES, threadPlace, wakePlaces, type PlaceEntry } from "../shared/levels";
+import { FOR_GOOD, isMuted, levelIn, threadPlace, wakeChoice, type PlaceEntry } from "../shared/levels";
 import { type Push, type Screen, type ThreadRef, type WakeLevel } from "../shared/protocol";
-import { changePushNames, type SavedNotify, type KeptMessage } from "../shared/store";
+import { hidePushNames, keepPushTags, keptPushTags, type KeptMessage, type PushTag, type SavedNotify } from "../shared/store";
 import { WakeAsks } from "../shared/wakeAsks";
 import { blockedIn } from "./blocking";
-import { serverNow, type Keeper } from "./conn";
+import { serverNow, type Conn, type Keeper } from "./conn";
 import { hub } from "./hub";
 import { blocked, conversationTitle, formerly, formerOf, strict } from "./people";
-import { allSpaces, conn, connAt, history, placeOf, saved, store } from "./state";
+import { allSpaces, conn, history, placeOf, saved, store } from "./state";
 
 /// What the notices service asks of the worker around it: what is the
 /// worker's own, beside what it calls through the hub.
 export interface NoticesHost {
   dnd(): boolean;
-  authed(token: string, method: string, path: string): Promise<Response>;
 }
 
 /// Messages older than this when they arrive (history after a time
 /// offline) notify nothing while the app runs: a push told of them.
 const NOTIFY_FRESH_SECONDS = 120;
 
-/// How often a wake refused for a move that hasn't landed yet is asked again.
+/// How often the tags are worked out though nothing changed: they are for some
+/// weeks each.
+const ANEW_MS = 12 * 3600 * 1000;
+
+/// A tag as the engine gives it (`wake_tags`).
+type WantedTag = Pick<PushTag, "needs" | "urgent" | "period" | "until"> & { tag: string };
 
 /// Threads remembered as written in, and library items as made.
 const IN_THREADS = 500;
@@ -39,25 +42,28 @@ const IN_THREADS = 500;
 /// under.
 const STARTS_LOOKED = 20;
 
-/// What a push calls the place `token` is for.
-export const pushId = (token: string) => b64(unb64(token).slice(0, 8));
-
 export class NoticesService {
   private placesKept: { list: PlaceEntry[] | undefined; map: Map<string, PlaceEntry> } = { list: undefined, map: new Map() };
-  /// Places whose server refused this device's latest wake (an older
-  /// server, say): they push nothing, and Settings says so.
-  private readonly wakeRefused = new Set<string>();
+  /// The tags this device is to be woken by, by place: also of conversations
+  /// that weren't opened since the app began, as they were kept then.
+  private tags: Map<string, PushTag[]> | null = null;
+  private reading: Promise<Map<string, PushTag[]>> | null = null;
+  /// What each session was last given to leave.
+  private readonly left = new WeakMap<object, string>();
+  /// The server took none of them.
+  private refused = false;
+  private workedOutAt = Date.now();
   /// Who started threads whose root isn't loaded, once looked up among the
   /// kept messages; undefined while that is under way.
   readonly threadStarters = new Map<string, string | null | undefined>();
-  /// Asks for a wake whose list of places alone changed.
-  private readonly listAsks = new WakeAsks<Keeper>();
+  private readonly workOut = new WakeAsks<Keeper>();
+  private readonly leaves = new WakeAsks<Conn>();
 
   constructor(private readonly host: NoticesHost) {}
 
   notifySettings(): SavedNotify | null {
     if (!saved) return null;
-    return (saved.notify ??= { on: false, text: true, levels: {}, push: null, tokens: {} });
+    return (saved.notify ??= { on: false, text: true, levels: {}, push: null });
   }
 
   /// Every choice that stands, by place: the same map until one changes.
@@ -96,9 +102,6 @@ export class NoticesService {
     const list = saved!.inThreads ?? [];
     if (list.at(-1) === key) return;
     saved!.inThreads = [...list.filter((other) => other !== key), key].slice(-IN_THREADS);
-    const c = connAt(place);
-    // Once the events at hand are dealt with, as it goes through the session.
-    if (c) queueMicrotask(() => void this.wake(c.host, c, false));
   }
 
   /// Whether replies in the thread `root` count as mentions: as chosen for
@@ -197,89 +200,90 @@ export class NoticesService {
     postMessage({ type: "notify", title: heading, body, tag: place, place, conversation, message: m.id } satisfies Push);
   }
 
-  /// Asks for the wake of `place` as soon as its server would grant one: at
-  /// the sign-in, or when the log lists this device, after a join, a founding
-  /// or a link. Keeps the place's name up to date from then on.
+  /// Something changed at `place`, and with it perhaps what wakes this device:
+  /// worked out again soon.
   wakeDue(place: string, k: Keeper, conversation: boolean) {
-    const named = k.wakeName !== undefined && k.wakeName !== this.wakeNameOf(place, k, conversation);
-    // Once the events at hand are dealt with, as it goes through the session.
-    if (k.wakeAsked === "due" || named) queueMicrotask(() => void this.wake(place, k, conversation));
+    if (this.pushes()) this.workOut.soon(k, () => void this.wake(place, k, conversation));
   }
 
-  /// Signed in: the wake is to be asked for.
-  wakeAgain(k: Keeper) {
-    k.wakeAsked = "due";
+  /// The server didn't take the tags.
+  wakeFailed() {
+    this.refused = true;
   }
 
-  /// The server of `place` refused this device's wake.
-  wakeFailed(place: string, k: Keeper) {
-    k.wakeAsked = "failed";
-    this.wakeRefused.add(place);
+  isRefused(): boolean {
+    return this.refused;
   }
 
-  /// Gives the server of `place` (a community's host or a conversation's
-  /// key) this device's wake at its level, with the channels and threads
-  /// chosen there, once push is on; with notifications off, or nothing to
-  /// notify of, takes it away. Asks once per sign-in and change, and for a
-  /// change of the chosen places alone at most every 10 seconds (`gathered`:
-  /// that wait is over). A token is made once per place and kept, so a
-  /// reconnection renews the same one.
-  async wake(place: string, k: Keeper, conversation: boolean, gathered = false) {
+  /// Whether pushes are on here.
+  private pushes(): boolean {
+    return !!saved?.notify?.on && !!saved.notify.push?.on;
+  }
+
+  /// Whether the server is to wake this device for anything.
+  isWoken(): boolean {
+    return this.pushes() && [...(this.tags?.values() ?? [])].some((tags) => tags.length > 0);
+  }
+
+  private async tagsNow(): Promise<Map<string, PushTag[]>> {
+    this.reading ??= keptPushTags().catch((error: unknown) => {
+      console.error("moose: what pushes show can't be read:", error);
+      return new Map<string, PushTag[]>();
+    });
+    return (this.tags ??= await this.reading);
+  }
+
+  /// Works out which tags wake this device for `place` (a community's host or a
+  /// conversation's key) at its level, with the channels and threads chosen
+  /// there, once push is on, and leaves them with the server; none with
+  /// notifications off, or where nothing is to notify.
+  async wake(place: string, k: Keeper, conversation: boolean) {
+    const tags = await this.tagsNow();
     const account = saved;
-    const notify = account?.notify;
-    const session = k.session;
-    if (!notify || !account?.token || !session?.lists_this_device()) return;
-    const on = notify.on && !!notify.push?.on;
-    const level = on ? this.levelOf(place, conversation) : "none";
-    // Nothing of it leaves the device while no push would come of it.
-    const places = on && !conversation ? wakePlaces(account.places ?? [], place, Date.now()) : NO_PLACES;
-    // A wake at "none" stands only for channels that notify by a level of their own.
-    const wanted = level !== "none" || places.channels.some((c) => c.level !== "none");
-    const told = wanted ? { level, places: JSON.stringify(places) } : { level: "off", places: JSON.stringify(NO_PLACES) };
-    const before = k.wakeTold;
-    const again = k.wakeAsked === "due" || k.wakeAsked === "failed";
-    let asks = k.wakeAsked !== undefined && (again || before?.level !== told.level || before.places !== told.places);
-    if (asks && !again && !gathered && before?.level === told.level) {
-      this.listAsks.soon(k, () => void this.wake(place, k, conversation, true));
-      asks = false;
+    if (!account?.notify || !k.session || !k.screen.view) return;
+    let wanted: WantedTag[] = [];
+    if (this.pushes() && !k.screen.view.removed) {
+      const choice = wakeChoice(account.places ?? [], place, this.levelOf(place, conversation), Date.now());
+      const all = k.session.wake_tags(JSON.stringify(choice), Date.now());
+      // Not known yet: what was left before stays.
+      if (all === undefined) return;
+      wanted = JSON.parse(all) as WantedTag[];
     }
-    // What is set there, by which the worker knows whether one is: "mentions"
-    // also stands for a wake of some channels alone.
-    const set = wanted ? (level === "none" ? "mentions" : level) : "none";
-    if (asks) {
-      k.wakeAsked = set;
-      k.wakeTold = told;
-      this.listAsks.asked(k);
-    }
-    if (!wanted) {
-      this.wakeRefused.delete(place);
-      if (!asks || !notify.tokens[place]) return;
-      session.set_wake("", "none", told.places, Date.now());
-    } else {
-      if (!notify.tokens[place]) {
-        // The first to ask makes the token.
-        if (!asks) return;
-        const r = await this.host.authed(account.token, "POST", "/v1/push/tokens").catch(() => null);
-        if (!r?.ok) {
-          if (k.wakeTold === told) k.wakeAsked = "failed";
-          return;
-        }
-        const made = (await r.json()) as { id: string; token: string };
-        notify.tokens[place] ??= made.token;
-        void hub.persist();
-      }
-      // The account or the place went meanwhile, and what names it with it.
-      if (!saved || !notify.tokens[place]) return;
-      const token = notify.tokens[place];
-      await this.nameToken(token, place, k, conversation);
-      if (!asks || k.session !== session || k.wakeTold !== told || k.wakeAsked !== set) return;
-      // The notice shows only the latest answer.
-      this.wakeRefused.delete(place);
-      session.set_wake(token, level, told.places, Date.now());
+    const name = this.hidesNames() ? null : this.wakeNameOf(place, k, conversation);
+    await this.keepTags(tags, place, wanted.map(({ tag, needs, urgent, period, until }) => ({ id: tag, name, place, conversation, until, needs, urgent, period })));
+  }
+
+  /// Keeps `now` as the tags of `place`, where the service worker reads them (it
+  /// has no other way to know what a push is of), and then leaves them.
+  private async keepTags(tags: Map<string, PushTag[]>, place: string, now: PushTag[]) {
+    if (JSON.stringify(tags.get(place) ?? []) !== JSON.stringify(now)) {
+      if (now.length > 0) tags.set(place, now);
+      else tags.delete(place);
+      await keepPushTags(place, now).catch((error: unknown) => console.error("moose: what pushes show wasn't kept:", error));
     }
     const c = conn;
-    if (c === k) hub.after(c);
-    else if (c) for (const s of [...c.spaces.values()]) if (s === k) hub.afterSpace(c, s);
+    if (!c?.session) return;
+    // Turned off, or given for the first time, they don't wait.
+    if (!this.pushes() || !this.left.has(c.session)) this.leave(c);
+    else this.leaves.soon(c, () => this.leave(c));
+  }
+
+  /// Leaves the tags of all places with the server.
+  private leave(c: Conn) {
+    if (!saved?.notify || !c.session || !this.tags) return;
+    const all = this.pushes() ? [...this.tags.values()].flat() : null;
+    const told = JSON.stringify(all?.map(({ id, needs, urgent, period }) => ({ tag: id, needs, urgent, period })) ?? null);
+    if (this.left.get(c.session) === told) return;
+    this.left.set(c.session, told);
+    this.refused = false;
+    c.session.leave_tags(all ? told : undefined, Date.now());
+    hub.after(c);
+  }
+
+  /// `place` is gone from here: nothing of it wakes this device.
+  async forgetPlace(place: string) {
+    const tags = await this.tagsNow();
+    if (tags.has(place)) await this.keepTags(tags, place, []);
   }
 
   /// What a push from `place` calls it.
@@ -288,17 +292,17 @@ export class NoticesService {
     return conversationTitle(place) ?? "a conversation";
   }
 
-  /// What a push with `token`'s id shows: the place's name, kept where the
-  /// service worker reads it (it has no other way to know). Where the person
-  /// hides what notifications say, or the app is locked and message text is
-  /// off, no name is kept, so a locked phone shows none.
-  async nameToken(token: string, place: string, k: Keeper, conversation: boolean) {
-    const name = (k.wakeName = this.wakeNameOf(place, k, conversation));
-    const hidden = this.hidesNames();
-    const id = pushId(token);
-    // While a mute lasts, the service worker shows its pushes without a sound.
-    const until = this.placesNow().get(place)?.until ?? null;
-    await changePushNames((names) => names.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});
+  /// The page goes out of sight, and may be closed: whoever is to hear of what
+  /// was just sent is woken now.
+  wakeOthersNow() {
+    const c = conn;
+    if (!c) return;
+    c.session?.wake_now(Date.now());
+    hub.after(c);
+    for (const s of [...c.spaces.values()]) {
+      s.session?.wake_now(Date.now());
+      hub.afterSpace(c, s);
+    }
   }
 
   /// Whether the account shares a community or a group with the person `hex`, as
@@ -316,33 +320,25 @@ export class NoticesService {
   }
 
   /// Takes the names out of what is kept for the service worker, also of places
-  /// that aren't connected now, which `nameToken` comes to only later.
-  forgetNames() {
-    void changePushNames((names) => {
-        const rows = names.openCursor();
-        rows.onsuccess = () => {
-          const row = rows.result;
-          if (!row) return;
-          const kept = row.value as { name?: string | null };
-          if (kept.name) row.update({ ...kept, name: null });
-          row.continue();
-        };
-      })
-      .catch((error: unknown) => console.error("moose: the names push notifications show weren't deleted:", error));
+  /// that aren't connected now.
+  private async forgetNames() {
+    const tags = await this.tagsNow();
+    for (const [place, kept] of tags) tags.set(place, kept.map((tag) => ({ ...tag, name: null })));
+    await hidePushNames().catch((error: unknown) => console.error("moose: the names push notifications show weren't deleted:", error));
   }
 
-  refusedNames(): string[] {
-    return [...this.wakeRefused].map((place) => {
-      const title = conversationTitle(place);
-      if (title !== null) return title;
-      return connAt(place)?.screen.view?.community?.name ?? serverName(place);
-    });
-  }
-
-  /// Every place's wake, again: after a change of settings or of push.
-  wakeAll() {
-    if (this.hidesNames() && Object.keys(saved?.notify?.tokens ?? {}).length > 0) this.forgetNames();
+  /// What wakes this device, for every place again: after a change of settings or
+  /// of push.
+  async wakeAll() {
+    this.workedOutAt = Date.now();
+    if (this.hidesNames()) await this.forgetNames();
+    if (!this.pushes()) for (const place of [...(await this.tagsNow()).keys()]) await this.forgetPlace(place);
     if (conn) void this.wake(conn.host, conn, false);
     for (const s of allSpaces()) void this.wake(s.key, s, true);
+  }
+
+  /// Looks whether it is time for the tags of the next weeks.
+  wakeInTime() {
+    if (this.pushes() && Date.now() - this.workedOutAt > ANEW_MS) void this.wakeAll();
   }
 }

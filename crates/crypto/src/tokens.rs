@@ -56,8 +56,8 @@ pub enum Class {
     Control,
     /// An upload in the space (channel 0).
     Upload,
-    /// Waking those a message names, beside what pays for the message
-    /// (channel 0): members, and roles anyone may mention.
+    /// Waking those a text names (channel 0): members, and roles anyone may
+    /// mention.
     Mention,
     /// As [`Class::Mention`], in one channel, for who may mention everyone
     /// there: also @everyone and any role.
@@ -92,6 +92,9 @@ pub enum Class {
     Wake,
     /// A pass for files of conversations.
     ReadTalk,
+    /// Having devices woken that hear of every text, in the space (channel 0):
+    /// a member's, where [`Class::Wake`] is anybody's.
+    WakeHere,
 }
 
 impl Class {
@@ -100,7 +103,7 @@ impl Class {
     pub fn is_for_space(self, space: u64) -> bool {
         match self {
             _ if self.by_line() => true,
-            Class::Upload | Class::Mention | Class::Report => true,
+            Class::Upload | Class::Mention | Class::Report | Class::WakeHere => true,
             Class::Read => space != 0,
             _ => false,
         }
@@ -145,6 +148,7 @@ impl Class {
             Class::Inbox => 16,
             Class::Wake => 17,
             Class::ReadTalk => 18,
+            Class::WakeHere => 19,
         }
     }
 
@@ -168,6 +172,7 @@ impl Class {
             16 => Class::Inbox,
             17 => Class::Wake,
             18 => Class::ReadTalk,
+            19 => Class::WakeHere,
             _ => return None,
         })
     }

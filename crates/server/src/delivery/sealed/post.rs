@@ -15,7 +15,6 @@ use moose_proto::v1::{self as pb, ErrorCode};
 
 use super::uploader_of;
 use crate::App;
-use crate::community::Mentioner;
 use crate::error::ApiError;
 use crate::gateway::{To, client_ip, now_seconds};
 use crate::media::sets;
@@ -25,8 +24,8 @@ use crate::media::sets;
 pub const MAX_BODY_BYTES: usize = crate::delivery::MAX_ENVELOPE_BYTES + 16 * 1024;
 /// `POST /v1/sealed`: one encoded `ClientFrame` in the community (`SendMessage`,
 /// `CreateUpload`, `RemoveUpload`, `GetHistory`, `GetKeyLinks`, `OpenSet`,
-/// `GetSets`, `DropSet`, `SubmitReport` or `GetProfiles`) paid with tokens or a
-/// pass,
+/// `GetSets`, `DropSet`, `SubmitReport`, `GetProfiles` or `WakeTags`) paid with
+/// tokens or a pass,
 /// answered with an encoded `ServerFrame` holding its `Response`, from the app
 /// at any origin. Of its headers only the network it came from is looked at,
 /// for the limits: no cookie and no session, should an app send one.
@@ -94,9 +93,8 @@ pub async fn post(
                 )
                 .await
             {
-                Ok((accepted, mentions)) => {
-                    let sender = Mentioner::Sealed(mentions);
-                    crate::push::after_message(&app, community, sender, &m, now).await;
+                Ok(accepted) => {
+                    app.missed.stored(accepted.server_time);
                     to.reply(id, Reply::MessageAccepted(accepted))
                 }
                 Err(f) => to.failure(id, f),
@@ -158,6 +156,13 @@ pub async fn post(
             Ok(links) => to.reply(id, Reply::KeyLinks(links)),
             Err(f) => to.failure(id, f),
         },
+        Some(Request::WakeTags(w)) => {
+            let asker = crate::tags::Asker::Sealed(&app.tokens);
+            match crate::tags::wake(&app, community, asker, &w, now).await {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
         Some(Request::GetProfiles(g)) => {
             match super::pass::profiles(&app, community, &g, now).await {
                 Ok(profiles) => to.reply(id, Reply::Profiles(profiles)),

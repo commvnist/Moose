@@ -40,7 +40,7 @@ use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
 use crate::Outgoing;
 use crate::account::steps::Session;
 use crate::allowances::{Allowance, Wait, What};
-use crate::community::{CommunityService, Failure, MayMention};
+use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::events::Events;
 use crate::limits::{Episodes, Limiter};
@@ -2739,16 +2739,14 @@ impl Delivery {
 
     /// Stores and forwards a sealed message at the group's current epoch.
     /// A message whose `send_id` this device already stored here is not
-    /// stored again: the first one's acceptance answers it. Also answers
-    /// whom a sealed message wakes by naming them: nobody, for one that was
-    /// stored before, whose tokens aren't looked at.
+    /// stored again: the first one's acceptance answers it.
     pub async fn send(
         &self,
         community: &CommunityService,
         sender: Sender<'_>,
         m: &pb::SendMessage,
         now: u64,
-    ) -> Result<(pb::MessageAccepted, MayMention), Failure> {
+    ) -> Result<pb::MessageAccepted, Failure> {
         if !(m.send_id.is_empty() || m.send_id.len() == 16) {
             return Err(ApiError::malformed().into());
         }
@@ -2761,7 +2759,6 @@ impl Delivery {
                 // be signed in after all: its secret shows whose it is.
                 let secrets = &m.attach_secrets;
                 if m.payment.is_some()
-                    || m.mention_payment.is_some()
                     || !(secrets.is_empty()
                         || !community.is_conversation() && secrets.len() == m.attachments.len())
                 {
@@ -2843,14 +2840,14 @@ impl Delivery {
         if let Some(accepted) = self.sent_before(community, &sender_device, m).await?
             && (matches!(sender, Sender::Signed(_)) || !accepted.deleted.contains(&accepted.id))
         {
-            return Ok((accepted, MayMention::NoOne));
+            return Ok(accepted);
         }
         // Looked for after the row, which a deletion takes away as it leaves
         // the mark. A sealed sender is told once their tokens are checked.
         if matches!(sender, Sender::Signed(_)) {
             let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
             if let Some(accepted) = deleted_before(&mut conn, sp(community), m).await? {
-                return Ok((accepted, MayMention::NoOne));
+                return Ok(accepted);
             }
         }
         let paid = match sender {
@@ -2881,9 +2878,8 @@ impl Delivery {
                     m.channel,
                     moose_crypto::tokens::tokens_for_message(m.envelope.len(), m.headline),
                     now,
-                )
-                .await?;
-                Some(crate::sealed::check_mentions(tokens, community, m, paid, now).await?)
+                );
+                Some(paid.await?)
             }
         };
         // A sealed sender's tokens stand for its right to send: issued for
@@ -3001,7 +2997,7 @@ impl Delivery {
         paid: Option<crate::sealed::Paid>,
         m: &pb::SendMessage,
         now: u64,
-    ) -> Result<(pb::MessageAccepted, MayMention), Failure> {
+    ) -> Result<pb::MessageAccepted, Failure> {
         let files = &m.attachments;
         let marks = match sender {
             Sender::Signed(session) if community.is_conversation() && !files.is_empty() => {
@@ -3050,13 +3046,13 @@ impl Delivery {
         // anything else is charged once stored with its files, and a refused
         // charge rolls the row back.
         if let Some(accepted) = self.sent_before(community, sender_device, m).await? {
-            return Ok((accepted, MayMention::NoOne));
+            return Ok(accepted);
         }
         // After a sealed sender's tokens, so only a reader is told.
         if matches!(sender, Sender::Sealed(_))
             && let Some(accepted) = deleted_before(&mut tx, sp(community), m).await?
         {
-            return Ok((accepted, MayMention::NoOne));
+            return Ok(accepted);
         }
         if let Sender::Signed(session) = sender
             && !m.control
@@ -3067,7 +3063,7 @@ impl Delivery {
             if let Err(refused) = turn {
                 // Another try of the same text may have taken the turn.
                 return match self.sent_before(community, sender_device, m).await? {
-                    Some(accepted) => Ok((accepted, MayMention::NoOne)),
+                    Some(accepted) => Ok(accepted),
                     None => Err(refused),
                 };
             }
@@ -3204,7 +3200,7 @@ impl Delivery {
             drop(tx);
             let before = self.sent_before(community, sender_device, m).await?;
             let vanished = || ServerError::Corrupt("a repeated message vanished".into());
-            return Ok((before.ok_or_else(vanished)?, MayMention::NoOne));
+            return Ok(before.ok_or_else(vanished)?);
         };
         // Was it the newest until now, it stayed.
         if let Some(newest) = deleted.iter().max() {
@@ -3308,7 +3304,7 @@ impl Delivery {
             server_time: now,
             deleted,
         };
-        Ok((accepted, paid.map(|p| p.mentions).unwrap_or_default()))
+        Ok(accepted)
     }
 
     /// Runs `tell` once `there`, which `stamp`'s transaction stores, is

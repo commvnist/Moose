@@ -31,7 +31,6 @@ impl Client {
             control,
             send_id,
             attachments: vec![],
-            wake: None,
             thread: 0,
             pins: false,
             ..Default::default()

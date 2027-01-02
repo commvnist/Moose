@@ -9,6 +9,7 @@ use common::sets::{self, item, library, new_set, open_set, per_channel, publishi
 use common::tokens::*;
 use common::unanswered::{founded_on, told, ways};
 use common::*;
+use moose_core::wake::Needs;
 
 // -- Helpers ----------------------------------------------------------------
 
@@ -111,7 +112,6 @@ impl Client {
             control,
             send_id: vec![],
             attachments: vec![],
-            wake: None,
             ..Default::default()
         });
         self.request(request).await.map(|r| match r {
@@ -139,7 +139,6 @@ impl Client {
             control: false,
             send_id,
             attachments: vec![],
-            wake: None,
             ..Default::default()
         });
         self.request(request).await.map(|r| match r {
@@ -1761,7 +1760,6 @@ impl Client {
             control: false,
             send_id: moose_server::random_bytes::<16>().to_vec(),
             attachments: files,
-            wake: None,
             ..Default::default()
         }))
         .await
@@ -4189,7 +4187,6 @@ impl Client {
             attachments: vec![],
             thread,
             pins,
-            wake: None,
             ..Default::default()
         }))
         .await
@@ -5167,74 +5164,49 @@ async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
 
 use moose_core::tokens::{Blinded, Token};
 
-/// A sealed message that names people shows a token for it, spent with the
-/// message's own: one alone is refused, as is another class's, and one spent.
+/// Whoever wakes others without a name shows a token for as much as the tags it
+/// names may ask for: none alone is refused, as is one of a smaller right, and
+/// one spent.
 #[tokio::test]
-async fn a_sealed_mention_is_paid_with_a_token_of_its_own() {
+async fn small_token_wakes_not_everyone() {
     let (server, owner, mut client) = founded().await;
-    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
-    let epoch = group.epoch();
-    let (answer, tokens) = fetch_tokens(
-        &mut client,
-        &[
-            (Class::Send, channel, 4),
-            (Class::Mention, 0, 2),
-            (Class::MentionAll, channel, 1),
-        ],
-    )
-    .await;
-    let everyone = pb::Wake {
-        everyone: true,
-        ..Default::default()
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let classes = [
+        (Class::WakeHere, 0, 3),
+        (Class::Mention, 0, 2),
+        (Class::MentionAll, channel, 1),
+    ];
+    let (answer, tokens) = fetch_tokens(&mut client, &classes).await;
+    let wake = async |shows, token: Option<&Token>| {
+        let request = pb::WakeTags {
+            payment: token.map(|token| payment(&answer, std::slice::from_ref(token))),
+            ..tags::names(&[tags::TEXTS], shows, channel)
+        };
+        let woken = sealed(&server, Request::WakeTags(request)).await;
+        woken.map(|_| ()).map_err(|e| code(&e))
     };
-    let named = pb::Wake {
-        identities: vec![owner.id().to_vec()],
-        ..Default::default()
+    let [here, mention, all] = &tokens[..] else {
+        panic!("three kinds were asked for")
     };
-    let text = |n: usize, wake: Option<pb::Wake>, mention: &Token| {
-        Request::SendMessage(pb::SendMessage {
-            channel,
-            epoch,
-            envelope: vec![1; 64],
-            send_id: vec![u8::try_from(n).unwrap(); 16],
-            payment: Some(payment(&answer, &tokens[0][n..n + 1])),
-            mention_payment: Some(payment(&answer, std::slice::from_ref(mention))),
-            wake,
-            ..Default::default()
-        })
-    };
-    let spent = async || {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM spent_tokens")
-            .fetch_one(&server.pool)
-            .await
-            .unwrap()
-    };
-    // Names nobody, or is paid with a token for something else.
-    let err = sealed(&server, text(0, None, &tokens[1][0]))
-        .await
-        .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::Malformed);
-    let err = sealed(&server, text(0, Some(named.clone()), &tokens[0][3]))
-        .await
-        .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
-    assert_eq!(spent().await, 0);
-    sealed(&server, text(0, Some(named.clone()), &tokens[1][0]))
-        .await
-        .unwrap();
-    assert_eq!(spent().await, 2);
-    let err = sealed(&server, text(1, Some(named), &tokens[1][0]))
-        .await
-        .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
-    // For everyone with either: the lesser token wakes fewer.
-    sealed(&server, text(1, Some(everyone.clone()), &tokens[2][0]))
-        .await
-        .unwrap();
-    sealed(&server, text(2, Some(everyone), &tokens[1][1]))
-        .await
-        .unwrap();
-    assert_eq!(spent().await, 6);
+    assert!(wake(Needs::Text, None).await.is_err());
+    let small = [
+        (Needs::Mention, &here[0]),
+        (Needs::Everyone, &here[0]),
+        (Needs::Everyone, &mention[0]),
+        (Needs::Talk, &here[0]),
+    ];
+    for (shows, token) in small {
+        assert!(wake(shows, Some(token)).await.is_err(), "{shows:?}");
+    }
+    for (shows, token) in [
+        (Needs::Text, &here[0]),
+        (Needs::Mention, &mention[0]),
+        (Needs::Everyone, &all[0]),
+    ] {
+        assert_eq!(wake(shows, Some(token)).await, Ok(()), "{shows:?}");
+        let twice = wake(shows, Some(token)).await;
+        assert_eq!(twice, Err(ErrorCode::NotPermitted), "{shows:?}");
+    }
 }
 
 /// The tokens that let a member wake others without saying who they are run
@@ -7490,7 +7462,6 @@ async fn a_community_takes_every_kind_of_request_from_its_owner_and_none_from_th
     let root = o.request(Request::SendMessage(text(epoch))).await;
     out.push(("SendMessage", outcome(&root)));
     let root = sent(&root);
-    let wake = wake_everyone();
     let sends = [
         (
             "a reply",
@@ -7510,13 +7481,6 @@ async fn a_community_takes_every_kind_of_request_from_its_owner_and_none_from_th
             "a control message",
             pb::SendMessage {
                 control: true,
-                ..text(epoch)
-            },
-        ),
-        (
-            "a mention",
-            pb::SendMessage {
-                wake: Some(wake),
                 ..text(epoch)
             },
         ),
@@ -7601,12 +7565,19 @@ async fn a_community_takes_every_kind_of_request_from_its_owner_and_none_from_th
     out.push(("a token spent twice", outcome(&again)));
     let mention = pb::SendMessage {
         payment: paid(&tokens[0][1..]),
-        mention_payment: paid(&tokens[4]),
-        wake: Some(wake_everyone()),
         ..text(epoch)
     };
     let mention = sealed_in(&server, 0, Request::SendMessage(mention)).await;
-    out.push(("a sealed mention", outcome(&mention)));
+    out.push(("another sealed message", outcome(&mention)));
+    let wake = |tokens| pb::WakeTags {
+        payment: tokens,
+        ..tags::names(&[tags::EVERYONE], Needs::Everyone, channel)
+    };
+    let woken = o.request(Request::WakeTags(wake(None))).await;
+    out.push(("everyone woken", outcome(&woken)));
+    let woken = Request::WakeTags(wake(paid(&tokens[4])));
+    let woken = sealed_in(&server, 0, woken).await;
+    out.push(("everyone woken without a name", outcome(&woken)));
 
     // Changes to it.
     let state = Community::replay(&o.entries().await.unwrap()).unwrap();
@@ -7750,11 +7721,8 @@ async fn a_community_takes_every_kind_of_request_from_its_owner_and_none_from_th
         ),
         ("GetGroups", Request::GetGroups(Default::default())),
         (
-            "SetWake",
-            Request::SetWake(pb::SetWake {
-                token: vec![1; 16],
-                ..Default::default()
-            }),
+            "WakeTags",
+            Request::WakeTags(tags::names(&[tags::TEXTS], Needs::Text, 0)),
         ),
         ("SetReportKey", Request::SetReportKey(Default::default())),
         (
@@ -7828,13 +7796,6 @@ async fn a_community_takes_every_kind_of_request_from_its_owner_and_none_from_th
         .unwrap();
     let ended = |e| matches!(e, pb::event::Event::TokensEnded(_)).then_some(());
     told(&mut o, ended, "tokens ended").await;
-}
-
-fn wake_everyone() -> pb::Wake {
-    pb::Wake {
-        everyone: true,
-        ..Default::default()
-    }
 }
 
 /// A sealed file is nobody's, so beside the server's own community, where

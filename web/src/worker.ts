@@ -253,7 +253,7 @@ import { linkAccept, linkCancel, linkCode, linkConfirm, linkDecline, linkFinish,
 import { accountChange, deletionBy, goWith, homeAnswered, lastUses, noticesAreDue, noticesSeen, notMine, readNotices } from "./worker/devices";
 import { wayAnswered, withWay, type Opens } from "./worker/grave";
 import { SearchService } from "./worker/search";
-import { NoticesService, pushId } from "./worker/notices";
+import { NoticesService } from "./worker/notices";
 import { ViewsService } from "./worker/views";
 import { LONGEST_WAIT_MS, stale, TransportService } from "./worker/transport";
 import {
@@ -1300,7 +1300,7 @@ async function setLock(request: Extract<Request, { op: "lockSet" }>) {
     lockFailure(error, proof);
   }
   unlockedBy = null;
-  notices.wakeAll();
+  void notices.wakeAll();
   // Other tabs reload, so none keeps offering what this one changed.
   lockChannel.postMessage(firstLock && pin ? "locked" : "changed");
 }
@@ -1321,7 +1321,7 @@ async function setFinger({ current, finger }: Extract<Request, { op: "lockFinger
   await at
     .relock(proof, { ...at.asIs(), finger: way }, keptForLock(), at.isRemote() ? homeLock() : null, homeLock())
     .catch((error: unknown) => lockFailure(error, proof));
-  notices.wakeAll();
+  void notices.wakeAll();
   lockChannel.postMessage("changed");
 }
 
@@ -1373,7 +1373,7 @@ async function setKept({ current, pin, asks, remote: wanted }: Extract<Request, 
     .relock(proof, next, keptForLock(), remote ? homeLock() : null, homeLock(), seal)
     .catch((error: unknown) => lockFailure(error, proof));
   accountProof = null;
-  notices.wakeAll();
+  void notices.wakeAll();
   lockChannel.postMessage("changed");
 }
 
@@ -1408,7 +1408,7 @@ async function stopSystem(current: { pin: string } | undefined) {
     .relock(proof, next, keptForLock(), at.isRemote() ? homeLock() : null, homeLock(), null)
     .catch((error: unknown) => lockFailure(error, proof));
   noteOwnKey(null);
-  notices.wakeAll();
+  void notices.wakeAll();
   lockChannel.postMessage("changed");
   void tendKey();
 }
@@ -1620,7 +1620,7 @@ function screenNow(): Screen {
     atHome: atHome || !saved?.server,
     home,
     status: saved && statuses.own(),
-    notify: saved?.notify ? { ...saved.notify, refused: notices.refusedNames() } : null,
+    notify: saved?.notify ? { ...saved.notify, refused: notices.isRefused() } : null,
     contacts: contacts(),
     places: notices.placeChoices(),
     strict: strictOf(saved?.strict),
@@ -1915,7 +1915,6 @@ function handle(c: Conn, events: EngineEvent[]) {
         setTimeout(() => fileSvc.uploadWaiting(c.host), 0);
         if (c.session) statuses.signedIn(c.session);
         void signInsHere.tend().catch(() => undefined);
-        notices.wakeAgain(c);
         if (event.member) {
           delete kept?.banned;
           // A leave on its way when the connection was lost never landed, and
@@ -1964,7 +1963,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         c.creating.shift()?.resolve(event.space);
         break;
       case "wakeRefused":
-        notices.wakeFailed(c.host, c);
+        notices.wakeFailed();
         changed = true;
         break;
       case "spaceRefused":
@@ -4467,12 +4466,7 @@ function forgetKept(place: string) {
   for (const written of [typed, keptEdits, lost]) for (const key of written.keys()) if (here(key)) written.delete(key);
   (history ?? held)?.forget(place);
   if (saved?.read) delete saved.read[place];
-  const token = saved?.notify?.tokens[place];
-  if (saved?.notify && token) {
-    delete saved.notify.tokens[place];
-    // Its name goes too, which a notification could still show.
-    void changePushNames((names) => names.delete(pushId(token))).catch((error: unknown) => console.error("moose: a name push notifications show wasn't deleted:", error));
-  }
+  void notices.forgetPlace(place);
 }
 
 /// What the shared list says of the community here.
@@ -4517,11 +4511,10 @@ function forgetLeft(c: Conn) {
 
 // -- Notifications ---------------------------------------------------------------
 
-/// The notices service: place levels, unread/mention sources, push wakes and
-/// the names a push shows. Its state lives in the service, not in this router.
+/// The notices service: place levels, unread/mention sources, what wakes this
+/// device and the names a push shows. Its state lives in the service, not in this router.
 const notices = new NoticesService({
   dnd: () => statuses.isDnd(),
-  authed,
 });
 startReading({ notices });
 
@@ -4602,13 +4595,13 @@ const statuses = new Statuses({
 /// Shows a mute's end when it comes.
 let muteEnds: ReturnType<typeof setTimeout> | undefined;
 
-/// After the places' choices changed: shows them, and gives servers the
-/// wakes they ask for.
+/// After the places' choices changed: shows them, and works out what wakes this
+/// device by them.
 function placesChanged() {
   clearTimeout(muteEnds);
   const end = nextEnd([...notices.placesNow().values()], Date.now());
   if (end !== null) muteEnds = setTimeout(placesChanged, Math.min(end - Date.now() + 50, 2 ** 31 - 1));
-  notices.wakeAll();
+  void notices.wakeAll();
   push();
 }
 
@@ -4655,7 +4648,7 @@ function strictChanged(before: Strict) {
     void changePushNames((names) => (now.hidePush ? names.put({ id: "plain" }) : names.delete("plain"))).catch((error: unknown) =>
       console.error("moose: what push notifications show wasn't changed:", error),
     );
-    notices.wakeAll();
+    void notices.wakeAll();
   }
   if (now.password90 !== before.password90) void signInsHere.tend().catch(() => undefined);
   if (now.ownerAway !== before.ownerAway) {
@@ -5825,7 +5818,6 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         s.opens = Math.max(0, s.opens - 1);
         s.signedInOn = c.socket;
         setTimeout(() => fileSvc.uploadWaiting(s.key), 0);
-        notices.wakeAgain(s);
         changed = true;
         break;
       case "place":
@@ -5854,10 +5846,6 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "uploadReady":
       case "uploadRefused":
         fileSvc.uploadAnswered(s.key, event);
-        break;
-      case "wakeRefused":
-        notices.wakeFailed(s.key, s);
-        changed = true;
         break;
       case "message":
         {
@@ -6884,13 +6872,6 @@ addEventListener("online", () => networkBack());
 const SPEAK_AFTER_MS = 1000;
 let speakTimer: ReturnType<typeof setTimeout> | undefined;
 
-/// Whether this device has a wake set at `c`'s server: others needn't know
-/// that its app runs.
-const wokenOver = (c: Conn) =>
-  [c, ...c.spaces.values()].some(
-    (k) => k.wakeAsked && !["due", "failed", "none"].includes(k.wakeAsked),
-  );
-
 function speak() {
   speakTimer = undefined;
   sayWhere((c) => c.gotAt >= c.sentAt);
@@ -6913,6 +6894,7 @@ let tickedAt = Date.now();
 setInterval(() => {
   const slept = Date.now() - tickedAt > SLEPT_MS;
   tickedAt = Date.now();
+  notices.wakeInTime();
   if (slept) networkBack();
   else keepOpen();
 }, TICK_MS);
@@ -7657,7 +7639,6 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
       saved!.asked,
       Object.keys(saved!.spaces),
       saved!.read,
-      saved!.notify?.tokens,
     ]);
   const before = state();
   if (item === "friends") {
@@ -10088,6 +10069,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         openedAt.set(`${request.place}#${request.channel}`, readUpTo(request.place, request.channel));
       }
       setViewing({ place: request.place, channel: request.channel, visible: request.visible });
+      if (left.visible && !request.visible) notices.wakeOthersNow();
       if (left.place !== viewing.place || left.channel !== viewing.channel) {
         if (left.place !== null && left.place !== viewing.place) tellOpen(left.place, null);
         if (viewing.place !== null) tellOpen(viewing.place, viewing.channel);
@@ -10115,15 +10097,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (request.on !== undefined) notify.on = request.on;
       if (request.text !== undefined) notify.text = request.text;
       if (request.on === false && saved?.token) {
-        // Off: the home forgets this device's subscription, and servers
-        // their wakes.
+        // Off: the home forgets this device's subscription, and what wakes it.
         notify.push = null;
         // Kept before the home answers, which it may never do.
         await persist();
         await authed(saved.token, "DELETE", "/v1/push/subscription").catch(() => null);
       }
       await persist();
-      notices.wakeAll();
+      void notices.wakeAll();
       push();
       return null;
     }
@@ -10187,7 +10168,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         }
       }
       await persist();
-      notices.wakeAll();
+      void notices.wakeAll();
       push();
       return taken;
     }
@@ -10692,7 +10673,7 @@ const transport = new TransportService({
   beginStatus: (session) => statuses.begin(session),
   afterKept,
   noticeMessage: (conn, frame) => {
-    if (tellsOfMessage(frame) && wokenOver(conn)) {
+    if (tellsOfMessage(frame) && notices.isWoken()) {
       conn.gotAt = Date.now();
       speakTimer ??= setTimeout(speak, SPEAK_AFTER_MS);
     }

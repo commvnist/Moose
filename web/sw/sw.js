@@ -250,12 +250,13 @@ function earlier(request) {
 
 // -- Pushes ----------------------------------------------------------------------
 //
-// A push carries no message: only `{t, k}`, the wake token's id and what
-// kind of thing arrived ("message", "mention", "all", "account" for a
-// changed password, or "sign-in"), padded to one size. The app keeps each token id's
-// place and its name in the `moose-push` database (worker.ts, nameToken);
-// the notification names that place, and opening it opens the app, which
-// reads the message.
+// A push carries no message: only `{t, k}`, the tag this device was woken by and
+// what kind of thing arrived ("message", "mention", "all", "account" for a
+// changed password, "sign-in", or "ending" where the tags it left soon end),
+// padded to one size. The app keeps what each tag is of in the `moose-push`
+// database (`PushTag`, src/shared/store/account.ts); the notification names that
+// place, and opening it opens the app, which reads the message. One that isn't
+// there is shown in plain words.
 
 self.addEventListener("push", (event) => {
   event.waitUntil(showPush(event));
@@ -293,13 +294,15 @@ async function showPush(event) {
   const kept = broken ? async () => null : placeOf;
   const where = typeof wake.t === "string" ? await kept(wake.t) : null;
   const ofAccount = {
-    account: "Your password was changed",
-    "sign-in": "New sign-in to your account",
+    account: ["Your password was changed", "Not you? Open Moose now."],
+    "sign-in": ["New sign-in to your account", "Not you? Open Moose now."],
+    ending: ["Notifications are about to stop here", "You haven't opened Moose for weeks. Open it to keep them coming."],
   };
   if (wake.k && Object.hasOwn(ofAccount, wake.k)) {
     // A tag each: neither the other's nor a message's may take its place.
-    await self.registration.showNotification(ofAccount[wake.k], {
-      body: "Not you? Open Moose now.",
+    const [title, body] = ofAccount[wake.k];
+    await self.registration.showNotification(title, {
+      body,
       tag: `moose-${wake.k}`,
       icon: "/icon-192.png",
       badge: "/badge.png",
@@ -327,7 +330,7 @@ async function showPush(event) {
   });
 }
 
-/// The place a token id wakes, as the app named it, or null. Under "quiet":
+/// What the tag is of, as the app kept it, or null. Under "quiet":
 /// until when nothing may sound (0: until changed). Under "plain", a row while
 /// notifications may name nothing.
 function placeOf(id) {

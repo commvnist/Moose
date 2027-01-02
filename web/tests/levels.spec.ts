@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { channelPlace, FOR_GOOD, levelIn, nextEnd, threadPlace, wakePlaces, type PlaceEntry } from "../src/shared/levels";
+import { channelPlace, FOR_GOOD, levelIn, nextEnd, threadPlace, wakeChoice, type PlaceEntry } from "../src/shared/levels";
 import { WakeAsks } from "../src/shared/wakeAsks";
 import { watchConsole } from "./console";
 
@@ -27,11 +27,23 @@ test("the newest 200 chosen threads are kept", () => {
     addedAt: i + 1,
   }));
   const elsewhere: PlaceEntry = { place: threadPlace("b.example", 7, 900), level: "all", addedAt: 900 };
-  const { threads } = wakePlaces([...chosen, elsewhere], "a.example", 1000);
-  expect(threads.map((t) => t.thread)).toEqual(Array.from({ length: 200 }, (_, i) => i + 51));
-  expect(threads.slice(-2).map((t) => t.follow)).toEqual([true, false]);
+  const { threads } = wakeChoice([...chosen, elsewhere], "a.example", "mentions", 1000);
+  expect(threads.map((t) => t.thread)).toEqual(Array.from({ length: 200 }, (_, i) => 250 - i));
+  expect(threads.slice(0, 2).map((t) => t.follow)).toEqual([false, true]);
   const muted: PlaceEntry = { place: "a.example", until: FOR_GOOD, addedAt: 901 };
-  expect(wakePlaces([...chosen, muted], "a.example", 1000)).toEqual({ channels: [], threads: [] });
+  expect(wakeChoice([...chosen, muted], "a.example", "mentions", 1000)).toEqual({ level: "none", until: null, channels: [], threads: [] });
+});
+
+test("a channel muted for good is heard nothing of, and one muted for a while quietly", () => {
+  const list: PlaceEntry[] = [
+    { place: channelPlace("a.example", 7), level: "all", until: 2000, addedAt: 1 },
+    { place: channelPlace("a.example", 8), level: "all", until: FOR_GOOD, addedAt: 2 },
+    { place: channelPlace("a.example", 9), level: "all", addedAt: 3, removedAt: 4 },
+  ];
+  const chosen = (now: number) => wakeChoice(list, "a.example", "mentions", now).channels;
+  const silent = { channel: 8, level: "none", until: null };
+  expect(chosen(1000)).toEqual([silent, { channel: 7, level: "all", until: 2000 }]);
+  expect(chosen(2000)).toEqual([silent, { channel: 7, level: "all", until: null }]);
 });
 
 test("ten changes in a second ask once", () => {
@@ -49,10 +61,7 @@ test("ten changes in a second ask once", () => {
   };
   const server = {};
   let asked = 0;
-  const ask = () => {
-    asked += 1;
-    asks.asked(server);
-  };
+  const ask = () => void (asked += 1);
   for (let i = 0; i < 10; i++) {
     asks.soon(server, ask);
     pass(now + 90);

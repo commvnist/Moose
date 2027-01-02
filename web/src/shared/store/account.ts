@@ -359,9 +359,7 @@ export interface Saved {
   notify?: SavedNotify;
 }
 
-/// This device's notification settings, and the wake tokens it gave each
-/// server or conversation (base64url), by host or conversation key.
-/// `levels` are those chosen before the account kept them (`places`), and
+/// This device's notification settings. `levels` are those chosen before the account kept them (`places`), and
 /// count where it holds none.
 export interface SavedNotify {
   on: boolean;
@@ -369,7 +367,6 @@ export interface SavedNotify {
   levels: Record<string, "all" | "mentions" | "none">;
   /// The home holds this device's push subscription, or why it doesn't.
   push: { on: true } | { on: false; problem: string } | null;
-  tokens: Record<string, string>;
 }
 
 /// What this device has read of a community or conversation: in each
@@ -2680,12 +2677,73 @@ function mark(sealed: Sealed): string {
   return sealed.iv.join();
 }
 
-/// Changes the service worker's table of token ids (the first 8 bytes of a
-/// token, base64url, as a push names them) to the places they wake and
-/// their names. Closed after each change: a connection left open keeps the
+/// A tag this device is woken by, as the table of them has it: a push names the
+/// tag (`id`, base64url) and nothing else, and the service worker and the
+/// Android app show what this says of it.
+export interface PushTag {
+  id: string;
+  /// What its place is called; null where no name may be kept.
+  name: string | null;
+  place: string;
+  conversation: boolean;
+  /// Shown without a sound until then (Unix ms).
+  until: number | null;
+  /// What the server asks for to wake by it, and for how long
+  /// (`WakeTag`, gateway.proto).
+  needs: number;
+  urgent: boolean;
+  period: number;
+}
+
+/// The tags kept there, by place.
+export async function keptPushTags(): Promise<Map<string, PushTag[]>> {
+  const kept = new Map<string, PushTag[]>();
+  await changePushNames((names) => {
+    const all = names.getAll();
+    all.onsuccess = () => {
+      // Beside them stand rows of other kinds ("quiet", "plain").
+      for (const row of all.result as Partial<PushTag>[]) {
+        if (row.place === undefined || row.period === undefined) continue;
+        kept.set(row.place, [...(kept.get(row.place) ?? []), row as PushTag]);
+      }
+    };
+  }, false);
+  return kept;
+}
+
+/// Has the table hold `tags` of `place` and no others.
+export function keepPushTags(place: string, tags: PushTag[]): Promise<void> {
+  const ids = new Set(tags.map((tag) => tag.id));
+  return changePushNames((names) => {
+    const rows = names.openCursor();
+    rows.onsuccess = () => {
+      const row = rows.result;
+      if (!row) return;
+      if ((row.value as Partial<PushTag>).place === place && !ids.has(String(row.key))) row.delete();
+      row.continue();
+    };
+    for (const tag of tags) names.put(tag);
+  });
+}
+
+/// Takes the name out of every row, whoever wrote it.
+export function hidePushNames(): Promise<void> {
+  return changePushNames((names) => {
+    const rows = names.openCursor();
+    rows.onsuccess = () => {
+      const row = rows.result;
+      if (!row) return;
+      if ((row.value as Partial<PushTag>).name) row.update({ ...row.value, name: null });
+      row.continue();
+    };
+  });
+}
+
+/// Changes the service worker's table of what pushes name, or reads it
+/// (`changes`: false). Closed after each change: a connection left open keeps the
 /// table from being deleted. The Android app's page hears of it, as it hands
 /// the names on (notify.tsx).
-export async function changePushNames(change: (names: IDBObjectStore) => void): Promise<void> {
+export async function changePushNames(change: (names: IDBObjectStore) => void, changes = true): Promise<void> {
   await mayStore();
   return new Promise((resolve, reject) => {
     const open = indexedDB.open(PUSH_DB, 1);
@@ -2697,6 +2755,7 @@ export async function changePushNames(change: (names: IDBObjectStore) => void): 
       change(tx.objectStore("names"));
       tx.oncomplete = () => {
         db.close();
+        if (!changes) return resolve();
         const channel = new BroadcastChannel(PUSH_DB);
         channel.postMessage("changed");
         channel.close();

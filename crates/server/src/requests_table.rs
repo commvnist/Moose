@@ -122,7 +122,11 @@ pub const fn of(request: &Request) -> Rule {
         Request::GetPresence(_) => MEMBERS,
         Request::SetStatus(_) => MEMBERS,
         Request::GetStatuses(_) => MEMBERS,
-        Request::SetWake(_) => MEMBERS,
+
+        // The device's own, for all its spaces together.
+        Request::SetTags(_) => ANYBODY.of_account(),
+        // By what it shows, for what.
+        Request::WakeTags(_) => MEMBERS,
 
         // The device's own key, which it signed, for the reports of every
         // space it is in.

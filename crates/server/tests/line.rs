@@ -607,7 +607,7 @@ async fn what_is_an_accounts_is_not_answered_on_a_line() {
         Request::GiveSteps(Default::default()),
         Request::OpenSpace(Default::default()),
         Request::Auth(Default::default()),
-        Request::SetWake(Default::default()),
+        Request::SetTags(Default::default()),
         Request::OpenSpaces(Default::default()),
         Request::OpenLine(Default::default()),
     ];
