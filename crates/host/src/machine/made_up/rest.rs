@@ -251,6 +251,14 @@ impl Net for MadeUp {
             w.there.certificate.ok_or_else(no_answer)
         })
     }
+    fn addresses(&self, name: &str) -> Done<Vec<String>> {
+        self.long(format!("look up {name}"), |w| {
+            Ok(w.names.get(name).cloned().into_iter().collect())
+        })
+    }
+    fn own_address(&self) -> Done<Option<String>> {
+        self.long("own address", |w| Ok(w.address.clone()))
+    }
     fn host_key(&self, machine: &str, port: u16) -> Done<String> {
         self.long(format!("host key of {machine}"), |w| {
             if w.there.away {
@@ -539,6 +547,9 @@ impl Programs for MadeUp {
             let version = text.trim().strip_prefix("moose-host ").map(str::to_string);
             version.ok_or_else(|| Fault::failed(format!("{} doesn't start", program.display())))
         })
+    }
+    fn own(&self) -> Done<PathBuf> {
+        Ok("/root/moose-host".into())
     }
     fn become_program(&self, program: &Path, args: &[String], lock: Box<dyn Held>) -> Fault {
         let took = self.step(format!("become {}", program.display()), |w| {

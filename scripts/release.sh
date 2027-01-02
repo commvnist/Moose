@@ -20,7 +20,8 @@
 #   what scripts/release-build.sh and scripts/release-apps.sh build
 #   RELEASES               the list of all releases before this one
 #   RELEASE                the version, commit and date, the version before,
-#                          the end of RELEASES, and each file's size
+#                          the oldest version it can go back to, the end of
+#                          RELEASES, and each file's size
 #   SHA256SUMS             the SHA-256 of each file above
 #   SHA256SUMS.sig         SHA256SUMS signed with the release key
 # docs/releases.md says what each is. Anyone can check them with
@@ -121,6 +122,11 @@ previous="$({ git tag --list 'v[0-9]*'; echo "$version"; } | sort -uV | awk -v v
     echo "android/native/app/build.gradle needs a versionCode above $previous's, $(code_at "$previous")." >&2
     exit 1
 }
+back_to="$(grep -Ex '[0-9]+\.[0-9]+\.[0-9]+' deploy/back-to)" || back_to=""
+[ "$(printf '%s\n' "$back_to" | grep -c .)" = 1 ] && [ "$(printf '%s\n' "$back_to" "${version#v}" | sort -V | head -n 1)" = "$back_to" ] || {
+    echo "deploy/back-to has to name one version, and none above ${version#v}." >&2
+    exit 1
+}
 date="$(sed -n "s/^## \[$(printf '%s' "${version#v}" | sed 's/\./\\./g')\] - \([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\)\$/\1/p" CHANGELOG.md)"
 [ -n "$date" ] || {
     echo "CHANGELOG.md has no section with a date for ${version#v}." >&2
@@ -178,6 +184,7 @@ cp RELEASES "$out"
     {
         printf 'Moose %s\ncommit %s\ndate %s\n' "$version" "$commit" "$date"
         [ -z "$previous" ] || printf 'previous %s\n' "${previous#v}"
+        printf 'back-to %s\n' "$back_to"
         printf 'log %s\n' "$end"
         [ -z "$urgent" ] || printf 'urgent yes\n'
         printf '%s\n' "$sizes"

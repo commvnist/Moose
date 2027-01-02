@@ -367,9 +367,8 @@ async fn take_turn(connection: &mut PgConnection, within: Duration) -> Result<()
     Ok(())
 }
 
-/// What a database put back from a backup needs before it's used; the
-/// installer runs the same file when it restores one.
-const AFTER_RESTORE: &str = include_str!("../../../deploy/after-restore.sql");
+/// What a database put back from a backup needs before it's used.
+const AFTER_RESTORE: &str = include_str!("db/after-restore.sql");
 
 /// Moves the steps of the encryption groups past every one given out since
 /// the backup: given out again, a step would have two keys, and whoever
@@ -449,9 +448,8 @@ INSERT INTO server_settings (name, value)
 ///
 /// Then runs [`MOVE_STEPS`], which puts every device out of every group
 /// until it is started again, so only where the owner said that the database
-/// went back in time (`moose restore`, `moose restored yes`). A database
-/// noticed here may as well have been moved to another machine with nothing
-/// lost; `moose doctor` asks about it.
+/// went back in time (`moose restore`). A database noticed here may as well
+/// have been moved to another machine with nothing lost.
 pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
     // Held until the connection goes back, so that of several processes
     // starting together only the first does it.
@@ -528,7 +526,7 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// Whether this database was put back to an earlier state within the last
-/// week, as the owner said (`moose restore`, `moose restored yes`).
+/// week, as the owner said (`moose restore`).
 pub async fn went_back_lately(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT coalesce(to_timestamp(({WENT_BACK})) > now() - interval '7 days', false)"
@@ -545,7 +543,7 @@ pub async fn setting(pool: &PgPool, name: &str) -> Result<Option<Vec<u8>>, sqlx:
 }
 
 /// The numbers of the messages that this server lost, each time it was put back
-/// to an older backup (deploy/after-restore.sql): those after the first of two,
+/// to an older backup (db/after-restore.sql): those after the first of two,
 /// up to and with the second.
 pub async fn numbers_lost(pool: &PgPool) -> Result<Vec<(u64, u64)>, sqlx::Error> {
     let lost = setting(pool, "numbers_lost").await?;

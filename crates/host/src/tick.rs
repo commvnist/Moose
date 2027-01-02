@@ -7,7 +7,7 @@
 use crate::{
     backup, change, copies,
     fault::{Done, Kind},
-    log,
+    install, log,
     machine::{Access, Machine, beside},
     output::Exit,
     release, restore, run, sets,
@@ -15,7 +15,7 @@ use crate::{
     state::{Store, Tries, Wanted, What, locks},
     switch,
     told::{self, Seen},
-    update,
+    uninstall, update,
 };
 
 /// At most so often a backup is made for the button in the app.
@@ -63,8 +63,12 @@ fn run(machine: &Machine, seen: &mut Seen) -> Done {
         // Of an update the version is told that didn't start.
         seen.undone = !stays && what != Some(What::Update);
     }
+    if store.state().wanted == Wanted::Gone {
+        return uninstall::go_on(machine, store, lock);
+    }
     if store.state().current.is_none() {
-        return Ok(());
+        install::unmake(machine, &mut store)?;
+        return release::clear(machine, &lock);
     }
     let settings = backup::settings_now(machine, store.state())?;
     let stands = if store.state().wanted == Wanted::Running {
@@ -261,6 +265,26 @@ pub fn put_units(machine: &Machine) -> Done {
     let timer = machine.units.state(TIMER)?;
     if changed || !timer.enabled || !timer.active {
         machine.units.enable(TIMER)?;
+    }
+    Ok(())
+}
+
+/// Takes them away, the timer first.
+pub fn remove_units(machine: &Machine) -> Done {
+    let folder = machine.places.units();
+    if machine.files.look(&folder.join(TIMER))?.is_some() {
+        machine.units.disable(TIMER)?;
+    }
+    let mut gone = false;
+    for (name, _) in UNITS {
+        let path = folder.join(name);
+        gone |= machine.files.look(&path)?.is_some();
+        machine.files.remove(&path)?;
+        machine.files.remove(&beside(&path))?;
+    }
+    if gone {
+        machine.files.flush(&folder)?;
+        machine.units.reload()?;
     }
     Ok(())
 }

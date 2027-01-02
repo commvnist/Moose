@@ -325,7 +325,7 @@ async fn a_group_at_the_last_step_there_is_keeps_no_server_from_starting() {
     }
     sqlx::raw_sql(concat!(
         "SET moose.went_back = 'yes';",
-        include_str!("../../../deploy/after-restore.sql"),
+        include_str!("../src/db/after-restore.sql"),
         "RESET moose.went_back;"
     ))
     .execute(&pool)
@@ -654,7 +654,7 @@ async fn a_restore_goes_further_each_time_whatever_its_messages_are_dated() {
         let mut db = pool.acquire().await.unwrap().detach();
         for sql in [
             format!("SET moose.backup_made = '{made}'"),
-            include_str!("../../../deploy/after-restore.sql").into(),
+            include_str!("../src/db/after-restore.sql").into(),
         ] {
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
                 .execute(&mut db)
@@ -702,7 +702,7 @@ async fn a_restore_notes_how_far_numbers_went_whichever_server_starts_then() {
              VALUES (7, 1, 1, '', 1, '', 0)",
     )
     .await;
-    let restore = include_str!("../../../deploy/after-restore.sql");
+    let restore = include_str!("../src/db/after-restore.sql");
     run(restore).await;
     assert_eq!(noted().await, (last_number(&pool).await, true));
 
@@ -805,7 +805,7 @@ async fn a_backup_with_copies_of_others_conversations_is_put_back_and_goes_on_al
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SET moose.went_back = 'yes'; SET moose.numbered = '{GIVEN}'; {};
          RESET moose.went_back; RESET moose.numbered",
-        include_str!("../../../deploy/after-restore.sql")
+        include_str!("../src/db/after-restore.sql")
     )))
     .execute(&pool)
     .await
@@ -904,7 +904,7 @@ async fn put_back(pool: &sqlx::PgPool) {
     .unwrap();
     for sql in [
         "SET moose.went_back = 'yes'",
-        include_str!("../../../deploy/after-restore.sql"),
+        include_str!("../src/db/after-restore.sql"),
         // Two days ago, so that no change waits for lost ones any more.
         "UPDATE server_settings
          SET value = convert_to(jsonb_set(r, '{at}', to_jsonb((r->>'at')::bigint - 172800))::text, 'UTF8')
@@ -951,12 +951,12 @@ async fn only_a_database_that_went_back_has_the_steps_of_its_groups_moved_on() {
     moose_server::db::after_restore(&pool).await.unwrap();
     assert_eq!(steps().await, as_they_were);
 
-    // As `moose restore` and `moose restored yes` do. Several server
+    // As `moose restore` does. Several server
     // processes then start together.
     let before = minutes();
     sqlx::raw_sql(concat!(
         "SET moose.went_back = 'yes';",
-        include_str!("../../../deploy/after-restore.sql"),
+        include_str!("../src/db/after-restore.sql"),
         "RESET moose.went_back;"
     ))
     .execute(&pool)
@@ -1325,7 +1325,7 @@ async fn a_restored_server_ends_the_tokens_of_before() {
                  floor(extract(epoch FROM now()) - {made_hours_ago} * 3600)::text, false);
              {}
              RESET moose.backup_made;",
-            include_str!("../../../deploy/after-restore.sql")
+            include_str!("../src/db/after-restore.sql")
         )))
         .execute(&server.pool)
         .await

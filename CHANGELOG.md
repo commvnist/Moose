@@ -11,10 +11,21 @@ doesn't exist.
 **If you run a server:** update the server and the apps together. An older app
 can't open the community's files with the new server. One server process now
 serves a server, and Valkey is gone: `MOOSE_PROCESSES` and `MOOSE_VALKEY_URL`
-do nothing any more, and the update removes the Valkey container.
+do nothing any more.
+
+**The server's own program is new.** `moose-host` takes the place of the long
+install script: `install.sh` only checks the release's signature, fetches it and
+starts it. You still type `sudo moose`. It needs systemd, and a server of 0.19.0
+or before isn't carried over by it: install anew.
 
 ### Removed
 
+- **Servers on machines without systemd,** backups that aren't encrypted, and
+  `moose restored`. Backups by hand, with `pg_restore` or a copy of the disk,
+  have no command any more: use `moose backup` and `moose restore`.
+- `MOOSE_RELEASE`, `MOOSE_IMAGE` and `MOOSE_PULL`: the setting `MOOSE_SOURCE`
+  names where releases come from, and `built:` before a folder a server that you
+  build yourself.
 - **Webhooks are gone:** they were the one feature where the server read what
   was posted. Their addresses answer no more, and posts still waiting are
   dropped. Post with `moose-bot post` instead ([docs/bots.md](docs/bots.md)).
@@ -56,6 +67,14 @@ do nothing any more, and the update removes the Valkey container.
 
 ### Added
 
+- **The server is backed up each hour,** always encrypted. An install shows the
+  key that opens the backups and asks for it back before anything starts.
+- **A change that is cut off is finished or undone by itself,** at whatever
+  moment the power went: installing, updating, restoring, moving.
+- `moose export` and `moose import` take a server to another machine in one line,
+  and close the old one.
+- **`moose restore` works where the database is damaged:** it puts the damaged one
+  aside, deletes nothing of it, and goes on with the backup.
 - `moose-bot post` sends one message, a line or a file's text, as a bot and
   ends: for scripts and monitoring tools.
 - Each release has the bot program for Linux on x86-64 ready to download.

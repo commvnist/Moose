@@ -2115,13 +2115,13 @@ async fn only_the_owner_is_told_how_the_machine_is_doing() {
         std::fs::write(folder.join("new"), text).unwrap();
         std::fs::rename(folder.join("new"), &file).unwrap();
     };
-    note(b"format: 1\nwritten: 2026-01-02T03:04:05Z\nrenamed: later\n");
+    note(b"format: 2\nwritten: 2026-01-02T03:04:05Z\nbackup-late: yes\nrenamed: later\n");
     let state = told(&mut at_owner, ask()).await;
     assert_eq!((state.written, state.stale), (1_767_323_045, true));
     // Of its own disk and the one noted, the server tells the fuller.
     for (percent, least) in [(100, 100), (0, 1)] {
         let written = "9999-01-01T00:00:00Z";
-        note(format!("format: 1\nwritten: {written}\ndisk-used-percent: {percent}\n").as_bytes());
+        note(format!("format: 2\nwritten: {written}\ndisk-used-percent: {percent}\n").as_bytes());
         assert!(told(&mut at_owner, ask()).await.disk_used_percent >= least);
     }
     note(&[0xff; 100_000]);

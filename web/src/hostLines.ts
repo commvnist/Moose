@@ -7,7 +7,7 @@ import { BACKUP, because, certificate, changing, COPY, hides, ill, missing, quie
 import type { HostState } from "./shared/protocol";
 
 export interface HostLine {
-  id: "releases" | "quiet" | "changing" | "ill" | "moved" | "backup" | "nightly" | "kept" | "copies" | "locked" | "calls" | "disk" | "libraries" | "certificate" | "version" | "updates" | "notice";
+  id: "releases" | "quiet" | "changing" | "ill" | "moved" | "backup" | "rhythm" | "kept" | "copies" | "locked" | "calls" | "disk" | "libraries" | "certificate" | "version" | "updates" | "notice";
   name: string;
   text: string;
   /// It needs its owner.
@@ -25,10 +25,8 @@ export function hostLines(h: HostState): HostLine[] {
   const out: HostLine[] = [];
   const line = (id: HostLine["id"], name: string, text: string, command: string, does: string, wrong = false) =>
     out.push({ id, name, text, command: `sudo moose ${command}`, does, ...(wrong ? { wrong: true as const } : {}) });
-  // An older installer, or none, notes less or nothing.
-  const tells = h.nightly !== null;
-  // Looked after each minute, not each night.
-  const minutely = !!h.updateAt;
+  // The machine says what is set on it, each minute.
+  const tells = !!h.updateAt;
 
   if (h.releaseHides) line("releases", "Releases", hides(h.releaseHides), "releases", "Shows what was found", true);
   else if (h.releaseMissing) line("releases", "Releases", missing(h.releaseMissing), "releases", "Shows what was found", true);
@@ -43,20 +41,16 @@ export function hostLines(h: HostState): HostLine[] {
     else line("backup", "Last backup", h.backup ? `Made ${when(h.backup)}.` : last, "backup", "Backs up now", h.stale || !h.backup);
   }
   if (tells) {
-    if (h.nightly && h.backupEvery) {
+    if (h.backupEvery) {
       const rests = h.backupRests > h.backupEvery ? ` A backup takes so long here that ${h.backupRests} hours lie between two.` : "";
-      line("nightly", h.backupEvery === 1 ? "Every hour" : `Every ${h.backupEvery} hours`, `It is backed up by itself.${rests}`, `set MOOSE_BACKUP_EVERY=${h.backupEvery}`, "Sets every how many hours");
-    } else if (minutely) line("nightly", "By itself", "It isn't backed up by itself.", "set MOOSE_BACKUP_EVERY=1", "Has it backed up every hour", true);
-    else if (h.nightly) line("nightly", "Every night", h.backupAt ? `It is backed up at ${h.backupAt} by the server's clock, or up to half an hour later.` : "It is backed up every night.", `set MOOSE_BACKUP_TIME=${h.backupAt || "03:30"}`, "Sets the time");
-    else line("nightly", "Every night", "It isn't backed up by itself.", "doctor", "Says how to turn that on", true);
-    if (h.backupWeeks) line("kept", "Backups are kept", `${minutely ? "All of a day, one" : "One"} a day for a week, and one a week for ${count(h.backupWeeks, "week")}.`, `set MOOSE_BACKUP_WEEKS=${h.backupWeeks}`, "Sets for how many weeks");
-    if (h.copyFailed) line("copies", "Copies elsewhere", `${minutely ? "Backups don't get to your other machine" : "The last backup wasn't copied to your other machine"}${because(COPY, h.copyFailed.reason)}.`, "backup-copy now", "Tries again and says why", true);
+      line("rhythm", h.backupEvery === 1 ? "Every hour" : `Every ${h.backupEvery} hours`, `It is backed up by itself.${rests}`, `set MOOSE_BACKUP_EVERY=${h.backupEvery}`, "Sets every how many hours");
+    } else line("rhythm", "By itself", "It isn't backed up by itself.", "set MOOSE_BACKUP_EVERY=1", "Has it backed up every hour", true);
+    if (h.backupWeeks) line("kept", "Backups are kept", `All of a day, one a day for a week, and one a week for ${count(h.backupWeeks, "week")}.`, `set MOOSE_BACKUP_WEEKS=${h.backupWeeks}`, "Sets for how many weeks");
+    if (h.copyFailed) line("copies", "Copies elsewhere", `Backups don't get to your other machine${because(COPY, h.copyFailed.reason)}.`, "backup-copy now", "Tries again and says why", true);
     else if (h.copied) line("copies", "Copies elsewhere", `Last copied to your other machine ${when(h.copied)}.`, "backup-copy now", "Copies now", h.now - h.copied > Math.max(3 * DAY, 2 * h.copyEvery * 3_600));
     else if (h.copyEvery) line("copies", "Copies elsewhere", "None has got to your other machine yet.", "backup-copy now", "Copies now");
-    else if (h.away) line("copies", "Copies elsewhere", "The backups are on another machine's disk.", "doctor", "Shows more");
-    else line("copies", "Copies elsewhere", "The backups exist only on this machine. If it is lost, so are they.", "backup-copy name@machine:folder", minutely ? "Copies them to another machine too" : "Copies them to another machine each night");
-    if (h.encrypted) line("locked", "Locked backups", "Only your backup key opens them.", "backup-key check", "Tries whether you have the right key");
-    else line("locked", "Locked backups", "They aren't. Whoever gets a copy can read who is on your server.", "backup-key", "Locks them with a key for you to keep");
+    else line("copies", "Copies elsewhere", "The backups exist only on this machine. If it is lost, so are they.", "backup-copy name@machine:folder", "Copies them to another machine too");
+    line("locked", "Locked backups", "Only your backup key opens them.", "backup-key check", "Tries whether you have the right key");
   }
   if (h.calls === "ok") line("calls", "Calls", "The call server runs.", "doctor", "Looks closer");
   if (h.calls === "down") line("calls", "Calls", "Calls don't work. Messages do.", "doctor", "Says what is wrong", true);
@@ -78,7 +72,7 @@ export function hostLines(h: HostState): HostLine[] {
     } else line("version", "Version", runs, "update", "Installs the newest, if there is one");
   }
   if (tells && !h.held) {
-    if (h.updatesAtNight) line("updates", "New versions", `They install themselves at ${minutely ? `${h.updateAt} by the server's clock` : "night"}, ${count(h.updateDays || 3, "day")} after your server first saw them, urgent ones after a day.`, "auto-update off", "Leaves that to you");
+    if (h.updatesAtNight) line("updates", "New versions", `They install themselves at ${h.updateAt} by the server's clock, ${count(h.updateDays || 3, "day")} after your server first saw them, urgent ones after a day.`, "auto-update off", "Leaves that to you");
     else line("updates", "New versions", "You install them yourself.", "auto-update on", "Has them installed at night");
   }
   if (tells) {
@@ -90,5 +84,5 @@ export function hostLines(h: HostState): HostLine[] {
 }
 
 /// What a button says under itself, or null for the button: it was asked for.
-export const backupAsked = (h: HostState) => (h.backupAsked ? `Asked for. It is made in a minute, or ${h.updateAt ? "an hour" : "6 hours"} after the last you asked for.` : null);
+export const backupAsked = (h: HostState) => (h.backupAsked ? "Asked for. It is made in a minute, or an hour after the last you asked for." : null);
 export const updateAsked = (h: HostState) => (h.updateAsked && h.offer ? `${h.offer} is installed tonight, after the backup.` : null);

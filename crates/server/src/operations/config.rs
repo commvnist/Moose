@@ -166,7 +166,7 @@ pub struct Config {
     /// (`MOOSE_MAX_RELEASE_FILES`, default 100, at most 1000).
     pub max_release_files: u32,
     /// All files together, in gigabytes of 10^9 bytes, sealed
-    /// (`MOOSE_MEDIA_MAX_GB`, default 20; the installer sets it from the
+    /// (`MOOSE_MEDIA_MAX_GB`, default 20; moose-host sets it from the
     /// disk's free space).
     pub media_max_gb: u64,
 }
@@ -355,7 +355,7 @@ impl Config {
 }
 
 /// The door and whether private mode is on, as Caddy takes them: anything
-/// else is refused, without saying what was set, since the installer shows
+/// else is refused, without saying what was set, since moose-host shows
 /// and logs it.
 fn private_mode(
     lookup: &impl Fn(&str) -> Option<String>,

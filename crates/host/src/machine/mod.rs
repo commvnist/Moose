@@ -204,6 +204,8 @@ pub struct Part {
     /// The image's name as the settings had it.
     pub image: String,
     pub running: bool,
+    /// It ended, and Docker is about to start it again by itself.
+    pub returns: bool,
     /// None for a container without a check of its own.
     pub health: Option<Health>,
     /// How many checks in a row failed.
@@ -216,6 +218,10 @@ pub struct Part {
 }
 
 impl Part {
+    /// It runs, or will in a moment unless it is stopped.
+    pub fn is_kept_up(&self) -> bool {
+        self.running || self.returns
+    }
     /// It runs, and nothing says that it is ill or still starting.
     pub fn is_well(&self) -> bool {
         self.running && matches!(self.health, None | Some(Health::Well))
@@ -293,8 +299,9 @@ pub trait Docker: Send + Sync {
     /// Makes and starts containers; those that changed, anew. What doesn't get
     /// well in time is a fault of the kind `Slow` or `Failed`.
     fn up(&self, project: &Project, how: &Up) -> Done;
-    /// Removes all the server's containers and networks, and no data.
-    fn down(&self, project: &Project) -> Done;
+    /// Removes all the server's containers and networks, those for one task
+    /// too, and no data. Needs none of its files.
+    fn down(&self) -> Done;
     fn start(&self, ids: &[&str]) -> Done;
     /// Asks them to end, and ends them after `patience`.
     fn stop(&self, ids: &[&str], patience: Duration) -> Done;
@@ -341,7 +348,9 @@ pub trait Docker: Send + Sync {
     fn remove_image(&self, name: &str) -> Done;
     /// The folder of a volume, None if there is none.
     fn volume(&self, name: &str) -> Done<Option<PathBuf>>;
-    fn make_volume(&self, name: &str) -> Done;
+    /// The names of all the server's volumes.
+    fn volumes(&self) -> Done<Vec<String>>;
+    /// Not there is fine.
     fn remove_volume(&self, name: &str) -> Done;
 }
 
@@ -414,6 +423,8 @@ pub trait Programs: Send + Sync {
     /// What a `moose-host` elsewhere says when asked for its version: whether
     /// it can start here at all.
     fn version_of(&self, program: &Path) -> Done<String>;
+    /// Where this program itself lies.
+    fn own(&self) -> Done<PathBuf>;
     /// Ends this program and goes on as `program`, which gets the lock by
     /// [`Files::handed_lock`]. Comes back only with a fault.
     fn become_program(&self, program: &Path, args: &[String], lock: Box<dyn Held>) -> Fault;
@@ -480,6 +491,10 @@ pub trait Net: Send + Sync {
     fn fetch(&self, url: &str, from: u64, most: u64, limit: Duration, out: Sink) -> Done;
     /// The certificate `domain` shows, good or not.
     fn certificate(&self, domain: &str) -> Done<Certificate>;
+    /// The addresses a name leads to, as this machine finds them. None is no fault.
+    fn addresses(&self, name: &str) -> Done<Vec<String>>;
+    /// The address this machine itself has on its way out, if it has one.
+    fn own_address(&self) -> Done<Option<String>>;
     /// The line by which `machine` is known from now on, as it says itself.
     fn host_key(&self, machine: &str, port: u16) -> Done<String>;
     /// What a person compares: SHA256:...

@@ -179,9 +179,52 @@ impl Releases<'_> {
     /// here. Each of its two programs is whole at any time, and either works
     /// with the other of the version before.
     pub fn renew_age(&self, release: &Release) -> Done {
+        self.put_age(&|| self.bytes(release, AGE))
+    }
+
+    /// The same for a server that its owner builds, from the file beside its
+    /// compose.yaml.
+    pub fn built_age(&self) -> Done {
+        self.put_age(&|| {
+            self.built_of(AGE, LONGEST_AGE).map_err(|fault| {
+                let how = "docker build --target built -o deploy -f deploy/Dockerfile .";
+                match fault.kind {
+                    Kind::Gone => Fault {
+                        what: format!("{}. It comes from: {how}", fault.what),
+                        ..fault
+                    },
+                    _ => fault,
+                }
+            })
+        })
+    }
+
+    /// Puts the program that runs in its place, as it is: its owner built it.
+    pub fn put_own(&self) -> Done {
+        let machine = self.machine;
+        let (own, place) = (machine.programs.own()?, machine.places.program());
+        if own == place {
+            return Ok(());
+        }
+        let new = beside(&place);
+        machine.files.remove(&new)?;
+        let put = || -> Done {
+            let mut out = machine.files.create(&new, Access::PROGRAM)?;
+            machine.files.pour(&own, &mut out)?;
+            out.finish()?;
+            machine.put_in_place(&new, &place)
+        };
+        let put = put();
+        if put.is_err() {
+            clear_up(machine);
+        }
+        put
+    }
+
+    fn put_age(&self, packed: &dyn Fn() -> Done<Vec<u8>>) -> Done {
         let (files, next) = (&self.machine.files, self.machine.places.next());
         let run = || -> Done {
-            let packed = self.bytes(release, AGE)?;
+            let packed = packed()?;
             files.remove_all(&next)?;
             files.make_folder(&next, Access::SECRET)?;
             let mut out = self

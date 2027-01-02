@@ -1,6 +1,6 @@
 # The Moose stack: the server, its database, LiveKit for calls, and Caddy
-# for HTTPS. install.sh writes .env beside this file; see it for the
-# settings.
+# for HTTPS. moose-host runs it, with the .env beside this file: the settings
+# (sudo moose set) and a few it adds itself. ./current is the set that runs.
 name: moose
 
 # Every container's log is kept by Docker's local driver and bounded, so
@@ -17,8 +17,8 @@ x-logging: &logging
 # names. Images are pinned by the digest of all their platforms, so that an
 # update that goes back finds each as it was; move a digest only with the tag
 # beside it. MOOSE_MEMORY_MB is what one container may take at most: on a
-# machine with 4 GB, a fifth of it (install.sh), so that all of them together
-# leave the system some.
+# machine with 4 GB, a fifth of it, so that all of them together leave the
+# system some.
 x-rights: &rights
   restart: unless-stopped
   security_opt: ["no-new-privileges:true"]
@@ -27,8 +27,7 @@ x-rights: &rights
 # Each check starts a program in the container, which is most of what a server
 # at rest costs. So a part is asked each second until it is up, and then twice a
 # minute; about two minutes without an answer make it ill. A database that puts
-# itself right after a power cut may take its time. For a Docker that doesn't
-# know start_interval install.sh changes these lines (fit_docker).
+# itself right after a power cut may take its time.
 x-check: &check
   interval: 30s
   timeout: 5s
@@ -50,7 +49,7 @@ services:
     environment:
       POSTGRES_USER: moose
       POSTGRES_DB: moose
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run install.sh, which sets it}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?moose-host sets it}
     volumes:
       - postgres:/var/lib/postgresql
     healthcheck:
@@ -60,7 +59,7 @@ services:
 
   moosed:
     <<: *rights
-    image: ${MOOSE_IMAGE:?run sudo moose update, which sets it}
+    image: ${MOOSE_IMAGE:?moose-host sets it}
     mem_limit: ${MOOSE_MEMORY_MB:-1024}m
     networks: [default, database]
     logging: *logging
@@ -68,7 +67,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      MOOSE_DOMAIN: ${MOOSE_DOMAIN:?run install.sh, which sets it}
+      MOOSE_DOMAIN: ${MOOSE_DOMAIN:?moose-host sets it}
       MOOSE_DATABASE_URL: postgres://moose:${POSTGRES_PASSWORD}@postgres:5432/moose
       MOOSE_BEHIND_PROXY: "true"
       # Where clients reach LiveKit, and the key the server signs call
@@ -76,12 +75,12 @@ services:
       MOOSE_LIVEKIT_URL: wss://${MOOSE_DOMAIN}/livekit
       MOOSE_LIVEKIT_API_URL: http://livekit:7880
       MOOSE_LIVEKIT_API_KEY: moose
-      MOOSE_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}
+      MOOSE_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?moose-host sets it}
       # Private mode: whether strangers get an empty page (sudo moose
       # private), the secret in this server's links, and the one before it
       # while that still works.
       MOOSE_PRIVATE: ${MOOSE_PRIVATE:-false}
-      MOOSE_DOOR: ${MOOSE_DOOR:?run sudo moose update, which sets it}
+      MOOSE_DOOR: ${MOOSE_DOOR:?moose-host sets it}
       MOOSE_DOOR_BEFORE: ${MOOSE_DOOR_BEFORE:-${MOOSE_DOOR}}
       # Whether admins may add bots. Turn on once members'
       # desktop and Android apps are on a release that shows bots.
@@ -99,11 +98,10 @@ services:
       MOOSE_MAX_RELEASE_FILES: ${MOOSE_MAX_RELEASE_FILES:-100}
       # One encryption group per set of readers (shared), or per channel.
       MOOSE_GROUP_MODE: ${MOOSE_GROUP_MODE:-shared}
-      # What install.sh has to say to the owner: the last backup, the newest
+      # What moose-host has to say to the owner: the last backup, the newest
       # version. A folder, as the file in it is replaced each time.
       MOOSE_HOST_STATE: /var/lib/moose/host/state
-      # Where the owner's two buttons are heard (install.sh, "What the owner
-      # asks for in the app").
+      # Where moose-host hears of the owner's two buttons.
       MOOSE_HOST_ASKED: /var/lib/moose/asked
       # An address of the owner's that is told when something is wrong.
       MOOSE_NOTICE_URL: ${MOOSE_NOTICE_URL:-}
@@ -123,14 +121,17 @@ services:
     mem_limit: ${MOOSE_MEMORY_MB:-1024}m
     command: ["--config", "/etc/livekit.yaml"]
     environment:
-      LIVEKIT_KEYS: "moose: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}"
+      LIVEKIT_KEYS: "moose: ${LIVEKIT_API_SECRET:?moose-host sets it}"
       # The address clients send call media to.
-      NODE_IP: ${MOOSE_PUBLIC_IP:?run sudo moose update, which sets it}
+      NODE_IP: ${MOOSE_PUBLIC_IP:?moose-host sets it}
     ports:
       - "7881:7881"
       - "7882:7882/udp"
     volumes:
-      - ./livekit.yaml:/etc/livekit.yaml:ro
+      - ./current/livekit.yaml:/etc/livekit.yaml:ro
+    # With another file the container is made anew, which reads it.
+    labels:
+      moose.file: ${MOOSE_LIVEKIT_SUM:-}
     logging: *logging
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7880/"]
@@ -177,10 +178,9 @@ services:
     # such a one, and `front` is so near that very much could wait.
     sysctls:
       net.ipv4.tcp_notsent_lowat: "32768"
-    # An install.sh before 0.6.1 starts Caddy again, with the Caddyfile an
-    # update brings, only if this service changed too: this label did.
+    # With another file the container is made anew, which reads it.
     labels:
-      moose.log: filtered
+      moose.file: ${MOOSE_CADDYFILE_SUM:-}
     depends_on:
       - moosed
       - livekit
@@ -202,12 +202,12 @@ services:
       MOOSE_DOMAIN: ${MOOSE_DOMAIN}
       MOOSE_TLS: ${MOOSE_TLS:-public}
       # Never empty: the Caddyfile would take that for a door.
-      MOOSE_DOOR: ${MOOSE_DOOR:?run sudo moose update, which sets it}
+      MOOSE_DOOR: ${MOOSE_DOOR:?moose-host sets it}
       MOOSE_DOOR_BEFORE: ${MOOSE_DOOR_BEFORE:-${MOOSE_DOOR}}
       MOOSE_PRIVATE: ${MOOSE_PRIVATE:-false}
       MOOSE_CALLS_ON_443: ${MOOSE_CALLS_ON_443:+true}
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./current/Caddyfile:/etc/caddy/Caddyfile:ro
       # The empty page that strangers get in private mode.
       - ./page:/srv:ro
       - caddy_data:/data
@@ -219,7 +219,9 @@ networks:
     internal: true
 
 volumes:
+  # Another one after a restore that put a damaged database aside.
   postgres:
+    name: ${MOOSE_DATABASE_VOLUME:-moose_postgres}
   media:
   caddy_data:
   caddy_config:

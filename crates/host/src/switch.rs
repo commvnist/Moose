@@ -25,7 +25,7 @@
 use crate::{
     backup::DATABASE,
     fault::{Done, Fault, Kind},
-    log,
+    install, log,
     machine::{Access, Machine, Secret, settings_in},
     release,
     run::{self, Https},
@@ -265,6 +265,7 @@ fn stays(machine: &Machine, store: &mut Store, change: &Change) -> Done {
             }
         }
         (s.current, s.good) = (Some(change.to), Some(change.to));
+        s.installing = false;
         if matches!(change.what, What::Install | What::Update) {
             release::updated(s, version);
         }
@@ -388,7 +389,7 @@ fn go_back(machine: &Machine, store: &mut Store, broke: Option<&Fault>) -> Done 
     let change = open(store)?;
     let places = &machine.places;
     let Some(from) = change.from else {
-        return back_to_nothing(machine, store);
+        return install::unmake(machine, store);
     };
     let wanted = store.state().wanted == Wanted::Running;
     let swap = change
@@ -408,7 +409,20 @@ fn go_back(machine: &Machine, store: &mut Store, broke: Option<&Fault>) -> Done 
         names_back(machine, swap, change.step)?;
     }
     if wanted {
-        run::up_and_go(machine, &project, &settings)?;
+        let started = run::up_and_go(machine, &project, &settings);
+        let tried = settings_in(&sets::env(machine, change.to)?);
+        match started {
+            // The one it goes back to is damaged, and may never get well. What
+            // is stopped, the run each minute starts again as it should be.
+            Err(fault)
+                if matches!(fault.kind, Kind::Failed | Kind::Slow)
+                    && settings::volume(&settings) != settings::volume(&tried) =>
+            {
+                log::note(machine, &fault.what);
+                run::stop(machine, true)?;
+            }
+            started => started?,
+        }
     } else {
         run::stop(machine, true)?;
     }
@@ -442,17 +456,6 @@ fn names_back(machine: &Machine, swap: &Swap, step: Step) -> Done {
         }
     }
     databases.remove(&swap.beside)
-}
-
-/// A first install that didn't get well.
-fn back_to_nothing(machine: &Machine, store: &mut Store) -> Done {
-    let current = machine.places.current();
-    if machine.files.look(&current)?.is_some() {
-        machine.docker.down(&sets::project(machine, &current)?)?;
-        machine.files.remove(&current)?;
-        machine.files.flush(&machine.places.home)?;
-    }
-    store.write(|s| s.change = None)
 }
 
 /// Whether the change that is open is to be tried again now.

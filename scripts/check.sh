@@ -19,12 +19,6 @@ for name in "$@"; do
 done
 [ "$#" -gt 0 ] || set -- $all
 
-# The install test takes any container named after Moose for a server's.
-case " $* " in *" install "*)
-    left="$(docker ps -a --format '{{.Names}}' | grep -x -e moose-test-db | tr '\n' ' ' || :)"
-    [ -z "$left" ] || { echo "The install check needs the test databases gone: ${left% }. Remove them first: docker rm -f $left" >&2; exit 1; } ;;
-esac
-
 now=""
 started=""
 finish() {
@@ -34,9 +28,8 @@ finish() {
 }
 trap finish EXIT
 
-# PostgreSQL, for the checks that need them. Those started here are
-# removed again, also before the install test, which wants no container named
-# after Moose.
+# PostgreSQL, for the checks that need it. What was started here is removed
+# again.
 databases() {
     [ -z "${MOOSE_TEST_DATABASE_URL:-}" ] || return 0
     docker inspect moose-test-db >/dev/null 2>&1 || started=1
@@ -95,7 +88,7 @@ borders() {
     node scripts/host-borders.mjs
     node scripts/client-state.mjs
     node scripts/reader-cases.mjs --check
-    node --test scripts/check-scripts.test.mjs scripts/release.test.mjs scripts/same-apps.test.mjs
+    node --test scripts/check-scripts.test.mjs scripts/install.test.mjs scripts/release.test.mjs scripts/same-apps.test.mjs
 }
 
 rust() {
@@ -150,8 +143,6 @@ android() {
 }
 
 install() {
-    sh scripts/install-test-refusal.sh
-    sh scripts/install-test-nights.sh
     [ -n "${MOOSE_TEST_IMAGE:-}" ] || cargo build --release --locked -p moose-server
     if [ "$(id -u)" = 0 ]; then sh scripts/install-test.sh
     else sudo env "PATH=$PATH" "HOME=$HOME" "MOOSE_TEST_IMAGE=${MOOSE_TEST_IMAGE:-}" sh scripts/install-test.sh; fi
@@ -226,7 +217,6 @@ for now in "$@"; do
     echo "check.sh: $now"
     case "$now" in
         rust | web | desktop) databases ;;
-        install) stop_databases ;;
     esac
     # In a process of its own, for the folders it goes to.
     ("$now")

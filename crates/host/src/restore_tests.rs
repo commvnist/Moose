@@ -14,12 +14,14 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 /// What was there when the backup was made, and since. `aa11` is in both;
 /// members deleted `bb22` since; `cc33` was lost; `ee55` came after.
-const THEN: &str = "what ben wrote first, with aa11 bb22 cc33";
-const NOW: &str = "what ann wrote since, with aa11 ee55";
+pub const THEN: &str = "what ben wrote first, with aa11 bb22 cc33";
+pub const NOW: &str = "what ann wrote since, with aa11 ee55";
 /// A database is readied once it is loaded, and again with the server stopped.
 const READY: &str = " ready ready";
+/// One that nothing was deleted from since, once.
+pub const READY_ONCE: &str = " ready";
 
-fn key_file() -> PathBuf {
+pub fn key_file() -> PathBuf {
     "/root/key".into()
 }
 
@@ -27,12 +29,12 @@ fn volume(name: &str) -> PathBuf {
     volume_folder(VOLUME).join(name)
 }
 
-fn in_volume(w: &World) -> Vec<String> {
+pub fn in_volume(w: &World) -> Vec<String> {
     w.disk.list(&volume_folder(VOLUME)).unwrap()
 }
 
 /// As `moosed after-restore` answers, among lines of its log.
-fn after_restore(
+pub fn after_restore(
     args: &[&str],
     _: &[u8],
     databases: &mut BTreeMap<String, Vec<u8>>,
@@ -55,7 +57,7 @@ fn holds_text(w: &mut World, version: Version, text: &str) {
 }
 
 /// A server with a backup of THEN, that went on to NOW.
-static WITH_BACKUP: LazyLock<MadeUp> = LazyLock::new(|| {
+pub static WITH_BACKUP: LazyLock<MadeUp> = LazyLock::new(|| {
     let world = server(|w| {
         w.secrets.extend([THEN, NOW].map(String::from));
         w.docker.works.push(Arc::new(after_restore));
@@ -79,7 +81,7 @@ static WITH_BACKUP: LazyLock<MadeUp> = LazyLock::new(|| {
     world
 });
 
-fn with_backup(make: impl FnOnce(&mut World)) -> MadeUp {
+pub fn with_backup(make: impl FnOnce(&mut World)) -> MadeUp {
     let world = WITH_BACKUP.another();
     world.with(|w| {
         w.terminal.types.push_back("yes".into());
@@ -88,17 +90,19 @@ fn with_backup(make: impl FnOnce(&mut World)) -> MadeUp {
     world
 }
 
-fn from_file() -> Option<words::Source> {
+pub fn from_file() -> Option<words::Source> {
     Some(words::Source::File(key_file()))
 }
 
-fn restore_it(machine: &Machine) -> Exit {
-    restore::command(machine, &Which::Latest, from_file().as_ref())
+pub fn restore_it(machine: &Machine) -> Exit {
+    restore::command(machine, &[], &Which::Latest, from_file().as_ref(), &[])
 }
 
 fn left(w: &World) -> Vec<String> {
     let mut left = leftovers(w);
-    if known(w).restoring.is_some() {
+    // A database that never gets well again can't be cleared up.
+    let damaged = w.docker.damaged.contains(&w.docker.in_use);
+    if known(w).restoring.is_some() && !damaged {
         left.push("what a restore left".into());
     }
     left
@@ -248,7 +252,7 @@ fn what_is_no_whole_backup_of_this_server_is_never_restored() {
     refused(&other, &restore_it, "isn't the key of this backup");
     // Three times at the terminal.
     let typed = with_backup(|w| w.terminal.types = ["a", "b", "c"].map(String::from).into());
-    let ask = |machine: &Machine| restore::command(machine, &Which::Latest, None);
+    let ask = |machine: &Machine| restore::command(machine, &[], &Which::Latest, None, &[]);
     refused(&typed, &ask, "That wasn't the key");
     let no = with_backup(|w| w.terminal.types = ["no".to_string()].into());
     refused(&no, &restore_it, "Not done");
@@ -280,7 +284,13 @@ fn a_restore_can_be_taken_back_and_an_empty_server_takes_one() {
     let last = world.with(|w| known(w).backup.last.unwrap());
     world.with(|w| w.pass(Duration::from_secs(600)));
     let back = |machine: &Machine| {
-        restore::command(machine, &Which::Named(last.clone()), from_file().as_ref())
+        restore::command(
+            machine,
+            &[],
+            &Which::Named(last.clone()),
+            from_file().as_ref(),
+            &[],
+        )
     };
     assert_eq!(world.run(|machine| back(machine)).ended(), Exit::Done);
     world.with(|w| {
@@ -448,7 +458,7 @@ fn export_it(machine: &Machine, to_file: bool) -> Exit {
     } else {
         words::Source::Dash
     };
-    export::command(machine, &to, false)
+    export::command(machine, &to, words::Here::Ask)
 }
 
 #[test]
@@ -484,18 +494,28 @@ fn a_closed_server_stays_so_until_its_owner_says_that_it_never_moved() {
 
     // A copy to try out closes nothing, and asks nothing.
     let world = with_backup(|w| w.terminal.types.clear());
-    let copy = |machine: &Machine| export::command(machine, &words::Source::Dash, true);
+    let copy = |machine: &Machine| {
+        export::command(machine, &words::Source::Dash, words::Here::KeepRunning)
+    };
     assert_eq!(world.run(copy).ended(), Exit::Done);
     world.with(|w| {
         assert_eq!(whole_with(w, NOW).unwrap().wanted, Wanted::Running);
         assert!(opens(&w.terminal.out));
     });
+
+    // In a pipe over ssh nobody can be asked, so it has to be said.
+    let piped =
+        |here| move |machine: &Machine| export::command(machine, &words::Source::Dash, here);
+    assert_eq!(world.run(piped(words::Here::Ask)).ended(), Exit::NotDone);
+    world.with(|w| assert_eq!(whole_with(w, NOW).unwrap().wanted, Wanted::Running));
+    assert_eq!(world.run(piped(words::Here::Close)).ended(), Exit::Done);
+    world.with(|w| assert_eq!(whole_with(w, NOW).unwrap().wanted, Wanted::Moved));
 }
 
 /// What the other server sent, and what is here before it.
 const HERE: &str = "nothing much, with dd44";
 
-static EXPORTED: LazyLock<Vec<u8>> = LazyLock::new(|| {
+pub static EXPORTED: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let world = with_backup(|_| ());
     world.run(|machine| export_it(machine, false)).ended();
     world.with(|w| w.terminal.out.clone())
@@ -516,7 +536,13 @@ fn other_machine(stream: &[u8]) -> MadeUp {
 }
 
 fn import_it(machine: &Machine) -> Exit {
-    export::import(machine, &words::Source::Dash, from_file().as_ref())
+    export::import(
+        machine,
+        &[],
+        &words::Source::Dash,
+        from_file().as_ref(),
+        &[],
+    )
 }
 
 fn import_holds(w: &World, case: &Case) -> Result<(), String> {
@@ -575,4 +601,109 @@ fn a_stream_that_is_cut_or_changed_or_for_another_key_is_no_import() {
             .set_with(&key_file(), other.as_bytes(), Access::SECRET);
     });
     no(world, "isn't the key");
+}
+
+// ---- A damaged database ----
+
+/// A server whose database can't be read, with a backup of THEN. `starts`:
+/// PostgreSQL does, and only reading all of it shows the damage.
+fn damaged(starts: bool) -> MadeUp {
+    with_backup(|w| {
+        w.terminal.types.push_back("yes".into());
+        let volume = w.docker.in_use.clone();
+        if starts {
+            w.docker.unreadable.insert(volume);
+        } else {
+            w.docker.damaged.insert(volume);
+            for container in &mut w.docker.containers {
+                if container.part.service == run::DATABASE {
+                    container.part.health = Some(crate::machine::Health::Ill);
+                }
+            }
+        }
+        w.disk.keep_all();
+    })
+}
+
+/// The backup runs in a volume of its own, or the server is as damaged as
+/// before. What was in the damaged one is there in either case.
+fn aside_holds(w: &World, case: &Case) -> Result<(), String> {
+    let old = crate::machine::made_up::docker::DATABASES;
+    let back = w.docker.in_use != old;
+    let kept = if back {
+        w.docker.aside.get(old)
+    } else {
+        Some(&w.docker.databases)
+    };
+    let kept = kept.and_then(|databases| databases.get(DATABASE));
+    if kept != Some(&format!("{OLD}|{NOW}").into_bytes()) {
+        return Err(format!("the damaged database is {kept:?}"));
+    }
+    let databases: Vec<&String> = w
+        .docker
+        .volumes
+        .iter()
+        .filter(|name| name.starts_with(old))
+        .collect();
+    if databases.len() != 1 + usize::from(back) || !databases.contains(&&old.to_string()) {
+        return Err(format!("the volumes are {databases:?}"));
+    }
+    if back {
+        let text = owner(w).replace(&format!("MOOSE_DATABASE_VOLUME={}\n", w.docker.in_use), "");
+        whole_with(w, &format!("{THEN}{READY_ONCE}"))?;
+        if text != env() {
+            return Err(format!("the settings are {text}"));
+        }
+        // What the damaged one names stays too.
+        if in_volume(w) != ["aa11", "bb22", "cc33", "ee55"]
+            && in_volume(w) != ["aa11", "cc33", "ee55"]
+        {
+            return Err(format!("members' files are {:?}", in_volume(w)));
+        }
+    } else if owner(w) != env()
+        // What came back already goes once the database says what it names.
+        || !["aa11", "ee55"].iter().all(|name| in_volume(w).contains(&name.to_string()))
+        || (in_volume(w).len() > 2 && !w.docker.damaged.contains(old))
+    {
+        return Err(format!("something changed: {:?}", in_volume(w)));
+    }
+    says(case, back)
+}
+
+#[test]
+fn a_restore_over_a_damaged_database_puts_it_aside_wherever_it_breaks() {
+    for starts in [true, false] {
+        walk(
+            if starts {
+                "restore, unreadable"
+            } else {
+                "restore, damaged"
+            },
+            &|| damaged(starts),
+            &restore_it,
+            &aside_holds,
+            &|walk| {
+                if starts {
+                    walk.walk()
+                } else {
+                    walk.walk_in(&[Way::StopAfter, Way::CutPower, Way::Fail])
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn a_damaged_database_stays_in_use_without_its_owners_word() {
+    let world = damaged(true);
+    world.with(|w| w.terminal.types = ["yes", "no"].map(String::from).into());
+    assert_eq!(world.run(restore_it).ended(), Exit::NotDone);
+    world.with(|w| {
+        let case = Case {
+            broken: None,
+            exit: Some(Exit::NotDone),
+        };
+        aside_holds(w, &case).unwrap();
+        assert!(w.terminal.said.iter().any(|line| line.contains("is lost")));
+    });
 }

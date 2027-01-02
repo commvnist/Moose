@@ -87,6 +87,8 @@ pub enum Wanted {
     Stopped,
     /// It went to another machine, and nothing starts it here.
     Moved,
+    /// Its owner has all of it deleted.
+    Gone,
 }
 
 /// A release that waits before it installs itself.
@@ -319,6 +321,12 @@ pub struct State {
     /// members' files that this one doesn't name, an unpacked export. Names the
     /// backup, which isn't cleared away meanwhile.
     pub restoring: Option<String>,
+    /// A new volume for the databases that a restore fills in the place of a
+    /// damaged one. Until the set that runs has it, it holds nothing of worth.
+    pub new_volume: Option<String>,
+    /// A first install is under way or was cut off: whatever there is of a
+    /// server here is this install's, and may go.
+    pub installing: bool,
 }
 
 impl State {
@@ -331,6 +339,7 @@ impl State {
             say: None,
             look: Look::default(),
             restoring: None,
+            new_volume: None,
             ..self.clone()
         }
     }
