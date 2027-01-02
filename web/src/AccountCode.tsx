@@ -16,15 +16,15 @@ export function ShowAccountCode({ label = "Show account code" }: { label?: strin
   const copying = useCopy(code ?? "", "account code");
   if (code !== null) {
     return (
-      <span className="stack">
-        <span className="copy-row">
+      <div className="account-code-shown">
+        <div className="copy-row">
           <code className="account-code" aria-label="Account code">
             {code}
           </code>
           <CopyButton copying={copying} />
-        </span>
+        </div>
         {copying.failure}
-      </span>
+      </div>
     );
   }
   return (

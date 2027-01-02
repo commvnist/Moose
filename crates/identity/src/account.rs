@@ -741,6 +741,47 @@ mod tests {
     }
 
     #[test]
+    fn whoever_has_the_servers_record_and_secret_cannot_try_a_password_without_the_code() {
+        use opaque_ke::{
+            ClientLogin, ClientRegistration, ServerLogin, ServerRegistration, ServerSetup,
+        };
+
+        let mut rng = moose_crypto::chance::OsRng;
+        let setup = ServerSetup::<Suite>::new(&mut rng);
+        let code = AccountCode::generate();
+        let secret = code.with_password("hunter2");
+        let start = ClientRegistration::<Suite>::start(&mut rng, &secret).unwrap();
+        let answer = ServerRegistration::<Suite>::start(&setup, start.message, b"ada").unwrap();
+        let made = start
+            .state
+            .finish(&mut rng, &secret, answer.message, Default::default())
+            .unwrap();
+        let record = ServerRegistration::<Suite>::finish(made.message);
+
+        // One guess at home, as both sides of a sign-in.
+        let passes = |tried: &[u8]| {
+            let mut rng = moose_crypto::chance::OsRng;
+            let client = ClientLogin::<Suite>::start(&mut rng, tried).unwrap();
+            let server = ServerLogin::start(
+                &mut rng,
+                &setup,
+                Some(record.clone()),
+                client.message,
+                b"ada",
+                Default::default(),
+            )
+            .unwrap();
+            client
+                .state
+                .finish(&mut rng, tried, server.message, Default::default())
+                .is_ok()
+        };
+        assert!(passes(&secret));
+        assert!(!passes(b"hunter2"));
+        assert!(!passes(&AccountCode::generate().with_password("hunter2")));
+    }
+
+    #[test]
     fn each_wrapping_opens_with_its_own_secret_only() {
         let key = VaultKey::generate();
         let by_passkey = key.wrap_for_passkey(&[7; 32], b"credential-1");

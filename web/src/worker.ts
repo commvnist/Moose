@@ -10032,8 +10032,7 @@ type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked
 /// Keeps the account code, for when this device is signed out of its account
 /// and its person signs in to it again by the password. Another account's
 /// doesn't open.
-function noteCode(items: VaultItem[]) {
-  const wrapped = items.find((i) => i.item === "wrap/password")?.ciphertext;
+function noteCode(wrapped: string | undefined) {
   if (!saved?.vaultKey || !wrapped) return;
   let code: string;
   try {
@@ -10053,7 +10052,7 @@ function noteVault(items: VaultItem[]): VaultItem[] {
     passwordKnown = has;
     push();
   }
-  noteCode(items);
+  noteCode(items.find((i) => i.item === "wrap/password")?.ciphertext);
   return items;
 }
 
@@ -11767,6 +11766,7 @@ async function setPassword(token: string, vaultKey: string, next: string, proof:
     }
     passwordKnown = true;
     if (saved?.token === token) {
+      noteCode(wrapped);
       holdSignIn({ exportKey: made.exportKey });
       const by = await passwordOf(wrapped);
       await changeCopies((was) => (was.some((c) => c.by === by) ? was.filter((c) => c.by === by) : was)).catch(copyFailed);
@@ -13344,7 +13344,12 @@ async function signInByPassword(name: string, password: string, typed: string, o
     try {
       finished = JSON.parse(login.finish(started.response)) as typeof finished;
     } catch {
-      throw new Problem("That name, password and account code don't match an account here.", NO_MATCH);
+      throw new Problem(
+        typed.trim()
+          ? "That name, password and account code don't match an account here."
+          : "That didn't sign you in. If your password was changed on another device, type its new account code too.",
+        NO_MATCH,
+      );
     }
     const device = await of?.(name);
     const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {

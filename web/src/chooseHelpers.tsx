@@ -111,8 +111,7 @@ export function ChooseHelpers({ screen, home, recovery: given = "", onClose }: {
               a computer or Android if you can.
             </li>
             <li>
-              Whoever runs a server that most of these friends use can act for them, if they use its website or have a password there that can
-              be guessed.
+              Whoever runs a server that most of these friends use can act for them, if they use its website.
             </li>
             <li>
               A stolen phone that is still signed in can stop your friends from helping. It can also remove them after 7 days, if you're

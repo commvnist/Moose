@@ -40,7 +40,7 @@ export function PasswordChanged({ home }: { home: HomeScreen }) {
               The device that did it calls itself "<bdi>{change.device}</bdi>".{" "}
             </>
           )}
-          Not you? Change your keys: that signs out every other device and ends that password. You need your recovery key. Without
+          Your account code changed with it. Not you? Change your keys: that signs out every other device and ends that password. You need your recovery key. Without
           it, remove every device you don't know under Settings › Privacy and security.
         </span>
       ),
@@ -224,7 +224,7 @@ export function PasswordWaiting({ home }: { home: HomeScreen }) {
             name: "Your new password",
             text: (
               <>
-                <strong>A new password was asked for on this device.</strong> It counts from {due} on. Until then your old one still works,
+                <strong>A new password was asked for on this device.</strong> It counts from {due} on, and your account code changes then. Until then your old password still works,
                 and any of your devices can cancel this. Not you? Cancel it.
               </>
             ),
@@ -248,7 +248,7 @@ export function PasswordWaiting({ home }: { home: HomeScreen }) {
                   )}{" "}
                   asked for a new password for your account.
                 </strong>{" "}
-                It counts from {due} on. If that wasn't you, cancel it and remove that device.
+                It counts from {due} on, and changes your account code too. If that wasn't you, cancel it and remove that device.
               </>
             ),
             actions: [

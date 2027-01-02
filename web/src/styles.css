@@ -646,7 +646,19 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   resize: none;
 }
 
+.account-code-shown {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.account-code-shown .copy-row {
+  align-items: center;
+  justify-content: flex-end;
+}
+
 .account-code {
+  white-space: nowrap;
   font-family: var(--mono);
   user-select: all;
 }

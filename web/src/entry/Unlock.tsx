@@ -538,7 +538,7 @@ export function Unlock({
   }
   if (askNew) return <NewPin tries={askNew.wrongTries} total={askNew.totalTries} onDone={() => onOpen(askNew.account)} />;
   if (forgot || gone) {
-    const without = locked.account ? `your account password${pinOpens ? ` or your ${noun}` : ""}` : `your ${noun}`;
+    const without = locked.account ? `your account password and account code${pinOpens ? ` or your ${noun}` : ""}` : `your ${noun}`;
     return (
       <EraseDevice
         why={gone ?? `Without ${without}, nothing kept on this device can be opened.`}
@@ -585,8 +585,8 @@ export function Unlock({
         )}
         {store && locked.account && (
           <p className="muted">
-            Forgot your account password? Go to {location.host} in a browser and set a new one with your recovery key.
-            Then open this device with it.
+            Forgot your account password, or have no account code? Go to {location.host} in a browser and set a new password with your
+            recovery key. Then open this device with it and the new account code, which Settings there shows.
           </p>
         )}
         {pinOpens && withPin && !byAccount && (

@@ -139,7 +139,8 @@ server sees is under [Security model](README.md#security-model).
 - **Someone with your unlocked device,** if it was on your account for 30
   days, can ask for a new password. It counts after three days, unless you
   sign in anywhere or cancel it, on that device or another. Each of them says
-  so. Remove a lost device at once, or sign in anywhere with your password.
+  so. Remove a lost device at once, or sign in anywhere with your passkey, or
+  your password and account code.
 - **Suspending more than six times in an hour,** each time for itself: what the
   seventh could send without a name ends with the next time there is room,
   within an hour. Banning the person from the community ends it at once.
@@ -166,7 +167,7 @@ server sees is under [Security model](README.md#security-model).
   server can do so alone where the person asks for the account on its website,
   as a false page could show the code of another device: ask from the app for
   a computer or Android. So can they where most of these friends use its
-  website or have weak passwords there, and so can whoever runs another server
+  website, and so can whoever runs another server
   that most of them use, after 7 days. A server that also keeps their chats
   can hide it. Any server can keep friends from helping. Whoever runs the
   server, together with somebody who knows the code, can give the returning

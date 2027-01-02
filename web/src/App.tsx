@@ -185,7 +185,7 @@ export function App() {
             <Leaving />
             {copyLeft && !stays && <CopyLeft />}
             <p className="muted">
-              To use your account here again, sign in with your new {inApp ? "password, or from a signed-in device" : "passkey or password"}. Your
+              To use your account here again, sign in with your new {inApp ? "password and account code, or from a signed-in device" : "passkey, or password and account code"}. Your
               communities, friends and conversations come back. Messages that were only on this device can't be brought back.
             </p>
           </>
