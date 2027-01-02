@@ -114,7 +114,7 @@ export function AddServer({ waits, onClose }: { waits: string | null; onClose: (
 function OtherServer({ invite, onClose }: { invite: Invite; onClose: () => void }) {
   const inCall = useInCall();
   const domain = serverName(invite.host);
-  const name = client.screen()?.home?.displayName ?? "";
+  const name = client.screen()?.home?.name ?? "";
   const plain = `${originOf(invite.host)}/invite#${invite.code}`;
   const link = suggesting(invite.door ? behindDoor(plain, invite.door) : plain, name);
   return (

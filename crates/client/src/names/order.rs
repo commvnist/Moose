@@ -71,12 +71,8 @@ fn join_with(r: &mut Read, other: &Engine) {
         ..Default::default()
     };
     r.write(&by, Change::CreateInvite(invite), None);
-    let join = pb::Join {
-        invite_code: code,
-        steps: other.keys().account.signed(),
-        ..Default::default()
-    };
-    r.write(&who, Change::Join(join), None);
+    let join = r.join_of(&who, &code);
+    r.write(&who, join, None);
 }
 
 const NOTHING: (Vec<String>, Vec<Event>) = (Vec::new(), Vec::new());

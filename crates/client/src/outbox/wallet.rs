@@ -1,0 +1,745 @@
+//! The wallet of anonymous tokens: what is fetched and when, what is held, and
+//! whether it is good.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use moose_core::community::Id;
+use moose_core::permissions::Permissions;
+use moose_core::tokens::{self, Blinded, Class, Token};
+use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
+
+use super::ended::{Ended, Judged};
+use super::sealed::Upload;
+use super::{Around, Outbox};
+use crate::out::Out;
+use crate::{Event, Notice, Pending, random_below};
+
+/// Batches one fetch may ask for.
+const MAX_BATCHES: usize = 256;
+/// Tokens it may ask for in all of them.
+const MAX_TOKENS: usize = 2048;
+/// Tokens that one text or file may take, a file so many MiB: what needs more
+/// goes signed in.
+const MOST_FOR_ONE: usize = 512;
+/// Tokens fetched for each channel at the hour and after rights narrow.
+const FIXED_BATCH: usize = 2;
+/// CONTROL tokens fetched then for each channel: a deletion takes one.
+const FIXED_CONTROL_BATCH: usize = 1;
+/// SEND_FILES and MENTION_ALL tokens fetched then for each channel they may
+/// be used in.
+const FIXED_RARE_BATCH: usize = 1;
+/// MENTION tokens fetched then.
+const FIXED_MENTION_BATCH: usize = 2;
+/// UPLOAD tokens fetched then: one pays for a MiB.
+const FIXED_UPLOAD_BATCH: usize = 8;
+/// Tokens a channel is topped up with at least when it runs out.
+pub(super) const TOP_UP: usize = 4;
+/// The window after the hour, or after rights narrow, in which the fixed
+/// batches are fetched at a random moment (ms).
+pub(super) const WINDOW_MS: u64 = 5 * 60 * 1000;
+/// How long after a fetch prompted by rights narrowing another may be.
+const RIGHTS_FETCH_EVERY_MS: u64 = 3600 * 1000;
+/// How long after the hour the tokens of the one before may still be spent
+/// at most, as this device's clock has it (seconds): until every device has
+/// asked for new ones ([`WINDOW_MS`]).
+pub(super) const HOUR_BEFORE_SECONDS: u64 = WINDOW_MS / 1000;
+/// How long the tokens asked for may take before the server is asked for
+/// something else: once it answers that, and not them, they aren't waited
+/// for any longer (ms).
+pub(super) const TOKENS_WAIT_MS: u64 = 30_000;
+/// Token keys other than this device's told of per connection: more say
+/// nothing new, and a member could name any number.
+const MAX_OTHER_KEYS_TOLD: usize = 8;
+
+/// Whether the texts that wait for tokens may go on.
+#[must_use]
+pub(crate) enum Waiting {
+    Stays,
+    /// They may: each slot that isn't busy is to be synced.
+    GoOn,
+}
+
+/// What the tokens that came leave to do.
+#[must_use]
+pub(crate) struct Came {
+    /// The server's token key, for the device to carry from now on, before
+    /// anything goes on.
+    pub(crate) carry: Option<[u8; 32]>,
+    pub(crate) waiting: Waiting,
+}
+
+/// The device is to carry no token key until the next is known.
+#[must_use]
+pub(crate) struct CarriesNone;
+
+/// One engine's tokens and sealed requests.
+#[derive(Default)]
+pub(crate) struct Sealing {
+    /// The app sends sealed where it can ([`Engine::set_sealed_sending`]).
+    pub(super) on: bool,
+    /// The server has no sealed sending (`GetSendTokens` refused as unknown,
+    /// or `/v1/sealed` not found): texts go signed in until the next
+    /// connection.
+    pub(super) refused: bool,
+    /// The token key the server gave, and the rights and period of the
+    /// tokens held.
+    pub(super) key: Option<[u8; 32]>,
+    pub(super) rights: u64,
+    /// The number by which the server ended the tokens before those held.
+    pub(super) ended: u64,
+    pub(super) period: u64,
+    pub(super) wallet: BTreeMap<(Id, Class), Vec<Token>>,
+    /// A fetch in flight: each batch's channel, class and blinded inputs.
+    pub(super) fetching: Option<Vec<(Id, Class, Blinded)>>,
+    /// What is left of the fixed batches being fetched, a request at a time.
+    pub(super) left: Vec<(Id, Class, usize)>,
+    /// Files waiting for tokens.
+    pub(super) uploads: VecDeque<Upload>,
+    /// The attach secret of each file uploaded sealed and not yet sent, by
+    /// its blob.
+    pub(super) secrets: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The period it was asked for in, by this device's clock, or one in
+    /// which it was due while the server was in another.
+    pub(super) asked_in: u64,
+    /// When it was asked for, Unix ms, and whether the server was asked for
+    /// something else since ([`TOKENS_WAIT_MS`]).
+    pub(super) asked_ms: u64,
+    pub(super) overdue: bool,
+    /// The server left a fetch unanswered, and none brought tokens since on
+    /// this connection: what the wallet can't pay for goes signed in without
+    /// waiting, in every channel. That is no more than a server gets by
+    /// refusing each fetch, so it learns nothing by it.
+    pub(super) withheld: bool,
+    /// When the next fixed batches are fetched, Unix ms.
+    pub(super) fetch_at: Option<u64>,
+    /// The period whose fixed batches were fetched or scheduled.
+    pub(super) hourly: Option<u64>,
+    /// When a fetch was last scheduled for narrowed rights, Unix ms.
+    pub(super) rights_fetch_ms: Option<u64>,
+    /// Channels and classes a top-up came back empty for, at these rights
+    /// and period: what they would pay for goes signed in until either
+    /// changes.
+    pub(super) unpaid: BTreeSet<(Id, Class)>,
+    /// Channels where the server took a text only signed in, until one goes
+    /// that way or is kept: the next is tried sealed again.
+    pub(super) asked_who: BTreeSet<Id>,
+    /// Sealed requests for the app to post: request id and frame.
+    pub(super) out: VecDeque<(u64, Vec<u8>)>,
+    /// Tries of each sealed request the app couldn't post, by send id.
+    pub(super) tries: BTreeMap<Vec<u8>, u32>,
+    /// Token keys other members' messages named that differ from this
+    /// device's: told once each.
+    pub(super) told: BTreeSet<[u8; 32]>,
+    /// The newest such number this device was told, and what others were.
+    pub(super) numbers: Ended,
+    /// The person was told of a number that isn't everybody's: once a run.
+    pub(super) numbers_told: bool,
+}
+
+impl Sealing {
+    pub(super) fn clear_wallet(&mut self) {
+        self.wallet.clear();
+        self.unpaid.clear();
+    }
+}
+
+impl std::fmt::Debug for Sealing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sealing")
+            .field("on", &self.on)
+            .field("refused", &self.refused)
+            .field("rights", &self.rights)
+            .field("period", &self.period)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Outbox {
+    /// Whether the wallet's tokens are for the rights in force, as far as
+    /// this device has replayed (the server may be ahead: its newer
+    /// rights are kept, and spent once the replay reaches them), and for
+    /// this hour, or right after its turn the one before.
+    pub(super) fn wallet_current(&self, around: &Around<'_>) -> bool {
+        around
+            .community()
+            .is_some_and(|c| c.rights <= self.sealing.rights)
+            && self.sealing.ended == self.sealing.numbers.number()
+            && (self.sealing.period == tokens::period(around.clock.now)
+                || self.of_hour_before(around, self.sealing.period))
+    }
+
+    /// Whether `period` is the hour before this one, which only just began,
+    /// and this device hasn't asked for this one's tokens nor been due to.
+    /// Once it asked, those of the hour before would tell a server that
+    /// leaves only this device's fetch unanswered whose texts they pay for.
+    pub(super) fn of_hour_before(&self, around: &Around<'_>, period: u64) -> bool {
+        let now = tokens::period(around.clock.now);
+        let due = self.sealing.hourly == Some(now)
+            && self
+                .sealing
+                .fetch_at
+                .is_some_and(|at| around.clock.now_ms >= at);
+        period + 1 == now
+            && around.clock.now % tokens::PERIOD_SECONDS < HOUR_BEFORE_SECONDS
+            && self.sealing.asked_in != now
+            && !due
+    }
+
+    /// Whether the server, by the clock it tells, is in the hour this device
+    /// is in. Where it isn't, tokens it issues are for another hour, which
+    /// this device doesn't take ([`Engine::tokens_came`]), so none are asked
+    /// for.
+    pub(super) fn in_servers_hour(&self, around: &Around<'_>) -> bool {
+        tokens::period(around.session.server_clock().at(around.clock.now))
+            == tokens::period(around.clock.now)
+    }
+
+    /// Whether `count` tokens of `class` for `channel` are held:
+    /// `Some(true)` go sealed, `Some(false)` go signed in, `None` wait for
+    /// the tokens being fetched.
+    pub(super) fn held_plan(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        channel: Id,
+        class: Class,
+        count: usize,
+    ) -> Option<bool> {
+        if !self.wallet_current(around) {
+            self.sealing.clear_wallet();
+        }
+        // Tokens issued under rights this device's replay hasn't reached
+        // are spent only once it does: a server could otherwise give each
+        // member a rights value of its own and tell their sealed texts
+        // apart by it. Meanwhile texts go signed in.
+        if around
+            .community()
+            .is_some_and(|c| c.rights < self.sealing.rights)
+        {
+            return Some(false);
+        }
+        let wallet = &self.sealing.wallet;
+        let held = wallet.get(&(channel, class)).map_or(0, Vec::len);
+        if held >= count {
+            return Some(true);
+        }
+        let mut missing = (count - held).max(TOP_UP);
+        if class == Class::Upload {
+            // The number asked for says less of the size that follows.
+            missing = missing.next_power_of_two();
+        }
+        if missing > MOST_FOR_ONE {
+            return Some(false);
+        }
+        // An hour's refusal says nothing of the next.
+        let asked = self.sealing.period == tokens::period(around.clock.now)
+            && self.sealing.unpaid.contains(&(channel, class));
+        if asked || self.sealing.withheld || !self.in_servers_hour(around) {
+            return Some(false);
+        }
+        if self.sealing.fetching.is_none() {
+            let batches = (0..missing).step_by(tokens::MAX_BATCH);
+            let batches = batches.map(|at| (channel, class, missing - at)).collect();
+            self.fetch_tokens(around, out, batches);
+        }
+        None
+    }
+
+    /// Whether tokens given out after `rights` and `ended`, in `period`, are
+    /// good now as far as this device knows.
+    pub(crate) fn good_now(&self, around: &Around<'_>, of: &pb::TokenPayment) -> bool {
+        self.not_ended(around, of)
+            && (of.period == tokens::period(around.clock.now)
+                || self.of_hour_before(around, of.period))
+    }
+
+    /// The same, whatever their hour.
+    pub(crate) fn not_ended(&self, around: &Around<'_>, of: &pb::TokenPayment) -> bool {
+        around.community().is_some_and(|c| c.rights == of.rights)
+            && self.sealing.numbers.number() == of.ended
+    }
+
+    /// Takes `count` tokens of `class` for `channel`, if the wallet holds
+    /// them all.
+    pub(crate) fn pay(
+        &mut self,
+        channel: Id,
+        class: Class,
+        count: usize,
+    ) -> Option<pb::TokenPayment> {
+        let held = self.sealing.wallet.get_mut(&(channel, class))?;
+        if held.len() < count {
+            return None;
+        }
+        let spent: Vec<Token> = held.drain(..count).collect();
+        Some(pb::TokenPayment {
+            rights: self.sealing.rights,
+            ended: self.sealing.ended,
+            period: self.sealing.period,
+            tokens: spent
+                .into_iter()
+                .map(|t| pb::SendToken {
+                    input: t.input.to_vec(),
+                    output: t.output,
+                })
+                .collect(),
+            channel: if class.is_pass() { channel } else { 0 },
+            older: class == Class::ReadOlder,
+        })
+    }
+
+    /// Whether tokens are on their way.
+    pub(super) fn is_fetching(&self) -> bool {
+        self.sealing.fetching.is_some()
+    }
+
+    /// Asks for `count` tokens of each `(channel, class)`, as many as one
+    /// request may; one fetch at a time. Answers what is left to ask
+    /// for.
+    pub(super) fn fetch_tokens(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        mut batches: Vec<(Id, Class, usize)>,
+    ) -> Vec<(Id, Class, usize)> {
+        if batches.is_empty() || self.sealing.fetching.is_some() {
+            return batches;
+        }
+        let mut tokens = 0;
+        let fits = batches.iter().take(MAX_BATCHES).take_while(|(.., n)| {
+            tokens += (*n).min(tokens::MAX_BATCH);
+            tokens <= MAX_TOKENS
+        });
+        let left = batches.split_off(fits.count());
+        let space = around.session.space();
+        let blinded: Vec<(Id, Class, Blinded)> = batches
+            .into_iter()
+            .map(|(channel, class, n)| {
+                let blinded = if space == 0 {
+                    Blinded::new(n.min(tokens::MAX_BATCH))
+                } else {
+                    Blinded::of(vec![tokens::shared_input(space)])
+                };
+                (channel, class, blinded)
+            })
+            .collect();
+        let request = pb::GetSendTokens {
+            batches: blinded
+                .iter()
+                .map(|(channel, class, b)| pb::TokenBatch {
+                    class: class.to_u32(),
+                    channel: *channel,
+                    blinded: b.blinded.clone(),
+                })
+                .collect(),
+        };
+        self.sealing.fetching = Some(blinded);
+        self.sealing.asked_in = tokens::period(around.clock.now);
+        self.sealing.asked_ms = around.clock.now_ms;
+        self.sealing.overdue = false;
+        out.ask(Pending::Tokens, Request::GetSendTokens(request));
+        left
+    }
+
+    /// The fixed batches: for texts, of each channel this device may send
+    /// sealed in; for deletions, of each it reads; for files and mentions,
+    /// wherever it may use them; and a pass of each kind for each group it
+    /// reads. All whether or not it ever does, so that
+    /// fetching says nothing.
+    pub(super) fn fixed_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
+        let mut batches = self.pass_batches();
+        batches.push((0, Class::Mention, FIXED_MENTION_BATCH));
+        batches.extend(self.text_batches(around));
+        batches.extend(self.rare_batches(around));
+        batches
+    }
+
+    /// The fixed batches for files, and for mentioning everyone.
+    pub(super) fn rare_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
+        let me = around.seen.me;
+        let sends: Vec<Id> = around
+            .seen
+            .text_channel_ids()
+            .into_iter()
+            .filter(|&ch| self.seals_in(around, ch) && around.seen.may_send(ch))
+            .collect();
+        let attaches = |&ch: &Id| {
+            around.community().is_some_and(|c| {
+                c.channel_permissions(&me, ch, around.clock.now)
+                    .contains(Permissions::ATTACH_FILES)
+            })
+        };
+        let files: Vec<Id> = sends.iter().copied().filter(attaches).collect();
+        let upload = (!files.is_empty()).then_some((0, Class::Upload, FIXED_UPLOAD_BATCH));
+        let files = files
+            .into_iter()
+            .map(|ch| (ch, Class::SendFiles, FIXED_RARE_BATCH));
+        let all = sends
+            .into_iter()
+            .filter(|&ch| self.may_name_all(around, ch));
+        files
+            .chain(upload)
+            .chain(all.map(|ch| (ch, Class::MentionAll, FIXED_RARE_BATCH)))
+            .collect()
+    }
+
+    pub(super) fn text_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
+        let sends = |&ch: &Id| self.seals_in(around, ch) && around.seen.may_send(ch);
+        let reads = around.seen.text_channel_ids();
+        let texts = reads.iter().copied().filter(sends);
+        let deletions = reads
+            .iter()
+            .copied()
+            .filter(|&ch| self.seals_deletions(around, ch));
+        texts
+            .map(|ch| (ch, Class::Send, FIXED_BATCH))
+            .chain(deletions.map(|ch| (ch, Class::Control, FIXED_CONTROL_BATCH)))
+            .collect()
+    }
+
+    /// Whether this connection fetches tokens at all.
+    pub(super) fn fetches_tokens(&self, around: &Around<'_>) -> bool {
+        let sealing = &self.sealing;
+        let on =
+            sealing.on && !sealing.refused && around.session.signed_in() && around.session.member();
+        on && around.session.space() == 0
+    }
+
+    /// Schedules and makes the fixed fetches; called as time passes and
+    /// as answers arrive.
+    pub(crate) fn sealing_tick(&mut self, around: &Around<'_>, out: &mut Out) {
+        if self
+            .tokens_overdue_at()
+            .is_some_and(|at| around.clock.now_ms >= at)
+        {
+            // A connection that is gone without a word answers nothing: a
+            // text sent on it signed in would have to stay so on the next.
+            self.sealing.overdue = true;
+            let asked = Pending::TokensOverdue(self.sealing.asked_ms);
+            out.ask(asked, Request::GetHead(pb::GetHead::default()));
+        }
+        if around.session.space() != 0 {
+            self.pass_tick(around, out);
+            return;
+        }
+        if !self.fetches_tokens(around) {
+            return;
+        }
+        let period = tokens::period(around.clock.now);
+        if self.sealing.hourly != Some(period) {
+            // A random moment in the first minutes of the hour, or soon
+            // when the hour's window has passed (a device just online).
+            let start = around
+                .clock
+                .waits_until(period * tokens::PERIOD_SECONDS * 1000);
+            let at = if around.clock.now_ms < start + WINDOW_MS {
+                start + random_below(WINDOW_MS)
+            } else {
+                around.clock.now_ms + random_below(WINDOW_MS)
+            };
+            self.sealing.hourly = Some(period);
+            self.sealing.left.clear();
+            self.sealing.fetch_at = Some(at.max(around.clock.now_ms));
+        } else if !self.sealing.wallet.is_empty()
+            && (self.sealing.ended != self.sealing.numbers.number()
+                || around
+                    .community()
+                    .is_some_and(|c| c.rights > self.sealing.rights))
+        {
+            // Rights narrowed, or the server ended tokens: the wallet is stale. The fixed batches are
+            // fetched again once an hour at most, else at the next hour.
+            self.sealing.clear_wallet();
+            let recent = self
+                .sealing
+                .rights_fetch_ms
+                .is_some_and(|at| around.clock.now_ms < at + RIGHTS_FETCH_EVERY_MS);
+            if !recent {
+                self.sealing.rights_fetch_ms = Some(around.clock.now_ms);
+                self.sealing.left.clear();
+                let at = around.clock.now_ms + random_below(WINDOW_MS);
+                self.sealing.fetch_at = Some(self.sealing.fetch_at.map_or(at, |f| f.min(at)));
+            }
+        }
+        if self
+            .sealing
+            .fetch_at
+            .is_some_and(|at| around.clock.now_ms >= at)
+            && self.sealing.fetching.is_none()
+        {
+            if !self.in_servers_hour(around) {
+                // At another random moment, so that not everyone asks as the
+                // server's hour turns.
+                self.sealing.asked_in = period;
+                self.sealing.left.clear();
+                self.sealing.fetch_at = Some(around.clock.now_ms + 1 + random_below(WINDOW_MS));
+                return;
+            }
+            self.look_at_scopes(around);
+            let left = std::mem::take(&mut self.sealing.left);
+            let batches: Vec<(Id, Class, usize)> = self
+                .fixed_batches(around)
+                .into_iter()
+                .filter(|b| left.is_empty() || left.contains(b))
+                .filter(|&(ch, class, n)| {
+                    self.sealing
+                        .wallet
+                        .get(&(ch, class))
+                        .is_none_or(|t| t.len() < n)
+                        || !self.wallet_current(around)
+                        || self.sealing.period != period
+                })
+                .collect();
+            // The rest follow as each answer comes.
+            self.sealing.left = self.fetch_tokens(around, out, batches);
+            self.sealing.fetch_at = (!self.sealing.left.is_empty()).then_some(around.clock.now_ms);
+        }
+    }
+
+    /// When the fetch under way will have taken too long, Unix ms.
+    pub(super) fn tokens_overdue_at(&self) -> Option<u64> {
+        let s = &self.sealing;
+        (s.fetching.is_some() && !s.overdue).then_some(s.asked_ms + TOKENS_WAIT_MS)
+    }
+
+    /// The server answered what it was asked after the tokens asked for at
+    /// `asked_ms`: if those still haven't come they aren't waited for, and
+    /// count for nothing when they do. Texts in every channel go signed in
+    /// until a later fetch brings some.
+    pub(crate) fn tokens_unanswered(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        asked_ms: u64,
+    ) -> Waiting {
+        let s = &self.sealing;
+        if !s.overdue || s.asked_ms != asked_ms {
+            return Waiting::Stays;
+        }
+        let Some(asked) = self.sealing.fetching.take() else {
+            return Waiting::Stays;
+        };
+        out.requests
+            .retain_pending_requests(|pending| !matches!(pending, Pending::Tokens));
+        // By its passes alone no text was kept waiting.
+        if !asked.iter().all(|(_, class, _)| class.is_pass()) {
+            self.sealing.withheld = true;
+            self.fetch_later(around.clock.now_ms);
+        }
+        self.not_paid(around, asked)
+    }
+
+    /// Fetches what is missing again in some minutes, or before if that is
+    /// due anyway.
+    pub(super) fn fetch_later(&mut self, now_ms: u64) {
+        self.sealing.left.clear();
+        let later = now_ms + WINDOW_MS;
+        let due = self.sealing.fetch_at.filter(|&at| at > now_ms);
+        self.sealing.fetch_at = Some(due.map_or(later, |at| at.min(later)));
+    }
+
+    /// When [`Engine::sealing_tick`] next has work, Unix ms. One fetch is
+    /// made at a time: the answer to it goes on with the next.
+    pub(crate) fn sealing_wakeup(&self, around: &Around<'_>) -> Option<u64> {
+        if around.session.space() != 0 {
+            let pass = self.pass_wakeup(around).filter(|_| !self.is_fetching());
+            return pass.into_iter().chain(self.tokens_overdue_at()).min();
+        }
+        if !self.fetches_tokens(around) {
+            return self.tokens_overdue_at();
+        }
+        let next_hour = (tokens::period(around.clock.now) + 1) * tokens::PERIOD_SECONDS * 1000;
+        let next_hour = around.clock.waits_until(next_hour);
+        let servers_hour = (!self.in_servers_hour(around)).then(|| {
+            let at = around.session.server_clock().at(around.clock.now);
+            around.clock.now_ms + (tokens::PERIOD_SECONDS - at % tokens::PERIOD_SECONDS) * 1000
+        });
+        let fetch = self.sealing.fetch_at;
+        fetch
+            .filter(|_| self.sealing.fetching.is_none())
+            .into_iter()
+            .chain([next_hour])
+            .chain(servers_hour)
+            .chain(self.tokens_overdue_at())
+            .min()
+    }
+
+    /// The tokens asked for came. Only those for this device's own hour
+    /// and for rights as new as its log's are taken: a server could
+    /// otherwise give one member tokens of another hour than everyone else,
+    /// and know their texts by it.
+    pub(crate) fn tokens_came(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        answer: pb::SendTokens,
+    ) -> Came {
+        let Some(asked) = self.sealing.fetching.take() else {
+            return Came {
+                carry: None,
+                waiting: Waiting::Stays,
+            };
+        };
+        let Ok(key) = <[u8; 32]>::try_from(answer.key.as_slice()) else {
+            return Came {
+                carry: None,
+                waiting: self.not_paid(around, asked),
+            };
+        };
+        if self.sealing.key.is_some_and(|k| k != key) {
+            // The server gave this device a new token key: its readers will
+            // see the change. Tokens under the old one are void.
+            self.sealing.clear_wallet();
+        }
+        self.sealing.key = Some(key);
+        let came = |waiting| Came {
+            carry: Some(key),
+            waiting,
+        };
+        if asked.iter().all(|(_, class, _)| class.is_pass()) {
+            self.passes_came(around, out, &key, asked, answer);
+            return came(Waiting::GoOn);
+        }
+        let this_hour = answer.period == tokens::period(around.clock.now)
+            || answer.period == self.sealing.asked_in && self.of_hour_before(around, answer.period);
+        if !this_hour && answer.period == self.sealing.asked_in {
+            // Asked for before the hour turned, and too late now.
+            return came(Waiting::GoOn);
+        }
+        let rights = around.community().map_or(0, |c| c.rights);
+        // The server was told of before this answer came ([`Ended`]).
+        let ended = answer.ended != self.sealing.numbers.number();
+        if !this_hour || answer.rights < rights || ended {
+            self.sealing.clear_wallet();
+            self.fetch_later(around.clock.now_ms);
+            return came(self.not_paid(around, asked));
+        }
+        let of = (answer.rights, answer.ended, answer.period);
+        if of != (self.sealing.rights, self.sealing.ended, self.sealing.period) {
+            self.sealing.clear_wallet();
+            self.sealing.rights = answer.rights;
+            self.sealing.ended = answer.ended;
+            self.sealing.period = answer.period;
+        }
+        let mut unpaid = Vec::new();
+        for ((channel, class, blinded), issued) in asked.into_iter().zip(answer.batches) {
+            if issued.evaluated.is_empty() {
+                unpaid.push((channel, class));
+                continue;
+            }
+            let space = around.session.space();
+            let after = (answer.rights, answer.ended);
+            let info = tokens::info(space, class, channel, after, answer.period);
+            match blinded.finish(&key, &info, &issued.evaluated, &issued.proof) {
+                Ok(got) => {
+                    self.sealing.withheld = false;
+                    self.sealing.unpaid.remove(&(channel, class));
+                    self.sealing
+                        .wallet
+                        .entry((channel, class))
+                        .or_default()
+                        .extend(got);
+                }
+                // A proof that fails is a server not using the key it gave:
+                // these tokens could mark their spender.
+                Err(_) => unpaid.push((channel, class)),
+            }
+        }
+        // Nothing is read in another way, so a pass is asked for again.
+        unpaid.retain(|(_, class)| !class.is_pass());
+        // Said last: of several batches alike, one may have been too many.
+        self.sealing.unpaid.extend(unpaid);
+        came(Waiting::GoOn)
+    }
+
+    /// The server refused a token fetch: one that predates sealed sending
+    /// is not asked again on this connection; otherwise texts go signed in
+    /// until the next fetch.
+    pub(crate) fn tokens_refused(&mut self, around: &Around<'_>, code: ErrorCode) -> Waiting {
+        let asked = self.sealing.fetching.take().unwrap_or_default();
+        if matches!(code, ErrorCode::Malformed | ErrorCode::Unspecified) {
+            self.sealing.refused = true;
+        }
+        self.not_paid(around, asked)
+    }
+
+    /// No tokens came for what was `asked`: it goes signed in this hour, or
+    /// until a later fetch brings some.
+    pub(super) fn not_paid(
+        &mut self,
+        around: &Around<'_>,
+        asked: Vec<(Id, Class, Blinded)>,
+    ) -> Waiting {
+        let rights = around.community().map_or(0, |c| c.rights);
+        let period = tokens::period(around.clock.now);
+        let ended = self.sealing.numbers.number();
+        if self.sealing.period != period
+            || self.sealing.rights < rights
+            || self.sealing.ended != ended
+        {
+            self.sealing.clear_wallet();
+            self.sealing.ended = ended;
+            self.sealing.period = period;
+            self.sealing.rights = self.sealing.rights.max(rights);
+        }
+        self.passes_refused(around.clock.now_ms, &asked);
+        for (channel, class, _) in asked {
+            if !class.is_pass() {
+                self.sealing.unpaid.insert((channel, class));
+            }
+        }
+        Waiting::GoOn
+    }
+
+    /// A message another member sealed named `key` as its server's token
+    /// key: told once when it differs from the one this device was given.
+    pub(crate) fn token_key_heard(&mut self, out: &mut Out, key: Option<[u8; 32]>) {
+        let (Some(theirs), Some(mine)) = (key, self.sealing.key) else {
+            return;
+        };
+        if theirs != mine
+            && self.sealing.told.len() < MAX_OTHER_KEYS_TOLD
+            && self.sealing.told.insert(theirs)
+        {
+            out.tell(Event::Notice(Notice::TrackingSenders));
+        }
+    }
+
+    /// The server says by which `number` it ended the tokens of before. What
+    /// this device holds of them goes at the next tick.
+    /// Answers the number that holds now.
+    pub(crate) fn tokens_ended(&mut self, around: &Around<'_>, out: &mut Out, number: u64) -> u64 {
+        let judged = self.sealing.numbers.told(number, server_now(around));
+        self.judged(out, judged);
+        self.sealing.numbers.number()
+    }
+
+    /// Another member's message, stored at `stored`, names the number they
+    /// were told.
+    pub(crate) fn tokens_ended_heard(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        number: Option<u64>,
+        stored: u64,
+    ) {
+        let Some(number) = number else {
+            return;
+        };
+        let judged = self
+            .sealing
+            .numbers
+            .heard(number, stored, server_now(around));
+        self.judged(out, judged);
+    }
+
+    pub(super) fn judged(&mut self, out: &mut Out, judged: Judged) {
+        if judged == Judged::Unfair && !std::mem::replace(&mut self.sealing.numbers_told, true) {
+            out.tell(Event::Notice(Notice::TrackingSenders));
+        }
+    }
+}
+
+/// The time by the server's clock.
+fn server_now(around: &Around<'_>) -> u64 {
+    around.session.server_clock().at(around.clock.now)
+}

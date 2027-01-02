@@ -24,8 +24,10 @@ message AccountStep {
   Way password = 12;
   Way recovery = 13;
   Secrets secrets = 14;
-  string display_name = 15; // empty: as before
-  string login_name = 16;   // in step 0 alone
+  // No step says what anybody is called: others know a person by the sealed
+  // name they give in each place, and the server by what they sign in with.
+  reserved 15, 16;
+  reserved "display_name", "login_name";
 }
 
 message AddDevice {

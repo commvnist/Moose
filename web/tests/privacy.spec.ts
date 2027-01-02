@@ -25,7 +25,7 @@ const here: LastUse = { device: "d1", used: 1 };
 const home = (devices: object[], lacking: object | null) =>
   ({
     friends: [], requests: [], asked: [], conversations: [], conversation: null, devices,
-    address: "ada@here.example", displayName: "Ada", notice: null,
+    address: "ada@here.example", hex: "01".repeat(32), name: "Ada", notice: null,
     passwordChanged: null, newSignIns: null, listsChangedAt: null, listsFrom: null, lacking, renewalDue: false, newCode: false,
   }) as unknown as NonNullable<Screen["home"]>;
 
@@ -153,8 +153,8 @@ async function look(page: Page, name: string, whole = false) {
 const everything = strictOf(STRICT_CHOICES.map((choice) => ({ choice, addedAt: 1 })));
 const locked = { ...lock, pin: true, digits: true, asks: true, idle: 5, remote: true };
 const off = { on: false, text: true, levels: {}, push: null, refused: [] };
-const link = { friendLink: "https://here.example/friend#ada@here.example" };
-const mallory = { identity: "b", name: "Mallory", address: "mallory@else.example", since: 1_700_000_000 };
+const link = { friendLink: "https://here.example/friend#AQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQE&name=Ada" };
+const mallory = { identity: "b", name: "Mallory", since: 1_700_000_000 };
 const full = home([me, other], null);
 for (const [name, says, changed, answers] of [
   ["new", "One thing to do", { recoveryState: "plain", home: home([me], null) }, link],

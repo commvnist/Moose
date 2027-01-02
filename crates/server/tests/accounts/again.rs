@@ -36,7 +36,7 @@ impl Lost {
 }
 
 /// Nobody types anything: the chain says that all that comes is the
-/// account's.
+/// account's, and the device says what they sign in as.
 #[tokio::test]
 async fn a_device_of_a_member_makes_a_lost_account_again() {
     let lost = Lost::new().await;
@@ -55,10 +55,40 @@ async fn a_device_of_a_member_makes_a_lost_account_again() {
     let kept = vault_of(http, &made.token()).await;
     assert_eq!(kept, (1, VAULT.map(String::from).to_vec()));
 
-    let held = chain_of(http, "alice").await;
+    let held = chain_of(http, &lost.alice).await;
     assert_eq!(held.head(), lost.alice.state.head());
     assert_eq!(password_login(http, "alice", "pw").await.status, 200);
     session(http, &lost.alice).await;
+}
+
+/// The log and the account's steps tell nobody what somebody signs in as, so
+/// a server that lost the sign-up hears it of the account's own device.
+#[tokio::test]
+async fn login_name_comes_back_after_restore() {
+    let mut lost = Lost::new().await;
+    let http = &lost.http;
+    register(http, "robert", "another", invited(b"welcome")).await;
+    let told: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT entry FROM governance_log UNION ALL SELECT signed FROM account_steps",
+    )
+    .fetch_all(&lost.server.pool)
+    .await
+    .unwrap();
+    assert!(!told.is_empty());
+    for name in ["alice", "robert"] {
+        let holds = |bytes: &Vec<u8>| bytes.windows(name.len()).any(|w| w == name.as_bytes());
+        assert!(!told.iter().any(holds), "{name}");
+    }
+
+    // Not one that somebody else signs in as by now.
+    lost.alice.name = "robert".into();
+    let refused = made_again(http, &lost.alice, json!({})).await;
+    assert_eq!(refused.status, 409, "{refused:?}");
+    lost.alice.name = "Alice".into();
+    let made = made_again(http, &lost.alice, json!({})).await;
+    assert_eq!(made.status, 200, "{made:?}");
+    assert_eq!(made.body["name"], "alice");
+    assert_eq!(password_login(http, "alice", "pw").await.status, 200);
 }
 
 #[tokio::test]
@@ -80,6 +110,7 @@ async fn an_account_is_made_again_only_by_its_own_device_and_from_what_its_steps
     let mut shows = shown(http, &lost.alice).await;
     let again = async |shows: &Value| {
         let mut body = json!({
+            "name": lost.alice.name,
             "record": b64(&lost.alice.kept.as_ref().unwrap().upload),
             "made": {
                 "steps": steps_of(&lost.alice, 0),

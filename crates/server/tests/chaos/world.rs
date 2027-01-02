@@ -199,7 +199,8 @@ impl World {
     fn meet(&mut self) {
         const NAMES: [&str; 6] = ["ann", "bob", "cat", "dan", "eve", "fay"];
         let i = self.people.len();
-        let who = Person::named(NAMES[i], NAMES[i], clock::now_ms() / 1000);
+        let mut who = Person::at(clock::now_ms() / 1000);
+        who.name = NAMES[i].into();
         self.written.insert(who.id(), i);
         self.people.push(Human {
             name: NAMES[i].into(),

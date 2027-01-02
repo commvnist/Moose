@@ -22,7 +22,7 @@ const channel = (id: number, name: string, kind: "text" | "voice" = "text"): Cha
   ...{ slowmode: 0, slowmodeExempt: true, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
 });
 const member = (id: string, name: string): Member => ({
-  ...{ id, name, address: `${name.toLowerCase()}@here.example`, nickname: "", owner: false, roles: [] },
+  ...{ id, name, named: true, owner: false, roles: [] },
   ...{ timeoutUntil: 0, online: true, joinedAt: 0, unverified: false, bot: null },
 });
 const role = (id: number, name: string): Role => ({ id, name, color: 0, permissions: 0, everyone: id === 0, hoist: false, mentionable: false }) as Role;
@@ -203,7 +203,7 @@ test("anyone in a group starts its name anew once nobody came for long", async (
     return {
       atHome: true,
       home: {
-        ...{ friends: [], requests: [], asked: [], devices: [], address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null },
+        ...{ friends: [], requests: [], asked: [], devices: [], address: "ada@here.example", hex: "01".repeat(32), name: "Ada", notice: null, passwordChanged: null, newSignIns: null },
         ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
         conversations: [{ ...listed, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
         conversation: {
@@ -232,10 +232,10 @@ test("anyone in a group starts its name anew once nobody came for long", async (
 });
 
 test("each name that can't be read says so, also beside those that can", () => {
-  const view = { community: community({ namesKey: "a2V5", channels: [{ ...channel(1, "…"), topic: "⋯" }, channel(2, "plans")], roles: [], members: [{ ...member(me, "Ada"), nickname: "…" }] }) } as unknown as View;
+  const view = { community: community({ namesKey: "a2V5", channels: [{ ...channel(1, "…"), topic: "⋯" }, channel(2, "plans")], roles: [], members: [member(me, "Ada"), { ...member(sam, "…"), named: false }] }) } as unknown as View;
   const waits = readable(structuredClone(view));
   expect(waits.community!.channels.map((c) => [c.name, c.topic])).toEqual([["Loading…", ""], ["plans", ""]]);
-  expect(waits.community!.members[0].nickname).toBe("");
+  expect(waits.community!.members.map((m) => m.name)).toEqual(["Ada", "Someone 02020202"]);
   expect([hasUnread(waits), namesClosed(waits), namesClosed(readable(view, true))]).toEqual([true, false, true]);
 });
 
@@ -293,7 +293,7 @@ test("a channel opened against the rules says who did it, and sends only once as
   await page.keyboard.press("Escape");
 
   // Also once they left.
-  await open(page, { channels: [wide], members: [members[0]], permissions: 0 }, { former: { [sam]: { address: "sam@home.example", name: "Sam", nickname: "" } } });
+  await open(page, { channels: [wide], members: [members[0]], permissions: 0 }, { former: { [sam]: { name: "Sam" } } });
   await expect(page.getByText("Sam let people into #plans, a channel Sam couldn't see.")).toBeVisible();
 });
 

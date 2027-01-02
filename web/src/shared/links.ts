@@ -63,10 +63,10 @@ export function behindDoor(url: string, door: string): string {
   return through.toString();
 }
 
-/// The name an invite's fragment suggests for a new account at its server,
-/// which no request carries. Neither a code nor a door has a "&" in it.
+/// The name an invite's fragment suggests for a new account at its server, or
+/// a friend link's has for whom it is of, which no request carries. Neither a code nor a door has a "&" in it.
 const SUGGESTS = /&name=([^&!]*)/;
-const NAME_MOST = 64;
+const NAME_MOST = 32;
 
 /// `invite`, which suggests `name` to whoever opens it.
 export function suggesting(invite: string, name: string): string {
@@ -106,29 +106,28 @@ export function parseInvite(text: string): { host: string; code: string; door: s
   return { host: link.host, code, door: link.door };
 }
 
-/// Whom a friend link names: the account `name` at `host`, by the identity
-/// key it had when the link was made, and that server's door, where it has one.
+/// Whom a friend link names: the account `id` at `host`, what its person is
+/// called, as they wrote it, and that server's door, where it has one.
 export interface FriendLink {
   host: string;
+  id: string;
   name: string;
-  key: string;
   door: string | null;
 }
 
-/// A link to add somebody by. It holds their key, so a server that answered
-/// with a key of its own is found out by whoever got the link another way. In
+/// A link to add somebody by. It holds their account's id, which their steps
+/// have to begin with, so no server can put another account in its place. In
 /// the fragment, it is in no request.
-export function friendLink(host: string, name: string, key: string): string {
-  return `${originOf(host)}/friend#${name}.${key}`;
+export function friendLink(host: string, id: string, name: string): string {
+  return suggesting(`${originOf(host)}/friend#${id}`, name);
 }
 
 /// What the friend link `text` holds, or null when it is none.
 export function parseFriendLink(text: string): FriendLink | null {
   const link = parseLink(text);
-  // A name may have dots of its own.
-  const [, name, key] = /^#([a-z0-9._-]+)\.([\w-]{43})$/i.exec(link?.url.hash ?? "") ?? [];
-  if (!link || link.url.pathname !== "/friend" || !name) return null;
-  return { host: link.host, name: name.toLowerCase(), key, door: link.door };
+  const { rest: id, name } = splitSuggested(link?.url.hash.slice(1) ?? "");
+  if (!link || link.url.pathname !== "/friend" || !/^[\w-]{43}$/.test(id)) return null;
+  return { host: link.host, id, name, door: link.door };
 }
 
 /// The server and door of a private server's own link

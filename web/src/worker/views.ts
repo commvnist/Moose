@@ -7,7 +7,7 @@
 import { cleaned, visible } from "../shared/clean";
 import { readable } from "../shared/names";
 import { isEmoji, oneLine, type MemberStatus } from "../shared/status";
-import type { Member, Push, Screen, View } from "../shared/protocol";
+import type { Push, Screen, View } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";
 import { Views } from "../views";
 import { Sent } from "../shared/changes";
@@ -55,12 +55,10 @@ export class ViewsService {
     this.namesClosedIn.add(session);
   }
 
-  /// `view` with its members' addresses, and what they say of themselves, as it
-  /// may be shown.
+  /// `view` with what its members say of themselves, as it may be shown.
   private withStatuses(view: View, session: Session): View {
     const said = JSON.parse(session.statuses()) as Record<string, MemberStatus>;
-    for (const m of (view.community?.members ?? []) as (Member & { loginName: string })[]) {
-      m.address = `${m.loginName}@${location.hostname}`;
+    for (const m of view.community?.members ?? []) {
       const status = said[m.id];
       if (status) m.status = { ...status, text: visible(oneLine(status.text)), emoji: isEmoji(status.emoji) ? status.emoji : "" };
     }

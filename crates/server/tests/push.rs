@@ -14,7 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
 use hkdf::Hkdf;
-use moose_core::inbox::{Kind, sign_item};
+use moose_core::inbox::{Kind, SEALED_BYTES, sign_item};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -202,11 +202,13 @@ async fn an_inbox_item_pushes_a_signed_content_free_wake() {
     assert_eq!(status, 204);
 
     account_for(&server.pool, &bea).await;
-    let item = sign_item(bea.signer(), [1; 16], erin.id(), now(), Kind::FriendRequest);
+    let (kind, sealed) = (Kind::FriendRequest, vec![7; SEALED_BYTES]);
+    let item = sign_item(bea.signer(), [1; 16], erin.id(), now(), kind, sealed);
+    let erins = format!("/v1/inbox/{}", B64.encode(erin.id().as_bytes()));
     let (status, body) = http
         .call(
             reqwest::Method::POST,
-            "/v1/inbox/erin",
+            &erins,
             None,
             Some(json!({ "item": B64.encode(moose_proto::Message::encode_to_vec(&item)) })),
         )
@@ -267,10 +269,12 @@ async fn an_answer_from_who_is_a_friend_already_is_kept_and_wakes_nobody() {
     }
     let answer = async |who: &Person, id: u8| {
         let kind = Kind::FriendAccept;
-        let item = sign_item(who.signer(), [id; 16], erin.id(), now(), kind);
+        let sealed = vec![7; SEALED_BYTES];
+        let item = sign_item(who.signer(), [id; 16], erin.id(), now(), kind, sealed);
         let body = json!({ "item": B64.encode(moose_proto::Message::encode_to_vec(&item)) });
         let post = reqwest::Method::POST;
-        let (status, _) = http.call(post, "/v1/inbox/erin", None, Some(body)).await;
+        let erins = format!("/v1/inbox/{}", B64.encode(erin.id().as_bytes()));
+        let (status, _) = http.call(post, &erins, None, Some(body)).await;
         assert_eq!(status, 204);
     };
     // First, as pushes soon after another are left out anyway.

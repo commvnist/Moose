@@ -7,7 +7,7 @@
 //!
 //! | What a step does | Who signs |
 //! |---|---|
-//! | adds a device, signs its own device out, changes the name | a listed device |
+//! | adds a device, signs its own device out | a listed device |
 //! | adds its own device | that device, and a way |
 //! | takes off another device, brings a new password or recovery key | a listed device or one that adds itself, and a way |
 //!
@@ -52,10 +52,6 @@ pub const WAIT: u64 = 7 * 24 * 60 * 60;
 pub const CLOCK_SLACK: u64 = 5 * 60;
 /// What is sealed for the account's own devices beside each.
 const MAX_SEALED: usize = 128;
-/// In characters.
-const MAX_DISPLAY_NAME: usize = 64;
-/// In bytes.
-const MAX_LOGIN_NAME: usize = 64;
 
 pub type StepHash = [u8; 32];
 
@@ -186,8 +182,6 @@ pub struct AccountState {
     /// The number of the last renewal; 0 where there was none.
     renewal: usize,
     owes_renewal: bool,
-    display_name: String,
-    login_name: String,
 }
 
 pub fn step_hash(body: &[u8]) -> StepHash {
@@ -203,13 +197,6 @@ fn open(signed: &Signed) -> Result<AccountStep, StepError> {
         return Err(StepError::TooLong);
     }
     AccountStep::decode(signed.body.as_slice()).map_err(|_| StepError::Malformed)
-}
-
-fn short_text(text: &str, most: usize) -> Result<(), StepError> {
-    if text.chars().count() > most || text.chars().any(char::is_control) {
-        return Err(StepError::Malformed);
-    }
-    Ok(())
 }
 
 fn consent_body(account: &PublicKey, device: &PublicKey) -> Vec<u8> {
@@ -277,7 +264,6 @@ impl Brought {
         account: &PublicKey,
         let_in_by: Option<PublicKey>,
     ) -> Result<Self, StepError> {
-        short_text(&step.display_name, MAX_DISPLAY_NAME)?;
         let device = match step.add.as_slice() {
             [] => None,
             [add] => {
@@ -363,10 +349,6 @@ impl AccountState {
         if !step.approver.is_empty() || !step.remove.is_empty() {
             return Err(StepError::Contradiction);
         }
-        if step.login_name.len() > MAX_LOGIN_NAME {
-            return Err(StepError::TooLong);
-        }
-        short_text(&step.login_name, MAX_LOGIN_NAME)?;
         let brought = Brought::read(&step, &account, None)?;
         let Some((_, device)) = &brought.device else {
             return Err(StepError::Contradiction);
@@ -400,8 +382,6 @@ impl AccountState {
             secrets: None,
             renewal: 0,
             owes_renewal: false,
-            display_name: String::new(),
-            login_name: step.login_name.clone(),
         };
         state.used.extend(brought.recovery);
         state.keep(signed, &step, brought);
@@ -445,9 +425,6 @@ impl AccountState {
         if step.made_at < self.made_at || step.made_at > MAX_NUMBER {
             return Err(StepError::Date);
         }
-        if !step.login_name.is_empty() {
-            return Err(StepError::Contradiction);
-        }
         let signer = key(&step.signer)?;
         let approver = match step.approver.as_slice() {
             [] => None,
@@ -485,7 +462,7 @@ impl AccountState {
         let renews = new_keys || brought.recovery.is_some();
         if removed.contains(&signer) {
             // Signing out is all that such a step does.
-            let more = renews || brought.device.is_some() || !step.display_name.is_empty();
+            let more = renews || brought.device.is_some();
             if more || removed.len() > 1 {
                 return Err(StepError::Contradiction);
             }
@@ -496,7 +473,7 @@ impl AccountState {
             if brought.password.is_none() || brought.secrets.is_none() {
                 return Err(StepError::NeedsRenewal);
             }
-        } else if brought.device.is_none() && step.display_name.is_empty() {
+        } else if brought.device.is_none() {
             return Err(StepError::Contradiction);
         }
 
@@ -584,9 +561,6 @@ impl AccountState {
             self.used_seal_keys.insert(secrets.seal_key);
             self.used_vault_ids.insert(secrets.vault_id);
             self.secrets = Some(secrets);
-        }
-        if !step.display_name.is_empty() {
-            self.display_name.clone_from(&step.display_name);
         }
         self.made_at = step.made_at;
         self.hashes.push(step_hash(&signed.body));
@@ -809,14 +783,6 @@ impl AccountState {
     pub fn is_bot(&self) -> bool {
         self.bot
     }
-
-    pub fn display_name(&self) -> &str {
-        &self.display_name
-    }
-
-    pub fn login_name(&self) -> &str {
-        &self.login_name
-    }
 }
 
 /// A step that is being made. Whether it counts is for
@@ -914,16 +880,6 @@ impl StepDraft {
             vault_id: secrets.vault_id.to_vec(),
             kept: secrets.kept.to_vec(),
         });
-        self
-    }
-
-    pub fn display_name(mut self, name: &str) -> Self {
-        self.step.display_name = name.to_owned();
-        self
-    }
-
-    pub fn login_name(mut self, name: &str) -> Self {
-        self.step.login_name = name.to_owned();
         self
     }
 

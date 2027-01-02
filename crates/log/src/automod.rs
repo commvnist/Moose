@@ -1,5 +1,6 @@
-//! Automod: the filters a community's log sets (`SetCommunity.automod`),
-//! applied by every member's app, since only members can read texts. A
+//! Automod: the filters a community's log sets (`SetCommunity.sealed_automod`),
+//! applied by every member's app, since only members can read texts, or the
+//! rules, which are sealed under the names key. A
 //! sender's app refuses to send a text a rule matches; every receiving app
 //! hides one, so a modified sender reaches no honest reader.
 //!
@@ -20,9 +21,11 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use moose_proto::Message as _;
 use moose_proto::v1 as pb;
 
 use crate::community::Id;
+use crate::names::MAX_AUTOMOD_BYTES;
 
 /// The most rules a community holds.
 pub const MAX_RULES: usize = 10;
@@ -46,19 +49,39 @@ pub enum RuleError {
         "each term and domain is 1 to 60 characters, holds a letter, digit or ', and has no space at either end"
     )]
     Term,
+    #[error("the automod rules are too long together")]
+    TooLong,
     #[error("an automod rule names a role or channel that doesn't exist")]
     Unknown,
 }
 
-/// Checks a rule set against its limits, given the community's role and
-/// channel ids.
+/// Checks a rule set against its limits, and that what it names is there,
+/// given the community's role and channel ids: for whoever sets one.
 pub fn check_rules(
     rules: &pb::AutomodRules,
     roles: &BTreeSet<Id>,
     channels: &BTreeSet<Id>,
 ) -> Result<(), RuleError> {
+    check_limits(rules)?;
+    let known = |rule: &pb::AutomodRule| {
+        rule.exempt_roles.iter().all(|r| roles.contains(r))
+            && rule.exempt_channels.iter().all(|c| channels.contains(c))
+    };
+    if rules.rules.iter().all(known) {
+        Ok(())
+    } else {
+        Err(RuleError::Unknown)
+    }
+}
+
+/// Checks a rule set against its limits alone. The server can't, so an app
+/// passes over one that breaks them.
+pub fn check_limits(rules: &pb::AutomodRules) -> Result<(), RuleError> {
     if rules.rules.len() > MAX_RULES {
         return Err(RuleError::TooManyRules);
+    }
+    if rules.encoded_len() > MAX_AUTOMOD_BYTES {
+        return Err(RuleError::TooLong);
     }
     for rule in &rules.rules {
         let name = rule.name.chars().count();
@@ -77,11 +100,6 @@ pub fn check_rules(
         };
         if !terms.into_iter().all(|t| term_ok(t)) {
             return Err(RuleError::Term);
-        }
-        if !rule.exempt_roles.iter().all(|r| roles.contains(r))
-            || !rule.exempt_channels.iter().all(|c| channels.contains(c))
-        {
-            return Err(RuleError::Unknown);
         }
     }
     Ok(())

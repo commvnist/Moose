@@ -1290,3 +1290,77 @@ async fn whoever_hears_a_key_tells_it_on_where_its_maker_does_not_read() {
     let all = [&mut owner_app, &mut bob_app, &mut carol_app, &mut dave_app];
     run("Dave's names", all, |a| reads(a[3])).await;
 }
+
+/// What the server is given to keep and passes on: none of it holds what
+/// somebody is called, or a word that automod looks for, while every member's
+/// app shows them. Bob comes by a link without the key, and is called by his
+/// name once somebody told him that.
+#[tokio::test]
+async fn entries_hold_no_plain_name() {
+    let (server, owner, mut owner_app, general) = set_up(|_| ()).await;
+    let (bob, carol) = (Person::new(), Person::new());
+    let called = [&owner, &bob, &carol].map(|who| who.id());
+    let called: Vec<_> = called
+        .iter()
+        .zip(["Ottokar", "Brunhilde", "Carmelita"])
+        .collect();
+    let (rule, term) = ("Nofrogs", "kermit");
+    let mut bob_app = App::joining(&server, &bob).await;
+    bob_app.engine.set_own_name("Brunhilde");
+    let mut carol_app = App::joining(&server, &carol).await;
+    carol_app.engine.set_own_name("Carmelita");
+    let key = owner_app.engine.newest_names_key_held().unwrap();
+    carol_app.engine.offer_names_key(key);
+    let now = owner_app.clock();
+    let named = Change::SetNickname(pb::SetNickname {
+        member: owner.id().to_vec(),
+        nickname: "Ottokar".into(),
+        ..Default::default()
+    });
+    assert!(owner_app.engine.change(named, now));
+    let keywords = pb::Keywords {
+        terms: vec![term.into()],
+        allow: vec![],
+    };
+    let rules = pb::AutomodRules {
+        rules: vec![pb::AutomodRule {
+            name: rule.into(),
+            trigger: Some(pb::automod_rule::Trigger::Keywords(keywords)),
+            ..Default::default()
+        }],
+    };
+    let set = Change::SetCommunity(pb::SetCommunity {
+        automod: Some(rules),
+        ..Default::default()
+    });
+    assert!(owner_app.engine.change(set, now));
+    let everyone = [&mut owner_app, &mut bob_app, &mut carol_app];
+    run("all joined", everyone, |a| {
+        a.iter().all(|a| members(a) == 3)
+    })
+    .await;
+    let others = [&mut bob_app, &mut carol_app];
+    say(&mut owner_app, general, "hello", others).await;
+    let everyone = [&mut owner_app, &mut bob_app, &mut carol_app];
+    run("every name and rule", everyone, |apps| {
+        apps.iter().all(|app| {
+            let is =
+                |(id, name): &(&PublicKey, &str)| app.engine.called(id).as_deref() == Some(*name);
+            let c = app.engine.shown_community().unwrap();
+            let rules = c.automod.unwrap_or_default();
+            called.iter().all(is) && rules.iter().any(|r| r.name == rule)
+        })
+    })
+    .await;
+
+    let kept: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT entry FROM governance_log UNION ALL SELECT signed FROM account_steps",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    for word in called.iter().map(|(_, name)| *name).chain([rule, term]) {
+        let holds = |bytes: &Vec<u8>| bytes.windows(word.len()).any(|w| w == word.as_bytes());
+        assert!(!kept.iter().any(holds), "{word}");
+    }
+}

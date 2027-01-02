@@ -507,8 +507,7 @@ pub fn router(app: Arc<App>) -> Router {
                 profile::MAX_PROFILE_BYTES,
             )),
         )
-        .route("/.well-known/moose/profile/{name}", get(profile::get))
-        .route("/.well-known/moose/id/{name}", get(changes::by_name))
+        .route("/.well-known/moose/profile/{id}", get(profile::get))
         .route("/v1/invite", post(making::invite_preview))
         // Sealed files: uploads by a one-time token, fetches by the file's
         // read secret.

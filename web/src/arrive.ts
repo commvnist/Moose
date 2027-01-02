@@ -5,6 +5,7 @@
 // the fragment (desktop/src/setup/routes.js).
 
 import { splitDoor, splitSuggested } from "./shared/links";
+import { asName } from "./shared/ownName";
 import { client } from "./session";
 import { quietly } from "./ui/Notice";
 
@@ -14,7 +15,7 @@ export const suggestedName = (() => {
   if (location.pathname !== "/invite" && !/^\/[0-9a-f]{32}\/invite$/.test(location.pathname)) return "";
   const { rest, name } = splitSuggested(location.hash.slice(1));
   if (rest !== location.hash.slice(1)) history.replaceState(history.state, "", `${location.pathname}${location.search}#${rest}`);
-  return name;
+  return asName(name);
 })();
 
 const { url, door } = splitDoor(location.href);

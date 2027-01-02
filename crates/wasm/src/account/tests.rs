@@ -21,7 +21,7 @@ fn text(json: &Value) -> String {
 pub(crate) struct Somebody {
     pub(crate) account: String,
     pub(crate) id: String,
-    secrets: String,
+    pub(crate) secrets: String,
     pub(crate) device: SigningKey,
     recovery: String,
     export_key: String,
@@ -29,10 +29,10 @@ pub(crate) struct Somebody {
 }
 
 impl Somebody {
-    pub(crate) fn new(login: &str, display: &str) -> Self {
+    pub(crate) fn new() -> Self {
         let (vault_key, export_key) = (crate::vault_key(), b64(&[5; 64]));
         let given = json!({
-            "loginName": login, "displayName": display, "label": "Laptop", "browser": true,
+            "label": "Laptop", "browser": true,
             "vaultKey": vault_key, "exportKey": export_key, "upload": b64(b"upload"),
             "wrapped": crate::wrap_for_password(&vault_key, &export_key).ok().unwrap(),
         });
@@ -116,13 +116,9 @@ fn b64_of(key: &PublicKey) -> String {
 
 #[test]
 fn a_new_account_says_what_it_was_made_of() {
-    let me = Somebody::new("al", "Alice");
+    let me = Somebody::new();
     let is = me.shown();
     assert_eq!((&is["id"], &is["number"]), (&json!(me.id), &json!(0)));
-    assert_eq!(
-        (&is["loginName"], &is["displayName"]),
-        (&json!("al"), &json!("Alice"))
-    );
     assert_eq!(is["hex"], json!(hex(&me.key())));
     let [device] = &is["devices"].as_array().unwrap()[..] else {
         panic!("{is}");
@@ -151,7 +147,7 @@ fn a_new_account_says_what_it_was_made_of() {
 
 #[test]
 fn devices_come_in_and_go() {
-    let mut me = Somebody::new("al", "Alice");
+    let mut me = Somebody::new();
     let before = me.account.clone();
     let phone = me.let_in();
     let is = me.shown();
@@ -215,11 +211,6 @@ fn devices_come_in_and_go() {
         me.account = text(&step["account"]);
         assert_eq!(me.shown()["devices"][n + 2]["label"], json!("Tablet"));
     }
-    let step = name_step(&me.account, &me.seed(), " Al ", NOW)
-        .ok()
-        .unwrap();
-    me.account = text(&read(&step)["account"]);
-    assert_eq!(me.shown()["displayName"], json!("Al"));
 }
 
 /// What the server is given beside the step is what the step says of it, and
@@ -227,7 +218,7 @@ fn devices_come_in_and_go() {
 #[test]
 fn a_renewal_gives_the_new_vault_key_to_both_ways_and_every_device_left() {
     for by_recovery in [false, true] {
-        let mut me = Somebody::new("al", "Alice");
+        let mut me = Somebody::new();
         let (phone, other) = (me.let_in(), me.let_in());
         let new = crate::new_recovery_key();
         let mut more = json!({"remove": [b64_of(&phone.public())], "newRecovery": new});
@@ -275,7 +266,7 @@ fn a_renewal_gives_the_new_vault_key_to_both_ways_and_every_device_left() {
 
 #[test]
 fn whoever_comes_in_by_the_recovery_key_may_take_all_others_off_at_once() {
-    let mut me = Somebody::new("al", "Alice");
+    let mut me = Somebody::new();
     let all: Vec<String> = [me.device.public(), me.let_in().public()]
         .iter()
         .map(b64_of)
@@ -292,7 +283,7 @@ fn whoever_comes_in_by_the_recovery_key_may_take_all_others_off_at_once() {
 
 #[test]
 fn steps_ahead_or_that_parted_are_not_taken() {
-    let mut me = Somebody::new("al", "Alice");
+    let mut me = Somebody::new();
     let base = me.account.clone();
     let _ = me.let_in();
     let held = me.account.clone();
@@ -300,17 +291,22 @@ fn steps_ahead_or_that_parted_are_not_taken() {
         text(&read(&offer_account(held, other, now).ok().unwrap())["is"])
     };
     // The phone came in at 2 s.
-    let ahead = name_step(&held, &me.seed(), "Later", NOW + HOUR)
-        .ok()
-        .unwrap();
-    let ahead = text(&read(&ahead)["account"]);
+    let let_in = |account: &str, now: f64| {
+        let new = SigningKey::generate();
+        let agrees = consent(&b64(&new.to_seed()), &me.id).ok().unwrap();
+        let given = json!({
+            "device": b64_of(&new.public()), "consent": agrees, "label": "Tablet", "browser": false,
+        });
+        let made = let_in_step(account, &me.seed(), &me.secrets, &given.to_string(), now);
+        text(&read(&made.ok().unwrap())["account"])
+    };
+    let ahead = let_in(&held, NOW + HOUR);
     assert_eq!(is(&held, &ahead, NOW), "ahead");
     let read_ahead = read(&read_account(&ahead, None, NOW).ok().unwrap());
     assert_eq!(read_ahead["ahead"], json!(true));
     assert_eq!(is(&held, &ahead, NOW + HOUR), "newer");
     // Two went on from one place.
-    let other = name_step(&base, &me.seed(), "Other", NOW).ok().unwrap();
-    let other = text(&read(&other)["account"]);
+    let other = let_in(&base, NOW);
     assert_eq!(is(&held, &other, NOW), "parted");
     // A renewal takes the place of what was signed without it.
     me.account = base;
@@ -318,29 +314,38 @@ fn steps_ahead_or_that_parted_are_not_taken() {
     let renewed = text(&renewed["account"]);
     assert_eq!(is(&held, &renewed, NOW), "replaces");
     assert_eq!(is(&renewed, &held, NOW), "older");
-    assert_eq!(
-        is(&held, &Somebody::new("eve", "Eve").account, NOW),
-        "wrong"
-    );
+    assert_eq!(is(&held, &Somebody::new().account, NOW), "wrong");
 }
 
 /// An item names its sender; whose it is the sender's account says.
 #[test]
 fn an_inbox_item_is_by_a_device_its_senders_account_lists() {
     use crate::inbox::{inbox_item, inbox_item_is_by, open_inbox_item};
-    let mut me = Somebody::new("al", "Alice");
-    let (phone, eve) = (me.let_in(), Somebody::new("eve", "Eve"));
+    let mut me = Somebody::new();
+    let (phone, eve) = (me.let_in(), Somebody::new());
     let kind = json!({"type": "friendRequest"}).to_string();
+    let told = json!({"name": "Ann", "namesKey": null, "title": ""});
     let item = |id: &str, device: &SigningKey| {
         let seed = b64(&device.to_seed());
-        inbox_item(id, &seed, &b64(&[1; 16]), &eve.id, NOW, &kind)
-            .ok()
-            .unwrap()
+        inbox_item(
+            id,
+            &seed,
+            &b64(&[1; 16]),
+            &eve.account,
+            NOW,
+            &kind,
+            &told.to_string(),
+        )
+        .ok()
+        .unwrap()
     };
     let is_by = |item: &str, account: &str| inbox_item_is_by(item, account, NOW).ok().unwrap();
     let mine = item(&me.id, &phone);
-    let opened = read(&open_inbox_item(&mine).ok().unwrap());
-    assert_eq!(opened["sender"], json!(me.id));
+    let opened = read(&open_inbox_item(&mine, &eve.secrets).ok().unwrap());
+    assert_eq!((&opened["sender"], &opened["told"]), (&json!(me.id), &told));
+    // Nobody but the recipient reads what its sender is called.
+    let others = read(&open_inbox_item(&mine, &me.secrets).ok().unwrap());
+    assert_eq!(others["told"], Value::Null);
     assert!(is_by(&mine, &me.account));
     assert!(!is_by(&mine, &eve.account));
     assert!(!is_by(&item(&me.id, &eve.device), &me.account));
@@ -351,7 +356,7 @@ fn an_inbox_item_is_by_a_device_its_senders_account_lists() {
 
 #[test]
 fn a_sign_in_and_an_order_are_what_the_server_checks() {
-    let me = Somebody::new("al", "Alice");
+    let me = Somebody::new();
     let (host, challenge) = (Host::parse("home.example").unwrap(), [9; 32]);
     let given = b64(&challenge);
     let signed = sign_in(&me.seed(), "home.example", &me.id, &given)
@@ -370,7 +375,7 @@ fn a_sign_in_and_an_order_are_what_the_server_checks() {
 
 #[test]
 fn an_account_takes_as_many_devices_as_it_may_have() {
-    let mut me = Somebody::new("al", "Alice");
+    let mut me = Somebody::new();
     for _ in 1..MAX_DEVICES {
         let _ = me.let_in();
     }

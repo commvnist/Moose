@@ -9,6 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
 use moose_core::community::{Community, entry_hash, sign_vouch};
+use moose_core::names;
 use moose_core::permissions::Permissions;
 use moose_server::collecting::{LONGEST, NOBODY_CAME, OTHERS_FOLLOW};
 use moose_server::community::Failure;
@@ -291,8 +292,8 @@ async fn noted(r: &Restored) -> u64 {
 fn calls_themselves(who: &Person, name: &str) -> Change {
     Change::SetNickname(pb::SetNickname {
         member: who.id().to_vec(),
-        nickname: name.into(),
-        ..Default::default()
+        nickname: names::PLACEHOLDER.into(),
+        sealed_nickname: names::seal_own_name(&[7; 32], name),
     })
 }
 

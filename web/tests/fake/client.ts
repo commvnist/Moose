@@ -32,8 +32,7 @@ const NAMES = ["Alex Reyes", "Maren Holt", "Jun", "Priya Raman", "Bartholomew Fe
 const members: Member[] = Array.from({ length: MEMBERS }, (_, i) => NAMES[i] ?? `Member ${i + 1}`).map((name, i) => ({
   id: who(i + 1),
   name,
-  address: `member${i + 1}@example.com`,
-  nickname: "",
+  named: true,
   owner: i === 0,
   roles: [],
   timeoutUntil: 0,
@@ -263,7 +262,6 @@ const screen: Screen = {
   recovery: null,
     recoveryState: "held",
     wrote: true,
-  renamed: null,
   warning: null,
   warningEnds: false,
   repairable: null,

@@ -226,7 +226,7 @@ impl Engine {
         } else {
             None
         };
-        let gossip = self.replay.log.last().cloned();
+        let gossip = moose_core::gossip::to_gossip(&self.replay.log).cloned();
         let on_hold = self.sending_held();
         let awaiting = self.awaiting_trust(channel);
         let group = self.groups.group_of(slot).expect("checked above");

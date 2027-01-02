@@ -443,6 +443,7 @@ const PINNED_IMPORTED = {
     [5, "repeated Signed steps"],
     [30, "singular bytes names_key_id"],
     [31, "singular bytes sealed_name"],
+    [32, "singular bytes sealed_own_name"],
   ],
   "HubMove": [
     [1, "singular uint64 space"],
@@ -456,6 +457,7 @@ const PINNED_IMPORTED = {
     [3, "repeated Signed steps"],
     [10, "singular bytes code_proof"],
     [11, "singular bytes code_hash"],
+    [12, "singular bytes sealed_name"],
   ],
   "KeyringDelivery": [[1, "singular bytes device_key"], [2, "singular bytes request_seal_key"], [3, "singular bytes sealed_keyring"]],
   "KeyringRequest": [
@@ -549,6 +551,7 @@ const PINNED_IMPORTED = {
     [24, "optional uint32 message_timer_seconds"],
     [30, "optional bytes names_key_id"],
     [31, "optional bytes sealed_name"],
+    [32, "optional bytes sealed_automod"],
   ],
   "SetMemberRoles": [[1, "singular bytes member"], [2, "repeated uint64 roles"]],
   "SetNickname": [[1, "singular bytes member"], [2, "singular string nickname"], [30, "singular bytes sealed_nickname"]],

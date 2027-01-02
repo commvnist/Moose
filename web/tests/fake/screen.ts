@@ -31,7 +31,6 @@ export function baseScreen(): Screen {
     recovery: null,
     recoveryState: "held",
     wrote: true,
-    renamed: null,
     warning: null,
     warningEnds: false,
     repairable: null,

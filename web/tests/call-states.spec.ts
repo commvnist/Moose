@@ -18,7 +18,7 @@ const PLACE = "here.example/1";
 const CHANNEL = 1;
 
 const member = (id: string, name: string): Member => ({
-  id, name, address: `${name.toLowerCase()}@here.example`, nickname: "", owner: false, roles: [],
+  id, name, named: true, owner: false, roles: [],
   timeoutUntil: 0, online: true, joinedAt: 0, unverified: false, bot: null,
 });
 
@@ -43,7 +43,7 @@ const screen: Screen = {
   server: { host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, member: true, out: null, confirmed: true, heard: true },
   view, ready: [1], atHome: true,
   home: {
-    friends: [], requests: [], asked: [], devices: [], address: "ben@here.example", displayName: "Ben", notice: null,
+    friends: [], requests: [], asked: [], devices: [], address: "ben@here.example", hex: "01".repeat(32), name: "Ben", notice: null,
     passwordChanged: null, newSignIns: null, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false,
     conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
     conversation: {
@@ -991,7 +991,7 @@ test("a tab whose release is gone loads anew as a call is joined, and not as a p
 
 test("whom this device can't hear, who may not hear it, and to whom its sound doesn't go is said", async ({ page }) => {
   const [BEN, CARA] = ["03".repeat(32), "04".repeat(32)];
-  const named = (id: string, name: string) => ({ [id]: { name, address: `${name}@here.example` } });
+  const named = (id: string, name: string) => ({ [id]: { name } });
   const app = await open(page, screen, PLACE, { ...named(ANA, "Ana"), ...named(BEN, "Ben"), ...named(CARA, "Cara") });
   await talking(app);
   const others: [string, string][] = [["ana", ANA], ["ben", BEN], ["cara", CARA]];
@@ -1318,7 +1318,7 @@ test("a call that reaches the server but can't get through names the network, by
 });
 
 test("someone verified carries the mark in a call", async ({ page }) => {
-  const names = { [ANA]: { name: "Ana", address: "ana@here.example" }, [ME]: { name: "Ben", address: "ben@here.example" } };
+  const names = { [ANA]: { name: "Ana" }, [ME]: { name: "Ben" } };
   const app = await open(page, { ...screen, contacts: { verified: [] } }, PLACE, names);
   await talking(app);
   const there = (name: string) => page.getByRole("list", { name: "In this call" }).getByRole("listitem").filter({ hasText: name });
@@ -1336,7 +1336,7 @@ test.describe("under a finger", () => {
   test.use({ hasTouch: true, isMobile: MOBILE, viewport: { width: 360, height: 740 } });
 
   test("the middle of a small picture makes it large, and its name opens what is there for them", async ({ page }) => {
-    const app = await open(page, screen, PLACE, { [ANA]: { name: "Ana Featherstone", address: "ana@here.example" } });
+    const app = await open(page, screen, PLACE, { [ANA]: { name: "Ana Featherstone" } });
     await talking(app);
     await app.lk((lk) => {
       const canvas = document.createElement("canvas");

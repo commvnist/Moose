@@ -56,7 +56,7 @@ Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: ()
 /// Whether a founding invite of this secret is shown, and signing in with a
 /// recovery key.
 Object.assign(inside, { invitesOf, signInRecovery, made: (key) => (unsaved = key), showsKey: () => unsavedRecovery(), invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret) });
-Object.assign(inside, { badges, readNotices, joiningOf, uploads: { values: () => fileSvc.allUploads().values(), get: (id) => fileSvc.get(id) }, unsentOf: (key) => unsent.get(key) });
+Object.assign(inside, { setMe, badges, readNotices, joiningOf, uploads: { values: () => fileSvc.allUploads().values(), get: (id) => fileSvc.get(id) }, unsentOf: (key) => unsent.get(key) });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1995,7 +1995,7 @@ test("a wait of many days, as a wrong clock gives, has the app look again now an
   // Something to deliver that a clock gone wrong put off as long.
   await one.worker.evaluate((month) => {
     const saved = (globalThis as any).inside.saved();
-    saved.outbox = [{ id: "i", address: "a@b.example", recipient: "r", kind: {}, firstAt: Date.now(), nextAt: Date.now() + 1000 * month, tries: 1 }];
+    saved.outbox = [{ id: "i", name: "Ann", recipient: "r", kind: {}, firstAt: Date.now(), nextAt: Date.now() + 1000 * month, tries: 1 }];
   }, month);
   const seen = await timers();
   expect(seen.over).toBe(0);
@@ -5638,7 +5638,7 @@ test("a save that fails and that nobody waits for is no error that nothing catch
     const lost: string[] = [];
     g.addEventListener("unhandledrejection", (e: PromiseRejectionEvent) => lost.push(String(e.reason)));
     g.inside.store().save = () => Promise.reject(new DOMException("closing", "UnknownError"));
-    g.inside.enqueue("cy@here.example", "cc", { kind: "nothing" });
+    g.inside.enqueue("Cy", "cc", { kind: "nothing" });
     await g.inside.saver.settled();
     const history = g.inside.kept();
     history.run = () => Promise.reject(new DOMException("closing", "UnknownError"));
@@ -6626,7 +6626,7 @@ test("no server is asked to make an account where this device has no room for it
       const said = await g.inside.serve(request).then(() => "done", (e: Error) => e.message);
       return [said, g.asked.filter((each: string) => /^(start|finish)$/.test(each))];
     }, request);
-  const make = { op: "passwordRegister", displayName: "Ada", admission: { open: true }, password: "correct horse battery staple" };
+  const make = { op: "passwordRegister", name: "Ada L", loginName: "ada", admission: { open: true }, password: "correct horse battery staple" };
   await free(30e6);
   expect(await asks(make)).toEqual(["The disk is full.", []]);
   await free(3e9);
@@ -6676,7 +6676,7 @@ test("no server is asked to make an account where the browser doesn't take what 
     app.worker.evaluate(async (full) => {
       const g = globalThis as any;
       g.full = full;
-      const said = await g.inside.serve({ op: "passwordRegister", displayName: "Ada", admission: { open: true }, password: "correct horse battery staple" }).then(() => "done", (e: Error) => e.message);
+      const said = await g.inside.serve({ op: "passwordRegister", name: "Ada L", loginName: "ada", admission: { open: true }, password: "correct horse battery staple" }).then(() => "done", (e: Error) => e.message);
       return [said, g.asked.filter((each: string) => each === "start")];
     }, full);
   expect(await asks(true)).toEqual(["This device is full. Free up some space on it, then try again. Nothing was changed.", []]);
@@ -6711,7 +6711,7 @@ test("a first page whose storage was closed for good makes no account over one m
   await device(context);
   const said = await app.worker.evaluate(async () => {
     const g = globalThis as any;
-    const said = await g.inside.serve({ op: "passwordRegister", displayName: "Ada", admission: { open: true }, password: "correct horse battery staple" }).then(() => "done", (e: Error) => e.message);
+    const said = await g.inside.serve({ op: "passwordRegister", name: "Ada L", loginName: "ada", admission: { open: true }, password: "correct horse battery staple" }).then(() => "done", (e: Error) => e.message);
     return [said, g.asked.includes("start")];
   });
   expect(said).toEqual([expect.not.stringMatching(/^done$/), false]);
@@ -6895,7 +6895,7 @@ for (const [what, of, more, goes] of [
           if (pathname === "/v1/account/challenge") return Response.json({ ceremony: "c", challenge: "AA" });
           if (pathname === "/v1/account/recovery/login") return Response.json({ ticket: "t", name: "ada", account: of });
           if (pathname === "/v1/account/vault") return Response.json({ version: 1, pieces, wraps: { recovery: "AAAA" } });
-          if (/^\/\.well-known\/moose\/(id\/ada|account\/(me|another))$/.test(pathname)) return new Response(Uint8Array.of(1));
+          if (/^\/\.well-known\/moose\/account\/(me|another)$/.test(pathname)) return new Response(Uint8Array.of(1));
           return Response.json({ message: "closed" }, { status: 503 });
         };
         const why = await g.inside.signInRecovery("ada", "key one").then(
@@ -6970,7 +6970,8 @@ test("a profile just saved isn't replaced by an answer from before", async ({ co
     let answer = (_: Response) => {};
     globalThis.fetch = (_path, options) =>
       options?.method === "PUT" ? Promise.resolve(new Response()) : new Promise((resolve) => (answer = resolve));
-    const own = `ada@${location.hostname}`;
+    const own = "ab".repeat(32);
+    inside.setMe({ identity: "own", hex: own });
     const read = inside.readProfile(own);
     await inside.storeProfile({ status: "Out sailing", about: "", picture: null, pictureType: null });
     answer(new Response(null, { status: 404 }));
@@ -6985,12 +6986,12 @@ test("many profiles that come at once are told to the page together", async ({ c
   const app = await tab(context);
   const told = await app.worker.evaluate(async () => {
     const { inside } = globalThis as any;
-    inside.saved().profileKeys = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`f${i}@here.example`, "AA"]));
+    inside.saved().profileKeys = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [i.toString(16).padStart(64, "0"), "AA"]));
     globalThis.fetch = () => Promise.resolve(new Response(null, { status: 404 }));
     let told = 0;
     globalThis.postMessage = (m: { type: string }) => void (m.type === "profiles" && told++);
-    await Promise.all(Array.from({ length: 50 }, (_, i) => inside.readProfile(`f${i}@here.example`)));
-    const read = () => Array.from({ length: 50 }, (_, i) => inside.profiles.has(`f${i}@here.example`)).filter(Boolean).length;
+    await Promise.all(Array.from({ length: 50 }, (_, i) => inside.readProfile(i.toString(16).padStart(64, "0"))));
+    const read = () => Array.from({ length: 50 }, (_, i) => inside.profiles.has(i.toString(16).padStart(64, "0"))).filter(Boolean).length;
     await (globalThis as any).until(() => told > 0 && read() === 50);
     // Nor is it told again.
     await new Promise((r) => setTimeout(r, 300));
@@ -7048,7 +7049,7 @@ test("an invite made before the server was found private has its door", async ({
 const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
 const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
 const friendOf = (n: number, name: string, more: Record<string, unknown> = {}) => ({
-  ...{ identity: key(n), name, address: `${name.toLowerCase()}@here.example`, addedAt: 1 },
+  ...{ identity: key(n), name, addedAt: 1 },
   ...more,
 });
 /// A private home whose door is `FIRST` and whose vault holds `vault` (null:
@@ -7074,6 +7075,12 @@ async function amongFriends(context: BrowserContext, more: Record<string, unknow
           if (!pathname.startsWith(`/${first}/`)) return new Response("", { status: 404 });
           const path = pathname.slice(first.length + 1);
           if (path === "/enter") return new Response(null, { status: 204 });
+          // An account's steps are its id here, which is what they say.
+          const asked = /^\/\.well-known\/moose\/account\/([\w-]{43})$/.exec(path)?.[1];
+          if (asked) {
+            (g.accounts ??= {})[asked] ??= { id: asked };
+            return new Response(Uint8Array.from(atob(asked.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0)));
+          }
           if (path === "/v1/account/vault" && init.method === "POST") {
             const { put, drop } = JSON.parse(init.body as string);
             for (const name of drop) pieces.delete(name);
@@ -7109,18 +7116,18 @@ const delivers = ({ worker }: Tab) =>
 
 /// A word for a person that waits to be sent.
 const waits = (n: number, name: string) => ({
-  ...{ id: key(100 + n), address: `${name}@here.example`, recipient: key(n), kind: { type: "friendAccept" }, firstAt: Date.now(), nextAt: 0, tries: 1 },
+  ...{ id: key(100 + n), name, recipient: key(n), kind: { type: "friendAccept" }, firstAt: Date.now(), nextAt: 0, tries: 1 },
 });
 
 test("what waits for others goes to friends and those asked, and to nobody blocked or removed", async ({ context }) => {
   const app = await amongFriends(context, {
     friends: [friendOf(1, "Ann"), friendOf(2, "Bob"), friendOf(3, "Cal", { removedAt: 5 })],
     blocked: [{ identity: hex(2), name: "Bob", addedAt: 5 }],
-    asked: { [key(4)]: { address: "dan@here.example", name: "Dan", at: Date.now() } },
+    asked: { [key(4)]: { name: "Dan", at: Date.now() } },
     outbox: [waits(1, "ann"), waits(2, "bob"), waits(3, "cal"), waits(4, "dan")],
   });
   await delivers(app);
-  expect((await posted(app)).sort()).toEqual(["ann", "dan"]);
+  expect((await posted(app)).sort()).toEqual([key(1), key(4)].sort());
   expect(await app.worker.evaluate(() => (globalThis as any).inside.saved().outbox)).toEqual([]);
 });
 
@@ -7137,7 +7144,7 @@ test("a friend's invites never mark a group, or a conversation with somebody els
         const { joinConversation, saved } = (globalThis as any).inside;
         const invite = (space: string, sentAt: number) => {
           const from = saved().friends.find((f: any) => f.identity === ann);
-          joinConversation(from, { host: home, space, root: "AA", inviteCode: "AA", kind: "direct", name: "" }, sentAt);
+          joinConversation(from, { space, root: "AA", inviteCode: "AA", kind: "direct" }, null, sentAt);
         };
         invite("20", 2000);
         for (const at of [1000, 3000]) for (const space of ["7", "8", "20"]) invite(space, at);
@@ -7166,7 +7173,7 @@ test("a friend's invite takes no other log to the place of one known here, nor a
       const { joinConversation, saved } = (globalThis as any).inside;
       const invite = (space: string, kind: string, root: string) => {
         const from = saved().friends.find((f: any) => f.identity === ann);
-        joinConversation(from, { host: home, space, root, inviteCode: "AA", kind, name: "" }, 2000);
+        joinConversation(from, { space, root, inviteCode: "AA", kind }, null, 2000);
         return saved().spaces[`${home}/${space}`].intent;
       };
       const other = [invite("7", "group", "AA"), invite("8", "group", "AA"), invite("8", "direct", "AA"), invite("8", "direct", "root 8")];
@@ -7226,24 +7233,43 @@ test("a new conversation given the number of one there is leaves that one as it 
   expect(await start("50")).toMatchObject({ said: `${HOME}/50`, intent: true, dm: `${HOME}/50` });
 });
 
-test("a profile key is kept only from whom the address's home names", async ({ context }) => {
+test("a profile key is kept for the account whose message carried it, and never for one's own", async ({ context }) => {
   const app = await amongFriends(context, { friends: [] });
   const keys = await app.worker.evaluate(
-    async ([ann, bob, annKey]) => {
-      const g = globalThis as any;
-      g.accounts = { AQ: { id: annKey, loginName: "ann", displayName: "Ann" } };
-      g.inside.saved().home = location.host;
-      g.fetch = async () => new Response(new Uint8Array([1]));
-      const learn = async (identity: string, key: string) => {
-        const address = `ann@${location.hostname}`;
-        await g.inside.learnProfileKey(address, identity, key);
-        return g.inside.profileKeys()[address] ?? null;
-      };
-      return [await learn(bob, "KB"), await learn(ann, "KA"), await learn(bob, "KB")];
+    ([ann, own]) => {
+      const { learnProfileKey, profileKeys, setMe } = (globalThis as any).inside;
+      setMe({ identity: "own", hex: own });
+      learnProfileKey(ann, "KA");
+      learnProfileKey(own, "KB");
+      return profileKeys();
     },
-    [hex(1), hex(2), key(1)] as const,
+    [hex(1), hex(2)] as const,
   );
-  expect(keys).toEqual([null, "KA", "KA"]);
+  expect(keys).toEqual({ [hex(1)]: "KA" });
+});
+
+test("a name changed here is on every device's list, and is said where it is still to be heard", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [], called: [{ id: "own", name: "Ada", addedAt: 1 }], spaces: {}, server: { snapshot: snapshotOf(""), intent: null, inviteLink: null } });
+  const who = (name: string) => ({ id: "me", name, named: true, roles: [] });
+  const shows = (name: string, permissions: number, events: object[] = []) =>
+    says(app, HOME, { space: "", community: { name: "Quilting", members: [who(name)], channels: [], permissions }, events });
+  const acted = () =>
+    app.worker.evaluate(() => {
+      const g = globalThis as any;
+      g.inside.conn.session.act = (action: string) => void (g.acted ??= []).push(JSON.parse(action));
+      return g.acted ?? [];
+    });
+  await acted();
+  await shows("Ada", 0xffffffff, [{ type: "signedIn", member: true }]);
+  await ask(app, { op: "saveProfile", name: "Ada L", status: "", about: "", picture: null, pictureType: null }).catch(() => undefined);
+  const saved = () => app.worker.evaluate(() => (({ called, nameOwed }) => ({ called: called.map((e: any) => e.name), owed: nameOwed ?? [] }))((globalThis as any).inside.saved()));
+  expect(await saved()).toEqual({ called: ["Ada L"], owed: [HOME] });
+  await expect.poll(acted).toEqual([{ kind: "setName", member: "me", name: "Ada L" }]);
+  // Not again over the same connection, and no more once the log has it.
+  await shows("Ada", 0xffffffff);
+  expect(await acted()).toHaveLength(1);
+  await shows("Ada L", 0xffffffff);
+  await expect.poll(saved).toEqual({ called: ["Ada L"], owed: [] });
 });
 
 test("whoever asks to be a friend is shown by a name that can be read", async ({ context }) => {
@@ -7252,9 +7278,9 @@ test("whoever asks to be a friend is shown by a name that can be read", async ({
     async (people) => {
       const g = globalThis as any;
       const sealed = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringify(of)))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
-      const items = people.map(([hex, id], at) => ({ id: at + 1, item: sealed({ sender: id, senderHex: hex, sentAt: 1, recipient: "me", kind: { type: "friendRequest" } }) }));
-      // Who they are is what their steps say.
-      g.accounts = Object.fromEntries(people.map(([hex, id, displayName], at) => [btoa(String.fromCharCode(at + 1)).replace(/=+$/, ""), { id, hex, loginName: "eve", displayName }]));
+      const items = people.map(([hex, id, name], at) => ({ id: at + 1, item: sealed({ sender: id, senderHex: hex, sentAt: 1, recipient: "me", kind: { type: "friendRequest" }, told: { name, namesKey: null, title: "" } }) }));
+      // Whose device sent it is what their steps say.
+      g.accounts = Object.fromEntries(people.map(([hex, id], at) => [btoa(String.fromCharCode(at + 1)).replace(/=+$/, ""), { id, hex }]));
       const { fetch } = g;
       g.fetch = (url: string, init?: RequestInit) => {
         if (String(url).endsWith("/v1/inbox")) return Promise.resolve(Response.json({ items }));
@@ -8026,13 +8052,12 @@ test("what a server has due in more than 24 days isn't looked at all the time un
   expect(ticks).toBe(0);
 });
 
-/// In the worker: a signed-in device offers this one an account, of which its
-/// home says `more`, over a link that this one shows.
-const offersAccount = async (more: object) => {
+/// In the worker: a signed-in device offers this one its account, which signs
+/// in as `name`, over a link that this one shows.
+const offersAccount = async (name: string) => {
   const g = globalThis as any;
   const { fetch } = g;
-  const offer = { account: "me", number: 0, head: "", seen: { of: "", n: 0, items: {} }, answer: "r" };
-  g.accounts = { ...g.accounts, AQ: more };
+  const offer = { account: "me", number: 0, head: "", name, seen: { of: "", n: 0, items: {} }, answer: "r" };
   g.fetch = async (path: string, how: RequestInit = {}) => {
     if (path === "/v1/link") return Response.json({ id: "l" });
     if (path.startsWith("/v1/link/")) return how.method === "PUT" ? new Response(null, { status: 204 }) : Response.json({ data: path.endsWith("/3") ? btoa(JSON.stringify(offer)).replace(/=+$/, "") : "k".repeat(43) });
@@ -8052,12 +8077,12 @@ test("what a person confirms is what they were shown, or nothing is done", async
   const look = <T>(of: string): Promise<T> => app.worker.evaluate((of) => (0, eval)(`(${of})`)((globalThis as any).inside), of);
 
   // A friend request whose place another took.
-  await look(`(i) => void i.waits([{ id: 5, identity: "${key(4)}", hex: "${hex(4)}", address: "eve@there.example", name: "Eve", sentAt: 1 }])`);
+  await look(`(i) => void i.waits([{ id: 5, identity: "${key(4)}", hex: "${hex(4)}", name: "Eve", sentAt: 1 }])`);
   await expect(ask(app, { op: "answerRequest", id: 5, identity: hex(1), accept: true })).rejects.toThrow("another request by now");
   expect(await look("(i) => i.requests().length")).toBe(1);
 
   // An account that another link sent.
-  await app.worker.evaluate(offersAccount, { loginName: "mallory" });
+  await app.worker.evaluate(offersAccount, "mallory");
   await expect(ask(app, { op: "linkUse", address: "ada@here.example" })).rejects.toThrow("Start linking again.");
 
   // The recovery key, changed since it was shown.
@@ -8077,7 +8102,7 @@ test("what a person confirms as they were shown it is done", async ({ context })
   const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
   await device(context, false, {
     // A friend before, whose conversation goes on.
-    friends: [{ identity: key(4), address: "eve@127.0.0.1", name: "Eve", dm: ROOM, addedAt: 1, removedAt: 2 }],
+    friends: [{ identity: key(4), name: "Eve", dm: ROOM, addedAt: 1, removedAt: 2 }],
   });
   const app = await tab(context);
   const look = <T>(of: string): Promise<T> => app.worker.evaluate((of) => (0, eval)(`(${of})`)((globalThis as any).inside), of);
@@ -8085,13 +8110,12 @@ test("what a person confirms as they were shown it is done", async ({ context })
     ([key, hex]) => {
       const g = globalThis as any;
       // By a name of its own: what "" says is read already.
-      g.accounts = { own: { ways: { password: null, recovery: "public of K1" } }, [btoa("eve")]: { id: key, hex, loginName: "eve", displayName: "Eve" } };
+      g.accounts = { own: { ways: { password: null, recovery: "public of K1" } }, [btoa("eve")]: { id: key, hex } };
       g.marks = true;
       g.asked = [];
       g.fetch = async (path: string, how: RequestInit = {}) => {
         const asked = `${how.method ?? "GET"} ${path}`;
         g.asked.push(asked);
-        if (asked === "GET /.well-known/moose/id/eve") return new Response("eve");
         if (asked === `PUT /v1/inbox/contacts/${key}` || /^DELETE \/v1\/inbox\/\d+$/.test(asked)) return new Response(null, { status: 204 });
         throw new TypeError("offline");
       };
@@ -8104,8 +8128,8 @@ test("what a person confirms as they were shown it is done", async ({ context })
   const asked = () => app.worker.evaluate(() => (globalThis as any).asked as string[]);
 
   // Two friend requests: one refused, one taken.
-  const eve = `identity: "${key(4)}", hex: "${hex(4)}", address: "eve@127.0.0.1", name: "Eve", sentAt: 1`;
-  await look(`(i) => void i.waits([{ id: 5, identity: "${key(3)}", hex: "${hex(3)}", address: "dan@127.0.0.1", name: "Dan", sentAt: 1 }, { id: 6, ${eve} }])`);
+  const eve = `identity: "${key(4)}", hex: "${hex(4)}", name: "Eve", sentAt: 1`;
+  await look(`(i) => void i.waits([{ id: 5, identity: "${key(3)}", hex: "${hex(3)}", name: "Dan", sentAt: 1 }, { id: 6, ${eve} }])`);
   await ask(app, { op: "answerRequest", id: 5, identity: hex(3), accept: false });
   expect(await look("(i) => i.requests().map((r) => r.id)")).toEqual([6]);
   await ask(app, { op: "answerRequest", id: 6, identity: hex(4), accept: true });
@@ -8119,7 +8143,7 @@ test("what a person confirms as they were shown it is done", async ({ context })
   expect(await look("(i) => i.showsKey()")).toBe(null);
 
   // The account a link sent, to a device that is signed out of it.
-  await app.worker.evaluate(offersAccount, {});
+  await app.worker.evaluate(offersAccount, "ada");
   await ask(app, { op: "linkUse", address: await look<string>("() => `ada@${location.host}`") });
   expect(await look("(i) => i.saved().token")).toBe("another session");
 });
@@ -8493,7 +8517,7 @@ test("what a member writes who is blocked isn't counted, notified of or found, a
     [g.marks, g.notified] = [true, []];
     globalThis.postMessage = ((m: any, ...more: []) => (m?.type === "notify" && g.notified.push(m.body), tell(m, ...more))) as typeof tell;
   });
-  const person = (id: string, name: string) => ({ id, name, nickname: "", address: `${id.slice(0, 2)}@here.example`, roles: [] });
+  const person = (id: string, name: string) => ({ id, name, named: true, roles: [] });
   const channels = [{ id: 1, kind: "text", name: "general", topic: "", canView: true, voice: [] }];
   await says(app, HOME, { space: "", community: { name: "Quilting", members: [person(m1, "Ada"), person(m2, "Bea")], channels }, events: [{ type: "signedIn", member: true }] });
   const writes = (first: number, words: string) => {

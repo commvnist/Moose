@@ -505,6 +505,7 @@ export async function makeAgain(admission: object): Promise<{ token: string; nam
   const { account, deviceSeed } = keysOf(s);
   const { pieces, devices } = await wholeAgain(s, last, null, null);
   const response = await hub.unsigned("/v1/account/again", {
+    name: homeName(s),
     record: last.record,
     made: { steps: account, vault: pieces, wraps: last.wraps, ...(Object.keys(devices).length > 1 ? { devices } : {}) },
     ...admission,

@@ -299,6 +299,50 @@ fn an_entry_given_back_that_is_never_taken_or_refused_ends_with_its_message_mark
     }
 }
 
+/// Others send it a removal that the server keeps from it: it is given back to
+/// the server, and where that refuses, nothing more is sent.
+#[test]
+fn hidden_removal_that_others_send_is_taken_in_or_ends_sending() {
+    for refuses in [false, true] {
+        let (mut e, built) = member();
+        let change = Change::SetCommunity(pb::SetCommunity {
+            name: Some("Others".into()),
+            ..Default::default()
+        });
+        let (at, before) = (built.state.head_sequence + 1, built.state.head_hash);
+        let entry = sign_entry(&built.owner, at, Some(before), T0 / 1000, change);
+        let device = SigningKey::generate().public();
+        let delivery = || pb::EntriesDelivery {
+            entries: vec![entry.clone()],
+        };
+        e.entries_came(1, (5, T0 / 1000), device, delivery());
+        let none = || Reply::Entries(pb::Entries::default());
+        let id = asks(&mut e, is_fetch);
+        e.receive(&answered(id, none()), e.now_ms()).unwrap();
+        // The server says it has nothing, so whoever sent it is asked.
+        e.entries_came(1, (6, T0 / 1000), device, delivery());
+        let given = asks(
+            &mut e,
+            |r| matches!(r, Request::SubmitEntry(s) if s.relay.is_some()),
+        );
+        let answer = match refuses {
+            true => Reply::Error(pb::Error {
+                code: ErrorCode::EntryRefused.into(),
+                ..Default::default()
+            }),
+            false => Reply::EntryAccepted(pb::EntryAccepted::default()),
+        };
+        e.receive(&answered(given, answer), e.now_ms()).unwrap();
+        if refuses {
+            let id = asks(&mut e, is_fetch);
+            e.receive(&answered(id, none()), e.now_ms()).unwrap();
+        }
+        assert_eq!(e.log().last() == Some(&entry), !refuses);
+        let hiding = Event::Notice(Notice::HidingChanges);
+        assert_eq!(e.take().1.contains(&hiding), refuses);
+    }
+}
+
 /// Its sender did nothing wrong: they are asked again for what they name
 /// later, and their message isn't marked.
 #[test]
@@ -1690,6 +1734,7 @@ fn a_log_that_does_not_go_on_from_this_one_is_not_gone_on_with() {
             everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
+            sealed_own_name: Default::default(),
             name: "Chat".into(),
             steps: e.keys().account.signed(),
             kind: pb::SpaceKind::Group.into(),
@@ -2330,7 +2375,7 @@ fn what_is_due_at_once_goes_out_in_one_order() {
     r.e.pump();
 
     let posted: Vec<u64> = r.e.take_sealed().into_iter().map(|(id, _)| id).collect();
-    assert_eq!(posted, [2]);
+    assert_eq!(posted, [(1 << 52) + 1]);
     let sent: Vec<_> = (r.requests().into_iter())
         .map(|(id, request)| {
             let kind = match request {
@@ -2348,13 +2393,13 @@ fn what_is_due_at_once_goes_out_in_one_order() {
         .collect();
     let expected = [
         (1, "head"),
-        (3, "submit"),
-        (4, "history"),
-        (5, "idle"),
-        (6, "statuses"),
-        (7, "tokens"),
-        (8, "history"),
-        (9, "upload"),
+        (2, "submit"),
+        (3, "history"),
+        (4, "idle"),
+        (5, "statuses"),
+        (6, "tokens"),
+        (7, "history"),
+        (8, "upload"),
     ];
     assert_eq!(sent, expected);
 }

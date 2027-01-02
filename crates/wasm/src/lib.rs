@@ -234,28 +234,10 @@ fn hex(key: &PublicKey) -> String {
 
 // -- New accounts -------------------------------------------------------------
 
-/// The user name `typed` is as it stands, in lowercase, or else one suggested
-/// from it.
+/// The login name `typed` is, in lowercase; None where it can't be one.
 #[wasm_bindgen]
-pub fn user_name(typed: &str) -> String {
-    address::parse_name(typed).unwrap_or_else(|_| address::suggest_name(typed))
-}
-
-/// The user names an account whose person typed `typed` may have, as JSON, the
-/// likeliest first: `typed` itself where it is one, else what sign-up makes of
-/// it, and what apps up to 0.10.0 made of it.
-#[wasm_bindgen]
-pub fn names_meant(typed: &str) -> String {
-    let mut names = vec![user_name(typed)];
-    for name in [
-        address::suggest_name(typed),
-        address::suggest_name_before(typed),
-    ] {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    serde_json::json!(names).to_string()
+pub fn login_name(typed: &str) -> Option<String> {
+    address::parse_name(typed.trim()).ok()
 }
 
 fn signing_key(seed: &str) -> Result<SigningKey, JsError> {
@@ -1062,8 +1044,7 @@ impl Session {
     }
 
     /// What each of `ids` (a JSON list of hex identities) that isn't a member now
-    /// is called: `{id: {loginName, name, nickname}}`, all as in [`Session::view`],
-    /// without those that nothing here knows of.
+    /// is called: `{id: name}`, without those that nothing here gives a name.
     pub fn former(&self, ids: &str) -> Result<String, JsError> {
         let ids: Vec<String> =
             serde_json::from_str(ids).map_err(|_| JsError::new("ids are a JSON list"))?;
@@ -1075,22 +1056,9 @@ impl Session {
             else {
                 continue;
             };
-            let Some(last) = self.engine.last_said(&key) else {
-                continue;
-            };
-            let nickname = moose_core::names::open_nickname(
-                self.engine.names_keys(),
-                &last.nickname,
-                &last.sealed_nickname,
-            );
-            people.insert(
-                id,
-                json!({
-                    "loginName": last.login_name,
-                    "name": self.called(&key),
-                    "nickname": nickname,
-                }),
-            );
+            if let Some(name) = self.engine.called(&key) {
+                people.insert(id, json!(name));
+            }
         }
         Ok(Value::Object(people).to_string())
     }
@@ -1710,12 +1678,12 @@ impl Session {
         ) as f64)
     }
 
-    /// What files of this community or conversation are asked for with, in the
+    /// What files of `channel` are asked for with, in the
     /// header `moose-pass`; undefined while it is on its way, empty where the
     /// server gives this member no more for now, "left" where this person is no
     /// member any more, and "clock" where this device's clock is too far off.
-    pub fn read_pass(&mut self, now_ms: f64) -> Option<String> {
-        match self.engine.read_pass(now_ms as u64) {
+    pub fn read_pass(&mut self, channel: f64, now_ms: f64) -> Option<String> {
+        match self.engine.read_pass(channel as Id, now_ms as u64) {
             ReadPass::Ready(pass) => Some(b64(&pass)),
             ReadPass::Coming => None,
             ReadPass::None => Some(String::new()),
@@ -1800,6 +1768,13 @@ impl Session {
     pub fn set_profile_key(&mut self, key: &str) -> Result<(), JsError> {
         self.changing().set_profile_key(unb64(key)?);
         Ok(())
+    }
+
+    /// What this person is called here from now on, where they join or found,
+    /// or where nobody could read the name they have
+    /// ([`Engine::set_own_name`]).
+    pub fn set_own_name(&mut self, name: &str) {
+        self.changing().set_own_name(name);
     }
 
     /// Joins `channel`'s call: a `callToken` event follows, then `callKeys`
@@ -2055,6 +2030,14 @@ impl Session {
         self.engine.sealed_not_served(id as u64, now_ms as u64);
     }
 
+    /// The answer's body to the sealed request `id`.
+    pub fn receive_sealed(&mut self, id: f64, answer: &[u8], now_ms: f64) -> Result<(), JsError> {
+        self.steady(now_ms);
+        self.engine
+            .receive_sealed(id as u64, answer, now_ms as u64)
+            .map_err(err)
+    }
+
     /// The sealed request `id` couldn't be posted: it goes again later.
     pub fn sealed_unposted(&mut self, id: f64, now_ms: f64) {
         self.engine.sealed_unposted(id as u64, now_ms as u64);
@@ -2064,7 +2047,7 @@ impl Session {
     /// `{frames, sealed, events, keep, queued, logMoved, viewMoved}`,
     /// `frames` an array of `Uint8Array` to send in order, `sealed` an array of `{id, frame}` to
     /// POST to the server's `/v1/sealed` (the answer's body goes to
-    /// [`Session::receive`]; a failed post to [`Session::sealed_unposted`]),
+    /// [`Session::receive_sealed`]; a failed post to [`Session::sealed_unposted`]),
     /// `events` a JSON string (see [`event_json`]), `keep` what to save and
     /// whether before sending (the engine's [`Keep`]), `queued` the texts
     /// to save with it, `logMoved` whether an entry joined the log, and `viewMoved` whether
@@ -2205,7 +2188,7 @@ impl Session {
     /// canView, canSend, canMentionEveryone, canManageMessages, canConnect, canSpeak, canVideo,
     /// canShareScreen, overwrites, synced, viewers, voice: [{identity, device}],
     /// callStarted: Unix ms the call was seen to begin, or null}],
-    /// categories: [{id, name, position}], members: [{id, name, loginName, nickname, owner,
+    /// categories: [{id, name, position}], members: [{id, name, named, owner,
     /// roles, timeoutUntil, online}], roles,
     /// bans: [{id, name, reason}], `name` null where nothing gives one,
     /// permissions (this member's, across the community)}}`; `community` is
@@ -2315,8 +2298,7 @@ impl Session {
                     json!({
                         "id": hex(id),
                         "name": self.called(id),
-                        "loginName": m.account.login_name(),
-                        "nickname": m.nickname,
+                        "named": self.engine.called(id).is_some(),
                         "owner": c.acts_as_owner(id),
                         "roles": m.roles,
                         "timeoutUntil": m.timeout_until,
@@ -2374,6 +2356,10 @@ impl Session {
                     "moderators": c.moderators,
                     "strict": c.strict,
                 })),
+                // From whom this server keeps entries that took something
+                // away, hex: they went on naming an older head though
+                // others sent them those.
+                "keptFrom": self.engine.kept_from().iter().map(hex).collect::<Vec<_>>(),
                 "channels": channels,
                 "categories": categories,
                 "members": members,
@@ -3640,7 +3626,7 @@ mod tests {
     #[test]
     fn who_views_a_channel_is_the_same_where_channels_share_their_overwrites() {
         use moose_core::community::{Bot, Category, ChannelKind, EVERYONE, sign_entry};
-        let owner = account::tests::Somebody::new("olga", "Olga");
+        let owner = account::tests::Somebody::new();
         let found = pb::community_entry::Change::Found(pb::Found {
             name: "Friends".into(),
             steps: owner.steps(),

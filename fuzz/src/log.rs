@@ -42,6 +42,7 @@ impl Log {
             name: "Friends".into(),
             steps: owner.steps(),
             kind: kind as i32,
+            sealed_own_name: own_name(),
             ..Default::default()
         });
         let first = sign_entry(owner.signer(), 0, None, 100_000, change);
@@ -221,6 +222,11 @@ fn invite(code: &[u8], proven: bool) -> Change {
     })
 }
 
+/// What somebody is called, sealed: as long as it has to be.
+pub fn own_name() -> Vec<u8> {
+    vec![7; names::SEALED_OWN_NAME]
+}
+
 /// A join by `who` with an invite's code, shown or proven.
 pub fn join(who: usize, code: &[u8]) -> Change {
     let proven = code == PROVEN_CODE;
@@ -234,6 +240,7 @@ pub fn join(who: usize, code: &[u8]) -> Change {
         } else {
             vec![]
         },
+        sealed_name: own_name(),
     })
 }
 

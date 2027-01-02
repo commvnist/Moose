@@ -46,7 +46,9 @@ pub fn requests() -> Seeds {
         sender: me.id(),
         recipient: people()[1].id(),
         sent_at: NOW,
-        kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {})),
+        kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {
+            sealed: vec![7; moose_identity::inbox::SEALED_BYTES],
+        })),
         device: me.device.public().to_vec(),
     };
     let packages = pb::PublishKeyPackages {

@@ -96,13 +96,15 @@ fn payment(answer: &pb::SendTokens, tokens: &[Token]) -> pb::TokenPayment {
                 output: t.output.clone(),
             })
             .collect(),
+        channel: 0,
+        older: false,
     }
 }
 
 /// Posts `message` to `/v1/sealed` with no session.
 async fn sealed(server: &TestServer, message: pb::SendMessage) -> Result<Reply, pb::Error> {
     let frame = pb::ClientFrame {
-        request_id: 5,
+        request_id: 0,
         space: 0,
         request: Some(Request::SendMessage(message)),
     };
@@ -239,6 +241,7 @@ async fn a_backdated_join_is_still_new() {
     let (owner, alice) = (Person::at(then), Person::at(then));
     let changes = [
         Change::Found(pb::Found {
+            sealed_own_name: sealed_name(),
             name: "Friends".into(),
             steps: owner.state.signed(),
             ..Default::default()

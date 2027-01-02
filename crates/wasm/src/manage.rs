@@ -123,10 +123,14 @@ fn automod_rule(v: &Value) -> Result<pb::AutomodRule, JsError> {
 }
 
 /// The community's automod rules as the app edits them, in the form
-/// [`change_of`]'s `setAutomod` takes.
+/// [`change_of`]'s `setAutomod` takes; null where this device can't open them.
 pub fn automod(c: &Community) -> Value {
     use pb::automod_rule::Trigger;
-    c.automod
+    let none = Vec::new();
+    let Some(rules) = (c.automod.as_ref()).or(c.sealed_automod.is_empty().then_some(&none)) else {
+        return Value::Null;
+    };
+    rules
         .iter()
         .map(|r| {
             let mut rule = json!({
@@ -178,7 +182,7 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// channel | category, role? | member?, allow, deny}`, `{kind: "unban", member}`,
 /// `{kind: "kick" | "ban", member, reason?}`, `{kind: "timeout", member,
 /// until, reason?}`, `{kind: "revokeInvite", invite}` (its id, as
-/// [`invites`] gives it), `{kind: "setNickname", member, nickname}`,
+/// [`invites`] gives it), `{kind: "setName", member, name}`,
 /// `{kind: "rename", name}`, `{kind: "closeJoining"}` (people come in by
 /// invite alone), `{kind: "offerCommunity", member}`, `{kind:
 /// "withdrawOffer"}` (takes that back), `{kind: "takeOver", member}` (from the
@@ -312,10 +316,10 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "revokeInvite" => Change::RevokeInvite(pb::RevokeInvite {
             code_hash: crate::unb64(&text(action, "invite")?).map_err(|_| bad("invite"))?,
         }),
-        "setNickname" => Change::SetNickname(pb::SetNickname {
+        "setName" => Change::SetNickname(pb::SetNickname {
             sealed_nickname: Default::default(),
             member: member(action)?,
-            nickname: text(action, "nickname")?,
+            nickname: text(action, "name")?,
         }),
         "setVerification" => Change::SetCommunity(pb::SetCommunity {
             verification_level: Some(match text(action, "level")?.as_str() {
@@ -578,7 +582,7 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::Ban(c) => ("banned", Some(c.member.clone())),
                 Change::Unban(c) => ("unbanned", Some(c.member.clone())),
                 Change::Timeout(c) => ("timed out", Some(c.member.clone())),
-                Change::SetNickname(c) => ("changed the nickname of", Some(c.member.clone())),
+                Change::SetNickname(c) => ("changed the name of", Some(c.member.clone())),
                 Change::DeleteMessage(_) => ("deleted a message", None),
                 Change::Account(c) => ("changed the account of", Some(c.account.clone())),
                 // No log takes one.

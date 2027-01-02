@@ -53,6 +53,11 @@ fn by_http(reply: HttpReply) -> Done {
     }
 }
 
+/// A step that only adds a device to `person`'s account.
+fn more(draft: StepDraft, person: &Person) -> StepDraft {
+    adding(draft, &SigningKey::generate(), "another", &person.secrets)
+}
+
 /// `account` with `more` after what it holds.
 fn followed_by(person: &Person, more: &[Signed]) -> pb::Account {
     let mut account = person.account();
@@ -270,6 +275,7 @@ impl Here {
             Door::Entry => self.submits(person, Change::Account(account)).await,
             Door::Join => {
                 let join = Change::Join(pb::Join {
+                    sealed_name: sealed_name(),
                     invite_code: CODE.to_vec(),
                     steps: account.steps,
                     ..Default::default()

@@ -100,7 +100,7 @@ fn the_owners_word_counts_for_whoever_knew_no_more_than_they_did() {
 fn nickname(who: &Person) -> PbChange {
     PbChange::SetNickname(pb::SetNickname {
         member: who.id().to_vec(),
-        nickname: "D".into(),
+        nickname: PLACEHOLDER.into(),
         ..Default::default()
     })
 }

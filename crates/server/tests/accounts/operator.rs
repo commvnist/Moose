@@ -26,7 +26,7 @@ async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
     assert_eq!(reads(&ticket).await, 401);
     let refused = [
         password_login(&http, "ada", "pw").await,
-        recovery_login(&http, "ada", &ada.id(), &ada.recovery).await,
+        recovery_login(&http, "ada", &ada.recovery).await,
         home::sign_in(&http, &ada).await,
     ];
     for refused in refused {

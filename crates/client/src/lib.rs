@@ -29,7 +29,6 @@ use layout::{Layout, Seen};
 mod messages;
 mod names;
 mod out;
-pub use names::called::Last;
 use out::Out;
 mod outbox;
 mod presence;
@@ -43,7 +42,7 @@ pub use messages::timer::{Lasting, ServerClock};
 pub use messages::{library, mentions, rich};
 use messages::{moderation, polls, timer};
 pub use moose_core::status::Status;
-pub use outbox::reading::ReadPass;
+pub use outbox::passes::ReadPass;
 pub use outbox::sealed::Signing;
 use outbox::sealed::{DeletionPlan, Pay, TextPlan};
 pub use presence::{Source, Wish};
@@ -1191,7 +1190,7 @@ enum Pending {
         from: Option<u64>,
     },
     /// Send tokens (decision record 0006); the blinded inputs wait in
-    /// [`outbox::sealed::Sealing`].
+    /// [`outbox::wallet::Sealing`].
     Tokens,
 }
 

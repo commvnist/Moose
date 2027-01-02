@@ -9,10 +9,9 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use moose_identity::address;
 
 use crate::App;
-use crate::account::{Failure, lock_account, signed_in};
+use crate::account::{Failure, key, lock_account, signed_in};
 
 /// The largest sealed profile: the app pads every profile to one size
 /// below this (a 48 KiB plaintext plus sealing).
@@ -46,16 +45,20 @@ pub async fn put(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /.well-known/moose/profile/{name}`: the account's sealed
-/// profile, for any site's app to open with the key its messages carry.
-pub async fn get(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
-    // Names are stored lowercase; one that cannot exist is simply not found.
-    let name = address::parse_name(&name).unwrap_or_default();
-    let sealed: Result<Option<Vec<u8>>, sqlx::Error> =
-        sqlx::query_scalar("SELECT sealed FROM profiles WHERE name = $1")
-            .bind(&name)
-            .fetch_optional(&app.pool)
-            .await;
+/// `GET /.well-known/moose/profile/{id}`: the sealed profile of the account
+/// with this id (unpadded base64url), for any site's app to open with the key
+/// its messages carry.
+pub async fn get(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    let Ok(id) = key(&id) else {
+        return crate::account::no_such_thing();
+    };
+    let sealed: Result<Option<Vec<u8>>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT p.sealed FROM profiles p JOIN home_accounts a ON a.name = p.name
+         WHERE a.identity_key = $1",
+    )
+    .bind(id.as_bytes().as_slice())
+    .fetch_optional(&app.pool)
+    .await;
     match sealed {
         Ok(Some(bytes)) => (
             StatusCode::OK,

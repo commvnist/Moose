@@ -178,7 +178,7 @@ function Speaker() {
 
 const Tile = memo(function Tile({ device, kind, large, width }: Picture & { large: boolean; width?: number }) {
   const person = usePerson(device);
-  const { name, address } = useName(person);
+  const { name, id } = useName(person);
   if (!person) return null;
   const screen = kind === "screen";
   const track = screen ? person.screen : person.video;
@@ -192,7 +192,7 @@ const Tile = memo(function Tile({ device, kind, large, width }: Picture & { larg
       {track ? (
         <Video track={track} mirrored={person.me && !screen} device={device} kind={kind} remote={!person.me} />
       ) : (
-        <Avatar name={name} of={address} size="large" />
+        <Avatar name={name} of={id} size="large" />
       )}
       <button
         type="button"

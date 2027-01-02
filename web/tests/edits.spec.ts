@@ -118,6 +118,7 @@ test("an edit made offline shows as on its way and goes later, and one then refu
   await ada.goto(`${ORIGIN}/claim#${link.match(/claim#(\S+)/)![1]}`);
   await ada.getByLabel("Community name").fill("Garden club");
   await ada.getByLabel("What should people call you?").fill("Ada");
+  await ada.getByLabel("Choose a sign-in name").fill("ada");
   await ada.getByLabel("Choose a password").fill("correct horse battery");
   await ada.getByRole("button", { name: "Create community" }).click();
   await ada.getByRole("button", { name: "Invite people" }).click({ timeout: 30_000 });
@@ -129,6 +130,7 @@ test("an edit made offline shows as on its way and goes later, and one then refu
   const ben = await person(browser);
   await ben.goto(invite);
   await ben.getByLabel("What should people call you?").fill("Ben");
+  await ben.getByLabel("Choose a sign-in name").fill("ben");
   await ben.getByLabel("Choose a password").fill("correct horse battery");
   await ben.getByRole("button", { name: "Join Garden club" }).click();
   await expect(row(ben, "bring yuor seeds")).toBeVisible({ timeout: 60_000 });

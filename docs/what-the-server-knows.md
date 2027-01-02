@@ -7,14 +7,16 @@ the real database and fails when a column is missing here.
 
 The server never has what people write, nor what is in their files: both are
 encrypted on their devices, and it has no key to them. Nor does it have the
-names of channels, categories, roles and tags, channel topics, nicknames, the
-reasons of bans, kicks and time-outs, or the names of conversations: apps seal
-these before they send them. It has no password, only a record that can check
+names that people go by, those of channels, categories, roles, tags and
+conversations, channel topics, the reasons of bans, kicks and time-outs, or the
+words and links that automatic moderation looks for: apps seal these before
+they send them. It has no password, only a record that can check
 one. It has no private key of any person or device.
 
 It does know a lot about who does what, and when:
 
-- who has an account here, on which devices, and when each signed in;
+- who has an account here, by the name they chose to sign in with, on which
+  devices, and when each signed in;
 - who is a member of each community and conversation, who may do what there,
   who let in, removed or banned whom, and when;
 - when each message was sent, in which channel and thread, and roughly how long
@@ -23,11 +25,22 @@ It does know a lot about who does what, and when:
 - who is friends with whom, for the accounts here;
 - who is in which call;
 - in readable text: the name of the server's own community, the names of its
-  bots, a bot's commands, and the words and links that its automatic
-  moderation looks for.
+  bots, and a bot's commands.
+
+The name somebody signs in with is known to the server and to their own
+devices. No other member is shown it, and nobody can look it up or find a
+person by it; who signs up is only told when a name is taken. The name they go
+by is the other way round: members of each place and their friends read it, and
+the server doesn't.
+
+The key to a community's names is in each of its invite links, after the `#`,
+which browsers send to no server, so that who joins can read the names and seal
+their own. Somebody who runs the server and gets hold of such a link, as where
+it is posted in public, can open the names with it.
 
 Someone who controls the server while you use it can see more than is stored,
-such as your network address and who sends each message signed in.
+such as your network address, who sends each message signed in, and what is read
+(see [Reading](#reading)).
 
 ## How to read the tables
 
@@ -50,7 +63,7 @@ such as your network address and who sends each message signed in.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `home_accounts` | `name`, `identity_key`, `created_at`, `open_signup` | Who has an account here: the name, the person's public key, when it was made, and whether by open sign-up. | The account is deleted. |
+| `home_accounts` | `name`, `identity_key`, `created_at`, `open_signup` | Who has an account here: the name they sign in with, the person's public key, when it was made, and whether by open sign-up. | The account is deleted. |
 | `home_accounts` | `opaque_record` | A record that checks the password. It isn't the password. Whoever has it and the server's secret can test guesses only of the password and the account code together, and the code can't be guessed. | The account is renewed, as with each new password or recovery key and each removal of a device, or with the account. |
 | `home_accounts` | `suspended_at`, `suspended_by_ban` | Since when the account is suspended, and whether that came from a ban in the server's community. | The suspension ends, or with the account. |
 | `home_accounts` | `quiet_until` | Until when the person wants no notifications. | That time is over or the person ends it, or with the account. |
@@ -78,7 +91,7 @@ such as your network address and who sends each message signed in.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `account_chains` | `account`, `seen_at`, `door_known` | Each account whose steps are here, and each bot's: its key, the day it last changed or signed in, and a hash of the private link its app last came in by. | For people with an account or a place in a space here, as long as that lasts. For others 90 days after that day. |
-| `account_steps` | `account`, `number`, `signed` | What was done to the account, step by step: which device was let in or taken off, by which and when, when the password or recovery key was changed, and the name people see. The names of devices are sealed in it. Anybody may read it, as it is how everybody checks which devices are somebody's. | With the row above. |
+| `account_steps` | `account`, `number`, `signed` | What was done to the account, step by step: which device was let in or taken off, by which and when, and when the password or recovery key was changed. It holds no name of the person, and the names of devices are sealed in it. Anybody may read it, as it is how everybody checks which devices are somebody's. | With the row above. |
 | `device_locks` | `id`, `name`, `device_key`, `share`, `auth_hashes`, `failures` | For each device with remote wipe on: the part it needs from the server to open what it keeps, hashes of what it shows to get it, and the wrong tries so far. | The device is removed, its lock changed or turned off, the account renewed, or after 10 wrong tries. After the account is deleted a row can stay for good, without the name and the device's key. |
 
 ## Friends and invitations
@@ -86,7 +99,7 @@ such as your network address and who sends each message signed in.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `inbox_contacts` | `name`, `identity`, `until` | Who the account's friends are and whom it asked to be one, by public key. | Friends: they are removed, or with the account. People asked: 44 days. |
-| `inbox_items` | `id`, `recipient`, `sender`, `item_id`, `item`, `received_at`, `deleted` | Friend requests, answers and invitations that wait for the account: who sent each, when, and what it says. The server can read them, with the sender's name. An invitation can hold the name of the conversation. | 30 days. Once the person deletes one, its content and sender are gone, and only its id, its recipient and the date stay till then. |
+| `inbox_items` | `id`, `recipient`, `sender`, `item_id`, `item`, `received_at`, `deleted` | Friend requests, answers and invitations that wait for the account: who sent each, when, of which kind it is, and to which conversation an invitation is, with its code. What the sender is called, the conversation's name and the key to its names are sealed for the recipient, and all items of a kind are of one size. | 30 days. Once the person deletes one, its content and sender are gone, and only its id, its recipient and the date stay till then. |
 
 ## Members and the log
 
@@ -96,11 +109,15 @@ also holds who was a member once.
 
 Each entry says who made the change, on which of their devices, when, and what
 it was. Readable in it
-are: founding, joining and leaving, kicks, bans and time-outs; each member's
-signed document, with their address and display name; members' roles, and what
+are: founding, joining and leaving, kicks, bans and time-outs; the steps of each
+member's account, which hold no name; that a member got another name, when, and
+from whom; members' roles, and what
 each role may do; each channel's kind, place and settings; invites, as hashes, with their limits; the numbers of
-messages that moderators deleted; bots with their names and commands; the rules of automatic moderation, with their words and links; and the
+messages that moderators deleted; bots with their names and commands; and the
 name of the server's own community. Other names, topics and reasons are sealed.
+What each person is called takes the same room for everybody. The rules of
+automatic moderation are sealed as one piece: that they were changed, when and
+by whom can be seen, and roughly how long they are.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
@@ -133,6 +150,35 @@ is stored apart from it, and only for some:
 | `deleted_sends` | `space`, `mark`, `message`, `server_time`, `deleted_at` | That a message was deleted, when it was sent and when it was deleted. Not who sent or deleted it. | 180 days, or with the space. |
 | `keyring_answers` | `space`, `message_id`, `device_key`, `claimed_at` | That a device is answering a request for keys to older messages. The device is a mark that only the server's memory can tie to it. | 5 minutes. |
 
+## Reading
+
+What is read isn't stored. What someone who controls the server sees of it while
+it happens:
+
+- **In the community** an app asks for messages without signing in. It shows a
+  pass, which says that whoever has it may read that channel now, and neither who
+  they are nor on which device. The server sees which channel and which part of
+  it is asked for, when, and from which network address. Each device has passes
+  of its own, so what is read with one pass within an hour can be seen to belong
+  together: that is, the channels that the same people may read. Two such sets of
+  channels have different passes.
+- **Getting passes** is done signed in. An app gets them for all channels it may
+  read, at random moments and whether or not anything is read, so this tells what
+  someone may read, not what they do. Where passes end before their hour is over,
+  as when somebody is banned or loses a role, the app gets new ones, again for all
+  channels, when it next needs one, and a bot always does it so. Somebody who then sees reading begin from the
+  same network address can guess whose it is.
+- **New messages** go to every device that may read them, over the connection it
+  is signed in on, whether or not the channel is open. An app that
+  has just been let into a channel asks signed in for what opens its older
+  messages, as `keyring_answers` shows for who answers.
+- **In conversations** messages are asked for signed in, so the server sees which
+  member reads which part.
+
+Who was removed, banned or suspended gets no pass any more, and the ones they
+had end. Someone who may not see what was sent before they came gets a pass for
+the last 31 days alone, whose older part their app can't open.
+
 ## Files
 
 The files themselves are beside the database, sealed. Nothing in them or here
@@ -145,9 +191,9 @@ suspended gets no pass any more, and the one they had ends. Someone who
 controls the server while you fetch a file sees which file it is, when, and
 from which network address. Beyond that:
 
-- **In the community** each device has a pass of its own. So files fetched
-  with one pass within an hour can be seen to belong together, but not whose
-  pass it is.
+- **In the community** it is one of the passes that messages are read with. So
+  files and messages fetched with one pass within an hour can be seen to belong
+  together, but not whose pass it is.
 - **In a conversation** all members' apps get the same pass, so it doesn't
   show which files one person fetched. Apps ask for it as they open the
   conversation, each hour, and when somebody leaves it, not as a file is
@@ -222,10 +268,10 @@ nobody more.
 |---|---|---|---|
 | `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads or people joining by their invites, and when it will be whole again. Not what they did. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining a day. |
 | `sent_sums` | `mark`, `period`, `goes`, `megabytes` | How many whole megabytes of files someone sent in conversations hosted here, lately. `mark` is made as `allowances.member` is; `goes` is about when, for files that disappear. No file, message or conversation. | It counts no more: 30 to 60 days, or when what it counts goes. |
-| `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send without a name, so this tells where they may have written, not that they did. | The hour is over. |
+| `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens and passes somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send and read without a name, so this tells where they may write and read, not that they did. | The hour is over. |
 | `slow_turns` | `mark`, `space`, `channel`, `wrote_at`, `ends_at` | That somebody wrote in a channel with slow mode, when, and when they may again. Not which message, though while it is kept the time can point at one. `mark` is a hash of the member and the channel under the same key, so the database alone doesn't tell who. | The channel's interval is over: 6 hours at most. |
 | `spent_tokens` | `hash`, `period` | That a sending token was used, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
-| `read_passes` | `hash`, `period`, `used` | How much was fetched with a pass for the community's files, and from which hour it is. Nothing ties it to who got it. Passes for files of conversations leave nothing here. | Its hour and the next are over. |
+| `read_passes` | `hash`, `period`, `used` | How much was read with a pass for the community's messages and files, and from which hour it is. Not what, in which channel, nor who got it. Passes for files of conversations leave nothing here. Emptied too if the database stops without warning. | Its hour and the next are over. |
 | `tokens_ended` | `id`, `number`, `raised_at`, `raised_by_members_at`, `owed_since`, `owed_by_members` | How often all sending tokens were ended at once because somebody lost the right to send, and when lately. Not who it was. | The number for ever. Times older than about an hour go at the next one. |
 
 ## The server itself

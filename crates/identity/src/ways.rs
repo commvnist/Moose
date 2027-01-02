@@ -39,7 +39,9 @@ pub fn vault_id(key: &VaultKey) -> [u8; 16] {
 /// signs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WayOrder {
-    /// Let a new device read what it needs to add itself.
+    /// Let a new device read what it needs to add itself. With the recovery key
+    /// it names that key in the account's place: whoever signs in so knows the
+    /// login name alone, and no server tells whose id goes with one.
     SignIn,
     /// Delete the account.
     Delete,

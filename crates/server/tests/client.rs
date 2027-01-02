@@ -233,6 +233,12 @@ struct Double {
     hold_commits_of: Option<u64>,
     /// How many pages of messages were asked for.
     history_asked: usize,
+    /// The server's clock seems to go with the device's, which a test sets on
+    /// by hours: its passes are of hours, and a device doesn't read by one of
+    /// another hour than its own.
+    hours: Option<Hours>,
+    /// The channel of each posted, and what its pass is for.
+    read_by: Vec<(u64, pb::TokenPayment)>,
     /// So many of those about segments fail without reaching the server.
     refuse_segments: usize,
     /// The requests held back.
@@ -265,6 +271,88 @@ struct Double {
     /// Sends and history requests lose their thread, pin-list and id
     /// fields on the way, as a server from before them ignores them.
     no_thread_index: bool,
+}
+
+/// Makes the server's hours out to be those of a device's clock.
+struct Hours {
+    key: moose_core::tokens::TokenKey,
+    /// What the device asked tokens for, by the request's id.
+    asked: HashMap<u64, Vec<pb::TokenBatch>>,
+}
+
+impl Hours {
+    async fn of(server: &TestServer) -> Option<Self> {
+        let secret: Vec<u8> = sqlx::query_scalar("SELECT secret FROM token_key")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        Some(Self {
+            key: moose_core::tokens::TokenKey::from_secret(&secret).unwrap(),
+            asked: HashMap::new(),
+        })
+    }
+
+    /// What comes in `bytes`, as at the hour of a clock `ahead` seconds on.
+    fn incoming(&mut self, bytes: &[u8], ahead: u64) -> Vec<u8> {
+        use moose_core::tokens::{Class, info, period};
+        let mut frame = pb::ServerFrame::decode(bytes).unwrap();
+        match &mut frame.frame {
+            Some(Frame::Event(pb::Event {
+                event: Some(pb::event::Event::Message(m)),
+            })) => m.server_time += ahead,
+            Some(Frame::Response(pb::Response {
+                request_id,
+                result: Some(reply),
+            })) => match reply {
+                Reply::Ready(r) => r.server_time += ahead,
+                Reply::MessageAccepted(a) => a.server_time += ahead,
+                Reply::SendTokens(t) => {
+                    // None for what it asked before its clock was set on.
+                    let Some(asked) = self.asked.remove(request_id) else {
+                        return bytes.to_vec();
+                    };
+                    t.period = period(now_ms() / 1000 + ahead);
+                    for (batch, issued) in asked.iter().zip(&mut t.batches) {
+                        if issued.evaluated.is_empty() {
+                            continue;
+                        }
+                        let class = Class::from_u32(batch.class).unwrap();
+                        let what = info(0, class, batch.channel, (t.rights, t.ended), t.period);
+                        let again = self.key.issue(&what, &batch.blinded).unwrap();
+                        (issued.evaluated, issued.proof) = (again.evaluated, again.proof);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        frame.encode_to_vec()
+    }
+
+    /// The pass that the server takes now for what `shown` is.
+    fn pass(&self, shown: &pb::TokenPayment) -> pb::TokenPayment {
+        use moose_core::tokens::{Blinded, Class, info, period};
+        let class = match shown.older {
+            true => Class::ReadOlder,
+            false => Class::Read,
+        };
+        let period = period(now_ms() / 1000);
+        let what = info(0, class, shown.channel, (shown.rights, shown.ended), period);
+        let blinded = Blinded::new(1);
+        let issued = self.key.issue(&what, &blinded.blinded).unwrap();
+        let tokens = blinded
+            .finish(&self.key.public(), &what, &issued.evaluated, &issued.proof)
+            .unwrap();
+        let tokens = tokens.into_iter().map(|t| pb::SendToken {
+            input: t.input.to_vec(),
+            output: t.output,
+        });
+        pb::TokenPayment {
+            period,
+            tokens: tokens.collect(),
+            ..shown.clone()
+        }
+    }
 }
 
 impl Double {
@@ -472,13 +560,29 @@ impl Peer {
     /// Posts sealed requests to the server's `/v1/sealed`, with no session,
     /// and gives the engine each answer.
     async fn post_sealed(&mut self, sealed: Vec<(u64, Vec<u8>)>) {
-        for (id, frame) in sealed {
-            if self.double.unposted > 0 {
-                self.double.unposted -= 1;
-                self.engine.sealed_unposted(id, self.clock());
-                continue;
+        for (id, mut frame) in sealed {
+            let mut decoded = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+            assert_eq!(decoded.request_id, 0, "a count tells whose it is");
+            if let Some(Request::GetHistory(h)) = &mut decoded.request {
+                self.double.history_asked += 1;
+                self.double
+                    .read_by
+                    .extend(h.pass.clone().map(|p| (h.channel, p)));
+                if self.double.no_thread_index {
+                    (h.thread, h.pins, h.ids) = (0, false, vec![]);
+                }
+                if let (Some(hours), Some(pass)) = (&self.double.hours, &mut h.pass) {
+                    *pass = hours.pass(pass);
+                }
+                frame = decoded.encode_to_vec();
+            } else {
+                if self.double.unposted > 0 {
+                    self.double.unposted -= 1;
+                    self.engine.sealed_unposted(id, self.clock());
+                    continue;
+                }
+                self.double.sealed_posts += 1;
             }
-            self.double.sealed_posts += 1;
             if self.double.sealed_not_found {
                 self.engine.sealed_not_served(id, self.clock());
                 continue;
@@ -493,8 +597,9 @@ impl Peer {
                 .await
                 .unwrap();
             note_sealed(self.addr, &answer);
+            let answer = self.double.incoming(&answer).unwrap();
             let now = self.clock();
-            self.engine.receive(&answer, now).unwrap();
+            self.engine.receive_sealed(id, &answer, now).unwrap();
         }
     }
 
@@ -638,8 +743,11 @@ impl Peer {
                     self.double.swallowed.push(m.clone());
                     continue;
                 }
-                Some(Request::GetSendTokens(_)) => {
+                Some(Request::GetSendTokens(g)) => {
                     self.double.token_fetches += 1;
+                    if let Some(hours) = &mut self.double.hours {
+                        hours.asked.insert(decoded.request_id, g.batches.clone());
+                    }
                     if self.double.refuse_tokens {
                         self.engine
                             .receive(&refuse(ErrorCode::Malformed).encode_to_vec(), self.clock())
@@ -939,9 +1047,12 @@ impl Peer {
                     self.answered(bytes);
                 }
                 if let WsMessage::Binary(bytes) = message
-                    && let Some(bytes) = self.double.incoming(&bytes)
+                    && let Some(mut bytes) = self.double.incoming(&bytes)
                 {
                     let now = self.clock();
+                    if let Some(hours) = &mut self.double.hours {
+                        bytes = hours.incoming(&bytes, self.clock_ahead_ms / 1000);
+                    }
                     let secrets = secrets_before(&self.engine, &bytes);
                     self.engine.receive(&bytes, now).unwrap();
                     self.deleted_keys |= lacks(&self.engine, secrets);
@@ -1552,7 +1663,7 @@ async fn steps_one_device_takes_reach_the_log_and_the_other_devices() {
     let older = alice.account();
     let mut another_way = alice.clone();
     let tablet = alice.add_device().public();
-    another_way.rename("Another");
+    another_way.step();
     let took = [older, alice.account(), another_way.account()]
         .map(|account| laptop.engine.take_account(&account, now_ms()));
     assert!(matches!(took, [Took::Known, Took::Newer(_), Took::Parted]));
@@ -2627,6 +2738,35 @@ async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_con
     assert!(got.history);
 }
 
+/// The server is shown the same pass for each channel of a group, asked for
+/// by the group's first, and never one by a name or on the connection.
+#[tokio::test]
+async fn an_app_reads_every_channel_of_a_group_by_one_pass() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let (mut raw, _) = Client::login(&server, &owner).await;
+    let mut channels = vec![general];
+    for name in ["second", "third"] {
+        let entry = raw.entry(owner.signer(), create_channel(name)).await;
+        channels.push(raw.submit(entry).await.unwrap().sequence);
+    }
+    let last = channels[2];
+    alongside(&mut owner_peer, bob_peer.at_head(last)).await;
+    for &channel in &channels {
+        bob_peer.engine.load_messages(channel, vec![1]);
+    }
+    let asked = |peer: &Peer| peer.double.read_by.iter().any(|(c, _)| *c == last);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !asked(&bob_peer) {
+        assert!(tokio::time::Instant::now() < deadline, "nothing was read");
+        let moment = Duration::from_millis(200);
+        alongside(&mut owner_peer, bob_peer.run_for(moment)).await;
+    }
+    for (channel, pass) in &bob_peer.double.read_by {
+        assert!(channels.contains(channel));
+        assert_eq!((pass.channel, pass.older), (general, true));
+    }
+}
+
 #[tokio::test]
 async fn a_text_sent_as_a_control_message_is_not_shown() {
     let (server, owner, mut owner_peer, general) = set_up().await;
@@ -2904,7 +3044,9 @@ async fn a_members_app_giving_back_steps_the_server_refuses_goes_on_sending() {
     alongside(&mut owner_peer, mallory_peer.ready(general)).await;
     bob_peer.run_for(Duration::from_secs(1)).await;
     let c = mallory_peer.engine.community().unwrap().clone();
-    mallory.rename("An hour ago");
+    // Their devices are the same again after it.
+    mallory.step();
+    mallory.step();
     let entry = sign_entry(
         mallory.signer(),
         c.head_sequence + 1,
@@ -3582,12 +3724,19 @@ async fn left_for_a_week() -> (TestServer, Person, Peer, Peer, Peer, u64) {
     (server, owner, owner_peer, ann_peer, bob_peer, general)
 }
 
+/// Whether `e` says that something failed, other than that this device's clock
+/// is off, as the tests that set it on by days make it.
+fn failed(e: &Event) -> bool {
+    let clock = |message: &str| message.starts_with("Your device's clock is more than");
+    matches!(e, Event::Failed { channel, message, .. } if channel.is_some() || !clock(message))
+}
+
 /// Runs both a second: `body` doesn't come.
 async fn waits(owner_peer: &mut Peer, peer: &mut Peer, body: &str) {
     alongside(owner_peer, peer.run_for(Duration::from_secs(1))).await;
     let sent = |e: &Event| matches!(e, Event::Message(m) if m.text == body);
-    let gone = |e: &Event| matches!(e, Event::Failed { .. });
-    assert!(!peer.events.iter().any(|e| sent(e) || gone(e)), "{body}");
+    let wrong = peer.events.iter().find(|e| sent(e) || failed(e));
+    assert_eq!(wrong, None, "{body}");
 }
 
 #[tokio::test]
@@ -3952,12 +4101,7 @@ async fn a_text_sent_before_the_stored_attestations_load_waits_for_them() {
         .engine
         .send_text(general, "back again", bob_peer.clock());
     alongside(&mut bob_peer, owner_peer.text(general, "back again")).await;
-    assert!(
-        !bob_peer
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::Failed { .. }))
-    );
+    assert_eq!(bob_peer.events.iter().find(|e| failed(e)), None);
 }
 
 #[tokio::test]
@@ -5592,6 +5736,9 @@ async fn what_somebody_put_apart_wrote_is_read_once_they_are_back() {
     for (updated, made_up, most) in [(false, 0, 180), (true, 0, 180), (false, 10, 1_000)] {
         println!("updated: {updated}, made up: {made_up}");
         let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+        for peer in [&mut owner_peer, &mut bob_peer] {
+            peer.double.hours = Hours::of(&server).await;
+        }
         let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
         pass(&mut owner_peer, &mut bob_peer, 1).await;
         let owner = owner_peer.engine.device_key();
@@ -5611,7 +5758,11 @@ async fn what_somebody_put_apart_wrote_is_read_once_they_are_back() {
             assert!(!state.channel_stays.is_empty());
             state.channel_stays.clear();
             let state = state.encode_to_vec();
-            bob_peer = opened_from(&server, &state, ahead, Double::default()).await;
+            let double = Double {
+                hours: Hours::of(&server).await,
+                ..Double::default()
+            };
+            bob_peer = opened_from(&server, &state, ahead, double).await;
             bob_peer.ready(general).await;
         }
         let now = owner_peer.clock();
@@ -6381,6 +6532,9 @@ async fn a_device_that_lost_its_data_is_added_to_a_large_group_again() {
 #[tokio::test]
 async fn texts_and_replies_missed_in_gaps_all_day_are_read() {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    for peer in [&mut owner_peer, &mut bob_peer] {
+        peer.double.hours = Hours::of(&server).await;
+    }
     bob_peer.send(general, "root").await;
     let root = root_of(&alongside(&mut bob_peer, owner_peer.text(general, "root")).await);
     for round in 0..7 {
@@ -6543,6 +6697,9 @@ fn told_of_missing_keys(peer: &Peer) -> usize {
 #[tokio::test]
 async fn an_unanswered_request_for_keys_is_made_again_now_and_then() {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    for peer in [&mut owner_peer, &mut bob_peer] {
+        peer.double.hours = Hours::of(&server).await;
+    }
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
     let device = owner_peer.engine.device_key();
     let package = meddler.claim(device).await;
@@ -9522,6 +9679,7 @@ async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in
     let (mut bobs, _) = Client::login(&server, &bob).await;
     let head = bobs.head().await;
     let proven = Change::Join(pb::Join {
+        sealed_name: sealed_name(),
         code_proof: invite_proof(
             &code,
             &head.root_hash.as_slice().try_into().unwrap(),
@@ -10125,7 +10283,17 @@ async fn slow_mode_gives_a_text_back_with_its_time_and_files_and_a_restart_remem
     let Event::Failed {
         unsent: Some(unsent),
         ..
-    } = bob_peer.until(|e| matches!(e, Event::Failed { .. })).await
+    } = bob_peer
+        .until(|e| {
+            matches!(
+                e,
+                Event::Failed {
+                    unsent: Some(_),
+                    ..
+                }
+            )
+        })
+        .await
     else {
         panic!("the words weren't given back");
     };
@@ -10971,6 +11139,11 @@ async fn gateway_without_history(server: &TestServer) -> String {
     let gateway = format!("ws://{}/v1/gateway", server.addr);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            // What is posted isn't answered either.
+            let mut first = [0];
+            if stream.peek(&mut first).await.is_err() || first != *b"G" {
+                continue;
+            }
             let client = tokio_tungstenite::accept_async(stream).await.unwrap();
             let (hub, _) = tokio_tungstenite::connect_async(gateway.as_str())
                 .await
@@ -11348,49 +11521,6 @@ async fn a_log_founded_before_sealed_names_gets_a_key_from_its_owner_and_seals_a
         owner_peer.engine.shown_community().unwrap().channels[id].name,
         "plans"
     );
-}
-
-#[tokio::test]
-async fn a_sealed_nickname_set_twice_never_repeats_its_plain_placeholder() {
-    let (_server, _owner, mut owner_peer, _general) = set_up().await;
-    let me = owner_peer.engine.identity().to_vec();
-    for _ in 0..3 {
-        let now = owner_peer.clock();
-        assert!(owner_peer.engine.change(
-            Change::SetNickname(pb::SetNickname {
-                member: me.clone(),
-                nickname: "Al".into(),
-                ..Default::default()
-            }),
-            now,
-        ));
-    }
-    let plain = |peer: &Peer| -> Vec<String> {
-        peer.engine
-            .log()
-            .iter()
-            .filter_map(
-                |e| match moose_core::community::open_entry(e).ok()?.0.change {
-                    Some(Change::SetNickname(n)) => Some(n.nickname),
-                    _ => None,
-                },
-            )
-            .collect()
-    };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while plain(&owner_peer).len() < 3 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the nicknames stalled"
-        );
-        owner_peer.run_for(Duration::from_millis(100)).await;
-    }
-    // Apps from before sealed names compare the plain value alone: each
-    // differs from the one before it, so none is refused as no change.
-    let logged = plain(&owner_peer);
-    assert!(logged.windows(2).all(|w| w[0] != w[1]), "{logged:?}");
-    let shown = owner_peer.engine.shown_community().unwrap();
-    assert_eq!(shown.members[&owner_peer.engine.identity()].nickname, "Al");
 }
 
 #[tokio::test]
@@ -12727,8 +12857,8 @@ async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message()
     let nickname = |n: usize| {
         Change::SetNickname(pb::SetNickname {
             member: bob.id().to_vec(),
-            nickname: format!("n{n}"),
-            ..Default::default()
+            nickname: moose_core::names::PLACEHOLDER.into(),
+            sealed_nickname: moose_core::names::seal_own_name(&[7; 32], &format!("n{n}")),
         })
     };
     let log = &server.app.community;
@@ -12764,7 +12894,12 @@ async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message()
     }
     let head = log.head().await.unwrap().sequence;
     bob_peer.at_head(head).await;
-    assert!(bob_peer.engine.change(nickname(999), now_ms()));
+    let called = Change::SetNickname(pb::SetNickname {
+        member: bob.id().to_vec(),
+        nickname: "n999".into(),
+        ..Default::default()
+    });
+    assert!(bob_peer.engine.change(called, now_ms()));
     bob_peer.send(general, "still here").await;
     alongside(&mut bob_peer, owner_peer.text(general, "still here")).await;
     assert_eq!(
@@ -14538,6 +14673,11 @@ async fn a_new_device_hears_of_the_deletion_of_an_older_message_it_fetches() {
         .until(|e| matches!(e, Event::DeletionKept { id, .. } if *id == text.id))
         .await;
     owner_peer.engine.set_sealed_sending(false);
+    // Further back than an app asks for deletions once more.
+    sqlx::query("SELECT setval('messages_id_seq', nextval('messages_id_seq') + 2000)")
+        .execute(&server.pool)
+        .await
+        .unwrap();
     for n in 0..60 {
         owner_peer.send(general, &format!("busy {n}")).await;
     }

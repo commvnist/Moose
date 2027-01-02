@@ -53,8 +53,8 @@ export function useStateOf(member: Member, me: string | undefined): Choice {
 }
 
 /// What `member` says of themselves, if it is to be seen here.
-export function useLine(member: Pick<Member, "id" | "address" | "status">): Line | null {
-  const profile = useProfile(profiles, member.address)?.profile.status;
+export function useLine(member: Pick<Member, "id" | "status">): Line | null {
+  const profile = useProfile(profiles, member.id)?.profile.status;
   const blocked = useBlocked();
   return blocked.has(member.id) ? null : lineOf(member.status, profile && visible(profile));
 }
@@ -105,11 +105,11 @@ const wrong = (e: Error) => say(e.message);
 // -- This account's own -----------------------------------------------------------------
 
 /// Who is signed in, at the foot of the sidebar: it opens their status.
-export function Foot({ name, address }: { name: string; address: string }) {
+export function Foot({ name, id }: { name: string; id: string }) {
   const status = useOwnStatus();
   const anchor = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
-  const below = status?.line ? [status.line.emoji, status.line.text].filter(Boolean).join(" ") : address;
+  const below = status?.line ? [status.line.emoji, status.line.text].filter(Boolean).join(" ") : null;
   return (
     <footer className="me">
       <button
@@ -121,23 +121,23 @@ export function Foot({ name, address }: { name: string; address: string }) {
         title="Set your status"
         onClick={() => setOpen(!open)}
       >
-        <Avatar name={name} of={address} mark={ownState(status)} />
+        <Avatar name={name} of={id} mark={ownState(status)} />
         <span>
           <span className="member-name">{name}</span>
-          <span className="fine">{below}</span>
-          <span className="visually-hidden">, {STATE_NAMES[ownState(status)]}</span>
+          <span className="fine">{below ?? STATE_NAMES[ownState(status)]}</span>
+          {below && <span className="visually-hidden">, {STATE_NAMES[ownState(status)]}</span>}
         </span>
       </button>
       <button className="icon-button" onClick={() => openSettings()} aria-label="Settings" title="Settings">
         <SettingsIcon size={16} />
       </button>
-      {open && <Panel anchor={anchor} name={name} address={address} onClose={() => setOpen(false)} />}
+      {open && <Panel anchor={anchor} name={name} onClose={() => setOpen(false)} />}
     </footer>
   );
 }
 
 /// The same where the sidebar gives way to a conversation.
-export function RailFoot({ name, address }: { name: string; address: string }) {
+export function RailFoot({ name, id }: { name: string; id: string }) {
   const status = useOwnStatus();
   const anchor = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -153,9 +153,9 @@ export function RailFoot({ name, address }: { name: string; address: string }) {
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
-        <Avatar name={name} of={address} mark={ownState(status)} />
+        <Avatar name={name} of={id} mark={ownState(status)} />
       </button>
-      {open && <Panel anchor={anchor} name={name} address={address} settings onClose={() => setOpen(false)} />}
+      {open && <Panel anchor={anchor} name={name} settings onClose={() => setOpen(false)} />}
     </>
   );
 }
@@ -175,13 +175,11 @@ function list(names: string[]): string {
 function Panel({
   anchor,
   name,
-  address,
   settings,
   onClose,
 }: {
   anchor: RefObject<HTMLButtonElement | null>;
   name: string;
-  address: string;
   /// Ends in the way to the settings, where nothing else leads there.
   settings?: boolean;
   onClose: () => void;
@@ -209,7 +207,6 @@ function Panel({
     <Popover anchor={anchor} label="Your status" onClose={onClose} side="above" className="status-panel">
       <div className="status-who">
         <strong>{name}</strong>
-        <small className="muted address">{address}</small>
       </div>
       {line ? (
         <div className="status-line">

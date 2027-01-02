@@ -1,6 +1,7 @@
 //! The pump: asks for what is due by then, and sends the queued requests as
 //! the rate allows.
 
+use crate::outbox::Outbox;
 use crate::requests::failed::{self, Standing};
 use crate::requests::in_parts;
 use crate::*;
@@ -13,11 +14,18 @@ impl Engine {
         self.start_uploads();
         let now_ms = self.out.clock.now_ms;
         self.out.requests.refill(now_ms);
+        let by_pass = self.reads_by_pass();
+        let passes = if by_pass {
+            self.passes_to_read()
+        } else {
+            BTreeMap::new()
+        };
+        let may_read = |channel| !by_pass || passes.contains_key(&channel);
         // Sending one may change which reads the next turn puts first.
         while let Some((pending, request)) =
             self.out
                 .requests
-                .take_next(self.out.clock.now_ms, |channel| {
+                .take_next(self.out.clock.now_ms, may_read, |channel| {
                     // The person looks at it, or an edit waits for its messages.
                     self.open_channel == Some(channel)
                         || (self.messages.asking_deletions(channel)
@@ -33,15 +41,29 @@ impl Engine {
                 self.send_part(Box::new((pending, request)), bytes, 0);
                 continue;
             }
-            let id = self.out.requests.allocate_request_id();
-            if !self.route_sealed(id, &request) {
+            // What is kept to ask again has no pass: it goes with that of then.
+            let mut sent = request.clone();
+            if let Request::GetHistory(h) = &mut sent {
+                h.pass = passes.get(&h.channel).cloned();
+            }
+            let space = self.space();
+            let id = if Outbox::is_sealed(&sent) {
+                let id = self.out.requests.allocate_posted_id();
+                if let Request::GetHistory(pb::GetHistory { pass: Some(p), .. }) = &sent {
+                    self.outbox.pass_shown(id, p);
+                }
+                self.outbox.post(space, id, sent);
+                id
+            } else {
+                let id = self.out.requests.allocate_request_id();
                 let frame = pb::ClientFrame {
                     request_id: id,
-                    space: self.space(),
-                    request: Some(request.clone()),
+                    space,
+                    request: Some(sent),
                 };
                 self.out.frame(frame.encode_to_vec());
-            }
+                id
+            };
             self.out
                 .requests
                 .insert_inflight_request(id, pending, request);

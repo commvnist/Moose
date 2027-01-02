@@ -560,7 +560,9 @@ impl World {
                 self.apps[app].engine.sealed_unposted(id, now);
                 self.after(app);
             } else {
-                self.give(app, &answer);
+                let engine = &mut self.apps[app].engine;
+                engine.receive_sealed(id, &answer, now).unwrap();
+                self.after(app);
             }
         }
         did

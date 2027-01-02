@@ -393,7 +393,7 @@ fn named(change: &Change) -> &'static str {
         Change::Ban(_) => "a ban",
         Change::Unban(_) => "the end of a ban",
         Change::Timeout(_) => "your change to a member's timeout",
-        Change::SetNickname(_) => "a nickname",
+        Change::SetNickname(_) => "a name",
         Change::DeleteMessage(_) => "the deletion of a message",
         _ => "your last change",
     }
@@ -766,7 +766,7 @@ impl Requests {
                 change.clone(),
                 None,
             );
-            let taken = after.check_new(&anew);
+            let taken = after.check_meant(&anew);
             match taken.and_then(|()| after.apply(&anew).map(|_| ())) {
                 Ok(()) => left.push_back(asked.clone()),
                 Err(e) => lost.add(change, about, change_refused(&e)),
@@ -1113,11 +1113,7 @@ mod tests {
                 r.write(&owner, role("lowest", SEND), None);
                 let lowest = r.log().head_sequence;
                 r.write(&owner, invite(b"cara"), None);
-                let joins = Change::Join(pb::Join {
-                    invite_code: b"cara".to_vec(),
-                    steps: cara.state.signed(),
-                    ..Default::default()
-                });
+                let joins = r.join_of(&cara, b"cara");
                 r.write(&cara, joins.clone(), None);
                 let roles = |roles: &[u64]| {
                     Change::SetMemberRoles(pb::SetMemberRoles {

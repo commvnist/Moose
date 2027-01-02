@@ -8,14 +8,13 @@
 import type { Client } from "./client";
 import { dayOf } from "./shared/dates";
 import type { Channel, Member, View } from "./shared/protocol";
-import { shownName } from "./shared/names";
 import { Notice, orSay } from "./ui/Notice";
 
 type Of = Pick<NonNullable<View["community"]>, "trust"> & { members: Iterable<Member> };
 
 const ownerOf = ({ members }: Of) => {
   const owner = [...members].find((m) => m.owner);
-  return owner ? shownName(owner) : "the owner";
+  return owner ? owner.name : "the owner";
 };
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 

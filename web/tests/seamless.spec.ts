@@ -9,6 +9,7 @@ import { expect, test, type Browser, type BrowserContext, type Locator, type Pag
 import { PORT } from "../playwright.config";
 import { MOBILE, NAMED } from "./engine";
 import { accountCode, signInCode } from "./settings";
+import { friendLinkOf, signInName } from "./people";
 
 const PASSWORD = "purple kettle runs north";
 const DAY = 24 * 3600 * 1000;
@@ -189,6 +190,7 @@ class Server {
     await page.goto(`${this.origin}/claim#${/claim#(\S+)/.exec(link)![1]}`);
     await page.getByLabel("Community name").fill(community);
     await page.getByLabel("What should people call you?").fill(name);
+    await page.getByLabel("Choose a sign-in name").fill(signInName(name));
     await page.getByLabel("Choose a password").fill(PASSWORD);
     await page.getByRole("button", { name: "Create community" }).click();
     await expect(box(page)).toBeVisible({ timeout: 60_000 });
@@ -199,6 +201,7 @@ class Server {
     const page = await this.person(name, as);
     await page.goto(invite);
     await page.getByLabel("What should people call you?").fill(name);
+    await page.getByLabel("Choose a sign-in name").fill(signInName(name));
     await page.getByLabel("Choose a password").fill(PASSWORD);
     await page.getByRole("button", { name: `Join ${community}` }).click();
     await expect(box(page)).toBeVisible({ timeout: 60_000 });
@@ -321,9 +324,10 @@ const opens = async (page: Page, conversation: RegExp) => {
   await chats(page).getByRole("button", { name: conversation }).click({ timeout: 60_000 });
 };
 
-async function befriend(asks: Page, address: string, accepts: Page, asker: string, name: string) {
+async function befriend(asks: Page, accepts: Page, asker: string, name: string) {
+  const link = await friendLinkOf(accepts);
   await opens(asks, /^Friends/);
-  await asks.getByLabel("Add a friend by their address").fill(address);
+  await asks.getByLabel("Add a friend by their friend link").fill(link);
   await asks.getByRole("button", { name: "Send request" }).click();
   await opens(accepts, /^Friends/);
   await accepts.getByRole("region", { name: "Friend requests" }).locator("li", { hasText: asker }).getByRole("button", { name: "Accept" }).click({ timeout: 60_000 });
@@ -335,7 +339,7 @@ async function shot(page: Page, name: string) {
   if (process.env.MOOSE_SHOTS) await page.screenshot({ path: `${process.env.MOOSE_SHOTS}/seamless-${name}.png` });
 }
 
-test("an invited friend is at their first message after 2 fields and 4 taps, with nothing in between", async ({ browser }) => {
+test("an invited friend is at their first message after 3 fields and 5 taps, with nothing in between", async ({ browser }) => {
   test.setTimeout(120_000);
   const world = new World(browser);
   try {
@@ -371,6 +375,7 @@ test("an invited friend is at their first message after 2 fields and 4 taps, wit
       await field.fill(text);
     };
     await types(ben.getByLabel("What should people call you?"), "Ben");
+    await types(ben.getByLabel("Choose a sign-in name"), "ben");
     await types(ben.getByLabel("Choose a password"), PASSWORD);
     await reads();
     await ben.getByRole("button", { name: "Join Book club" }).tap();
@@ -379,7 +384,7 @@ test("an invited friend is at their first message after 2 fields and 4 taps, wit
     await reads();
     await shot(ben, "1-in");
     await types(box(ben), "hi, it's Ben");
-    expect(await did()).toEqual({ taps: 4, fields: 2 });
+    expect(await did()).toEqual({ taps: 5, fields: 3 });
     expect(world.told.filter((t) => t.who === "Ben")).toEqual([]);
     await ben.getByRole("button", { name: "Send", exact: true }).tap();
     await expect(said(ada, "hi, it's Ben")).toBeVisible({ timeout: 30_000 });
@@ -418,8 +423,8 @@ test("a quiet month in a group brings no security notice but the questions meant
     const ada = await a.founded("Book club", "Ada");
     const invite = await inviteOf(ada);
     const [ben, cleo] = [await a.joined(invite, "Book club", "Ben"), await a.joined(invite, "Book club", "Cleo")];
-    await befriend(ada, `ben@${a.host}`, ben, "Ada", "Ben");
-    await befriend(ada, `cleo@${a.host}`, cleo, "Ada", "Cleo");
+    await befriend(ada, ben, "Ada", "Ben");
+    await befriend(ada, cleo, "Ada", "Cleo");
     await ada.getByRole("button", { name: "Start a group" }).click();
     const dialog = ada.getByRole("dialog", { name: "Start a group" });
     await dialog.getByLabel("Group name").fill("Three");
@@ -514,7 +519,7 @@ test("a quiet month in a group brings no security notice but the questions meant
     await world.goTo(2);
     const phone = await a.person("Ada's phone", { phone: true });
     await phone.goto(a.origin);
-    await phone.getByLabel("Your name here").fill("ada");
+    await phone.getByLabel("Sign-in name", { exact: true }).fill("ada");
     await phone.getByRole("textbox", { name: "Password" }).fill(PASSWORD);
     await signInCode(phone, code);
     await phone.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -571,7 +576,7 @@ test("a sign-in answered for is not asked about again, though the app was closed
     const code = await accountCode(ada);
     const phone = await a.person("Ada's phone", { phone: true });
     await phone.goto(a.origin);
-    await phone.getByLabel("Your name here").fill("ada");
+    await phone.getByLabel("Sign-in name", { exact: true }).fill("ada");
     await phone.getByRole("textbox", { name: "Password" }).fill(PASSWORD);
     await signInCode(phone, code);
     await phone.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -692,41 +697,6 @@ test("whoever is banned is still called by their name among the bans, the links 
   }
 });
 
-test("a server that gives another account for a friend is found out", async ({ browser }) => {
-  test.setTimeout(240_000);
-  const world = new World(browser);
-  // One that says it is that server, and has an Ada of its own.
-  const posing = await world.server("kposing", 349, "ka");
-  try {
-    const a = await world.server("ka", 347);
-    await Promise.all([a.start(), posing.start()]);
-    const ada = await a.founded("Book club", "Ada");
-    const ben = await a.joined(await inviteOf(ada), "Book club", "Ben");
-    await posing.founded("Book club", "Ada");
-    await befriend(ben, `ada@${a.host}`, ada, "Ben", "Ada");
-    world.watching = true;
-    const other = Buffer.from(await (await fetch(`http://127.0.0.1:${posing.port}/.well-known/moose/id/ada`)).arrayBuffer());
-    await ben.context().route(
-      (url) => url.href.includes(a.host) && url.pathname.endsWith("/id/ada"),
-      (route) => route.fulfill({ status: 200, contentType: "application/x-protobuf", headers: { "access-control-allow-origin": "*" }, body: other }),
-    );
-    // Looked up again, as when somebody asks for the address.
-    await opens(ben, /^Friends/);
-    await ben.getByLabel("Add a friend by their address").fill(`ada@${a.host}`);
-    await ben.getByRole("button", { name: "Send request" }).click();
-    const asks = ben.getByRole("dialog", { name: "This may be someone else" });
-    await expect(asks).toContainText(`Your server gives another account for ada@${a.host} than the one you know as Ada.`);
-    await shot(ben, "3-swaps-an-account");
-    await asks.getByRole("button", { name: "Cancel" }).click();
-    // The friend is still the one that was added.
-    await expect(ben.getByRole("region", { name: "Your friends" }).getByRole("listitem")).toHaveCount(1);
-    await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
-  } finally {
-    await posing.stop();
-    await world.end();
-  }
-});
-
 test("files of a conversation open with the one pass that both people there have", async ({ browser }) => {
   test.setTimeout(240_000);
   const world = new World(browser);
@@ -735,7 +705,7 @@ test("files of a conversation open with the one pass that both people there have
     await a.start();
     const ada = await a.founded("Book club", "Ada");
     const ben = await a.joined(await inviteOf(ada), "Book club", "Ben");
-    await befriend(ada, `ben@${a.host}`, ben, "Ada", "Ben");
+    await befriend(ada, ben, "Ada", "Ben");
     const shown: (string | undefined)[] = [];
     for (const page of [ada, ben]) {
       page.context().on("request", (r) => r.method() === "GET" && r.url().includes("/v1/media/") && shown.push(r.headers()["moose-pass"]));

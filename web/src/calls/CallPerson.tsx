@@ -58,10 +58,10 @@ export function Connection({ person }: { person: CallParticipant }) {
 }
 
 /// What `person` is called: "Joining…" until the engine says whose the device is.
-export function useName(person: CallParticipant | undefined): { name: string; address: string | undefined } {
+export function useName(person: CallParticipant | undefined): { name: string; id: string | undefined } {
   const known = useNamed(person);
-  if (!person?.identity) return { name: "Joining…", address: undefined };
-  return { name: known?.name ?? "Someone", address: known?.address };
+  if (!person?.identity) return { name: "Joining…", id: undefined };
+  return { name: known?.name ?? "Someone", id: person.identity };
 }
 
 /// A person's name; for another's, a button that opens their volume.
@@ -87,12 +87,12 @@ export function Muted() {
 
 const Person = memo(function Person({ device }: { device: string }) {
   const person = usePerson(device);
-  const { name, address } = useName(person);
+  const { name, id } = useName(person);
   if (!person) return null;
   const className = person.speaking ? "speaking" : person.joining ? "joining" : undefined;
   return (
     <li className={className}>
-      <Avatar name={name} of={address} size="small" />
+      <Avatar name={name} of={id} size="small" />
       <PersonName person={person} name={name} />
       <Verified person={person} />
       {person.speaking && <span className="visually-hidden">, speaking</span>}

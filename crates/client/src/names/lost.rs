@@ -8,12 +8,11 @@
 //!   the older one and send it ([`crate::Engine::names_lost`]);
 //! - by saying so, whoever else is there ([`crate::Engine::change_anew`]).
 //!
-//! Any other member who may change their own nickname may do so too, once
+//! Any other member who may change their own name may do so too, once
 //! three days went by in which no message brought a key
 //! ([`crate::Engine::name_anew`]): so a group whose key nobody holds, or a
 //! conversation of two, gets its names back. The entry writes that member's
-//! nickname again, which every release follows, and everyone is shown who
-//! named the key ([`crate::Engine::named_anew`]).
+//! name again, and everyone is shown who named the key ([`crate::Engine::named_anew`]).
 //!
 //! The first is taken as sure only where the log, which its members signed,
 //! has this account as its only member, with this device alone, and each
@@ -458,10 +457,9 @@ impl Names {
             .any(|a| self.renews_names_key(around.me(), &a.change))
     }
 
-    /// This member's own nickname written again, for the entry that names a
-    /// key on top of none and shows nobody another name: sealed as it is, or
-    /// as `[0]`, to be sealed under that key. None once that isn't theirs to
-    /// do.
+    /// This member's own name written again, for the entry that names a key
+    /// on top of none and shows nobody another name: sealed as `[0]` until
+    /// that key seals it. None once that isn't theirs to do.
     pub(crate) fn nickname_anew(
         &self,
         around: &Around<'_>,
@@ -472,14 +470,10 @@ impl Names {
             .filter(|&at| around.clock.given_ms() >= at)?;
         let me = around.me();
         let member = c.members.get(&me)?;
-        let sealed_nickname = match member.sealed_nickname.as_slice() {
-            [] => vec![0],
-            sealed => sealed.to_vec(),
-        };
         Some(Change::SetNickname(pb::SetNickname {
             member: me.to_vec(),
             nickname: names::other_placeholder(&member.nickname).to_owned(),
-            sealed_nickname,
+            sealed_nickname: vec![0],
         }))
     }
 

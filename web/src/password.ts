@@ -36,7 +36,7 @@ function letters(text: string): string {
 }
 
 /// Why `password` can't be a new password, or null when it can. `names`
-/// are the account's own names (its address and display name), which
+/// are the account's own names (what it signs in with, and what its person is called), which
 /// someone guessing tries first. Passwords chosen before these rules
 /// still unlock: only new ones are checked.
 export async function passwordProblem(password: string, names: string[]): Promise<string | null> {

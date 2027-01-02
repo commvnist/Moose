@@ -270,7 +270,7 @@ pub(crate) fn decode_b64(text: &str) -> Result<Vec<u8>, Failure> {
 }
 
 /// A public key, unpadded base64url.
-fn key(text: &str) -> Result<PublicKey, Failure> {
+pub(crate) fn key(text: &str) -> Result<PublicKey, Failure> {
     PublicKey::from_bytes(&decode_b64(text)?).map_err(|_| Failure::malformed())
 }
 
@@ -348,11 +348,11 @@ fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure
         .map_err(Failure::limited)
 }
 
-/// The canonical (lowercase) form of a user name.
+/// The canonical (lowercase) form of a login name.
 pub(crate) fn check_name(name: &str) -> Result<String, Failure> {
     address::parse_name(name).map_err(|_| {
         Failure::bad_request(
-            "A user name has 1 to 32 lowercase letters, digits, dots, dashes or underscores, starting and ending with a letter or digit.",
+            "A sign-in name has 1 to 32 lowercase letters, digits, dots, dashes or underscores, starting and ending with a letter or digit.",
         )
     })
 }

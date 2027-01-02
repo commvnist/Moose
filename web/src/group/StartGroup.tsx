@@ -35,7 +35,7 @@ export function StartGroup({ home, onClose }: { home: HomeScreen; onClose: () =>
         {home.friends.length > 0 ? (
           <PickFriends friends={home.friends} room={GROUP_SIZE - 1} chosen={chosen} onChange={setChosen} />
         ) : (
-          <p className="muted">A group is made of friends. Add one by their address under Friends first.</p>
+          <p className="muted">A group is made of friends. Add one by their friend link under Friends first.</p>
         )}
         {error && (
           <Notice kind="error">{error}</Notice>

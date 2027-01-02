@@ -9,7 +9,7 @@ doesn't exist.
 ## [Unreleased]
 
 **If you run a server:** update the server and the apps together. An older app
-can't open files with the new server. One server process now
+can't open files or older messages with the new server. One server process now
 serves a server, and Valkey is gone: `MOOSE_PROCESSES` and `MOOSE_VALKEY_URL`
 do nothing any more.
 
@@ -91,6 +91,11 @@ or before isn't carried over by it: install anew.
 - `moose-bot post` sends one message, a line or a file's text, as a bot and
   ends: for scripts and monitoring tools.
 - Each release has the bot program for Linux on x86-64 ready to download.
+- **The app says when your server keeps a removal from somebody:** if a
+  member's app goes on without knowing that a person, a device or a right was
+  taken away, others' apps send it that. Where it still doesn't know some minutes
+  later, you read "Your server keeps changes from some members", with their
+  names, until it does.
 - **A ban can suspend the account too,** on the server whose own community it
   is. The box is ticked when you ban somebody. Unbanning lets them in again.
 - **Ban who they brought:** when you ban somebody, the app offers to ban
@@ -137,6 +142,28 @@ or before isn't carried over by it: install anew.
 
 ### Changed
 
+- **The server can't read what people are called any more.** When you sign up you
+  choose two names: what people call you, which members and friends see and the
+  server doesn't, and what you sign in with, which only you and whoever runs the
+  server see. The name you sign in with stays as it is; the other you can change
+  under **Settings › Profile**, and it changes everywhere.
+- **You have one name in each community,** not a name and a nickname. Who may
+  change nicknames may change names.
+- **The server can't read automod's words and links any more.** Apps go by them
+  as before.
+- **Friends are added by a friend link,** or from a community or group you are
+  both in. Nobody can be looked up by a name or an address. Your friend link is
+  in your profile. Two people of one name are told apart by the start of
+  their account's id.
+- **An invite link also holds the key to the community's names,** so that who
+  joins can read them.
+- Friend requests and invitations to conversations no longer tell the server the
+  names in them.
+- **The server isn't told any more who reads which channel of your community.** Apps
+  ask for messages without signing in, with a pass that says only that its holder
+  may read there. What the server can still see is in
+  [What the server knows](docs/what-the-server-knows.md#reading). If your device's
+  clock is more than 5 minutes off, older messages may not load: the app says so.
 - **An update tries the new version on a copy of the database,** and goes back to
   the one before if it doesn't work. It needs room for that copy.
 - **An install asks whether new versions may install themselves at night.**

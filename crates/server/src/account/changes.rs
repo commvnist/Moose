@@ -1,12 +1,12 @@
 //! A step by request: a device that comes onto the account, one that leaves
-//! it, a new name. What takes the ways in or the vault's key along is a
+//! it. What takes the ways in or the vault's key along is a
 //! renewal (`renew`). And the account's chain as anybody may read it, and its
 //! end.
 
 use std::collections::BTreeMap;
 
-use moose_identity::chain::{AccountState, WayKind, step_hash};
-use moose_identity::ways::WayOrder;
+use axum::http::HeaderName;
+use moose_identity::chain::{AccountState, step_hash};
 
 use super::*;
 use sessions::Asking;
@@ -138,9 +138,7 @@ pub async fn delete(
     let mut tx = app.pool.begin().await?;
     lock_account(&mut tx, &name, &headers).await?;
     let chain = steps::named(&mut tx, &name).await?;
-    let either = [WayKind::Password, WayKind::Recovery];
-    let order = WayOrder::Delete;
-    if !ways::ordered(&app, &chain, order, &either, &signature, &challenge) {
+    if !ways::orders_deletion(&app, &chain, &signature, &challenge) {
         return Err(Failure::new(
             StatusCode::FORBIDDEN,
             ErrorCode::NotPermitted,
@@ -164,69 +162,56 @@ pub async fn delete(
 
 // -- The chain, for anybody ------------------------------------------------------
 
-fn shown(chain: &AccountState) -> Response {
+/// The header that says whether somebody signs in to the account here: `yes`
+/// or `no`.
+pub const SIGNS_IN: &str = "moose-signs-in";
+
+fn shown(chain: &AccountState, here: bool) -> Response {
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/x-protobuf"),
             (header::CACHE_CONTROL, "no-store"),
+            (
+                HeaderName::from_static(SIGNS_IN),
+                if here { "yes" } else { "no" },
+            ),
         ],
         chain.to_proto(0).encode_to_vec(),
     )
         .into_response()
 }
 
-/// `GET /.well-known/moose/id/{name}`: the chain of a user whose home is this
-/// server, as an `Account` (protobuf). Any site may read it.
-pub async fn by_name(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
-    // Names are stored lowercase; one that cannot exist is simply not found.
-    let name = address::parse_name(&name).unwrap_or_default();
-    let read = async {
-        let mut conn = app.pool.acquire().await?;
-        let here: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE name = $1)")
-                .bind(&name)
-                .fetch_one(&mut *conn)
-                .await?;
-        match here {
-            true => steps::named(&mut conn, &name).await.map(Some),
-            false => Ok::<_, ServerError>(None),
-        }
-    };
-    match read.await {
-        Ok(Some(chain)) => shown(&chain),
-        Ok(None) => no_such_thing(),
-        Err(e) => Failure::from(e).into_response(),
-    }
-}
-
-/// `GET /.well-known/moose/account/{id}`: the same by the account's id
-/// (unpadded base64url), for a device that isn't let in any more and looks for
-/// itself whether the account took it off. 410 for an account whose person
+/// `GET /.well-known/moose/account/{id}`: the chain of the account with this id
+/// (unpadded base64url), as an `Account` (protobuf). Any site may read it, and
+/// a device that isn't let in any more looks there whether the account took it
+/// off. Nobody is found by their login name. [`SIGNS_IN`] tells an account of
+/// this server's from one known by a log alone. 410 for an account whose person
 /// deleted it here, so that each device deletes what it kept.
 pub async fn by_id(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Ok(id) = key(&id) else {
         return no_such_thing();
     };
     let read = async {
-        let ordered: bool = sqlx::query_scalar(
+        let (ordered, here): (bool, bool) = sqlx::query_as(
             "SELECT EXISTS (SELECT 1 FROM closed_identities
-                            WHERE key_hash = sha256($1) AND ordered)",
+                            WHERE key_hash = sha256($1) AND ordered),
+                    EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)",
         )
         .bind(id.as_bytes().as_slice())
         .fetch_one(&app.pool)
         .await?;
-        Ok::<_, ServerError>((ordered, steps::held(&app.pool, &id).await?))
+        Ok::<_, ServerError>((ordered, here, steps::held(&app.pool, &id).await?))
     };
     match read.await {
-        Ok((true, _)) => Failure::new(
+        Ok((true, ..)) => Failure::new(
             StatusCode::GONE,
             ErrorCode::NotFound,
             "This account was deleted.",
         )
         .into_response(),
-        Ok((false, Some(chain))) => shown(&chain),
-        Ok((false, None)) => no_such_thing(),
+        Ok((false, here, Some(chain))) => shown(&chain, here),
+        Ok((false, _, None)) => no_such_thing(),
         Err(e) => Failure::from(e).into_response(),
     }
 }

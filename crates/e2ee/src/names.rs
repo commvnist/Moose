@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, community_entry::Change};
 
 use moose_crypto::keys::{PublicKey, random_bytes};
@@ -298,18 +299,31 @@ pub fn show(keys: &NamesKeys, field: Field, plain: &str, sealed: &[u8]) -> Strin
         .unwrap_or_else(|| PLACEHOLDER.to_owned())
 }
 
-/// A nickname as last set, plain or sealed; empty when it can't be read.
-pub fn open_nickname(keys: &NamesKeys, plain: &str, sealed: &[u8]) -> String {
-    if sealed.is_empty() {
-        return plain.to_owned();
-    }
+/// What a person is called, as they sealed it; empty where it can't be read.
+pub fn open_own_name(keys: &NamesKeys, sealed: &[u8]) -> String {
     keys.open_text(Field::Nickname, sealed).unwrap_or_default()
 }
 
-/// `community` with every name as [`show`] gives it, opened with `keys`.
+/// Seals what a person is called, which may be nothing.
+pub fn seal_own_name(key: &NamesKey, name: &str) -> Vec<u8> {
+    seal(key, Field::Nickname, name.as_bytes())
+}
+
+/// Automod's rules as they were sealed: none where they don't open, or break
+/// the limits that whoever wrote them was to keep.
+pub fn open_automod(keys: &NamesKeys, sealed: &[u8]) -> Option<Vec<pb::AutomodRule>> {
+    let rules = keys.open(Field::Automod, sealed)?;
+    let rules = pb::AutomodRules::decode(rules.as_slice()).ok()?;
+    moose_log::automod::check_limits(&rules).ok()?;
+    Some(rules.rules)
+}
+
+/// `community` with every name as [`show`] gives it, and automod's rules,
+/// opened with `keys`.
 pub fn shown(community: &Community, keys: &NamesKeys) -> Community {
     let mut c = community.clone();
     c.name = show(keys, Field::CommunityName, &c.name, &c.sealed_name);
+    c.automod = open_automod(keys, &c.sealed_automod);
     for category in c.categories.values_mut() {
         category.name = show(
             keys,
@@ -357,9 +371,10 @@ pub fn shown(community: &Community, keys: &NamesKeys) -> Community {
 }
 
 /// Seals every name `change` sets under `key`, leaving [`PLACEHOLDER`] in
-/// each non-empty plain field (an empty topic, nickname or reason stays
-/// empty: clearing one says nothing). A founding entry's own name is sealed
-/// only where the entry already names `key` (see [`new_key`]).
+/// each non-empty plain field (an empty topic or reason stays empty: clearing
+/// one says nothing). What a person is called is sealed though it is empty,
+/// and so are automod's rules though there are none. A founding entry's own
+/// name is sealed only where the entry already names `key` (see [`new_key`]).
 /// A field already sealed is left as it is, so a change sealed once and
 /// submitted again is not sealed twice.
 ///
@@ -394,8 +409,13 @@ pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) {
                 fill(Field::CommunityName, &mut c.name, &mut c.sealed_name);
             }
         }
-        Change::SetCommunity(c) if !community => {
-            fill_edit(Field::CommunityName, &mut c.name, &mut c.sealed_name);
+        Change::SetCommunity(c) => {
+            if !community {
+                fill_edit(Field::CommunityName, &mut c.name, &mut c.sealed_name);
+            }
+            if let Some(rules) = c.automod.take() {
+                c.sealed_automod = Some(seal(key, Field::Automod, &rules.encode_to_vec()));
+            }
         }
         Change::CreateCategory(c) => fill(Field::CategoryName, &mut c.name, &mut c.sealed_name),
         Change::EditCategory(c) => fill_edit(Field::CategoryName, &mut c.name, &mut c.sealed_name),
@@ -415,7 +435,10 @@ pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) {
         Change::Ban(c) => fill(Field::BanReason, &mut c.reason, &mut c.sealed_reason),
         Change::Kick(c) => fill(Field::Reason, &mut c.reason, &mut c.sealed_reason),
         Change::Timeout(c) => fill(Field::Reason, &mut c.reason, &mut c.sealed_reason),
-        Change::SetNickname(c) => fill(Field::Nickname, &mut c.nickname, &mut c.sealed_nickname),
+        Change::SetNickname(c) if c.sealed_nickname.is_empty() => {
+            c.sealed_nickname = seal_own_name(key, &c.nickname);
+            c.nickname = PLACEHOLDER.to_owned();
+        }
         _ => {}
     }
 }
@@ -427,19 +450,22 @@ pub fn writes_name(change: &Change, community: bool) -> bool {
     sealed != *change
 }
 
-/// `who`'s own nickname written again, for an entry that names a key and
-/// shows nobody another name: sealed as it is, or, where it was written
-/// plain or there is none, under the log's first key, which every release
-/// opens, or the newest of `held` where it lacks that. None where it holds
-/// none.
-pub fn nickname_again(log: &Community, held: &NamesKeys, who: &PublicKey) -> Option<Change> {
+/// `who`'s own name written again, for an entry that names a key and shows
+/// nobody another name: sealed as it is, or, where `held` doesn't open it and
+/// `name` is known, that under the newest of those. None where it holds none.
+pub fn nickname_again(
+    log: &Community,
+    held: &NamesKeys,
+    who: &PublicKey,
+    name: Option<&str>,
+) -> Option<Change> {
     let member = log.members.get(who)?;
-    let sealed_nickname = if member.sealed_nickname.is_empty() {
-        let first = held.get(&log.names_key_id?);
-        let key = first.or_else(|| held.newest(log))?;
-        seal(&key, Field::Nickname, member.nickname.as_bytes())
-    } else {
-        member.sealed_nickname.clone()
+    let sealed = &member.sealed_nickname;
+    let stands = held.open_text(Field::Nickname, sealed).is_some();
+    let sealed_nickname = match name {
+        Some(name) if !stands => seal_own_name(&held.newest(log)?, name),
+        None if sealed.is_empty() => seal_own_name(&held.newest(log)?, ""),
+        _ => sealed.clone(),
     };
     Some(Change::SetNickname(pb::SetNickname {
         member: who.to_vec(),
