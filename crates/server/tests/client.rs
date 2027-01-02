@@ -10612,6 +10612,18 @@ fn add_bot_with(
     })
 }
 
+/// The program of `bot`, connected once the owner added it by `add`.
+async fn added(server: &TestServer, owner_peer: &mut Peer, bot: &Person, add: Change) -> Peer {
+    assert!(owner_peer.engine.change(add, owner_peer.clock()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !server.app.community.is_bot(&bot.id()).await {
+        assert!(tokio::time::Instant::now() < deadline, "never added");
+        owner_peer.run_for(Duration::from_millis(50)).await;
+    }
+    let keys = keys_for(bot, &bot.device, bot.document_at("weather@bot.invalid", 1));
+    Peer::connect(server, keys, Intent::SignIn).await
+}
+
 #[tokio::test]
 async fn a_bot_added_to_one_channel_reads_and_answers_there_and_nowhere_else() {
     use moose_core::permissions::Permissions as P;
@@ -10634,16 +10646,10 @@ async fn a_bot_added_to_one_channel_reads_and_answers_there_and_nowhere_else() {
     };
     owner_peer.ready(ops).await;
     let bot = Person::new();
-    let keys = keys_for(&bot, &bot.device, bot.document_at("weather@bot.invalid", 1));
-    let mut bot_peer = Peer::connect(&server, keys, Intent::SignIn).await;
     let grant = P::VIEW_CHANNEL
         .union(P::SEND_MESSAGES)
         .union(P::READ_MESSAGE_HISTORY);
-    assert!(
-        owner_peer
-            .engine
-            .change(add_bot(&bot, ops, grant), owner_peer.clock())
-    );
+    let mut bot_peer = added(&server, &mut owner_peer, &bot, add_bot(&bot, ops, grant)).await;
     alongside(&mut owner_peer, bot_peer.ready(ops)).await;
     owner_peer.send(general, "not for bots").await;
     owner_peer.send(ops, "deploy?").await;
@@ -10671,17 +10677,15 @@ async fn a_bot_running_while_it_is_taken_out_and_added_again_reads_on() {
     use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let bot = Person::new();
-    let keys = keys_for(&bot, &bot.device, bot.document_at("weather@bot.invalid", 1));
-    let mut bot_peer = Peer::connect(&server, keys, Intent::SignIn).await;
     let add = || add_bot(&bot, general, P::VIEW_CHANNEL.union(P::SEND_MESSAGES));
-    let now = owner_peer.clock();
-    assert!(owner_peer.engine.change(add(), now));
+    let mut bot_peer = added(&server, &mut owner_peer, &bot, add()).await;
     alongside(&mut owner_peer, bot_peer.ready(general)).await;
 
     let kick = Change::Kick(pb::Kick {
         member: bot.id().to_vec(),
         ..Default::default()
     });
+    let now = owner_peer.clock();
     assert!(owner_peer.engine.change(kick, now));
     owner_peer.run_for(Duration::from_millis(500)).await;
     owner_peer.send(general, "while out").await;
@@ -10734,14 +10738,12 @@ async fn bot_in(
     use moose_core::permissions::Permissions as P;
     let bot = Person::new();
     let secret = moose_core::bot_commands::CommandSecret::generate();
-    let keys = keys_for(&bot, &bot.device, bot.document_at("weather@bot.invalid", 1));
-    let mut bot_peer = Peer::connect(server, keys, Intent::SignIn).await;
     let grant = P::VIEW_CHANNEL
         .union(P::SEND_MESSAGES)
         .union(P::READ_MESSAGE_HISTORY);
     let commands = [("weather".to_owned(), "Today's forecast".to_owned())];
     let add = add_bot_with(&bot, channel, grant, secret.public(), &commands);
-    assert!(owner_peer.engine.change(add, owner_peer.clock()));
+    let mut bot_peer = added(server, owner_peer, &bot, add).await;
     alongside(owner_peer, bot_peer.ready(channel)).await;
     (bot, bot_peer, secret)
 }

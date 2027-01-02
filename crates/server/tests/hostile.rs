@@ -188,7 +188,7 @@ async fn nobody_from_outside_is_answered_what_members_are() {
     let mut scene = scene(1).await;
     let (mut outside, _) = Client::login(&scene.server, &Person::new()).await;
     let requests = every_request();
-    assert!(requests.len() > 50, "{}", requests.len());
+    assert!(requests.len() > 40, "{}", requests.len());
     let of_members = |request: &&Request| requests_table::of(request).who == Who::Members;
     for request in requests.iter().filter(of_members) {
         let refused = outside.request(request.clone()).await;
@@ -384,10 +384,12 @@ async fn an_unban_doesnt_end_the_operators_suspension() {
             .await
             .unwrap();
     }
-    let still: bool = sqlx::query_scalar("SELECT suspended_at IS NOT NULL FROM home_accounts")
-        .fetch_one(&scene.server.pool)
-        .await
-        .unwrap();
+    let still: bool = sqlx::query_scalar(
+        "SELECT suspended_at IS NOT NULL FROM home_accounts WHERE name = 'mallory'",
+    )
+    .fetch_one(&scene.server.pool)
+    .await
+    .unwrap();
     assert!(still);
 }
 

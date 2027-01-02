@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
-use moose_core::address::Host;
 use moose_server::doors::{self, Door};
 use sha2::{Digest, Sha256};
 

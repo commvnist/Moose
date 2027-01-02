@@ -33,7 +33,7 @@ public class RoutesTest {
         assertEquals("https://b.example/invite#AbC&name=Ada", Routes.serverToOpen("https://b.example/invite#AbC&name=Ada"));
         assertEquals("https://b.example/invite#AbC&name=Ada!" + door, Routes.serverToOpen("https://b.example/" + door + "/invite#AbC&name=Ada"));
         for (String text : new String[] {
-            "https://b.example/claim#AbC", "https://b.example/friend#AbC", "https://b.example/join?server=c.example#AbC", "https://b.example/move",
+            "https://b.example/claim#AbC", "https://b.example/friend#AbC",
             "https://b.example/v1/x", "https://b.example/?open=x", "https://b.example/#x", "https://b.example/invite", "https://b.example/invite?x=1#AbC",
             "https://b.example/" + door + "/", "http://b.example/", "https://ada:pw@b.example/", "https://localhost/", "file:///invite#AbC", "b.example", "", null,
         }) {
@@ -115,22 +115,18 @@ public class RoutesTest {
             HOME, "https://chat.example/no-such-file.js", "https://chat.example/v1/x", "https://203.0.61.5/",
             "http://chat.example/", "https://localhost.example/", "data:text/html,x", null,
         }) {
-            assertTrue(url, Routes.refused(true, url, false));
-            assertTrue(url, Routes.refused(true, url, true));
+            assertTrue(url, Routes.refused(true, url));
             // What a page loads: calls to the server, pictures.
-            assertFalse(url, Routes.refused(false, url, false));
-            assertFalse(url, Routes.refused(false, url, true));
+            assertFalse(url, Routes.refused(false, url));
         }
-        // Capacitor answers the setup page, in the app's own view alone.
-        assertFalse(Routes.refused(true, SETUP, false));
-        assertTrue(Routes.refused(true, SETUP, true));
+        // Capacitor answers the setup page.
+        assertFalse(Routes.refused(true, SETUP));
     }
 
     @Test
     public void anAppPageMovesToLinksNotToOtherSites() {
         assertTrue(Routes.mayNavigate(HOME, "https://chat.example/"));
         assertTrue(Routes.mayNavigate(HOME, "https://home.example/friend#ada.key"));
-        assertTrue(Routes.mayNavigate(HOME, "https://home.example/join?server=chat.example#code"));
         assertTrue(Routes.mayNavigate(HOME, "https://b.example/invite#code"));
         assertFalse(Routes.mayNavigate(HOME, "https://news.example/"));
         assertFalse(Routes.mayNavigate(HOME, "https://news.example/article"));
@@ -142,9 +138,7 @@ public class RoutesTest {
     public void aLinkInTheOpenAppAsksFirstAndTheAppsOwnWayToAServerDoesNot() {
         assertTrue(Routes.asksFirst(HOME, "https://b.example/invite#code"));
         assertTrue(Routes.asksFirst(HOME, "https://chat.example/invite#code"));
-        assertTrue(Routes.asksFirst(HOME, "https://b.example/join?server=chat.example#code"));
         assertFalse(Routes.asksFirst(HOME, HOME));
-        assertFalse(Routes.asksFirst("https://b.example/invite#code", "https://chat.example/join?server=b.example#code"));
         assertFalse(Routes.asksFirst("https://b.example/invite#code", "https://c.example/invite#code"));
         assertFalse(Routes.asksFirst(SETUP, "https://b.example/invite#code"));
     }
@@ -163,7 +157,7 @@ public class RoutesTest {
         assertEquals("https://chat.example/invite#AbC", Routes.linkFromAppLink("moose://chat.example/invite#AbC"));
         assertEquals("https://chat.example:8443/claim#tok", Routes.linkFromAppLink("moose://chat.example:8443/claim#tok"));
         for (String text : new String[] {
-            "moose://chat.example/", "moose://chat.example/invite", "moose://chat.example/join#code",
+            "moose://chat.example/", "moose://chat.example/invite", "moose://chat.example/link#code",
             "moose://chat.example/invite?x=1#AbC", "moose://user:pw@chat.example/invite#AbC",
             "moose://evil.example%2fchat.example/invite#AbC", "moose:invite#AbC", "moose:///invite#AbC",
             "moose://localhost/invite#AbC", "https://chat.example/invite#AbC", "", null,
@@ -198,7 +192,6 @@ public class RoutesTest {
             "https://chat.example/{D}/invite#AbC!{D}",
             "https://chat.example/{D}/#x",
             "https://chat.example/{D}/?x=1",
-            "https://chat.example/{D}/join?server=b.example#AbC",
             "https://chat.example/{D}/link#x",
             "https://chat.example/{D}/v1/x#y",
             "https://chat.example/{D}//invite#AbC",
@@ -215,41 +208,11 @@ public class RoutesTest {
     }
 
     @Test
-    public void thePageOfAMoveAndANewDevicesLinkOpenNowhere() {
-        for (String page : new String[] { "https://b.example/move", behind("https://b.example/move#!{D}"), "https://b.example/link#id.key" }) {
-            assertFalse(page, Routes.isAppPage(page));
-            assertFalse(page, Routes.mayNavigate(HOME, page));
-            assertFalse(page, Routes.mayNavigate(SETUP, page));
-        }
-    }
-
-    /** The same lists as in routes.test.js. */
-    @Test
-    public void onlyAnAppsFrontPageOpensTheWindowAnAccountMovesIn() {
-        assertTrue(Routes.mayMove(HOME, "https://b.example/move"));
-        assertTrue(Routes.mayMove(HOME, behind("https://b.example/move#!{D}")));
-        for (String to : new String[] {
-            "https://chat.example/move",
-            "https://b.example/",
-            "https://b.example/move/x",
-            "https://b.example/move?x=1",
-            "https://b.example/move#x",
-            "https://b.example/{D}/move",
-            "http://b.example/move",
-            "https://user:pw@b.example/move",
-            "https://localhost/move",
-            "javascript:alert(1)//move",
-            "",
-            null,
-        }) {
-            assertFalse(to, Routes.mayMove(HOME, to == null ? null : behind(to)));
-        }
-        String move = "https://b.example/move";
-        for (String from : new String[] { SETUP, "https://chat.example/invite#x", "https://chat.example/v1/x", "https://c.example/move", null }) {
-            assertFalse(from, Routes.mayMove(from, move));
-        }
-        assertFalse(Routes.mayNavigate(move, "https://c.example/invite#x"));
-        assertFalse(Routes.mayNavigate(move, "https://b.example/"));
+    public void aNewDevicesLinkOpensNowhere() {
+        String page = "https://b.example/link#id.key";
+        assertFalse(Routes.isAppPage(page));
+        assertFalse(Routes.mayNavigate(HOME, page));
+        assertFalse(Routes.mayNavigate(SETUP, page));
     }
 
     @Test
@@ -259,18 +222,6 @@ public class RoutesTest {
         for (String page : new String[] { null, HOME, "https://localhost.example/", "https://localhost:8443/", "http://localhost/" }) {
             assertFalse(page, Routes.isSetup(page));
         }
-    }
-
-    /** From a private server's invite to the person's own server: the door at the link's end is the other server's. */
-    @Test
-    public void theWayFromAPrivateInviteHomeKeepsItsDoor() {
-        String invite = behind("https://b.example/invite#code!{D}");
-        String home = behind("https://chat.example/join?server=b.example#code!{D}");
-        assertEquals(home, Routes.pageOf(home));
-        assertTrue(Routes.isAppPage(home));
-        assertTrue(Routes.mayNavigate(invite, home));
-        assertFalse(Routes.asksFirst(invite, home));
-        assertTrue(Routes.asksFirst(HOME, home));
     }
 
     @Test

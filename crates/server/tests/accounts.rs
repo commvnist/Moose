@@ -2243,13 +2243,14 @@ async fn a_member_whose_account_is_suspended_or_deleted_does_not_sign_in() {
 /// People find each other, and sign in, by the name an account was made with.
 #[tokio::test]
 async fn an_account_keeps_its_address() {
-    let (server, _owner, _client) = founded_with_invite(b"welcome", 0).await;
+    let (server, _owner, _client) = founded_with_invite(b"code", 0).await;
     let http = Http::new(&server);
     let alice = Person::new();
     let here = format!("alice@{DOMAIN}");
-    let made = password_register(&http, "alice", "pw", &alice, invite_admission(b"welcome")).await;
+    let made = password_register(&http, "alice", "pw", &alice, invite_admission(b"code")).await;
     let token = token_of(&made);
     assert_eq!(prove(&http, &token, &alice.device).await, 204);
+    joins(&server, &alice, alice.document_at(&here, 1)).await;
     let named = [format!("anna@{DOMAIN}"), "alice@elsewhere.example".into()];
     for (version, address) in (2..).zip(&named) {
         let other = document_listing(&alice, address, version, &[], &alice.recovery);

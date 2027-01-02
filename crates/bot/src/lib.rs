@@ -1463,6 +1463,7 @@ mod tests {
             incoming: &incoming,
             forward: None,
             waiting: BTreeMap::new(),
+            awaits_adding: &mut false,
             post: None,
         };
         let (done, given) = mpsc::unbounded_channel();

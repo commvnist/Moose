@@ -34,7 +34,7 @@ const ASKS = WINDOWS && !SILENT_ON_WINDOWS;
 /// one; for an AppImage, for the new one beside the old one.
 const ROOM_GB = WINDOWS ? 1 : 0.5;
 
-/// The account may be moving in a window of its own.
+/// Whether the app shows anything.
 const seen = () => BrowserWindow.getAllWindows().some((one) => one.isVisible());
 
 /**

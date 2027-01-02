@@ -446,8 +446,14 @@ test.describe.serial("the desktop app", () => {
     const { page } = erin;
     const rail = page.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: "Add a server" }).click();
-    await page.getByLabel("Invite link").fill(inviteB);
-    await page.getByRole("button", { name: "Continue" }).click();
+    const adding = page.getByRole("dialog", { name: "Add a server" });
+    // The server's address alone joins nothing, and says so.
+    await adding.getByLabel("Invite link").fill(new URL(ORIGIN_B).host);
+    await adding.getByRole("button", { name: "Continue" }).click();
+    await expect(adding.getByRole("status")).toContainText("you need an invite link");
+    // Without the http:// it is an invite all the same.
+    await adding.getByLabel("Invite link").fill(inviteB.replace("http://", ""));
+    await adding.getByRole("button", { name: "Continue" }).click();
     await page.getByRole("button", { name: /^Open / }).click();
     await expect(page.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
     expect(page.url()).toBe(inviteB);
@@ -457,55 +463,8 @@ test.describe.serial("the desktop app", () => {
     await expect(rail.getByRole("button", { name: /another server/ })).toHaveCount(0);
   });
 
-  test("an account moves its home in a window of its own, and the app opens it there from then on", async () => {
+  test("the menu brings back a window that was closed to the tray", async () => {
     const { app, page } = erin;
-    const rail = page.getByRole("navigation", { name: "Servers" });
-    await rail.getByRole("button", { name: "Add a server" }).click();
-    const adding = page.getByRole("dialog", { name: "Add a server" });
-    // The server's address alone joins nothing, and says so.
-    await adding.getByLabel("Invite link").fill(new URL(ORIGIN_B).host);
-    await adding.getByRole("button", { name: "Continue" }).click();
-    await expect(adding.getByRole("status")).toContainText("you need an invite link");
-    // Without the http:// it is an invite all the same.
-    await adding.getByLabel("Invite link").fill(inviteB.replace("http://", ""));
-    await adding.getByRole("button", { name: "Continue" }).click();
-    await page.getByRole("button", { name: "Join with the account you have" }).click();
-    await page.getByRole("dialog", { name: "Join Chess club" }).getByRole("button", { name: "Join Chess club" }).click();
-    await expect(page.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
-    await rail.getByRole("button", { name: /^Home/ }).click();
-
-    await page.getByRole("button", { name: /^Settings/ }).first().click();
-    await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
-    await page.getByRole("button", { name: "Move home…" }).click();
-    const dialog = page.getByRole("dialog", { name: "Move home" });
-    await dialog.getByRole("button", { name: "Make this my home" }).click();
-    const agreeing = page.getByRole("dialog", { name: /^Make .* your home\?$/ });
-    await agreeing.getByLabel("Your password").fill("battery staple horse");
-    await agreeing.getByRole("button", { name: "Next" }).click();
-    const opening = app.waitForEvent("window");
-    await page.getByRole("button", { name: "Hand over my account" }).click();
-    const moving = await opening;
-    await expect(moving.getByText(ORIGIN, { exact: true })).toBeVisible({ timeout: 30_000 });
-    await moving.getByRole("button", { name: "Move it here" }).click();
-    await moving.getByLabel("Choose a password").fill("staple horse battery wagon");
-    await moving.getByRole("button", { name: "Move here" }).click();
-    await expect(moving.getByRole("heading", { name: /Chess club|Book club/ })).toBeVisible({ timeout: 60_000 });
-    expect(new URL(moving.url()).origin).toBe(ORIGIN_B);
-    expect(await entry(moving)).toBe(PACKAGED_ENTRY);
-    await expect(dialog.getByRole("status")).toContainText(`@${DOMAIN_B} now.`, { timeout: 60_000 });
-    await dialog.getByRole("button", { name: "Done" }).click();
-    await page.keyboard.press("Escape");
-
-    // The old home's page leads to the first page, with the new one filled in.
-    await page.getByRole("button", { name: "Sign in there" }).first().click();
-    await expect(page.getByLabel("Server address or link")).toHaveValue(`${ORIGIN_B}/`);
-    await expect(page.getByRole("button", { name: `Open ${new URL(ORIGIN_B).host}` })).toBeVisible();
-    expect(await opened(app)).toEqual([]);
-    await moving.close();
-    await page.getByRole("button", { name: "Continue" }).click();
-    await expect(page.getByRole("heading", { name: /Chess club|Book club/ })).toBeVisible({ timeout: 60_000 });
-
-    // The menu brings back a window that was closed to the tray.
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].hide());
     await fileMenu(app, "Open a Server or Link…");
     expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible())).toBe(true);

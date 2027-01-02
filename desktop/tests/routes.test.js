@@ -7,11 +7,9 @@ import {
   isAppOrigin,
   isAppPage,
   isAppRoot,
-  isMovePage,
   linkFromAppLink,
   linkingAt,
   linkToOpen,
-  mayMove,
   mayNavigate,
   serverToOpen,
   typedLink,
@@ -51,7 +49,6 @@ test("plain HTTP runs the app only on this machine", () => {
 test("an app page moves to links, not to other sites", () => {
   const at = (/** @type {string} */ href) => mayNavigate(HOME, new URL(href));
   assert.ok(at("https://chat.example/"));
-  assert.ok(at("https://home.example/join?server=chat.example#code"));
   assert.ok(at("https://home.example/friend#ada.key"));
   assert.ok(at("https://b.example/invite#code"));
   assert.ok(!at("https://news.example/"));
@@ -106,7 +103,6 @@ test("a link with a door opens the page's own address, which no request carries 
     "https://chat.example/{D}/invite#AbC!{D}",
     "https://chat.example/{D}/#x",
     "https://chat.example/{D}/?x=1",
-    "https://chat.example/{D}/join?server=b.example#AbC",
     "https://chat.example/{D}/link#x",
     "https://chat.example/{D}/v1/x#y",
     "https://chat.example/{D}//invite#AbC",
@@ -174,7 +170,7 @@ test("a page of the app opens another server at its front page or an invite, and
     assert.equal(serverToOpen(text)?.href, page, text);
   }
   for (const text of [
-    "https://b.example/claim#AbC", "https://b.example/friend#AbC", "https://b.example/join?server=c.example#AbC", "https://b.example/move",
+    "https://b.example/claim#AbC", "https://b.example/friend#AbC",
     "https://b.example/v1/x", "https://b.example/?open=x", "https://b.example/#x", "https://b.example/invite", "https://b.example/invite?x=1#AbC",
     behind("https://b.example/{D}/"), "http://b.example/", "http://b.example/invite#AbC", "https://ada:pw@b.example/", "moose-app://setup/", "file:///invite#AbC",
     "javascript:alert(1)//invite#AbC", "b.example", "",
@@ -198,34 +194,6 @@ test("a new device's link is known for what it is, and opens nothing here", () =
   for (const text of ["chat.example", "chat.example/link", "https://chat.example/invite#x", "javascript:alert(1)//link#x", ""]) {
     assert.equal(linkingAt(text), null, text);
   }
-});
-
-test("only an app's front page opens the window an account moves in, and no page moves to it", () => {
-  const to = (/** @type {string} */ href) => mayMove(HOME, new URL(behind(href)));
-  assert.ok(to("https://b.example/move"));
-  assert.ok(to("https://b.example/move#!{D}"));
-  for (const href of [
-    "https://chat.example/move",
-    "https://b.example/",
-    "https://b.example/move/x",
-    "https://b.example/move?x=1",
-    "https://b.example/move#x",
-    "https://b.example/{D}/move",
-    "http://b.example/move",
-    "https://user:pw@b.example/move",
-    "moose-app://setup/move",
-  ]) {
-    assert.ok(!to(href), href);
-  }
-  const move = new URL("https://b.example/move");
-  for (const from of [SETUP, new URL("https://chat.example/invite#x"), new URL("https://chat.example/v1/x"), move]) {
-    assert.ok(!mayMove(from, move), from.href);
-  }
-  for (const from of [HOME, SETUP, new URL("https://b.example/")]) assert.ok(!mayNavigate(from, move), from.href);
-  assert.ok(!mayNavigate(move, new URL("https://c.example/invite#x")));
-  assert.ok(!mayNavigate(move, new URL("https://b.example/")));
-  assert.ok(mayNavigate(move, move), "its Reload button");
-  assert.ok(isMovePage(move) && !isAppPage(move));
 });
 
 test("an app page moves to another server's root only with its door", () => {

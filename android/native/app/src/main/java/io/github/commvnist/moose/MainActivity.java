@@ -36,7 +36,6 @@ public class MainActivity extends BridgeActivity {
     private RoomWatch room;
     private InCall call;
     private HomeNetwork home;
-    private MoveWindow move;
     private ServersBridge others;
     private Runnable closeHung = () -> {};
 
@@ -78,11 +77,9 @@ public class MainActivity extends BridgeActivity {
         call = new InCall(this, bridge.getWebView(), questions, () -> room.left(), () -> room.restart());
         getOnBackPressedDispatcher().addCallback(this, client.back());
         home = new HomeNetwork(this, bridge.getWebView(), questions);
-        move = new MoveWindow(this, bridge.getWebView(), client, servers, home);
-        client.setMove(move);
-        AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions, call::allowed, move);
+        AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions, call::allowed);
         bridge.getWebView().setWebChromeClient(chrome);
-        room = new RoomWatch(this, bridge.getWebView(), () -> chrome.choosing() || move.open(), () -> !servers.hold());
+        room = new RoomWatch(this, bridge.getWebView(), chrome::choosing, () -> !servers.hold());
         client.onPageEnd(room::pageEnded);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             Hung hung = new Hung(this, room::restart);
@@ -90,7 +87,7 @@ public class MainActivity extends BridgeActivity {
             closeHung = hung::close;
         }
         // The page needs none of these: no files, no content providers, no
-        // location, no windows opened by script but the one MoveWindow lets it.
+        // location, no windows opened by script.
         WebSettings settings = bridge.getWebView().getSettings();
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
@@ -103,7 +100,6 @@ public class MainActivity extends BridgeActivity {
             saves.abortAll();
             chrome.pageStarted();
             call.end();
-            move.pageStarted();
             home.opened(bridge.getWebView().getUrl());
         });
         bridge.getWebView().addJavascriptInterface(new FilesBridge(saves), "mooseFiles");
@@ -173,7 +169,6 @@ public class MainActivity extends BridgeActivity {
         super.onStart();
         LineService.start(this);
         updates.check();
-        move.started();
         room.started();
         String shown = Routes.appOrigin(bridge.getWebView().getUrl());
         if (shown != null) {
@@ -186,8 +181,7 @@ public class MainActivity extends BridgeActivity {
         ContextCompat.registerReceiver(this, arrivals, new IntentFilter(PushReceiver.ARRIVED), ContextCompat.RECEIVER_NOT_EXPORTED);
         // The microphone may have been allowed in the settings meanwhile.
         call.allowed();
-        // It may load the page anew, which would end a move.
-        if (!move.open()) home.opened(bridge.getWebView().getUrl());
+        home.opened(bridge.getWebView().getUrl());
     }
 
     @Override
@@ -216,14 +210,12 @@ public class MainActivity extends BridgeActivity {
         int percent = Math.round(now.fontScale * 100);
         WebSettings settings = bridge.getWebView().getSettings();
         if (settings.getTextZoom() != percent) settings.setTextZoom(percent);
-        move.textSized(percent);
     }
 
     @Override
     public void onDestroy() {
         call.end();
         closeHung.run();
-        move.destroyed();
         home.destroyed();
         super.onDestroy();
         room.destroyed();
@@ -240,12 +232,6 @@ public class MainActivity extends BridgeActivity {
 
     /** `agreed`: the person just agreed to leave the page for it. */
     private void take(Intent intent, boolean agreed) {
-        // The app's icon leads back to an account that is being moved. All else ends that, once the person agrees.
-        if (move.open()) {
-            String to = place(intent) != null ? place(intent) : linkIn(intent);
-            if (to != null || ACTION_SERVERS.equals(intent.getAction())) move.leave(to, yes -> take(intent, yes));
-            return;
-        }
         if (place(intent) != null) {
             openPlace(intent, place(intent), agreed);
             return;

@@ -69,40 +69,6 @@ test("a link with a door in the page opens in the app, at the page's own address
   expect(asked.filter((url) => url.includes(DOOR))).toEqual([]);
 });
 
-test("the way from a private server's invite to one's own server keeps the other's door, and tells it to nobody", async () => {
-  const way = `${origin}/join?server=friend.example#AbC!${DOOR}`;
-  await page.evaluate((href) => location.assign(href), way);
-  await page.waitForURL((url) => url.pathname === "/join");
-  expect(await page.evaluate(() => typeof (globalThis as { mooseDesktop?: object }).mooseDesktop)).toBe("object");
-  expect(page.url()).toBe(way);
-  expect(asked.filter((url) => url.includes(DOOR))).toEqual([]);
-  await page.evaluate((href) => location.assign(href), `${origin}/${DOOR}/invite#AbC`);
-  await page.waitForURL(`${origin}/invite#AbC!${DOOR}`);
-});
-
-test("a window opens for an account that moves, by its name and its page alone", async () => {
-  await page.evaluate(() => history.replaceState(null, "", "/"));
-  await app.evaluate(({ shell }) => void Object.assign(shell, { openExternal: async () => undefined }));
-  const to = `http://b.localhost:${new URL(origin).port}/move`;
-  const opens = (url: string, name: string) => page.evaluate(([url, name]) => window.open(url, name) !== null, [url, name]);
-  expect(await opens(to, "_blank")).toBe(false);
-  expect(await opens(to, "other")).toBe(false);
-  expect(await opens(to.replace("/move", "/"), "move:1")).toBe(false);
-  expect(await opens(`${origin}/move`, "move:1")).toBe(false);
-  const opening = app.waitForEvent("window");
-  expect(await opens(`${to}#!${DOOR}`, "move:2")).toBe(true);
-  const moving = await opening;
-  // The app's own page, which reaches the page that opened it, and has the server's door from its address alone.
-  await expect(moving.getByText("Waiting for your account…")).toBeVisible();
-  expect(await moving.evaluate(() => [window.opener !== null, typeof (globalThis as { mooseDesktop?: object }).mooseDesktop, typeof (globalThis as { require?: unknown }).require])).toEqual([true, "object", "undefined"]);
-  // It can go nowhere else.
-  await moving.evaluate(() => location.assign("http://c.localhost/invite#x")).catch(() => undefined);
-  await new Promise((done) => setTimeout(done, 300));
-  expect(new URL(moving.url()).pathname).toBe("/move");
-  expect(asked.filter((url) => url.startsWith("/move") || url.startsWith(`/${DOOR}/move`))).toEqual([]);
-  await moving.close();
-});
-
 type Bridge = { mooseDesktop: { servers: { signedIn(): void; show(to: string): void; forget(origin: string): void } } };
 
 test("a server is kept once its page says that somebody is signed in, and taken off only on the first page", async () => {

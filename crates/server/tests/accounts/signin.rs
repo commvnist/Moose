@@ -1,7 +1,7 @@
 //! What a sign-in alone can't have done: linking, renewing and a move.
 
 use super::*;
-use moose_core::account::{DeviceOrder, RecoveryOrder};
+use moose_core::account::DeviceOrder;
 use moose_core::address::Host;
 
 fn here() -> Host {

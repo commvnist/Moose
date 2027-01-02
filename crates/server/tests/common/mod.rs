@@ -913,9 +913,12 @@ pub async fn account_for(pool: &PgPool, document: &Signed) {
 }
 
 /// As [`account_for`], for the person whose device `engine` runs.
-pub async fn account_for_engine(pool: &PgPool, engine: &moose_client::Engine) {
+pub fn account_for_engine<'a>(
+    pool: &'a PgPool,
+    engine: &moose_client::Engine,
+) -> impl Future<Output = ()> + use<'a> {
     let state = pb::ClientState::decode(engine.snapshot().as_slice()).unwrap();
-    account_for(pool, &state.document.unwrap()).await;
+    async move { account_for(pool, &state.document.unwrap()).await }
 }
 
 /// Makes `person` an account of `server` named `name`, as an invite to its

@@ -14,6 +14,9 @@ use tokio::time::Instant;
 
 use crate::{BotError, Config, Incoming, now_ms, run_connected, waits_in};
 
+const NOT_ADDED: &str =
+    "This bot isn't in the community: an admin adds it by its card (`moose-bot card`).";
+
 /// How long after signing in, and after the last change to the community,
 /// the log may still be on its way: only then is a channel or a right that
 /// isn't there said to be missing.
@@ -124,10 +127,7 @@ impl Post {
     /// The channel the text goes to, or why there is none.
     fn target(&self, engine: &Engine) -> Result<Id, String> {
         if !engine.is_member() {
-            return Err(
-                "This bot isn't in the community: an admin adds it by its card (`moose-bot card`)."
-                    .into(),
-            );
+            return Err(NOT_ADDED.into());
         }
         let wanted = self.channel.strip_prefix('#').unwrap_or(&self.channel);
         let channels = engine.text_channels();

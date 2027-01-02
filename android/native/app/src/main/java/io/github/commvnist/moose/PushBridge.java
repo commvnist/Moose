@@ -127,7 +127,7 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
     private final Map<String, Asked> open = new HashMap<>();
     /** When the distributor that last answered for an origin was installed. */
     private final Map<String, Long> installs = new HashMap<>();
-    /** The distributor of the page that ended its pushes last: that of an account which moves goes on to the next one's. */
+    /** The distributor of the page that ended its pushes last: the next page's go on with it. */
     private String last;
     /** Whether Android answered for the person, who refused for good. */
     private boolean refused;

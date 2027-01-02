@@ -8,7 +8,7 @@
 // is refused. Which screen is shared is the person's pick (main.js `pickScreen`).
 // And which pages reach the system's key store (keys.js).
 
-import { isAppPage, isMovePage } from "./setup/routes.js";
+import { isAppPage } from "./setup/routes.js";
 
 /** @typedef {"audio" | "video" | "unknown"} MediaType */
 
@@ -79,7 +79,7 @@ export function pageOrigin(
   const origin = originOf(frame.url);
   if (origin === null || origin !== frame.origin || !appOrigins.has(origin)) return null;
   const url = new URL(frame.url);
-  return isAppPage(url) || isMovePage(url) ? origin : null;
+  return isAppPage(url) ? origin : null;
 }
 
 /// The Electron accelerator for a mute key as the page stores it

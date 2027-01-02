@@ -38,7 +38,7 @@ import { idleClock } from "./idle.js";
 import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { inLocksPlace, mayWrite } from "./lock.js";
-import { isAppOrigin, isAppPage, isAppRoot, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf, serverToOpen } from "./setup/routes.js";
+import { isAppOrigin, isAppPage, isAppRoot, linkFromAppLink, mayNavigate, pageOf, serverToOpen } from "./setup/routes.js";
 import { freeSpace } from "./space.js";
 import { ANY, dropOld, keepSpare, keptOf, mendDatabases, nameOf, refused, tellMended, toldOf } from "./mend.js";
 import { inSight, LEAST, sizeOn } from "./size.js";
@@ -573,27 +573,10 @@ const PAGE = {
 /// What a window has behind its page until that is drawn: `--canvas` of web/src/tokens.css.
 const ground = () => (nativeTheme.shouldUseDarkColors ? "#16161b" : "#ffffff");
 
-/// The windows accounts move in that are still to load, each with the one
-/// address it was opened for.
-/** @type {WeakMap<Electron.WebContents, string>} */
-const moves = new WeakMap();
-
 function guard(/** @type {Electron.WebContents} */ contents) {
-  contents.setWindowOpenHandler(({ url, frameName }) => {
-    // An account moving home, between two pages of the app. It opens by the
-    // name the app's page gives it, which no link in a message has.
-    const [from, to] = [URL.parse(contents.getURL()), URL.parse(url)];
-    if (from && to && frameName.startsWith("move:") && appOrigins.has(from.origin) && mayMove(from, to)) {
-      appOrigins.add(to.origin);
-      return { action: "allow", overrideBrowserWindowOptions: { width: 900, height: 800, minWidth: 420, minHeight: 520, title: APP, backgroundColor: ground(), webPreferences: PAGE } };
-    }
+  contents.setWindowOpenHandler(({ url }) => {
     openOutside(url);
     return { action: "deny" };
-  });
-  contents.on("did-create-window", (window, { url }) => {
-    moves.set(window.webContents, new URL(url).href);
-    // Without its page it is an empty window, and the page that opened it waits until it is closed.
-    window.webContents.on("render-process-gone", () => setImmediate(() => window.isDestroyed() || window.destroy()));
   });
   contents.on("will-attach-webview", (event) => event.preventDefault());
   // A link holds secrets, so only its server is named.
@@ -601,9 +584,6 @@ function guard(/** @type {Electron.WebContents} */ contents) {
     if (isMainFrame && code !== ABORTED) console.error(`couldn't open a page of ${URL.parse(href)?.host}: ${reason || code}`);
   });
   const check = (/** @type {Electron.Event<Electron.WebContentsWillNavigateEventParams>} */ event, outside = true) => {
-    const move = moves.get(contents);
-    moves.delete(contents);
-    if (move && move === event.url && !contents.getURL()) return;
     /** @type {URL | null} */
     let to = null;
     try {
@@ -645,7 +625,7 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
   const handle = (request) => {
     const url = new URL(request.url);
     if (request.method === "GET" && appOrigins.has(url.origin)) {
-      const file = isAppPage(url) || isMovePage(url) ? web.get("/index.html") : web.get(url.pathname);
+      const file = isAppPage(url) ? web.get("/index.html") : web.get(url.pathname);
       if (file) return respond(file, appHeaders(url));
     }
     // Electron doesn't say how the page wants an answer from before to be
@@ -1055,7 +1035,7 @@ async function hold() {
   return () => all.forEach((one) => one.isDestroyed() || one.send("moose:hold", false));
 }
 
-/// Whether a call is in any window, also in that an account moves in.
+/// Whether a call is in any window.
 const anyCall = () => [...pages.values()].some(({ call }) => call);
 /// Or something on its way, or heard: a call's last sound, a song.
 const anyBusy = () => anyCall() || [...pages.values()].some(({ busy }) => busy) || BrowserWindow.getAllWindows().some((one) => one.webContents.isCurrentlyAudible());
@@ -1282,7 +1262,7 @@ else if (mayStart()) {
   show = (url) => {
     if (!win) return open(url);
     load(win.webContents, url);
-    // It may be hidden in the tray, and this asked for in the window an account moved in.
+    // It may be hidden in the tray.
     reveal();
   };
   /// The page's process ended, for want of memory, say, and left an empty
@@ -1347,7 +1327,7 @@ else if (mayStart()) {
     over.on("closed", ended);
   };
   nativeTheme.on("updated", () => win?.setBackgroundColor(ground()));
-  // Only the window's own page: one an account moves in is another server's, with a choice of its own.
+  // Only the window's own page.
   ipcMain.handle("moose:theme", (event, /** @type {unknown} */ chosen) => {
     if (event.sender !== win?.webContents || pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
     if (chosen === theme || (chosen !== "system" && chosen !== "light" && chosen !== "dark")) return;

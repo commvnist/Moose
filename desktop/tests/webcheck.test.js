@@ -21,7 +21,7 @@ after(() => signing.remove());
 
 const web = webFiles("0.10.0");
 const APP = "/assets/index-0100.js";
-const EVERYWHERE = ["/", "/invite", "/claim", "/join", "/link", "/move", "/friend"];
+const EVERYWHERE = ["/", "/invite", "/claim", "/link", "/friend"];
 
 /// What the check says of a server that sends `served`, each reply as
 /// `change` leaves it, with these releases, the newest first.
@@ -280,10 +280,7 @@ test("lists and addresses are read strictly", () => {
   for (const typed of ["chat.example", " https://chat.example/invite#abc ", "https://chat.example:443"]) assert.deepEqual(serverAt(typed), { origin: "https://chat.example", door: null }, typed);
   const door = "0123456789abcdef0123456789abcdef";
   for (const typed of [`chat.example/${door}`, `https://chat.example/${door}/invite#abc`, `https://chat.example/invite#abc!${door}`]) assert.deepEqual(serverAt(typed), { origin: "https://chat.example", door }, typed);
-  // The door at the end of /join is the other server's, and is told to nobody.
-  for (const typed of [`https://chat.example/join?server=friend.example#code!${door}`, `chat.example/elsewhere#a!${door}`]) assert.deepEqual(serverAt(typed), { origin: "https://chat.example", door: null }, typed);
-  const own = door.replace("0", "f");
-  assert.deepEqual(serverAt(`https://chat.example/${own}/join?server=friend.example#code!${door}`), { origin: "https://chat.example", door: own });
+  assert.deepEqual(serverAt(`chat.example/elsewhere#a!${door}`), { origin: "https://chat.example", door: null });
   for (const typed of ["", "http://chat.example", "moose://chat.example/invite#a", "https://a@chat.example", "a b"]) assert.equal(serverAt(typed), null, typed);
 });
 

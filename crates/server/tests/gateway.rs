@@ -1037,45 +1037,6 @@ async fn without_network_bans_no_address_is_kept_and_a_ban_stays_with_the_member
     assert_eq!(code(&refused), ErrorCode::Banned);
 }
 
-#[tokio::test]
-async fn an_app_that_cannot_read_a_handover_gets_the_log_up_to_it_and_is_told_to_update() {
-    let (server, owner, mut owner_client) = founded().await;
-    let entry = owner_client.entry(&owner.identity, invite(b"code")).await;
-    owner_client.submit(entry).await.unwrap();
-    let bob = Person::new();
-    let (mut client, _) = Client::login(&server, &bob).await;
-    let entry = client.entry(&bob.identity, join(&bob, b"code")).await;
-    client.submit(entry).await.unwrap();
-    let log = Community::replay(&client.entries().await.unwrap()).unwrap();
-    let offer = Change::SetCommunity(log.offer(&owner.recovery, &bob.id()).unwrap());
-    let entry = owner_client.entry(&owner.identity, offer).await;
-    owner_client.submit(entry).await.unwrap();
-    let before = client.entries().await.unwrap();
-    let from = owner.id().to_vec();
-    let take_over = Change::TakeOver(pb::TakeOver { from });
-    let entry = client.entry(&bob.identity, take_over).await;
-    client.submit(entry).await.unwrap();
-
-    let request = |after: usize, from_start| {
-        Request::GetEntries(pb::GetEntries {
-            after: after as u64,
-            from_start,
-            limit: 500,
-        })
-    };
-    let Ok(Reply::Entries(page)) = client.request(request(0, true)).await else {
-        panic!("expected entries")
-    };
-    assert_eq!(page.entries, before);
-    // An empty or repeated answer would leave it asking again at once.
-    let refused = client
-        .request(request(before.len() - 1, false))
-        .await
-        .unwrap_err();
-    assert!(refused.message.contains("Update"), "{}", refused.message);
-    assert_eq!(client.entries().await.unwrap().len(), before.len() + 1);
-}
-
 /// `attester`'s vouch for the entry at `sequence` with `hash`.
 fn vouch(attester: &Person, root: &[u8], sequence: u64, hash: &[u8]) -> pb::Relay {
     let attestation = pb::Attestation {

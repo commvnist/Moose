@@ -34,26 +34,6 @@ looked at, until that page is open again: `PushReceiver` leaves an empty file
 beside what it keeps of that server (`PushBook.java`). Without notifications on
 there, no push comes and it has no mark.
 
-An account that moves home takes two servers' pages at once, which message each
-other as a browser's window and its `opener`. So the account's page asks the app
-(`mooseMove`, `web/src/phoneMove.ts`) for one window at one address, `/move` on
-the other server, and `MoveWindow` shows it in a second WebView over the first,
-from the app's own files too. Only for that does the first WebView open windows
-at all; any other link still goes to the browser. The window is no activity, so
-no other app can open it. The account's keys go from page to page and never
-through the app's own code. Once the account is made there, the window closes,
-the app opens the new home, and the old home was told, or is the next time its
-page is open (`Moves.java`). Ending the app or going back before "Move here" was
-chosen leaves the account where it was; while the account is being made there,
-which the page says (`mooseMoving`), neither back nor a link ends the window for
-up to a minute. After that the person may, and hears that the account may be
-there. The app keeps that server's address until they read it, so it says so at
-its next start too, whatever ended it; under which name, that server's own pages
-say (`web/src/shared/moveTries.ts`). Where the old home couldn't be told, the app says
-so at the new one, and keeps that address too until it was read or the old home
-knows. After an update of the WebView or of Capacitor, run
-`MoveOnPhoneTest` and move an account on an emulator.
-
 A private server's link has its door first in the path; the app opens it at the
 page's own address, as the desktop app does (desktop/README.md).
 
@@ -79,7 +59,7 @@ Android may stop an app that is out of sight as it stands, and when it goes on
 the WebView looks first. So with less than 4 GB to spare the app ends 5 seconds
 after it is out of sight, a file on its way or not. With more, a process
 beside it looks about every 15 minutes. It stays in a call, which Android
-doesn't stop, and looks itself; while a file is picked or an account is moved,
+doesn't stop, and looks itself; while a file is picked,
 with that process looking each minute; and before it has a server. An invite
 the person was at is opened again.
 `RoomOnPhoneTest` finds on an emulator whether a WebView still keeps to that
@@ -273,8 +253,7 @@ Or open `native/` in Android Studio after `npm run web && npx cap sync android`.
 
 `native/app/src/test` holds unit tests for which addresses run as the app and
 who reaches the key store (`./gradlew testDebugUnitTest`).
-`native/app/src/androidTest` tries the real key store, the real WebView and the
-two pages of a move (`MoveOnPhoneTest`), on an emulator or a phone without an
+`native/app/src/androidTest` tries the real key store and the real WebView, on an emulator or a phone without an
 account in the app. Run it twice: the second run opens what the first one
 sealed. `./gradlew connectedAndroidTest` would uninstall the app in between, so:
 
