@@ -1951,6 +1951,87 @@ mod tests {
         assert_eq!(made, [steps, kick(eve.id())]);
     }
 
+    /// Steps of the person's own that the log lacks go first, by no password that
+    /// it doesn't know yet; then `did`, and what says that the log counts.
+    fn steps_go_first(r: &mut Read, there: &mut There, me: &Person, steps: Change, did: &[Change]) {
+        assert!(!there.is_read(r));
+        // What the app hands in by itself is on its way still.
+        r.e.tick(r.e.now_ms() + 2_000);
+        let given = r.requests().into_iter().filter_map(|(_, q)| match q {
+            Request::SubmitEntry(s) => s.entry,
+            _ => None,
+        });
+        assert_eq!(given.count(), 1);
+        let (is, from) = (lacks(r), there.entries.len());
+        let way = SigningKey::from_seed(&me.password.to_seed());
+        assert!(r.e.start_over(&is.id, &ticked(&is), way));
+        let made: Vec<Change> = std::iter::from_fn(|| a_step(r, there)).collect();
+        assert_eq!(made[0], steps, "{made:?}");
+        let begins = made.len() - 1;
+        assert!(matches!(made[begins], Change::NewBeginning(_)), "{made:?}");
+        assert_eq!(made[1..begins], *did);
+        let approver = |n: usize| open_entry(&there.entries[from + n]).unwrap().0.approver;
+        assert!(approver(0).is_empty());
+        assert_eq!(approver(begins), me.password.public().to_vec());
+        assert!(follows(r, there));
+    }
+
+    fn still_here(eve: &Person) -> Change {
+        Change::SetNickname(pb::SetNickname {
+            member: eve.id().to_vec(),
+            nickname: "still here".into(),
+            ..Default::default()
+        })
+    }
+
+    /// The server went back to before the owner changed their password, on a
+    /// device that its log lists already.
+    #[test]
+    fn owner_starts_over_by_a_password_the_log_doesnt_know_yet() {
+        let mut r = Read::owned();
+        let mut by = r.owner_key();
+        let eve = person("Eve");
+        r.admit(&eve);
+        let mut there = There::at(&r);
+        by.renew(&[]);
+        crate::signing::goes_to(&mut r.e, &by);
+        let steps = steps_for(r.log(), &by);
+        r.write(&by, steps.clone(), None);
+        r.write(&by, kick(eve.id()), None);
+        there.write(&eve, still_here(&eve));
+        steps_go_first(&mut r, &mut there, &by, steps, &[kick(eve.id())]);
+    }
+
+    /// As the owner, so their deputy.
+    #[test]
+    fn deputy_starts_over_by_a_password_the_log_doesnt_know_yet() {
+        let ada = Read::owned();
+        let by = ada.owner_key();
+        let (mut me, eve) = (person("Me"), person("Eve"));
+        let mut r = ada.beside(crate::engine::tests::engine_of(&me));
+        for entry in ada.e.log() {
+            r.e.take_entry(entry);
+        }
+        for (who, code) in [(&me, b"me".as_slice()), (&eve, b"eve")] {
+            r.write(&by, invites(code), None);
+            r.write(who, joins(who, code), None);
+        }
+        r.e.set_member(true);
+        r.e.set_signed_in(true);
+        let names = Change::Deputy(pb::NameDeputy {
+            member: me.id().to_vec(),
+        });
+        r.write(&by, names, None);
+        let mut there = There::at(&r);
+        me.renew(&[]);
+        crate::signing::goes_to(&mut r.e, &me);
+        let steps = steps_for(r.log(), &me);
+        r.write(&me, steps.clone(), None);
+        r.write(&by, kick(eve.id()), None);
+        there.write(&eve, still_here(&eve));
+        steps_go_first(&mut r, &mut there, &me, steps, &[]);
+    }
+
     /// Only whoever owns the community is shown what is missing and can start
     /// over; a member's app follows once they did, and not before.
     #[test]
