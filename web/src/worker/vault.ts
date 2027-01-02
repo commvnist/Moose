@@ -109,6 +109,7 @@ const home: PieceHome = {
   vault: async () => (held && held.of === saved?.vaultKey ? held.vault : ownVault()),
   read: ownVault,
   open: (vault) => openVault(saved!.vaultKey!, vault),
+  key: () => saved!.vaultKey!,
   seal: (item, text) => sealItems(saved!.vaultKey!, { [item]: text }),
   async change(change) {
     const of = saved?.vaultKey;

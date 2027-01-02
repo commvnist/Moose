@@ -75,6 +75,8 @@ export interface PieceHome {
   /// Reads it again.
   read(): Promise<Vault | null>;
   open(vault: Vault): OpenedVault;
+  /// The vault key now: a reading can bring another.
+  key(): string;
   seal(item: string, text: string): Piece[];
   /// The vault's new version, or null where it changed since `change.base`.
   /// Throws where the home refused it or can't be reached.
@@ -89,9 +91,10 @@ const isSame = (one: string[], other: string[]) => one.length === other.length &
 /// it changed of other items doesn't matter.
 export async function replaceItem(home: PieceHome, item: string, text: string, over: string[], clear: string[] = []): Promise<VaultItem | null> {
   let vault = await home.vault();
+  let key = home.key();
+  let put = home.seal(item, text);
   for (let attempt = 0; attempt < ATTEMPTS && vault; attempt++) {
-    // Each time, as the vault key may be another since the last reading.
-    const put = home.seal(item, text);
+    if (home.key() !== key) [key, put] = [home.key(), home.seal(item, text)];
     const there = home.open(vault).items.find((i) => i.item === item)?.pieces ?? [];
     if (!isSame(there, over)) return null;
     const names = new Set(vault.pieces.map((p) => p.name));

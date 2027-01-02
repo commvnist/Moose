@@ -8000,7 +8000,11 @@ test("a recovery key nobody saved is kept only as a copy that the password opens
     expect(await keyBy(page, first)).toBe(key);
 
     // Changed on another device, the copy opens no more, and says so.
-    const other = await signIn(await keptCode(page));
+    const settings = await settingsOf(page, "Recovery");
+    await settings.getByRole("button", { name: "Show account code" }).click();
+    const code = (await settings.getByLabel("Account code").textContent({ timeout: 30_000 }))!.trim();
+    await closeSettings(page);
+    const other = await signIn(code);
     await expect((await settingsOf(other, "Recovery")).getByText("This device doesn't know whether you saved it.")).toBeVisible({ timeout: 30_000 });
     await closeSettings(other);
     await changesPassword(other, first, "a horse from elsewhere");
@@ -9458,7 +9462,8 @@ async function homeToRenew(browser: Browser, port: number, name: string, before 
         const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
         expect(response.status()).toBe(204);
         await then();
-        await route.fulfill({ response });
+        // The page may have started again from what another tab stored.
+        await route.fulfill({ response }).catch(() => {});
       },
       { times: 1 },
     );
@@ -9620,16 +9625,21 @@ test("a renewal the home took counts though this device couldn't store it, and t
   try {
     await says(page, "before");
     const before = await keptCode(page);
-    await onceTaken(() => gatewayOf(page).evaluate(() => void ((globalThis as any).__failSaves = 1)));
+    let taken = false;
+    await onceTaken(async () => {
+      await gatewayOf(page).evaluate(() => void ((globalThis as any).__failSaves = 1));
+      taken = true;
+    });
     await change(page, "battery staple horse");
-    await expect.poll(() => gatewayOf(page).evaluate(() => (globalThis as any).__failSaves), { timeout: 30_000 }).toBe(0);
+    await expect.poll(async () => taken && (await gatewayOf(page).evaluate(() => (globalThis as any).__failSaves)), { timeout: 30_000 }).toBe(0);
     await page.reload();
     await expect(log(page).getByText("before")).toBeVisible({ timeout: 60_000 });
     await expect.poll(async () => (await keptAccount(page)).accountCode, { timeout: 30_000 }).not.toBe(before);
     await says(page, "after a new start");
     const phone = await signIn(await keptCode(page), "battery staple horse");
     await arrived(phone, "after a new start");
-    expect(sql("SELECT count(*) FROM device_wraps")).toBe("2");
+    // Sent once: for the one device there was.
+    expect(sql("SELECT count(*) FROM device_wraps")).toBe("1");
   } finally {
     await end();
   }
@@ -9696,7 +9706,7 @@ for (const [device, port, name] of [
             g.release();
           })
           .catch(() => {});
-        await page.waitForTimeout(5_000);
+        await new Promise((done) => setTimeout(done, 5_000));
       });
       await expect(await change(page, "battery staple horse")).toHaveCount(0, { timeout: 60_000 });
       await opens(other);
