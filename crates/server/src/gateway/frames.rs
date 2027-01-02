@@ -325,16 +325,28 @@ pub(super) fn try_again(seconds: u64, message: &str) -> WsMessage {
     }))
 }
 
+/// What one is told who has as many large replies waiting as they may.
+pub(super) const TOO_MANY_DOWNLOADS: &str =
+    "Too many downloads at once. The app will try again in a moment.";
+
 /// A connection's way to its client. One that stops reading, as an app its
 /// phone put to sleep, is closed, and gives back what is held for it: each
 /// frame has an allowance and the time its size takes on the slowest link.
 pub(super) struct ToClient {
-    pub(super) socket: SplitSink<WebSocket, WsMessage>,
-    pub(super) allowance: Duration,
-    pub(super) slowest_link: u64,
+    socket: SplitSink<WebSocket, WsMessage>,
+    allowance: Duration,
+    slowest_link: u64,
 }
 
 impl ToClient {
+    pub(super) fn new(socket: SplitSink<WebSocket, WsMessage>, config: &crate::Config) -> Self {
+        Self {
+            socket,
+            allowance: config.large_reply_timeout,
+            slowest_link: config.slowest_link_bytes_per_second.max(1),
+        }
+    }
+
     pub(super) async fn send(&mut self, message: WsMessage) -> Result<(), &'static str> {
         let size = reply_len(&message) as u64;
         let bound = self.allowance + Duration::from_secs(size / self.slowest_link);

@@ -19,6 +19,7 @@ use super::frames::*;
 use super::*;
 use crate::account::steps::{self, LoginError, Session};
 use crate::community::CommunityService;
+use crate::delivery::ended::Of;
 use crate::error::ApiError;
 use crate::hearing::Hearing;
 use crate::limits::Bucket;
@@ -126,6 +127,36 @@ impl Drop for Opened {
     }
 }
 
+/// A place among `those` whose connections wait, and what one may read till
+/// then, for the connection from `peer`, whose client is at `ip`; or what it is
+/// refused with.
+pub(super) fn waiting(
+    app: &App,
+    those: &Arc<SigningIn>,
+    peer: &SocketAddr,
+    ip: IpAddr,
+) -> Result<Unsigned, Box<Response>> {
+    let Some(place) = those.take(ip) else {
+        let refused = (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "Too many connections are signing in. Try again in a moment.",
+        );
+        return Err(Box::new(refused.into_response()));
+    };
+    let Some(allowance) = app.allowances.of(peer) else {
+        tracing::error!(
+            "gateway connection has no read allowance: serve the router with moose_server::serve"
+        );
+        return Err(Box::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        ));
+    };
+    // From here, before the socket is handed over, so bytes sent right
+    // after the upgrade count too.
+    allowance.limit(SIGNING_IN_BYTES);
+    Ok(Unsigned { place, allowance })
+}
+
 pub async fn upgrade(
     ws: WebSocketUpgrade,
     State(app): State<Arc<App>>,
@@ -134,25 +165,9 @@ pub async fn upgrade(
 ) -> Response {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
     let way = crate::doors::way(&headers);
-    let Some(signing_in) = app.signing_in.take(ip) else {
-        return (
-            axum::http::StatusCode::TOO_MANY_REQUESTS,
-            "Too many connections are signing in. Try again in a moment.",
-        )
-            .into_response();
-    };
-    let Some(allowance) = app.allowances.of(&peer) else {
-        tracing::error!(
-            "gateway connection has no read allowance: serve the router with moose_server::serve"
-        );
-        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    // From here, before the socket is handed over, so bytes sent right
-    // after the upgrade count too.
-    allowance.limit(SIGNING_IN_BYTES);
-    let unsigned = Unsigned {
-        place: signing_in,
-        allowance,
+    let unsigned = match waiting(&app, &app.signing_in, &peer, ip) {
+        Ok(unsigned) => unsigned,
+        Err(refused) => return *refused,
     };
     ws.read_buffer_size(READ_BUFFER_BYTES)
         .max_message_size(MAX_FRAME_BYTES)
@@ -192,26 +207,27 @@ async fn opened_ready(
         // Those of the community alone.
         max_library_file: 0,
         max_release_files: 0,
-        tokens_ended: tokens_ended(app).await,
+        tokens_ended: ended(app, Of::Community).await,
         numbers_lost: numbers_lost(app, member),
         lost_given: member && community.holds_lost().await,
         // At the sign-in alone.
         account_number: 0,
         account_head: Vec::new(),
+        lines_ended: 0,
     }
 }
 
 /// The numbers of the messages this server lost, for a member.
-fn numbers_lost(app: &App, member: bool) -> Vec<pb::NumbersLost> {
+pub(super) fn numbers_lost(app: &App, member: bool) -> Vec<pb::NumbersLost> {
     let lost = app.numbers_lost.iter().filter(|_| member);
     lost.map(|&(after, through)| pb::NumbersLost { after, through })
         .collect()
 }
 
-/// The number that ends tokens of before; 0 where it can't be read: then the
+/// The number that ends the tokens of before; 0 where it can't be read: then the
 /// next fetch says it.
-async fn tokens_ended(app: &App) -> u64 {
-    match crate::delivery::ended::current(&app.pool).await {
+async fn ended(app: &App, of: Of) -> u64 {
+    match crate::delivery::ended::current(&app.pool, of).await {
         Ok(ended) => ended.number,
         Err(e) => {
             tracing::warn!(error = %e, "reading which tokens ended failed");
@@ -233,7 +249,7 @@ async fn door_for(app: &App, member: bool, identity: &PublicKey) -> String {
     }
 }
 
-fn not_open() -> ApiError {
+pub(super) fn not_open() -> ApiError {
     ApiError::new(
         ErrorCode::NotFound,
         "That conversation isn't open on this connection, or no longer exists.",
@@ -242,7 +258,7 @@ fn not_open() -> ApiError {
 
 /// It may have been deleted long ago, or have begun after the backup that
 /// this server was put back to. Nothing here tells which.
-fn not_known() -> ApiError {
+pub(super) fn not_known() -> ApiError {
     ApiError::new(
         ErrorCode::NotFound,
         "This server doesn't know this conversation: it was deleted, or the server was put back to a backup from before it began. What this device has of it stays here.",
@@ -251,9 +267,9 @@ fn not_known() -> ApiError {
 
 /// A socket not yet signed in: it holds a place among those signing in,
 /// and reads no more than a sign-in needs.
-struct Unsigned {
-    place: WaitingPlace,
-    allowance: Arc<crate::metered::Allowance>,
+pub(super) struct Unsigned {
+    pub(super) place: WaitingPlace,
+    pub(super) allowance: Arc<crate::metered::Allowance>,
 }
 
 async fn run(
@@ -271,11 +287,7 @@ async fn run(
         allowance,
     } = unsigned;
     let (tx, mut rx) = socket.split();
-    let mut tx = ToClient {
-        socket: tx,
-        allowance: app.config.large_reply_timeout,
-        slowest_link: app.config.slowest_link_bytes_per_second.max(1),
-    };
+    let mut tx = ToClient::new(tx, &app.config);
     let nonce: [u8; 32] = random_bytes();
     let challenge = pb::Challenge {
         nonce: nonce.to_vec(),
@@ -402,7 +414,8 @@ async fn run(
             max_file: app.media.max_file(),
             max_library_file: app.media.max_library_file(),
             max_release_files: app.config.max_release_files,
-            tokens_ended: tokens_ended(&app).await,
+            tokens_ended: ended(&app, Of::Community).await,
+            lines_ended: ended(&app, Of::Lines).await,
             numbers_lost: numbers_lost(&app, member),
             lost_given: member && app.community.holds_lost().await,
             account_number: chain.number(),
@@ -602,7 +615,7 @@ async fn run(
                             None => {
                                 let busy = ApiError::new(
                                     ErrorCode::RateLimited,
-                                    "Too many downloads at once. The app will try again in a moment.",
+                                    TOO_MANY_DOWNLOADS,
                                 );
                                 let reply = to.error(request.request_id, &busy, "large replies per member");
                                 tx.send(reply).await?;
@@ -707,7 +720,7 @@ async fn run(
 /// removals: its account here isn't suspended or deleted, and the newest
 /// chain of its account still lists its device. Unknown (the database
 /// failing) counts as removed: the client reconnects and signs in again.
-async fn still_listed(app: &App, session: &Session) -> bool {
+pub(crate) async fn still_listed(app: &App, session: &Session) -> bool {
     let ended = crate::operator::shut_out(&app.pool, &session.identity).await;
     if !ended.is_ok_and(|why| why.is_none()) {
         return false;
@@ -735,5 +748,5 @@ async fn respond(
 ) -> WsMessage {
     let id = request.request_id;
     let to = To(request.space);
-    handle(app, community, to, session, ip, id, request.request).await
+    handle(app, community, to, session, Some(ip), id, request.request).await
 }
