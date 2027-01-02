@@ -9,7 +9,6 @@ import { beforeOpening, isDiskFull, mayDelete, mayOpen, mayStore, saysFull, tore
 import type { QueuedText } from "../saver";
 import type { SignInKept } from "../signins";
 import type { StatusEntry } from "../status";
-import type { HelperEntry } from "../helpers";
 import type { StrictEntry } from "../strict";
 import type { VaultSeen } from "../vault";
 import { begun, turnOn } from "../turns";
@@ -348,17 +347,12 @@ export interface Saved {
   status?: StatusEntry[];
   /// What the person chose under "Make this stricter", absent until then.
   strict?: StrictEntry[];
-  /// Who can give the account back, and whom it helps (helpers.ts).
-  helpers?: HelperEntry[];
   /// This device was signed in to the account, and nothing has shown it yet
   /// that this is the one the recovery key was made for: until the key's own
   /// word does, or the person says that they compared safety numbers, the
   /// key doesn't say so from here. A device that made the account has no
   /// such mark. It is kept here alone, as a home could take it out of the vault.
   accountUnsure?: true;
-  /// The recovery key that friends gave back to this device, until the keys
-  /// of the account it came with, `identity`, are replaced.
-  cameBack?: { recovery: string; identity: string };
   /// The threads this account wrote in, and the library items it made, as `threadPlace`, newest last.
   inThreads?: string[];
   /// Key changes of friends and verified people, shown until
@@ -587,8 +581,6 @@ const ACCOUNT = ["account", "account@2"] as const;
 const QUEUED = { account: "account-queued", "account@2": "account@2-queued" } as const;
 const SIGNING_IN = ["signing-in", "signing-in@2"] as const;
 const DESK = ["desk", "desk@2"] as const;
-/// What this device asked an account's friends for (helpers.ts).
-const ASKING = ["asking", "asking@2"] as const;
 /// What is written and not sent.
 const DRAFTS = ["drafts", "drafts@2"] as const;
 /// The messages received, and those deleted, that were not in the kept
@@ -1537,7 +1529,7 @@ export class Store {
   private async renew(key: CryptoKey, history: History | boolean, opening = false): Promise<void> {
     const lock = this.lock!;
     const old = lock.renewing!;
-    for (const [, name] of [ACCOUNT, SIGNING_IN, ASKING, DESK, DRAFTS]) await this.exclusive(() => this.sealAgain(name, key, old));
+    for (const [, name] of [ACCOUNT, SIGNING_IN, DESK, DRAFTS]) await this.exclusive(() => this.sealAgain(name, key, old));
     if (!(await this.adopted(key, old, history, opening))) return;
     this.lock = await this.changeLock(lock, (stored, s) => {
       s.put({ left: TRACES_WIPED, generation: stored.generation } satisfies Traces, TRACES);
@@ -1644,7 +1636,7 @@ export class Store {
     const unkept = await call<Unkept | undefined>(this.db, "readonly", (s) => s.get(UNKEPT[0]));
     const rest = unkept && (await unseal<Unwritten[]>(old, unkept).catch(() => null));
     const parts = await this.handedParts(UNKEPT[0], old);
-    for (const [before, after] of [ACCOUNT, SIGNING_IN, ASKING, DESK, DRAFTS]) {
+    for (const [before, after] of [ACCOUNT, SIGNING_IN, DESK, DRAFTS]) {
       const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
         const value = await unseal<unknown>(old, sealed).catch(async (error: unknown) => {
@@ -2032,7 +2024,7 @@ export class Store {
     const key = await newKey();
     const wiping = inKv(this.db, async (s) => {
       await this.checkOwn(s);
-      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...ASKING, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, RECOVERY_COPY, TRIAL, TRACES]) s.delete(name);
+      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, RECOVERY_COPY, TRIAL, TRACES]) s.delete(name);
       for (const name of UNKEPT) s.delete(since(name));
       s.delete(FILLER_OWN);
       s.delete(RESCUE);
@@ -2296,15 +2288,7 @@ export class Store {
     await this.put(SIGNING_IN, value);
   }
 
-  async loadAsking(): Promise<unknown> {
-    return this.read<unknown>(ASKING);
-  }
-
-  async saveAsking(value: unknown | null): Promise<void> {
-    await this.put(ASKING, value);
-  }
-
-  private async put(names: typeof SIGNING_IN | typeof ASKING, value: unknown | null): Promise<void> {
+  private async put(names: typeof SIGNING_IN, value: unknown | null): Promise<void> {
     const name = () => (this.lock ? names[1] : names[0]);
     if (value === null) {
       await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.delete(name())));

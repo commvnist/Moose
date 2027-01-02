@@ -14,7 +14,6 @@ import { orSay, quietly } from "../ui/Notice";
 import { NeedsOwner } from "../NeedsOwner";
 import { NoticeBar, NoticeDialogs } from "../NoticeBar";
 import { RecoveryNotices } from "../RecoveryNotices";
-import { HelperNotices } from "../HelpFromFriends";
 import { StrictLock, useStrict } from "../Stricter";
 import { EditsWithout, MachineNotices, useChangeLost } from "../MachineNotices";
 import { PlaceMenu } from "../PlaceMenu";
@@ -144,7 +143,6 @@ export function Shell({
         <NeedsOwner home={screen.home} />
         <StrictLock screen={screen} />
         <RecoveryNotices screen={screen} />
-        {screen.home && <HelperNotices screen={screen} home={screen.home} />}
         <NotificationOffer client={client} screen={screen} />
         {screen.home && <NoPassword home={screen.home} />}
       </ErrorBoundary>

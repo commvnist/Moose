@@ -711,8 +711,6 @@ the server. Taking the restore back opens it again. Tell people not to erase
 such a device or clear its data before: it may hold the only copy of their
 account.
 
-Whoever was getting their account back through friends has to ask them again.
-
 **What can be refused:** the server takes the changes back in order. It
 refuses one that lists a device belonging to another member, and no later
 change comes back past it. Its log then says "refused a change that
@@ -826,7 +824,7 @@ can show it to someone who helps.
 | Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Sign in with a passkey, or go on with a device that is already signed in. |
 | `doctor` says another server changed its key | It was set up anew, or someone else answers under its name | [Ask its owner](other-servers.md#when-another-servers-key-changes) |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
-| You lost the owner's password and every signed-in device | Only the recovery key, or friends the owner chose for this, bring that account back, and nothing on the machine does | On the sign-in page, choose **Forgot your password?**. Without either, the server runs on, but nobody can manage it as its owner. Now, while you can: save the recovery key, sign in on a second device, and give someone you trust a role with Administrator. After a week without the owner, and without two moderators, people are asked before what they write in a private channel is sent. An administrator can make people moderators. If two of your devices made the role at the same moment, delete the one nobody has: Community settings, Roles. |
+| You lost the owner's password and every signed-in device | Only the recovery key brings that account back, and nothing on the machine does | On the sign-in page, choose **Forgot your password?**. Without either, the server runs on, but nobody can manage it as its owner. Now, while you can: save the recovery key, sign in on a second device, and give someone you trust a role with Administrator. After a week without the owner, and without two moderators, people are asked before what they write in a private channel is sent. An administrator can make people moderators. If two of your devices made the role at the same moment, delete the one nobody has: Community settings, Roles. |
 
 **Logs.** `sudo moose logs` shows the server's; add `calls`, `database` or
 `https` for the other parts, and `-f` to go on reading as it writes. Lines
@@ -1280,9 +1278,6 @@ works at once.
 Whoever may ban somebody from this server's community can suspend their
 account in the same step, which the app suggests. Unbanning them lets the
 account in again, unless you suspended it here yourself.
-
-What the person's friends were asked for, to get the account back, ends, and
-nothing new is taken while the account is suspended. The friends stay chosen.
 
 Changes to a community or conversation that the person signs while suspended
 aren't taken from other members' apps either. Those apps keep offering them,

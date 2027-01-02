@@ -8,7 +8,6 @@ import { CopyButton, useCopy } from "../ui/Copy";
 import { useSeen } from "../ui/useSeen";
 import { Notice, orSay, quietly } from "../ui/Notice";
 import { useNoPasskeys } from "../noPasskeys";
-import { AskFriends } from "../HelpFromFriends";
 import { Cancelled, passkeysLikely, usePasskey } from "../passkey";
 import { useRun } from "../settingsState";
 import { ForgotPassword, ListsMissing, SignInRecovery } from "../SignIn";
@@ -41,7 +40,6 @@ export function SignIn({
   const noPasskeys = useNoPasskeys();
   const [recovering, setRecovering] = useState(false);
   const [forgot, setForgot] = useState(false);
-  const [byFriends, setByFriends] = useState(false);
   const [name, setName] = useTypedName(own === undefined ? "sign-in" : null, own);
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -79,10 +77,6 @@ export function SignIn({
       .request<{ address: string } | null>({ op: "linkKept" })
       .then((kept) => kept && setLinkingHere("device"))
       .catch((e: Error) => console.warn("couldn't read a kept linked account", e));
-    client
-      .request({ op: "helpers", ask: { do: "asking" } })
-      .then((asking) => asking && setByFriends(true))
-      .catch((e: Error) => console.warn("couldn't read what friends were asked for", e));
   }, []);
 
   async function withPasskey() {
@@ -140,9 +134,6 @@ export function SignIn({
       />
     );
   }
-  if (byFriends) {
-    return <AskFriends name={name} fixed={!!own} onDone={onDone} onBack={() => setByFriends(false)} onStopped={stopped} />;
-  }
   if (recovering) {
     return (
       <SignInRecovery
@@ -167,7 +158,6 @@ export function SignIn({
           setPassword(false);
         }}
         onRecovery={() => setRecovering(true)}
-        onFriends={() => setByFriends(true)}
         onBack={() => setForgot(false)}
       />
     );

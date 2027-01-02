@@ -1,13 +1,12 @@
 // Locks out every other device, for one that may be in someone else's hands:
 // new keys, a new passkey or password in place of every old one.
 
-import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { WorkerError } from "./client";
 import { Cancelled, NoPrf, makePasskey, passkeysLikely } from "./passkey";
 import { passwordProblem } from "./password";
 import { NewPassword } from "./NewPassword";
 import { Compared, KEY_HERE } from "./recovery";
-import { ChooseHelpers } from "./chooseHelpers";
 import { showLast } from "./Setup";
 import { client } from "./session";
 import { Dialog } from "./ui/Dialog";
@@ -26,10 +25,6 @@ export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onC
   /// change goes on without them.
   const [lost, setLost] = useState(false);
   const [compared, setCompared] = useState(false);
-  const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
-  const [chosen] = useState(() => !!screen?.home?.helpers?.set || !!screen?.home?.helpers?.ended);
-  /// The new keys ended what the friends had, while the recovery key is here.
-  const [again, setAgain] = useState(false);
   useEffect(() => {
     Promise.all([client.request<{ password: boolean; names: string[]; keyHere: boolean }>({ op: "keyChangeNeeds" }), passkeysLikely()])
       .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names, keyHere: account.keyHere }))
@@ -63,8 +58,7 @@ export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onC
       }
       const left = await client.request<string | null>({ op: "changeKeysFinish", passkey });
       onChanged?.();
-      if (chosen) setAgain(true);
-      else onClose();
+      onClose();
       if (left) showLast({ key: left, after: "Your keys were changed" });
       say("Your keys were changed. Every other device was signed out and deletes what it kept.");
     } catch (e) {
@@ -83,7 +77,6 @@ export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onC
   }
 
   const busy = stage !== "form";
-  if (again && screen?.home) return <ChooseHelpers screen={screen} home={screen.home} recovery={recovery} onClose={onClose} />;
   return (
     <Dialog title="Change keys" onClose={onClose}>
       <form onSubmit={submit} className="stack">

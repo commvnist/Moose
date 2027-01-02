@@ -147,15 +147,10 @@ async function look(page: Page, name: string, whole = false) {
 
 const everything = strictOf(STRICT_CHOICES.map((choice) => ({ choice, addedAt: 1 })));
 const locked = { ...lock, pin: true, digits: true, asks: true, idle: 5, remote: true };
-const friend = (name: string, slot: number) => ({ slot, identity: name, name, address: `${name.toLowerCase()}@else.example`, trouble: null, dropsAt: null });
-const helpers = {
-  set: { of: "S", friends: ["Ben", "Cleo", "Dan", "Eve", "Finn"].map(friend), needed: 3, dropsAt: null },
-  ended: false, lapsed: false, givesAt: null, changed: [], asked: [], handed: [], ownServer: false, candidates: [], helping: [], finishing: false,
-};
 const off = { on: false, text: true, levels: {}, push: null, refused: [] };
 const link = { friendLink: "https://here.example/friend#ada@here.example" };
 const mallory = { identity: "b", name: "Mallory", address: "mallory@else.example", since: 1_700_000_000 };
-const full = { ...home([me, other], null), helpers } as unknown as Screen["home"];
+const full = home([me, other], null);
 for (const [name, says, changed, answers] of [
   ["new", "One thing to do", { recoveryState: "plain", recoveryUntil: Date.now() + 365 * 86_400_000, home: home([me], null) }, link],
   ["to-do", "One thing to do", { home: { ...home([me, other], null), heardKeys: true, lockLeft: true } as unknown as Screen["home"] }, link],
@@ -178,44 +173,6 @@ for (const [name, says, changed, answers] of [
     await look(page, "166-everything-stricter");
   });
 }
-
-test("friends who can give the account back are a way in, unless too few were chosen", () => {
-  const recovery = (more: object) =>
-    checksOf({
-      screen: { recoveryState: "gone", vaultLocked: "yes", home: { ...home([me], null), ...more }, servers: [server("online")] },
-      signIns: [here], system: null, asks: false, forgets: false,
-    } as unknown as Facts).find((c) => c.id === "recovery")!.state;
-  expect(recovery({})).toBe("todo");
-  expect(recovery({ helpers: { ...helpers, set: null } })).toBe("todo");
-  expect(recovery({ helpers: { ...helpers, lapsed: true } })).toBe("todo");
-  expect(recovery({ helpers })).toBe("ok");
-});
-
-test("the friends chosen are named in one line, and open where one can't help any more", async ({ page, context }) => {
-  await open(page, { home: full }, link);
-  const list = (p: Page) => p.getByRole("list", { name: "Friends who can get you back in" });
-  const its = await privacy(page);
-  await expect(its.getByText("Ben, Cleo, Dan, Eve, and Finn")).toBeVisible();
-  await expect(list(page)).toHaveCount(0);
-  await its.getByText("Ben, Cleo, Dan, Eve, and Finn").click();
-  await expect(list(page).getByRole("listitem")).toHaveCount(5);
-  const other = await context.newPage();
-  const friends = helpers.set.friends.map((f, at) => (at === 1 ? { ...f, trouble: "changed" } : f));
-  await open(other, { home: { ...full, helpers: { ...helpers, set: { ...helpers.set, friends } } } as unknown as Screen["home"] }, link);
-  await privacy(other);
-  await expect(list(other).getByRole("listitem")).toHaveCount(5);
-});
-
-test("removing one of the friends removes that one, also after another left", async ({ page }) => {
-  const friends = helpers.set.friends.filter((f) => f.name !== "Cleo");
-  await open(page, { home: { ...full, helpers: { ...helpers, set: { ...helpers.set, friends } } } as unknown as Screen["home"] }, link);
-  const its = await privacy(page);
-  await its.getByText("Ben, Dan, Eve, and Finn").click();
-  await its.getByRole("button", { name: "Remove Dan from those who can get you back in…" }).click();
-  const dialog = page.getByRole("dialog", { name: "Remove Dan?" });
-  await dialog.locator("button[type=submit], .actions button.primary, .actions button.danger").last().click();
-  await expect.poll(() => askedFor(page, "helpers")).toContainEqual({ op: "helpers", ask: { do: "drop", set: "S", slot: 2, recovery: null } });
-});
 
 test("in the Android app the page has what only a phone needs", async ({ page }) => {
   await page.addInitScript(() => {

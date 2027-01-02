@@ -102,5 +102,5 @@ test("every notice has its place in the order", () => {
     }
   }
   expect(unplaced).toEqual([]);
-  expect(seen).toBeGreaterThan(30);
+  expect(seen).toBeGreaterThan(20);
 });

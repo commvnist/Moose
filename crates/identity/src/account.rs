@@ -169,13 +169,6 @@ pub enum RecoveryOrder<'a> {
     AddPasskey(&'a [u8]),
     /// ...or is one no more.
     RemovePasskey(&'a [u8]),
-    /// The set of helpers with this digest
-    /// ([`crate::helpers::HelperSet::digest`]) takes the place of the
-    /// account's.
-    Helpers(&'a [u8; 32]),
-    /// Helpers are dropped at once, those of this digest
-    /// ([`crate::helpers::drop_digest`]).
-    DropHelpers(&'a [u8; 32]),
     /// This is what the vault keeps as the key's word on whose it is
     /// ([`crate::identity::RecoveryAccount`]).
     Account(&'a [u8]),
@@ -195,8 +188,6 @@ impl RecoveryOrder<'_> {
             Self::Move(to) => ("move", Sha256::digest(to.as_str()).into()),
             Self::AddPasskey(id) => ("add-passkey", Sha256::digest(id).into()),
             Self::RemovePasskey(id) => ("remove-passkey", Sha256::digest(id).into()),
-            Self::Helpers(digest) => ("helpers", *digest),
-            Self::DropHelpers(digest) => ("drop-helpers", *digest),
             Self::Account(said) => ("account", Sha256::digest(said).into()),
         };
         let mut body = server.as_str().as_bytes().to_vec();

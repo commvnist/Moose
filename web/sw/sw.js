@@ -252,8 +252,7 @@ function earlier(request) {
 //
 // A push carries no message: only `{t, k}`, the wake token's id and what
 // kind of thing arrived ("message", "mention", "all", "account" for a
-// changed password, "sign-in", or "friends" for those who can give the account
-// back), padded to one size. The app keeps each token id's
+// changed password, or "sign-in"), padded to one size. The app keeps each token id's
 // place and its name in the `moose-push` database (worker.ts, nameToken);
 // the notification names that place, and opening it opens the app, which
 // reads the message.
@@ -296,12 +295,11 @@ async function showPush(event) {
   const ofAccount = {
     account: "Your password was changed",
     "sign-in": "New sign-in to your account",
-    friends: "Getting your account back through friends",
   };
   if (wake.k && Object.hasOwn(ofAccount, wake.k)) {
     // A tag each: neither the other's nor a message's may take its place.
     await self.registration.showNotification(ofAccount[wake.k], {
-      body: wake.k === "friends" ? "Something changed. Not you? Open Moose now." : "Not you? Open Moose now.",
+      body: "Not you? Open Moose now.",
       tag: `moose-${wake.k}`,
       icon: "/icon-192.png",
       badge: "/badge.png",

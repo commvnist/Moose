@@ -20,6 +20,13 @@ can't open the community's files with the new server.
 - [What the server knows](docs/what-the-server-knows.md) lists everything the
   server stores, what it tells of whom, and for how long.
 
+### Removed
+
+- **Getting an account back through friends.** You get back in with another
+  device that is signed in, your password or your recovery key. If you chose
+  friends for this, they can't help any more: make sure you have your
+  recovery key.
+
 ### Changed
 
 - In a new community, members no longer make invites unless you let them. In

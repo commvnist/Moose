@@ -58,14 +58,10 @@ export interface NoticeItem {
 export const ORDER = [
   "storage",
   // Someone else may be taking the account, and there is only so long.
-  "friends-given",
-  "friends-asked",
   "password-reset",
-  "friends-finish",
   "keys-heard",
   "moved",
   "signed-out",
-  "friends-lapsed",
   "warning",
   "change-lost",
   "edit-left",
@@ -74,23 +70,15 @@ export const ORDER = [
   "passkey-added",
   "passkey-removed",
   "new-sign-in",
-  // Another device, or someone with one, changed who can get back in.
-  "friends-changed",
-  "friends-were-asked",
   // Where nobody saw it on their first day (RecoveryNotices.tsx).
   "forgets-unseen",
   // What to type to sign in, which a phone shows before the card.
   "renamed",
-  // Someone's account may be given away for want of an answer.
-  "friends-wrote",
-  "friends-helping",
   "key-doubt",
   "lists-from",
   "battery",
   "recovery-key",
   "recovery-key-gone",
-  "friends-ended",
-  "friends-few",
   "lock-left",
   "strict-lock",
   "low-room",

@@ -499,9 +499,6 @@ test("a server goes from 0.17.2 to this version, and nobody on it loses anything
       for (const name of STRICTER) await expect(stricter.getByRole("checkbox", { name })).toBeChecked();
       await expect(stricter.getByRole("checkbox", { checked: true })).toHaveCount(STRICTER.length);
       await stricter.getByRole("button", { name: "Done" }).click();
-      // Their names stand in its line, and open it.
-      await region.locator("summary", { hasText: "Cleo" }).click();
-      await expect(region.getByRole("list", { name: "Friends who can get you back in" }).getByRole("listitem")).toHaveCount(3);
       await shutSettings(ada);
       await expect(ada.getByRole("region", { name: "Recovery key", exact: true })).toHaveCount(0);
       await expect(ada.locator(".me-open .status-mark.dnd")).toBeVisible();
@@ -519,24 +516,7 @@ test("a server goes from 0.17.2 to this version, and nobody on it loses anything
     /// Whose new password waits.
     const waiting = () => a.sql("SELECT coalesce(string_agg(name, ' ' ORDER BY name), '') FROM password_requests");
     /// Ada's lists, as the server holds them.
-    const lists = () => a.sql("SELECT item || ' ' || md5(ciphertext) FROM vault_items WHERE name = 'ada' AND item IN ('strict', 'helpers') ORDER BY item");
-    /// Ben and Dot chose friends too, whose yes to a new device waits.
-    const friendsAreAsked = () =>
-      a.sql(`
-        INSERT INTO helper_sets (name, set_id, needed, boxes, identity_key, recovery_key, address, asks_from)
-          SELECT o.name, decode(md5(o.name), 'hex'), needed, boxes, o.identity_key, i.recovery_key, i.address, now() - interval '1 second'
-          FROM helper_sets h, home_accounts o JOIN identities i USING (identity_key) WHERE h.name = 'ada' AND o.name IN ('ben', 'dot');
-        INSERT INTO helper_slots (name, slot, token_hash, answer_hash, answer, share)
-          SELECT o.name, slot, sha256(token_hash || o.set_id), sha256(answer_hash || o.set_id), answer, share
-          FROM helper_slots s, helper_sets o WHERE s.name = 'ada' AND o.name <> 'ada';
-        INSERT INTO helper_requests (name, id, set_id, state, key, site, wide, asked_at, waits_from)
-          SELECT name, sha256(set_id), set_id, 'waiting', sha256('key'), 'site', 'wide', now(), now()
-          FROM helper_sets WHERE name <> 'ada';
-        INSERT INTO helper_answers (name, slot, request)
-          SELECT name, min(slot), sha256(set_id) FROM helper_slots JOIN helper_sets USING (name) WHERE name <> 'ada' GROUP BY name, set_id`);
-    /// Whose friends stand, each with how far a request to them is.
-    const helped = () => a.sql("SELECT coalesce(string_agg(h.name || coalesce(' ' || state, ''), ', ' ORDER BY h.name), '') FROM helper_sets h LEFT JOIN helper_requests USING (name)");
-
+    const lists = () => a.sql("SELECT item || ' ' || md5(ciphertext) FROM vault_items WHERE name = 'ada' AND item = 'strict'");
     // What is chosen and under way as the server is updated.
     await talk("at first");
     await (await privacy(ada)).getByRole("button", { name: "Make this stricter: choose…" }).click();
@@ -546,12 +526,6 @@ test("a server goes from 0.17.2 to this version, and nobody on it loses anything
       await expect(stricter.getByRole("checkbox", { name })).toBeChecked();
     }
     await stricter.getByRole("button", { name: "Done" }).click();
-    await ada.getByRole("button", { name: "Choose friends who can get you back in…" }).click();
-    const choosing = ada.getByRole("dialog", { name: "Friends who can get you back in" });
-    await choosing.getByRole("checkbox", { name: /^Only I have access/ }).check();
-    for (const name of ["Ben", "Cleo", "Dot"]) await choosing.getByRole("checkbox", { name: new RegExp(`^${name}`) }).check();
-    await choosing.getByRole("button", { name: "Choose", exact: true }).click();
-    await expect(choosing).toHaveCount(0);
     await shutSettings(ada);
     await ada.locator(".me-open").click();
     await ada.getByRole("dialog", { name: "Your status" }).getByRole("radio", { name: /^Do not disturb/ }).check();
@@ -563,10 +537,8 @@ test("a server goes from 0.17.2 to this version, and nobody on it loses anything
     a.sql("UPDATE home_accounts SET created_at = now() - interval '40 days'; UPDATE listed_devices SET listed_at = '-infinity'");
     await asksForPassword(dot);
     expect(waiting()).toBe("dot");
-    await expect.poll(lists).toMatch(/helpers .*\nstrict /);
+    await expect.poll(lists).toMatch(/^strict /);
     const listed = lists();
-    friendsAreAsked();
-    expect(helped()).toBe("ada, ben waiting, dot waiting");
     // On a busy machine two apps of 0.17.2 start a group anew at once.
     quiet("at first", /a group's encryption was started anew/);
 
@@ -602,7 +574,6 @@ test("a server goes from 0.17.2 to this version, and nobody on it loses anything
       await settingsHold();
       expect(lists()).toBe(listed);
       expect(waiting()).toBe("dot");
-      expect(helped()).toBe("ada, ben waiting, dot waiting");
     });
     await test.step("someone new, and new devices", async () => {
       const eve = (everyone.Eve = await person(browser, "Eve", contexts));
@@ -610,8 +581,6 @@ test("a server goes from 0.17.2 to this version, and nobody on it loses anything
       const laptop = (everyone["Ben's laptop"] = await person(browser, "Ben's laptop", contexts));
       await signsIn(laptop, a.origin, "ben");
       await expect(box(laptop)).toBeVisible();
-      // His sign-in ended what his friends were asked for.
-      await expect.poll(helped).toBe("ada, ben ended, dot waiting");
       await comesBack(pam, a.origin);
       // Dot's new password counts once its days are over.
       a.sql("UPDATE password_requests SET due_at = now() - interval '1 second'");

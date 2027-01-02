@@ -5,8 +5,8 @@ use moose_proto::v1::{self as pb};
 use super::{Seeds, input};
 use crate::people::{binding, people, unsigned};
 use crate::seals::{
-    FILE, HELPERS, ITEM, KINDS, LINK, LOCK, MEMBER_RECOVERY, NAME, PROFILE, SEALED, SIZES, STATUS,
-    STEPS, VAULT_RECOVERY, padded,
+    FILE, ITEM, KINDS, LINK, LOCK, MEMBER_RECOVERY, NAME, PROFILE, SEALED, SIZES, STATUS, STEPS,
+    VAULT_RECOVERY, padded,
 };
 
 pub fn sealed() -> Seeds {
@@ -75,7 +75,5 @@ pub fn sealed() -> Seeds {
         ("sizes", one(SIZES, sizes.concat())),
         ("lock", one(LOCK, lock)),
         ("sealed", one(SEALED, vec![1; 100])),
-        ("friends' shares", one(HELPERS, vec![])),
-        ("a friend's own share", one(HELPERS + KINDS, vec![1; 64])),
     ]
 }
