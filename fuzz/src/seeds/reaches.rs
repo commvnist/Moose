@@ -135,6 +135,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ("releases", "signature data", &["signature's data"]),
     ("releases", "sums", &["sums"]),
     ("releases", "notice", &["notice"]),
+    ("releases", "list", &["list"]),
     ("mls_in", "add", &["commit"]),
     ("mls_in", "remove", &["commit"]),
     ("mls_in", "add said to be another", &[]),
