@@ -37,8 +37,8 @@ pub enum Command {
         from: Source,
         key_file: Option<Source>,
     },
-    /// None: lists the settings.
-    Set(Option<(String, String)>),
+    /// None: lists the settings. One without a value is asked for.
+    Set(Option<(String, Option<String>)>),
     Private(Private),
     Start {
         though_moved: bool,
@@ -261,7 +261,10 @@ fn which(word: Option<String>) -> Which {
 }
 
 /// The value may be secret, so no error repeats it.
-fn setting(word: String) -> Result<(String, String), String> {
+fn setting(word: String) -> Result<(String, Option<String>), String> {
+    if word == crate::settings::NOTICE_URL {
+        return Ok((word, None));
+    }
     let wrong = "A setting is given as NAME=value";
     let (name, value) = word.split_once('=').ok_or(wrong)?;
     let plain = name
@@ -275,7 +278,7 @@ fn setting(word: String) -> Result<(String, String), String> {
     if value.contains(char::is_control) {
         return Err(format!("The value of {name} has to be one line"));
     }
-    Ok((name.to_string(), value.to_string()))
+    Ok((name.to_string(), Some(value.to_string())))
 }
 
 fn copy(words: &mut Words) -> Result<Copy, String> {
@@ -491,7 +494,7 @@ mod tests {
             ("set", Set(None)),
             (
                 "set MOOSE_BOTS=a=b",
-                Set(Some(("MOOSE_BOTS".into(), "a=b".into()))),
+                Set(Some(("MOOSE_BOTS".into(), Some("a=b".into())))),
             ),
             ("private new-link", Private(super::Private::NewLink)),
             ("start --not-moved", Start { though_moved: true }),

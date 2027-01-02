@@ -103,6 +103,9 @@ impl<T> End<T> {
 struct Died;
 struct BecameAnother(PathBuf, Vec<String>);
 
+/// What answers over HTTP besides the pages, by URL.
+pub type Web = Arc<dyn Fn(&World, &str) -> Option<Page> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct World {
     pub disk: Disk,
@@ -113,6 +116,7 @@ pub struct World {
     pub started: Vec<String>,
     /// What answers over HTTP, by URL.
     pub pages: BTreeMap<String, Page>,
+    pub web: Web,
     pub there: There,
     pub terminal: Keyboard,
     pub now: Moment,
@@ -222,6 +226,7 @@ impl MadeUp {
             units: BTreeMap::new(),
             started: Vec::new(),
             pages: BTreeMap::new(),
+            web: Arc::new(|_, _| None),
             there: There::default(),
             terminal: Keyboard::default(),
             now: Moment(1_798_812_192),

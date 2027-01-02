@@ -224,12 +224,11 @@ export async function ownProfileKey(make: boolean): Promise<string | null> {
   if (!saved) return null;
   if (saved.profileKey) return saved.profileKey;
   if (!saved.vaultKey || !saved.token) return null;
-  const { vaultKey } = saved;
   const read = async () => {
     const listing = await doors.vault.list();
     if (!listing) throw new Problem("Your server didn't give your profile's key. Try again in a moment.");
     const item = listing.counts.has("profile") && listing.items.find((i) => i.item === "profile");
-    return { listing, text: item && new TextDecoder().decode(vault_open(vaultKey, "profile", item.ciphertext)) };
+    return { listing, text: item ? item.text : null };
   };
   let { listing, text } = await read();
   if (!text && make) {

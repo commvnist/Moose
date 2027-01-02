@@ -140,7 +140,7 @@ A message's sender is already hidden inside its ciphertext (the sealed body is s
 
 - **Messages.** The sealed plaintext gains a `padding` field that brings it to the next power of two of at least 512 bytes, at most the 64 KiB message limit less the seal's tag; with the room for who wrote it (*As long for everybody*, above) that is 2 KiB or more. Older apps ignore the field.
 - **Files.** A file is padded with zero bytes to its Padmé length (at most about 12% more, leaking at most log log of its size) before sealing; the message's attachment record gains `padded_size`, and readers cut the file back to `size`. A file without `padded_size` (sent before this change) opens as before. The server allows uploads up to the sealed length of its padded limit, so no file the app allows is refused for its padding; an app whose padded upload is refused as too large by a server from before this change sends it unpadded. Apps from before this change expect exactly `size`'s sealed length, so apps read padded files from this change on and pad them only from a later release (P5; since 0.13.0, when every published version from 0.8.1 on read them and allowed their size, so nothing is sent unpadded any more).
-- **Not padded:** MLS commits and welcomes, whose sizes follow the group's size; log entries (their sealed fields are padded); vault items; inbox items.
+- **Not padded:** MLS commits and welcomes, whose sizes follow the group's size; log entries (their sealed fields are padded); inbox items. The vault lies at the home in pieces of one size under random names, so neither its items nor their sizes show; how many pieces there are, and which changed together, does.
 
 ### 5. Minimal logs by default
 

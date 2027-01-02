@@ -416,6 +416,7 @@ fn none_is_made_while_a_change_is_open_or_the_disk_is_too_full() {
         step: Step::Begun,
         began: Moment(1),
         databases: None,
+        https: false,
         tries: None,
     };
     world.run(change(Some(open))).ended();

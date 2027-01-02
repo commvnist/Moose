@@ -402,10 +402,7 @@ pub async fn password_request(
     Json(body): Json<PasswordAsk>,
 ) -> Result<Json<PasswordRequest>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    let wrapped = decode_b64(&body.wrapped)?;
-    if wrapped.is_empty() || wrapped.len() > MAX_WRAPPED_KEY_BYTES {
-        return Err(Failure::malformed());
-    }
+    let wrapped = vault::parse_wrap(&body.wrapped)?;
     let upload = decode_b64(&body.upload)?;
     let record = ServerRegistration::<Suite>::finish(
         RegistrationUpload::<Suite>::deserialize(&upload).map_err(|_| Failure::malformed())?,
@@ -891,14 +888,7 @@ pub(super) async fn set_password(
         .bind(record)
         .execute(&mut *conn)
         .await?;
-    sqlx::query(
-        "INSERT INTO vault_items (name, item, ciphertext, version) VALUES ($1, 'wrap/password', $2, 1)
-         ON CONFLICT (name, item) DO UPDATE SET ciphertext = $2, version = vault_items.version + 1",
-    )
-    .bind(name)
-    .bind(wrapped)
-    .execute(conn)
-    .await?;
+    vault::put_password_wrap(conn, name, wrapped).await?;
     Ok(())
 }
 

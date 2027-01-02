@@ -366,10 +366,13 @@ pub trait Databases: Send + Sync {
     /// Takes a dump and reads it through, keeping nothing.
     fn read_through(&self) -> Done<Box<dyn Out>>;
     fn create(&self, name: &str) -> Done;
+    /// A new database `to` with all that is in `from`, whose connections it
+    /// ends. It is there whole or not at all.
+    fn copy(&self, from: &str, to: &str) -> Done;
     /// Takes a dump into an empty database. Any error ends it.
     fn load(&self, name: &str) -> Done<Box<dyn Out>>;
     /// Ends its connections first. Not there is fine.
-    fn drop(&self, name: &str) -> Done;
+    fn remove(&self, name: &str) -> Done;
     /// From, to: all of them or none, in this order. Ends the connections to
     /// them first.
     fn rename(&self, pairs: &[(&str, &str)]) -> Done;
@@ -531,6 +534,8 @@ pub trait Clock: Send + Sync {
     /// By the clock, which may be wrong and may jump.
     fn now(&self) -> Moment;
     fn uptime(&self) -> Done<Uptime>;
+    /// How many seconds the machine's own time of day is ahead of UTC.
+    fn ahead(&self) -> Done<i64>;
     /// Ends early, with `Stopped`, when the program is asked to stop.
     fn sleep(&self, how_long: Duration) -> Done;
 }

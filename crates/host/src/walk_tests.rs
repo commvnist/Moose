@@ -178,6 +178,7 @@ fn go_on(machine: &Machine, store: &mut Store, to: SetNumber, flaw: Flaw) -> Don
             step: Step::Begun,
             began,
             databases: None,
+            https: false,
             tries: None,
         });
     })?;

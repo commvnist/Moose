@@ -1,10 +1,10 @@
 //! From the words typed to what is done and the number the program ends with.
 
 use crate::{
-    backup, copies, key,
+    backup, change, copies, key,
     machine::Machine,
     output::{Exit, Talk, Trouble},
-    release,
+    private, release, tick, update,
     words::{self, Command, Work},
 };
 
@@ -27,6 +27,13 @@ pub fn main(machine: &Machine, typed: &[String]) -> Exit {
         Command::BackupCopy(what) => return copies::command(machine, &what),
         Command::Work(Work::Backup) => return backup::work(machine),
         Command::Work(Work::Copies) => return copies::work(machine),
+        Command::Work(Work::Update) => return update::work(machine, typed),
+        Command::Update { newest } => return update::command(machine, typed, newest),
+        Command::Set(what) => return change::set(machine, what.as_ref()),
+        Command::Private(what) => return private::command(machine, &what),
+        Command::Start { though_moved } => return change::start(machine, though_moved),
+        Command::Stop => return change::stop(machine),
+        Command::Tick => return tick::tick(machine),
         Command::AutoUpdate { on } => return release::auto_update(machine, on),
         _ => {
             return talk.trouble(&Trouble::as_before(

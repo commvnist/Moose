@@ -57,6 +57,14 @@ impl Places {
     pub fn link_to(&self, number: SetNumber) -> PathBuf {
         Path::new("sets").join(number.to_string())
     }
+    /// What strangers see of a private server: nothing.
+    pub fn page(&self) -> PathBuf {
+        self.at("page")
+    }
+    /// Where systemd looks for units.
+    pub fn units(&self) -> PathBuf {
+        PathBuf::from("/etc/systemd/system")
+    }
     /// What this program keeps for itself.
     pub fn host(&self) -> PathBuf {
         self.at("host")
