@@ -121,13 +121,6 @@ async fn end_what_was_open(restored: &mut PgConnection) -> Result<(), sqlx::Erro
     // from here on for it.
     if has(restored, "vault_versions").await? {
         sqlx::query("UPDATE vault_versions SET version = version + (1::bigint << 32)")
-            .execute(&mut *restored)
-            .await?;
-    }
-    // Whoever asked for a new password may have been turned away since, and can
-    // ask again.
-    if has(restored, "password_requests").await? {
-        sqlx::query("DELETE FROM password_requests")
             .execute(restored)
             .await?;
     }

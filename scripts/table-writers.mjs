@@ -181,10 +181,6 @@ const SHARED = {
       community: "space deletion and member removal cascade",
     },
   },
-  password_requests: {
-    owner: "account",
-    others: { db: "a restored database gives up the requests that were open" },
-  },
   push_wakes: {
     owner: "notify",
     others: { account: "operator deletion and devices that leave clear wakes" },
