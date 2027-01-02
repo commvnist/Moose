@@ -1480,14 +1480,7 @@ impl Both<'_> {
                 })
             }
             // No log takes one.
-            Change::HubMove(_) | Change::ReplicaSet(_) => true,
-            Change::LostBranch(_) => {
-                let end = |c: &Community| {
-                    let carried = c.carried.as_ref()?;
-                    Some(carried.end()?.head_hash)
-                };
-                end(ours) == end(theirs)
-            }
+            Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => true,
             Change::SetCommunity(s) => self.set_there(s, lacks),
         }
     }

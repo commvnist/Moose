@@ -9,9 +9,9 @@ use super::Community;
 /// Which keys were changed to which.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Renamed {
-    pub(super) to: BTreeMap<PublicKey, PublicKey>,
-    /// Both ways, and all where one was changed to several, on several sides.
-    pub(super) links: BTreeMap<PublicKey, BTreeSet<PublicKey>>,
+    to: BTreeMap<PublicKey, PublicKey>,
+    /// Both ways.
+    links: BTreeMap<PublicKey, BTreeSet<PublicKey>>,
 }
 
 impl Renamed {
@@ -31,40 +31,20 @@ impl Renamed {
     }
 }
 
-/// Every key of whoever has `key` that `all` know of, that one first.
-fn keys_in(key: PublicKey, all: &[&Renamed]) -> Vec<PublicKey> {
-    let mut keys = vec![key];
-    let mut at = 0;
-    while let Some(key) = keys.get(at).copied() {
-        for next in all
-            .iter()
-            .filter_map(|names| names.links.get(&key))
-            .flatten()
-        {
-            if !keys.contains(next) {
-                keys.push(*next);
-            }
-        }
-        at += 1;
-    }
-    keys
-}
-
 impl Community {
-    /// Every key of whoever has `key`, here or on a side carried here, that one
-    /// first.
-    pub(super) fn keys_known(&self, key: &PublicKey) -> Vec<PublicKey> {
-        keys_in(*key, &[&self.renamed, &self.elsewhere])
-    }
-
-    /// The same, or in `other`.
+    /// Every key that whoever has `key` had here or in `other`, that one first.
     pub(super) fn keys_of(&self, key: &PublicKey, other: &Community) -> Vec<PublicKey> {
-        let names = [
-            &self.renamed,
-            &self.elsewhere,
-            &other.renamed,
-            &other.elsewhere,
-        ];
-        keys_in(*key, &names)
+        let mut keys = vec![*key];
+        let mut at = 0;
+        while let Some(key) = keys.get(at).copied() {
+            let links = [&self.renamed, &other.renamed].map(|names| names.links.get(&key));
+            for next in links.into_iter().flatten().flatten() {
+                if !keys.contains(next) {
+                    keys.push(*next);
+                }
+            }
+            at += 1;
+        }
+        keys
     }
 }

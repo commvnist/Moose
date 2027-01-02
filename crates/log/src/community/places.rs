@@ -70,44 +70,6 @@ impl Rights {
         rights
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.roles.is_empty() && self.members.is_empty() && self.overwrites.is_empty()
-    }
-
-    /// Leaves out what a later entry of the same side gave back, as `given`
-    /// says by the keys known in `there`.
-    pub(super) fn undo(&mut self, given: &Rights, here: &Community, there: &Community) {
-        for (id, more) in &given.roles {
-            if let Some(less) = self.roles.get_mut(id) {
-                *less = less.minus(*more);
-            }
-        }
-        for (who, more) in &given.members {
-            for who in here.keys_of(who, there) {
-                if let Some(less) = self.members.get_mut(&who) {
-                    less.retain(|role| !more.contains(role));
-                }
-            }
-        }
-        for ((place, subject), more) in &given.overwrites {
-            let subjects = match subject {
-                Subject::Member(who) => here.keys_of(who, there).into_iter(),
-                Subject::Role(_) => Vec::new().into_iter(),
-            };
-            let subjects = subjects.map(Subject::Member).chain([*subject]);
-            for subject in subjects.collect::<BTreeSet<_>>() {
-                if let Some(less) = self.overwrites.get_mut(&(*place, subject)) {
-                    less.allow = less.allow.minus(more.allow);
-                    less.deny = less.deny.minus(more.deny);
-                }
-            }
-        }
-        self.roles.retain(|_, less| !less.is_empty());
-        self.members.retain(|_, less| !less.is_empty());
-        self.overwrites
-            .retain(|_, less| *less != Overwrite::default());
-    }
-
     /// Leaves out what `here` took since: given again, it is new.
     pub(super) fn settle(&mut self, here: &Community) {
         self.roles.retain(|id, less| {

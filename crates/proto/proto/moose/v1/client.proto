@@ -96,8 +96,8 @@ message ClientState {
   repeated UnansweredChange unanswered = 72;
   // Since when this device has held no key of the names here, Unix ms.
   uint64 names_lacked_since_ms = 73;
-  // The first `judges_from` this device ever had: another side of the log is
-  // judged from there.
+  // The first `judges_from` this device ever had: the log of a server that was
+  // put back to an older state is judged from there.
   uint64 judged_first = 74;
   // Where this device's own entries landed while changes waited (their
   // sequences).

@@ -398,8 +398,6 @@ pub struct Community {
     pub retired: BTreeSet<PublicKey>,
     /// The key each of those was changed to, and the way back.
     renamed: keys::Renamed,
-    /// The same as it went on losing sides of failovers.
-    elsewhere: keys::Renamed,
     /// Bots removed since they were last added: none of them may join as a
     /// person; only another `AddBot` brings one back.
     pub removed_bots: BTreeSet<PublicKey>,
@@ -412,27 +410,6 @@ pub struct Community {
     /// Every key that was a member's and is no longer: its holder went, or
     /// changed to another key.
     pub gone: BTreeMap<PublicKey, Gone>,
-    /// The sequence of the latest move that was a failover.
-    pub failed_over_at: Option<u64>,
-    /// After a failover: the state the move built on, where the old hub's
-    /// side of a split starts.
-    pub failover_base: Option<Arc<Community>>,
-    /// Something this state of a side came from is no longer known. Never so
-    /// for a log itself.
-    inexact: bool,
-    /// After a failover whose losing side was carried here (`LostBranch`):
-    /// how far, and what it took.
-    pub carried: Option<Arc<Carried>>,
-    /// Those let in again since the latest failover after others had removed
-    /// them here: no removal on its losing side counts against them, but for
-    /// a ban, which only an unban here outweighs. By when they joined, which
-    /// stays as it is when they change keys.
-    let_in_again: BTreeSet<u64>,
-    /// Those unbanned here since the latest failover.
-    unbanned: BTreeSet<PublicKey>,
-    /// What entries of losing sides that don't count here would have taken of
-    /// rights.
-    passed: carried::Passed,
     /// The sequence of the newest entry that may narrow what someone may
     /// send or read (a kick, ban, timeout, role or overwrite change, a
     /// channel's edit or deletion, a community setting, a key change or a
@@ -469,7 +446,6 @@ fn narrows_rights(change: &PbChange) -> bool {
             | PbChange::RotateIdentity(_)
             | PbChange::SetCommunity(_)
             | PbChange::TakeOver(_)
-            | PbChange::LostBranch(_)
     )
 }
 
@@ -759,18 +735,10 @@ impl Community {
             disputed: BTreeMap::new(),
             retired: BTreeSet::new(),
             renamed: keys::Renamed::default(),
-            elsewhere: keys::Renamed::default(),
             removed_bots: BTreeSet::new(),
             been_members: BTreeSet::from([author]),
             listings: Arc::default(),
             gone: BTreeMap::new(),
-            failed_over_at: None,
-            failover_base: None,
-            inexact: false,
-            carried: None,
-            let_in_again: BTreeSet::new(),
-            unbanned: BTreeSet::new(),
-            passed: carried::Passed::default(),
             rights: 0,
             removed_unsaid: 0,
         };
@@ -828,24 +796,9 @@ impl Community {
         };
         let before = self.devices_before(&change);
         let narrows = narrows_rights(&change);
-        let carries = matches!(change, PbChange::LostBranch(_));
         let was_member = self.is_member(&author);
         let was_here = was_member || self.gone.contains_key(&author);
-        let mut effect = self.change(&context, change)?;
-        // A role the entry no longer lets them keep may have opened any
-        // channel. Only SetOverwrite, DeleteChannel and DeleteCategory bring
-        // that about, which all narrow rights, and whose own effects say
-        // nothing else.
-        if !carries && self.settle_carried() {
-            debug_assert!(matches!(
-                effect,
-                Effect::None | Effect::AccessChanged | Effect::ChannelsChanged(_)
-            ));
-            effect = Effect::AccessChanged;
-        }
-        if carries || narrows {
-            self.settle_passed();
-        }
+        let effect = self.change(&context, change)?;
         match &effect {
             Effect::MemberJoined(m)
             | Effect::MemberChanged(m)
@@ -1506,7 +1459,6 @@ impl Community {
                 | PbChange::BindIdentity(_)
                 | PbChange::RotateIdentity(_)
                 | PbChange::ChangeRecovery(_)
-                | PbChange::LostBranch(_)
                 // Judged by the permissions in its channel.
                 | PbChange::DeleteMessage(_),
             )
@@ -2560,11 +2512,7 @@ impl Community {
                     self.invites.get_mut(&hash).expect("checked").uses += 1;
                 }
                 self.been_members.insert(author);
-                let gone = self.gone.remove(&author);
-                let since = self.failed_over_at.filter(|_| self.failover_base.is_some());
-                if since.is_some_and(|since| gone.is_some_and(|gone| gone.removed_at > since)) {
-                    self.let_in_again.insert(cx.sequence);
-                }
+                self.gone.remove(&author);
                 self.members.insert(
                     author,
                     Member {
@@ -2628,12 +2576,6 @@ impl Community {
                 } else {
                     self.sealed_ban_reasons.insert(member, c.sealed_reason);
                 }
-                if self.failed_over_at.is_some() {
-                    for more in self.keys_known(&member) {
-                        self.bans_key_too(&member, more);
-                    }
-                }
-                self.banned_anew(&member);
                 Ok(effect)
             }
             PbChange::Unban(c) => {
@@ -2645,13 +2587,6 @@ impl Community {
                 self.sealed_ban_reasons.remove(&member);
                 if let Some(gone) = self.gone.get_mut(&member) {
                     gone.timeout_until = 0;
-                }
-                if self.failed_over_at.is_some() {
-                    for key in self.keys_known(&member) {
-                        self.bans.remove(&key);
-                        self.sealed_ban_reasons.remove(&key);
-                        self.unbanned.insert(key);
-                    }
                 }
                 Ok(Effect::None)
             }
@@ -2861,20 +2796,6 @@ impl Community {
         if let Some((&next, _)) = self.members.iter().min_by_key(|(_, m)| m.joined_sequence) {
             self.owner = next;
         }
-    }
-
-    /// Roles some overwrite here denies anything to.
-    fn denying_roles(&self) -> BTreeSet<Id> {
-        self.channels
-            .values()
-            .map(|c| &c.overwrites)
-            .chain(self.categories.values().map(|c| &c.overwrites))
-            .flat_map(|o| o.iter())
-            .filter_map(|(subject, o)| match subject {
-                Subject::Role(id) if !o.deny.is_empty() => Some(*id),
-                _ => None,
-            })
-            .collect()
     }
 
     /// Moves a member, their roles, overwrites, ownership and the invites
@@ -3115,113 +3036,6 @@ pub fn equivocation(a: &Signed, b: &Signed) -> Option<PublicKey> {
         && ea.sequence == eb.sequence
         && a.body != b.body)
         .then_some(author_a)
-}
-
-/// Which side of a split a conversation or community follows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    Ours,
-    Theirs,
-}
-
-/// Settles a split of a conversation's or community's log after the entry
-/// `at_fork` replays to: two branches, each the entries after it, that
-/// differ at their first. A branch that starts with a failover (a move
-/// signed while its hub was out of reach, stored by a copy) wins, unless
-/// it is void: its signer is not entitled to move it at the head of the
-/// other branch (no member there, so the move was backdated; in a
-/// community, without "Manage server" there), the other branch moved
-/// by its own entries (a move made by hand or placement while the old hub
-/// could be reached), or the community was handed over there, even if
-/// handed back since: a backdated failover would otherwise give it back to
-/// the owner before, whoever signs it, and a verdict that turned back as
-/// that branch grew would have servers that hold different lengths of it
-/// each give way to the other. Of two failovers, both void or neither, the
-/// one whose side handed the community over wins, else the one whose entry
-/// hashes lower. A branch that doesn't replay loses. None when neither
-/// branch starts with a failover: a split no failover explains is an
-/// equivocation, not settled here.
-pub fn winning_side(at_fork: &Community, ours: &[Signed], theirs: &[Signed]) -> Option<Side> {
-    struct Branch {
-        head: Option<Community>,
-        failover: Option<(PublicKey, Hash)>,
-        moves_after: bool,
-        handed_over: bool,
-    }
-    let branch = |entries: &[Signed]| {
-        let mut state = at_fork.clone();
-        let head = entries
-            .iter()
-            .try_for_each(|e| state.apply(e).map(|_| ()))
-            .ok()
-            .map(|()| state);
-        let is_move = |e: &Signed| {
-            open_entry(e).ok().and_then(|(e, author)| match e.change {
-                Some(PbChange::HubMove(m)) => Some((author, m.reason)),
-                _ => None,
-            })
-        };
-        let failover = entries.first().and_then(|first| {
-            is_move(first)
-                .filter(|(_, reason)| *reason == pb::MoveReason::Failover as i32)
-                .map(|(author, _)| (author, entry_hash(first)))
-        });
-        let skip = usize::from(failover.is_some());
-        let moves_after = entries.iter().skip(skip).any(|e| is_move(e).is_some());
-        let takes_over = |e: &Signed| {
-            open_entry(e).is_ok_and(|(e, _)| matches!(e.change, Some(PbChange::TakeOver(_))))
-        };
-        Branch {
-            head,
-            failover,
-            moves_after,
-            handed_over: entries.iter().any(takes_over),
-        }
-    };
-    let (a, b) = (branch(ours), branch(theirs));
-    match (&a.head, &b.head) {
-        (None, None) => return None,
-        (None, Some(_)) => return a.failover.or(b.failover).map(|_| Side::Theirs),
-        (Some(_), None) => return a.failover.or(b.failover).map(|_| Side::Ours),
-        _ => {}
-    }
-    let void = |x: &Branch, other: &Branch| {
-        let (signer, _) = x.failover.expect("only failovers are judged");
-        let head = other.head.as_ref().expect("both replay");
-        let entitled = if head.is_conversation() {
-            head.is_member(&signer)
-        } else {
-            head.require(&signer, Permissions::MANAGE_SERVER).is_ok()
-        };
-        !entitled || other.moves_after || other.handed_over
-    };
-    match (a.failover, b.failover) {
-        (None, None) => None,
-        (Some(_), None) => Some(if void(&a, &b) {
-            Side::Theirs
-        } else {
-            Side::Ours
-        }),
-        (None, Some(_)) => Some(if void(&b, &a) {
-            Side::Ours
-        } else {
-            Side::Theirs
-        }),
-        (Some((_, ha)), Some((_, hb))) => Some(match (void(&a, &b), void(&b, &a)) {
-            (false, true) => Side::Ours,
-            (true, false) => Side::Theirs,
-            // Else a signer could date failovers back until one hashes lower.
-            _ if a.handed_over != b.handed_over => {
-                if a.handed_over {
-                    Side::Ours
-                } else {
-                    Side::Theirs
-                }
-            }
-            _ if ha < hb => Side::Ours,
-            _ => Side::Theirs,
-        }),
-    }
 }
 
 /// Times replaying a log the size of a year in a community of the target
@@ -3547,7 +3361,6 @@ pub struct ReplayBenchmark {
     pub restored_ms: f64,
 }
 
-mod carried;
 mod hidden;
 mod keys;
 mod later_fields;
@@ -3556,7 +3369,6 @@ mod onward;
 mod parted;
 mod places;
 mod shadow;
-pub use carried::{Carried, Given};
 pub use lengths::check_lengths;
 pub use onward::{By, Onward, Stands, Undue};
 pub use parted::{Lack, Lacked};

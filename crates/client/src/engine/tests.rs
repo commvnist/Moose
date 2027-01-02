@@ -1819,11 +1819,11 @@ fn a_log_that_does_not_go_on_from_this_one_is_not_gone_on_with() {
             kind: pb::SpaceKind::Group.into(),
         }),
     );
-    let channel = |at, name: &str| {
+    let channel = |at, name: &str, on| {
         sign_entry(
             me,
             1,
-            Some(entry_hash(&found)),
+            Some(on),
             at,
             Change::CreateChannel(pb::CreateChannel {
                 kind: pb::ChannelKind::Text.into(),
@@ -1832,15 +1832,17 @@ fn a_log_that_does_not_go_on_from_this_one_is_not_gone_on_with() {
             }),
         )
     };
-    let (accepted, other) = (channel(at + 1, "accepted"), channel(at + 2, "other"));
+    let (accepted, other) = (
+        channel(at + 1, "accepted", entry_hash(&found)),
+        channel(at + 2, "other", [1; 32]),
+    );
     let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
     state.log = vec![found.clone(), accepted.clone()];
     state.space = 3;
     e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
     e.take();
     assert!(!e.go_on_with(vec![other], Chosen::default()));
-    // A side starting past this log's head waits for the log to
-    // reach it.
+    // Nor with one that starts past its end.
     let past = sign_entry(
         me,
         5,

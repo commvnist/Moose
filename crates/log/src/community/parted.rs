@@ -1,10 +1,9 @@
-//! What another record of the same log lacks of this one, where the two part
-//! and no failover says which counts: a server was put back to an older state
-//! and went on from there.
+//! What another record of the same log lacks of this one, where the two part:
+//! a server was put back to an older state and went on from there.
 //!
 //! What is compared is how things stand in both, not which changes made them
-//! so: a change may have been undone, made by a side that was carried over, or
-//! be about somebody whose key is another by now, there or here. People are
+//! so: a change may have been undone, or be about somebody whose key is
+//! another by now, there or here. People are
 //! compared by every key they ever had, in either. What the other record has
 //! that this one never knew, as somebody who joined there since, lacks
 //! nothing.

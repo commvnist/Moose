@@ -352,12 +352,14 @@ impl Onward {
     fn step(&self, author: &PublicKey, sequence: Id, change: PbChange) -> Step {
         let (there, here) = (&self.there, &self.here);
         match change {
-            // Of no weight: names, and what a key is bound to. What a side
-            // lost to a failover had taken away gives nobody anything.
+            // Of no weight: names, and what a key is bound to.
             PbChange::Found(_)
             | PbChange::BindIdentity(_)
             | PbChange::SetNickname(_)
             | PbChange::EditCategory(_)
+            // No log takes these.
+            | PbChange::HubMove(_)
+            | PbChange::ReplicaSet(_)
             | PbChange::LostBranch(_) => Step::nothing(),
             PbChange::Join(c) if here.members.contains_key(author) => {
                 // They are in here already.
@@ -541,7 +543,6 @@ impl Onward {
                     false => Step::nothing(),
                 }
             }
-            PbChange::HubMove(_) | PbChange::ReplicaSet(_) => Step::nothing(),
         }
     }
 
