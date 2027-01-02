@@ -52,6 +52,8 @@ const PINNED = {
     [13, "singular uint64 waited_seconds"],
     [91, "repeated HeldKey more_keys"],
     [92, "singular bool keys_checked"],
+    [93, "repeated uint64 links_due"],
+    [94, "repeated uint64 links_withheld"],
   ],
   "ChannelStay": [
     [1, "singular uint64 channel"],
@@ -339,8 +341,6 @@ const PINNED_IMPORTED = {
   ],
   "Content": [
     [1, "singular Text text"],
-    [2, "singular KeyringRequest keyring_request"],
-    [3, "singular KeyringDelivery keyring_delivery"],
     [4, "singular EntriesRequest entries_request"],
     [5, "singular EntriesDelivery entries_delivery"],
     [7, "singular Reaction reaction"],
@@ -350,6 +350,7 @@ const PINNED_IMPORTED = {
     [22, "singular KeysWanted keys_wanted"],
     [23, "singular PostState post_state"],
     [24, "singular PollVote poll_vote"],
+    [25, "singular NamesKeyWanted names_key_wanted"],
   ],
   "CreateCategory": [[1, "singular string name"], [2, "singular int64 position"], [30, "singular bytes sealed_name"]],
   "CreateChannel": [
@@ -459,14 +460,6 @@ const PINNED_IMPORTED = {
     [11, "singular bytes code_hash"],
     [12, "singular bytes sealed_name"],
   ],
-  "KeyringDelivery": [[1, "singular bytes device_key"], [2, "singular bytes request_seal_key"], [3, "singular bytes sealed_keyring"]],
-  "KeyringRequest": [
-    [1, "singular bytes seal_key"],
-    [2, "optional uint64 before_epoch"],
-    [91, "repeated bytes not_from"],
-    [92, "singular bool for_names"],
-    [93, "repeated uint64 epochs"],
-  ],
   "KeysTold": [[1, "repeated EpochKey keys"], [2, "repeated SealedKeys sealed"]],
   "KeysWanted": [[1, "repeated MarkedText texts"]],
   "Keywords": [[1, "repeated string terms"], [2, "repeated string allow"]],
@@ -499,6 +492,7 @@ const PINNED_IMPORTED = {
   "MoveRole": [[1, "singular uint64 role"], [2, "singular uint32 position"]],
   "NameDeputy": [[1, "singular bytes member"]],
   "NamesKeyStep": [[1, "singular bytes key_id"], [2, "repeated OlderKey older"]],
+  "NamesKeyWanted": [],
   "NewBeginning": [
     [1, "singular uint64 replaces_sequence"],
     [2, "singular bytes replaces_hash"],
