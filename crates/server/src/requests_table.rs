@@ -1,6 +1,6 @@
 //! Every request an app can make on its connection, and who may make it.
 //!
-//! This is the gate itself, not a description of it: `gateway.rs` refuses by
+//! This is the gate itself, not a description of it: `gateway/answers.rs` refuses by
 //! it before any handler runs, so a handler that forgets to ask can't be
 //! reached by somebody from outside. There is no catch-all: a request without
 //! a line here doesn't compile.
@@ -51,7 +51,7 @@ const MEMBERS: Rule = rule(Who::Members);
 #[must_use]
 pub const fn of(request: &Request) -> Rule {
     match request {
-        // The connection's own (`gateway.rs`, before the handlers), which
+        // The connection's own (`gateway/signed.rs`, before the handlers), which
         // refuse there what they don't allow.
         Request::Auth(_) | Request::SetIdle(_) => ANYBODY,
         // Not whoever was banned or suspended, which is checked there.
