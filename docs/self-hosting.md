@@ -474,7 +474,8 @@ most.
 
 Each backup is a folder in `/opt/moose/backups`, named by its time (UTC), such as
 `20270119T101500Z`. Only root can read it. It holds the database and the
-settings, both encrypted. Members' files are beside it in the folder `files`,
+settings, with [the key that belongs to the database](#every-setting) among them,
+both encrypted. Members' files are beside it in the folder `files`,
 once each, however many backups need them. Every backup is read back once it is
 written, and at least once a day PostgreSQL itself reads one through.
 
@@ -1157,6 +1158,13 @@ from `sudo moose start`.
 
 Most switches are `true` or `false`. `MOOSE_CALLS_ON_443` is `yes` or `no`.
 
+`MOOSE_MARKS_KEY` is in that file too, and isn't one to change: the install makes
+it, and it belongs to the database. With it the server makes
+[the marks](what-the-server-knows.md#the-key-to-the-marks) that stand there for a
+person. The server doesn't start on a database that was made with another key.
+It is in each backup, with the other settings, and `restore` and `import` put it
+back together with the database. So put a database back with them, and not by hand.
+
 `MOOSE_SOURCE` takes one of these:
 
 | Value | Where versions come from |
@@ -1177,7 +1185,7 @@ Everything else of the server is in `/opt/moose` too, and in Docker:
 
 | In `/opt/moose` | What it is |
 |---|---|
-| `.env` | your settings, the database's password and the call server's key. Only root can read it |
+| `.env` | your settings, the database's password, the call server's key and [the key that belongs to the database](#every-setting). Only root can read it |
 | `bin` | the program `moose-host`, and `age`, which encrypts backups |
 | `current` | the files the server runs with now: `compose.yaml`, `Caddyfile`, `livekit.yaml` and its settings. It leads to one of the folders in `sets` |
 | `backups` | the [backups](#backups) |
