@@ -24,20 +24,19 @@ async fn a_ticket_reads_the_vault_and_sends_one_step_and_no_more() {
         "/v1/account/sessions",
         "/v1/account/notices",
         "/v1/account/door",
-        "/v1/account/settings",
         "/v1/inbox",
         "/v1/push/listen",
     ] {
         let refused = http.get_as(path, &ticket).await;
         assert_eq!(refused.status, 401, "{path}: {refused:?}");
     }
-    let contact = format!("/v1/inbox/contacts/{}", b64(here.owner.id().to_vec()));
+    let sent = format!("/v1/inbox/to/{}", b64(here.owner.id().to_vec()));
     for path in [
         "/v1/account/quiet",
         "/v1/account/device-lock/AAAAAAAAAAAAAAAAAAAAAA",
         "/v1/inbox/1",
         "/v1/push/subscription",
-        &contact,
+        &sent,
     ] {
         let refused = http.delete_as(path, &ticket).await;
         assert_eq!(refused.status, 401, "{path}: {refused:?}");
@@ -61,11 +60,7 @@ async fn a_ticket_reads_the_vault_and_sends_one_step_and_no_more() {
         ("/v1/account/kept", last_renewal(&ada.laptop, 1, &VAULT)),
         ("/v1/account/quiet", json!({ "until": null })),
         ("/v1/account/device-lock", lock),
-        (
-            "/v1/account/settings",
-            json!({ "friend_requests": "everyone" }),
-        ),
-        (&contact, json!({ "friend": true })),
+        ("/v1/inbox/open", json!({ "open": true })),
     ] {
         let refused = http.put_as(path, &ticket, body).await;
         assert_eq!(refused.status, 401, "{path}: {refused:?}");

@@ -640,7 +640,6 @@ async fn a_device_that_vanished_soon_after_a_wake_is_woken_when_it_may_be() {
 /// phone: anyone could keep one ringing so.
 #[tokio::test]
 async fn an_item_sent_again_rings_no_phone() {
-    use moose_core::inbox::{Kind, SEALED_BYTES, sign_item};
     let server = TestServer::start_configured(fresh_database().await, |c| {
         c.push_any_endpoint = true;
     })
@@ -648,19 +647,14 @@ async fn an_item_sent_again_rings_no_phone() {
     let bob = Person::new();
     Client::login(&server, &bob).await;
     make_home_account(&server, &bob, "bob").await;
-    let http = reqwest::Client::new();
+    let http = common::home::Http::new(&server);
     let alice = Person::new();
-    account_for(&server.pool, &alice).await;
+    make_home_account(&server, &alice, "alice").await;
+    let token = session_of_device(&server, "alice", &alice.device.public()).await;
+    let item = common::inbox::request(&alice, &bob, 1);
     let post = async || {
-        let kind = Kind::FriendRequest;
-        let sealed = vec![7; SEALED_BYTES];
-        let item = sign_item(alice.signer(), [1; 16], bob.id(), now(), kind, sealed);
-        let id = B64.encode(bob.id().as_bytes());
-        let url = format!("http://{}/v1/inbox/{id}", server.addr);
-        let posted = http
-            .post(url)
-            .json(&json!({ "item": B64.encode(item.encode_to_vec()) }));
-        assert_eq!(posted.send().await.unwrap().status(), 204);
+        let posted = common::inbox::put_in(&http, &token, &bob, &item).await;
+        assert_eq!(posted.status, 204, "{posted:?}");
     };
     let mut rings = subscribed(&server, "bob", &SigningKey::generate().public()).await;
     post().await;

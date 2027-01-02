@@ -142,7 +142,7 @@ import {
   type FriendEntry,
   type KeptMessage,
   type ListEntry,
-  type OutboxItem,
+  type SpaceInvite,
   type DeviceKey,
   type LockInfo,
   type NewWay,
@@ -284,7 +284,7 @@ import { P } from "./shared/permissions";
 import { noAnswer } from "./shared/refusal";
 import { ONE_AT_A_TIME } from "./shared/turns";
 import { ShutOut, fetch, way } from "./shared/ways";
-import { account, isBySender, HOME_TIMEOUT_MS, ACCOUNT_TIMEOUT_MS, limitOf, allow, refusal, forgetContact, newestOf, setFriend } from "./worker/friends";
+import { account, isBySender, HOME_TIMEOUT_MS, ACCOUNT_TIMEOUT_MS, limitOf, refusal, newestOf, setFriend } from "./worker/friends";
 import { within } from "./worker/waits";
 import { viewing, readTimer, marksOf, markSeen, badges, conversationBadge, startReading, setViewing, setReadTimer } from "./worker/reading";
 
@@ -4609,8 +4609,10 @@ async function choosePlace(place: string, change: Pick<PlaceEntry, "level" | "un
 }
 
 /// Makes `choices` of that, or takes them back.
-function chooseStrict(choices: StrictChoice[], on: boolean) {
+async function chooseStrict(choices: StrictChoice[], on: boolean) {
   if (!saved) throw new Problem("Make an account first.");
+  // The server holds to this one, so it has to take it first.
+  if (choices.includes("noStrangers")) await refusal(await account("PUT", "/v1/inbox/open", { open: !on }));
   const before = strictOf(saved.strict);
   let list = JSON.stringify(saved.strict ?? []);
   for (const choice of choices) if (before[choice] !== on) list = mark_entry(list, "choice", choice, on, Date.now(), "{}");
@@ -5831,7 +5833,8 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         fileSvc.uploadAnswered(s.key, event);
         break;
       case "message":
-        {
+        if (event.invite) invited(s, event, event.invite);
+        else {
           const kept = received(s.key, s, event);
           if (kept) arrived(s.key, s, kept, true);
           if (kept?.call === "declined" && !event.history) {
@@ -5979,24 +5982,18 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     s.session!.is_set_up(JSON.stringify(startWith(entry?.kind ?? "direct", "", [i])));
   const ready = kept.invites.filter(landed);
   if (screen.view.member && root && ready.length > 0) {
-    // Founded, and the log holds their invites: invite each person it was
-    // started with, through their home inboxes. Told sooner, they could
-    // try to join before their invite is there, which the server refuses.
-    for (const invite of ready) {
-      // Taken out again before this landed: it wouldn't let them in.
-      if (screen.view.community?.bans.some((b) => b.id === hexOf(invite.identity))) continue;
-      const asks = { type: "conversationInvite", space: s.space, root, inviteCode: invite.code, kind: entry?.kind ?? "direct" };
-      // The names here, the invited person's own among them, are sealed under
-      // this key. It is sealed to them, as is what a group is called.
-      const told = { namesKey: screen.view.community?.namesKey ?? undefined, title: entry?.kind === "group" ? entry.name : undefined };
-      enqueue(invite.name, invite.identity, asks, told);
-    }
+    // Founded, and the log holds their invites: each person is told of theirs.
+    // Told sooner, they could try to join before their invite is there, which
+    // the server refuses.
     kept.invites = kept.invites.filter((i) => !ready.includes(i));
+    if (entry?.kind === "group") kept.untold = [...(kept.untold ?? []).filter((u) => !ready.some((i) => i.identity === u.identity)), ...ready];
+    else for (const { identity, name, code } of ready) enqueue(name, identity, inviteTo(s, code));
     s.races = 0;
     void persist();
   }
   checkInvites(s, dropped);
   sendInvites(s);
+  tellInvited();
   if (timerToSet(kept) && screen.view) setTimerOnce(s, kept, screen.view);
   statuses.settle();
   push();
@@ -6151,6 +6148,66 @@ function startWith(kind: "direct" | "group", name: string, invites: SavedSpace["
 /// An invite to a conversation for friend `f` alone.
 function inviteFor(f: FriendEntry): SavedSpace["invites"][number] {
   return { identity: f.identity, name: f.name, code: b64(crypto.getRandomValues(new Uint8Array(16))) };
+}
+
+/// What an invited person is told of `s`, whose log holds the invite of `code`.
+/// The names there, their own among them, are sealed under its key.
+function inviteTo(s: Space, code: string): SpaceInvite {
+  const community = s.screen.view!.community!;
+  const entry = saved!.conversations.find((e) => e.conversation === s.key);
+  return { space: s.space, root: community.root, inviteCode: code, namesKey: community.namesKey ?? null, title: entry?.kind === "group" ? entry.name : "" };
+}
+
+/// The direct conversation with the friend `identity`, once both are in it.
+function directWith(identity: string): Space | null {
+  const dm = present(saved?.friends ?? []).find((f) => f.identity === identity)?.dm;
+  const s = dm ? findSpace(dm) : null;
+  const { view } = s?.screen ?? {};
+  return s?.session && view?.member && view.community?.members.some((m) => !m.former && m.id === hexOf(identity)) ? s : null;
+}
+
+/// Tells each friend whose invite to a group stands in its log, by a message in
+/// the direct conversation with them that is shown to nobody. It waits until
+/// they are in that.
+function tellInvited() {
+  const c = conn;
+  if (!c || !saved) return;
+  const tells: { to: Space; channel: number; invite: SpaceInvite }[] = [];
+  for (const s of allSpaces()) {
+    const kept = saved.spaces[s.key];
+    const { community } = s.screen.view ?? {};
+    if (!kept?.untold || !community) continue;
+    const waits = kept.untold.filter(({ identity, code }) => {
+      // Taken out again before this, or a friend no more.
+      if (!hears(identity) || community.bans.some((b) => b.id === hexOf(identity))) return false;
+      const to = directWith(identity);
+      const channel = to?.screen.view!.community!.channels.find((k) => k.kind === "text" && k.canView)?.id;
+      if (!to || channel === undefined) return true;
+      tells.push({ to, channel, invite: inviteTo(s, code) });
+      return false;
+    });
+    if (waits.length === kept.untold.length) continue;
+    if (waits.length > 0) kept.untold = waits;
+    else delete kept.untold;
+  }
+  if (tells.length === 0) return;
+  for (const { to, channel, invite } of tells) {
+    to.session!.send_content(channel, JSON.stringify({ kind: "invite", invite, disappearsAfter: timerToSet(saved.spaces[to.key]) }), Date.now());
+    afterSpace(c, to);
+  }
+  void persist();
+}
+
+/// A friend asks this account into a group, by a message in the direct
+/// conversation `s` with them. One from before the group was last put on the
+/// list, or taken off it, was followed then.
+function invited(s: Space, { sender, sentAt, serverTime }: ArrivedMessage, invite: SpaceInvite) {
+  const from = present(saved?.friends ?? []).find((f) => f.dm === s.key && hexOf(f.identity) === sender);
+  const at = serverTime * 1000;
+  if (!saved || !from || blocked().has(sender) || Date.now() - at > ASK_KEPT_MS) return;
+  const known = saved.conversations.find((e) => e.conversation === spaceKey(saved!.home, invite.space));
+  if (known && at <= Math.max(known.addedAt, known.removedAt ?? 0)) return;
+  joinConversation(from, invite, "group", sentAt);
 }
 
 // -- Changing a group ---------------------------------------------------------
@@ -6419,13 +6476,11 @@ function rootKnown(key: string): string | null {
 /// Joins a conversation a friend invited this account to. A direct one is
 /// the one with them from then on, but for one that is replaced already.
 /// `sentAt`: when the invite was sent, by their clock.
-function joinConversation(from: FriendEntry, invite: Record<string, unknown>, told: Told | null, sentAt: number) {
+function joinConversation(from: FriendEntry, invite: SpaceInvite, kind: "direct" | "group", sentAt: number) {
   if (!saved) return;
   const host = saved.home;
-  const space = String(invite.space);
-  if (!/^\d+$/.test(space)) return;
+  const { space } = invite;
   const key = spaceKey(host, space);
-  const kind = invite.kind === "group" ? "group" : "direct";
   // An invite handled again, after a newer one: that one stands. And a group
   // is never one with a friend alone, whoever says so.
   if (kind === "direct" && saved.conversations.some((e) => e.conversation === key && (e.kind === "group" || (e.replaced && e.addedAt > (e.removedAt ?? 0))))) return;
@@ -6438,7 +6493,7 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>, to
   // conversation there is as the one with them.
   const friend = present(saved.friends).find((f) => f.identity === from.identity);
   const stays = kind === "direct" && !!friend?.dm && friend.dm !== key && sentAt < (friend.invitedAt ?? 0);
-  const intent = JSON.stringify({ join: { inviteCode: invite.inviteCode }, root: invite.root, ...(told?.namesKey ? { names: told.namesKey } : {}) });
+  const intent = JSON.stringify({ join: { inviteCode: invite.inviteCode }, root: invite.root, ...(invite.namesKey ? { names: invite.namesKey } : {}) });
   const kept = saved.spaces[key];
   // One being founded here goes on with that: the invite would take the place
   // of what only it can finish.
@@ -6459,7 +6514,7 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>, to
   }
   if (!kept) {
     saved.spaces[key] = { snapshot: null, intent, invites: [], ...(kind === "direct" ? timerForNew() : {}) };
-    listConversation({ conversation: key, host, space, kind, name: kind === "group" ? thingNamed(told?.title) : "", root: String(invite.root) });
+    listConversation({ conversation: key, host, space, kind, name: kind === "group" ? thingNamed(invite.title) : "", root: invite.root });
   }
   if (stays) replaceDirect(key, from);
   else if (kind === "direct") setFriend(from.identity, { dm: key, invitedAt: sentAt });
@@ -6478,7 +6533,7 @@ function replaceDirect(key: string, friend: FriendEntry) {
 
 /// What a group is called that an invite gives: "" for none, so its title comes
 /// from its members until the log's name opens.
-const thingNamed = (title = "") => (visible(title) && !SEALED_PLACEHOLDERS.includes(title) ? thingName(title) : "");
+const thingNamed = (title: string) => (visible(title) && !SEALED_PLACEHOLDERS.includes(title) ? thingName(title) : "");
 
 /// A conversation's call, from its view: the server's word on who is in
 /// its text channel's call.
@@ -6615,12 +6670,8 @@ function homeScreen(): HomeScreen | null {
       conversation: f.dm ?? null,
       waiting: waiting.has(f.identity),
     })),
-    requests: requests.filter((r) => !blocked().has(r.hex) && (!strict("noStrangers") || notices.isMet(r.hex))),
-    // An ask kept after a friend's group invite waits only for their
-    // answer: they are listed as a friend, not as a request to cancel.
-    asked: Object.entries(saved.asked)
-      .filter(([identity]) => !present(saved!.friends).some((f) => f.identity === identity))
-      .map(([identity, a]) => ({
+    requests: requests.filter((r) => !blocked().has(r.hex)),
+    asked: Object.entries(saved.asked).map(([identity, a]) => ({
       identity,
       hex: hexOf(identity),
       name: a.name,
@@ -6682,21 +6733,42 @@ async function friendAt(text: string): Promise<Found> {
   return { identity: link.id, hex: hexOf(link.id), name: personName(link.name || "Someone") };
 }
 
-/// Makes `who` a friend. When the two asked each other, or one answered the
-/// other, whoever accepted starts the direct conversation: with crossed
-/// requests the one of the higher id.
-async function befriend(who: Pick<Found, "identity" | "name">, iAsked: boolean) {
+/// Makes `who` a friend. Whoever accepts `starts` the direct conversation
+/// (`startDms`), and the invite to it is their answer. Of two who asked each
+/// other it is the one of the higher id.
+async function befriend(who: Pick<Found, "identity" | "name">, starts: boolean) {
   if (!saved) return;
-  await allow(who.identity, true);
   setFriend(who.identity, { name: who.name });
   delete saved.asked[who.identity];
-  if (!iAsked && !saved.dmsToStart.includes(who.identity)) saved.dmsToStart.push(who.identity);
+  if (starts && !saved.dmsToStart.includes(who.identity)) saved.dmsToStart.push(who.identity);
   await persist();
-  await startDms();
 }
 
-/// How long an unanswered request is kept, as the server keeps the ask.
-const ASK_KEPT_MS = 44 * 24 * 3600 * 1000;
+/// Answers `friend`, who asks to be one again: they had taken this account off
+/// their list. Whether that could be done yet.
+function answerAgain({ identity, name, dm }: FriendEntry): boolean {
+  const entry = present(saved!.conversations).find((e) => e.conversation === dm);
+  if (!entry || entry.replaced) {
+    setFriend(identity, { dm: undefined });
+    if (!saved!.dmsToStart.includes(identity)) saved!.dmsToStart.push(identity);
+    return true;
+  }
+  const s = findSpace(entry.conversation);
+  const kept = saved!.spaces[entry.conversation];
+  if (!s?.screen.view?.member || !kept) return false;
+  const invite = inviteFor({ identity, name } as FriendEntry);
+  // In it still, they need no invite there to find it again.
+  if (directWith(identity)) enqueue(name, identity, inviteTo(s, invite.code));
+  else {
+    kept.invites = [...kept.invites.filter((i) => i.identity !== identity), invite];
+    sendInvites(s);
+  }
+  return true;
+}
+
+/// How long an unanswered request is kept: the server keeps it as long, and
+/// takes no other from the same person meanwhile.
+const ASK_KEPT_MS = 30 * 24 * 3600 * 1000;
 
 function pruneAsked() {
   if (!saved) return;
@@ -6927,13 +6999,10 @@ function replaceConversation(key: string, name?: string) {
   push();
 }
 
-/// What an inbox item says to this account alone; null where that doesn't open.
-type Told = { name: string; namesKey: string | null; title: string };
-
 let inboxing: Promise<void> = Promise.resolve();
 
 /// Reads this account's inbox and handles what can be handled at once:
-/// answers to requests, invites from friends and crossed requests.
+/// answers to its requests, and requests that crossed them.
 /// Requests from others wait to be answered.
 function syncInbox(): Promise<void> {
   inboxing = inboxing.then(() =>
@@ -6942,66 +7011,57 @@ function syncInbox(): Promise<void> {
   return inboxing;
 }
 
+/// An inbox item, opened (`open_inbox_item`). Without an invite it asks to be
+/// friends.
+type Opened = { sender: string; senderHex: string; sentAt: number; name: string; invite: SpaceInvite | null };
+
 async function inboxOnce() {
   if (!saved?.token || !me) return;
   const response = await account("GET", "/v1/inbox");
   if (!response.ok) return;
-  const { items } = (await response.json()) as { items: { id: number; item: string }[] };
+  const { items } = (await response.json()) as { items: { id: string; sealed: string }[] };
   pruneAsked();
   // Those done with, deleted together at the end: what they changed here is
   // saved first, as the home has the only copy, and once for all of them.
-  const done: number[] = [];
+  const done: string[] = [];
   let changed = false;
-  const drop = (id: number, changes: boolean) => {
+  const drop = (id: string, changes: boolean) => {
     done.push(id);
     changed ||= changes;
   };
-  type Opened = {
-    sender: string;
-    senderHex: string;
-    sentAt: number;
-    recipient: string;
-    kind: Record<string, unknown> & { type: string };
-    told: Told | null;
-  };
-  // Answers and invites from people this account knows come first;
-  // strangers' requests, about whom the server must be asked, after.
-  const strangers: { id: number; item: string; opened: Opened }[] = [];
-  /// Nobody said yet who sent some of them.
+  // Answers from people this account knows come first; strangers' requests,
+  // about whom the server must be asked, after.
+  const strangers: { id: string; opened: Opened }[] = [];
+  /// Nobody said yet who sent some of them, or they can't be answered yet.
   let waits = false;
   try {
-    for (const { id, item } of items) {
-      let opened: Opened;
-      try {
-        opened = JSON.parse(open_inbox_item(item, keysOf(saved).secrets)) as Opened;
-      } catch {
+    for (const { id, sealed } of items) {
+      const opened = JSON.parse(open_inbox_item(sealed, me.identity, keysOf(saved).secrets)) as Opened | null;
+      if (!opened) {
         drop(id, false);
         continue;
       }
-      if (opened.recipient !== me.identity) {
-        drop(id, false);
-        continue;
-      }
+      const { invite } = opened;
       const friend = present(saved.friends).find((f) => f.identity === opened.sender);
       const asked = saved.asked[opened.sender];
       // From someone blocked: gone unseen. Only a friend's direct conversation
       // is still joined, hidden, so it is there if they are unblocked.
-      if (blocked().has(opened.senderHex) && !(friend && opened.kind.type === "conversationInvite" && opened.kind.kind !== "group")) {
+      if (blocked().has(opened.senderHex) && !(friend && invite)) {
         drop(id, false);
         continue;
       }
-      const { type } = opened.kind;
-      if (type === "friendRequest" && !asked && !friend) {
-        strangers.push({ id, item, opened });
+      if (!asked && !friend) {
+        // An answer waits for the device that asked.
+        if (!invite) strangers.push({ id, opened });
         continue;
       }
-      // Only an answer to what was asked, and a friend's invite, are taken.
-      if (!["friendRequest", "friendAccept", "conversationInvite"].includes(type) || (!asked && !friend)) {
+      // Accepted already, and it wasn't deleted then.
+      if (!invite && friend && opened.sentAt * 1000 < friend.addedAt) {
         drop(id, false);
         continue;
       }
       // It counts only where a device of the sender's account signed it.
-      const isTheirs = await isBySender(item, opened.sender, opened.senderHex);
+      const isTheirs = await isBySender(JSON.stringify(opened), opened.sender, opened.senderHex);
       if (isTheirs === "away") waits = true;
       if (isTheirs === "away") continue;
       if (!isTheirs) {
@@ -7009,25 +7069,11 @@ async function inboxOnce() {
         continue;
       }
       const who = senderOf(opened);
-      if (type === "friendRequest") {
-        // Asked each other, or asked again by a friend: answer it.
-        enqueue(who.name, who.identity, { type: "friendAccept" });
-        if (!friend) await befriend(who, me.hex < who.hex);
-      } else if (type === "friendAccept") {
-        // From a friend, it may have been taken before and not saved.
-        if (asked) await befriend(who, true);
-      } else {
-        // Someone asked, whose invite overtook their answer: the invite
-        // answers too.
-        if (!friend) {
-          await allow(who.identity, true);
-          setFriend(who.identity, { name: who.name });
-          // A direct invite is the conversation with them; after a group
-          // invite the answer still says who starts it, so the ask is kept.
-          if (opened.kind.kind !== "group") delete saved.asked[who.identity];
-          await persist();
-        }
-        joinConversation(present(saved.friends).find((f) => f.identity === who.identity)!, opened.kind, opened.told, opened.sentAt);
+      if (!friend) await befriend(who, !invite && me.hex > who.hex);
+      if (invite) joinConversation(present(saved.friends).find((f) => f.identity === who.identity)!, invite, "direct", opened.sentAt);
+      else if (friend && !answerAgain(friend)) {
+        waits = true;
+        continue;
       }
       drop(id, true);
     }
@@ -7036,18 +7082,21 @@ async function inboxOnce() {
     if (changed) await persist();
     for (const id of done) await account("DELETE", `/v1/inbox/${id}`);
   }
+  // Once the requests are gone that these answer: only then does the server
+  // take an answer from somebody who asked as well.
+  if (changed) void startDms();
   const here = (inboxStrangers = new Set(strangers.map(({ id }) => id)));
   setRequests(requests.filter((r) => here.has(r.id)));
   push();
   // Shown only once it is known whose device signed it; until then it waits,
   // unseen. Each is asked about by itself.
-  const asked = strangers.map(async ({ id, item, opened }) => {
-    const isTheirs = await isBySender(item, opened.sender, opened.senderHex);
+  const asked = strangers.map(async ({ id, opened }) => {
+    const isTheirs = await isBySender(JSON.stringify(opened), opened.sender, opened.senderHex);
     if (isTheirs === "away") waits = true;
     else if (!isTheirs) await account("DELETE", `/v1/inbox/${id}`).catch(() => null);
     // Answered, or gone from the inbox, meanwhile; or shown already.
     else if (inboxStrangers.has(id) && !requests.some((r) => r.id === id)) {
-      setRequests([...requests, { id, ...senderOf(opened), sentAt: opened.sentAt }].sort((a, b) => a.id - b.id));
+      setRequests([...requests, { id, ...senderOf(opened), sentAt: opened.sentAt }].sort((a, b) => a.sentAt - b.sentAt));
       push();
     }
   });
@@ -7061,15 +7110,11 @@ async function inboxOnce() {
 }
 
 /// Who sent an item, by what they say they are called.
-const senderOf = ({ sender, senderHex, told }: { sender: string; senderHex: string; told: Told | null }): Found => ({
-  identity: sender,
-  hex: senderHex,
-  name: personName(told?.name ?? ""),
-});
+const senderOf = ({ sender, senderHex, name }: Opened): Found => ({ identity: sender, hex: senderHex, name: personName(name) });
 
 /// The strangers' requests that the inbox held when last read, by its ids,
 /// without those answered since.
-let inboxStrangers = new Set<number>();
+let inboxStrangers = new Set<string>();
 let inboxTimer: ReturnType<typeof setTimeout> | null = null;
 
 // -- The outbox -----------------------------------------------------------------
@@ -7085,16 +7130,15 @@ function retryAfter(tries: number): number {
 }
 
 /// Keeps an item for the inbox of `recipient`, called `name` here, until it is
-/// delivered. `told`: as in `OutboxItem`.
-function enqueue(name: string, recipient: string, kind: Record<string, unknown>, told?: OutboxItem["told"]) {
+/// delivered: a friend request, or the `invite` that answers theirs.
+function enqueue(name: string, recipient: string, invite?: SpaceInvite) {
   if (!saved) return;
   const now = Date.now();
   saved.outbox.push({
     id: b64(crypto.getRandomValues(new Uint8Array(16))),
     name,
     recipient,
-    kind,
-    ...(told ? { told } : {}),
+    ...(invite ? { invite } : {}),
     firstAt: now,
     nextAt: now,
     tries: 0,
@@ -7114,8 +7158,7 @@ async function flushOnce() {
   if (!saved) return;
   if (outboxTimer) clearTimeout(outboxTimer);
   outboxTimer = null;
-  // Items to one person go in the order they were queued: an invite
-  // never overtakes the answer it follows.
+  // Items to one person go in the order they were queued.
   const held = new Set<string>();
   for (const item of [...saved.outbox]) {
     const now = Date.now();
@@ -7132,6 +7175,8 @@ async function flushOnce() {
     }
     saved.outbox = saved.outbox.filter((o) => o !== item);
     if (outcome !== "delivered" && outcome !== "dropped") {
+      // Nobody was asked.
+      if (!item.invite) delete saved.asked[item.recipient];
       homeNotice =
         outcome === "retry"
           ? `Nothing could be delivered to ${item.name} for a week, so ${APP} stopped trying.`
@@ -7153,25 +7198,14 @@ async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "dr
   if (!saved) return "dropped";
   if (there.is === "away") return "retry";
   if (there.is !== "here" || !there.signsIn) return { refused: "They have no account here any more." };
-  const told = JSON.stringify({ ...item.told, name: ownName(saved) });
-  const body = { item: inbox_item(ownInfo(saved).id, keysOf(saved).deviceSeed, item.id, there.account, Date.now(), JSON.stringify(item.kind), told) };
-  let response: Response;
-  try {
-    response = await fetch(`/v1/inbox/${encodeURIComponent(item.recipient)}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
-    });
-  } catch {
-    return "retry";
-  }
-  if (response.ok) return "delivered";
-  const error = (await response.json().catch(() => null)) as { code?: string; message?: string } | null;
-  // A full inbox, a limit, a clock out of step or a server in trouble
-  // may pass; anything else won't.
-  if (response.status === 429 || response.status >= 500 || error?.code === "CLOCK") return "retry";
-  return { refused: error?.message ?? noAnswer("your server", response.status) };
+  const { invite } = item;
+  const sealed = inbox_item(ownInfo(saved).id, keysOf(saved).deviceSeed, there.account, Date.now(), ownName(saved), invite && JSON.stringify(invite));
+  const response = await account("POST", `/v1/inbox/${encodeURIComponent(item.recipient)}`, { id: item.id, sealed }).catch(() => null);
+  if (response?.ok) return "delivered";
+  // A full inbox, a limit, a session that ended or a server in trouble may
+  // pass; anything else won't.
+  if (!response || [401, 429].includes(response.status) || response.status >= 500) return "retry";
+  return { refused: await refusalOf(response, "Your server") };
 }
 
 // -- The shared server list ---------------------------------------------------
@@ -10093,7 +10127,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     case "strict":
-      chooseStrict(request.choices, request.on);
+      await chooseStrict(request.choices, request.on);
       return null;
     case "status": {
       if (!saved) throw new Problem("Make an account first.");
@@ -10175,9 +10209,17 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       }
       const theirs = requests.find((r) => r.identity === who.identity);
       if (theirs) return serve({ op: "answerRequest", id: theirs.id, identity: theirs.hex, accept: true });
-      await allow(who.identity, false);
+      if (saved.asked[who.identity]) return null;
+      // Taken off the list and added again, where the two still have their
+      // conversation: nothing is to be asked.
+      const before = present(saved.conversations).find((e) => e.conversation === saved!.friends.find((f) => f.identity === who.identity)?.dm);
+      if (before && !before.replaced && findSpace(before.conversation)?.screen.view?.community?.members.some((m) => !m.former && m.id === who.hex)) {
+        setFriend(who.identity, { name: who.name });
+        push();
+        return null;
+      }
       saved.asked[who.identity] = { name: who.name, at: Date.now() };
-      enqueue(who.name, who.identity, { type: "friendRequest" });
+      enqueue(who.name, who.identity);
       push();
       return null;
     }
@@ -10186,22 +10228,19 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const request_ = requests.find((r) => r.id === request.id);
       if (!request_) throw new Problem("That request was already answered.");
       if (request_.hex !== request.identity) throw new Problem("That is another request by now. Look at your requests again.");
-      if (request.accept) {
-        await befriend(request_, false);
-        enqueue(request_.name, request_.identity, { type: "friendAccept" });
-      }
-      await persist();
+      if (request.accept) await befriend(request_, true);
       await account("DELETE", `/v1/inbox/${request_.id}`);
       inboxStrangers.delete(request_.id);
       setRequests(requests.filter((r) => r.id !== request_.id));
       push();
+      if (request.accept) await startDms();
       return null;
     }
     case "cancelRequest": {
       if (!saved) return null;
-      await forgetContact(request.identity);
+      await refusal(await account("DELETE", `/v1/inbox/to/${request.identity}`));
       delete saved.asked[request.identity];
-      saved.outbox = saved.outbox.filter((o) => !(o.recipient === request.identity && o.kind.type === "friendRequest"));
+      saved.outbox = saved.outbox.filter((o) => o.recipient !== request.identity || o.invite);
       await persist();
       push();
       return null;
@@ -10214,13 +10253,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "removeFriend": {
       if (!saved) return null;
-      await forgetContact(request.identity);
       saved.friends = JSON.parse(
         mark_entry(JSON.stringify(saved.friends), "identity", request.identity, false, Date.now(), "{}"),
       ) as FriendEntry[];
-      // An ask kept after their group invite would otherwise accept their
-      // next request on its own.
-      delete saved.asked[request.identity];
       await persist();
       void syncVault("friends");
       push();

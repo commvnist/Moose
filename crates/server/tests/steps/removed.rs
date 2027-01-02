@@ -1,7 +1,7 @@
 //! A device that its account took off.
 
 use super::*;
-use moose_core::inbox::{Kind, SEALED_BYTES, sign_item};
+use crate::common::inbox::{put_in, request};
 
 /// With everything that it kept: its key, the chain and the secrets from
 /// before, its session and the password from before.
@@ -87,12 +87,8 @@ async fn removed_device_cannot_return() {
     let relayed = here.relays(&bob, was, change).await;
     assert_eq!(relayed, refused("NOT_PERMITTED"));
     make_home_account(server, &bob, "bob").await;
-    let (kind, sealed) = (Kind::FriendRequest, vec![7; SEALED_BYTES]);
-    let item = sign_item(was.signer(), [1; 16], bob.id(), now(), kind, sealed);
-    let item = json!({ "item": b64(item.encode_to_vec()) });
-    let bobs = format!("/v1/inbox/{}", b64(bob.id().to_vec()));
-    let posted = http.post(&bobs, item).await;
-    assert_eq!((posted.status, posted.code()), (403, "NOT_PERMITTED"));
+    let posted = put_in(http, &ada.phones, &bob, &request(was, &bob, 1)).await;
+    assert_eq!(posted.status, 401, "{posted:?}");
 
     assert_eq!(here.held(was).await.head(), held.head());
     let listed = server.app.community.inspect(|c| {

@@ -11,7 +11,7 @@ use moose_e2ee::report::{self, Listed};
 use moose_identity::account;
 use moose_identity::address::Host;
 use moose_identity::chain::consent;
-use moose_identity::inbox::open_item;
+use moose_identity::inbox::read_item;
 use moose_identity::ways::WayOrder;
 use moose_log::automod;
 use moose_log::community::open_card;
@@ -53,7 +53,9 @@ pub fn items(data: &[u8]) {
         let who = &people()[usize::from(tag / KINDS) % PEOPLE];
         match tag % KINDS {
             INBOX => {
-                if let Ok(item) = read("inbox item", open_item(&people::item(bytes))) {
+                let opened = people::item(bytes).encode_length_delimited_to_vec();
+                if let Some(item) = read_item(&who.public(), &opened) {
+                    reached("inbox item");
                     for who in people().iter().filter(|who| item.is_by(who.chain())) {
                         assert_eq!(item.sender, who.public());
                         assert_eq!(item.device, who.device.public());

@@ -8,7 +8,7 @@ use moose_server::fuzzing::BODIES;
 use super::{Seeds, input};
 use crate::people::{people, unsigned};
 use crate::requests::{
-    BODY, HERE, ITEM, KINDS, NONCE, PACKAGES, PASSWORD, PAYMENT, POSTED, SIGN_IN, VAULT,
+    BODY, HERE, KINDS, NONCE, PACKAGES, PASSWORD, PAYMENT, POSTED, SIGN_IN, VAULT,
 };
 use crate::server::NOW;
 
@@ -41,16 +41,6 @@ pub fn requests() -> Seeds {
             output: vec![2; 64],
         }],
         ..Default::default()
-    };
-    let item = pb::InboxItem {
-        id: vec![1; 16],
-        sender: me.id(),
-        recipient: people()[1].id(),
-        sent_at: NOW,
-        kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {
-            sealed: vec![7; moose_identity::inbox::SEALED_BYTES],
-        })),
-        device: me.device.public().to_vec(),
     };
     let packages = pb::PublishKeyPackages {
         packages: vec![vec![1; 40]],
@@ -144,12 +134,14 @@ pub fn requests() -> Seeds {
                     "VaultChange",
                     format!(r#"{{"base":1,"put":[{piece}],"drop":["AAAA"]}}"#),
                 ),
-                ("Contact", r#"{"friend":true}"#.into()),
             ]),
         ),
         (
-            "settings",
-            bodies(&[("Settings", r#"{"friend_requests":"nobody"}"#.into())]),
+            "inbox",
+            bodies(&[
+                ("Posted", r#"{"id":"AAAA","sealed":"AAAA"}"#.into()),
+                ("Opening", r#"{"open":false}"#.into()),
+            ]),
         ),
         (
             "locks",
@@ -169,7 +161,6 @@ pub fn requests() -> Seeds {
             ]),
         ),
         ("vault", one(VAULT, vault_change())),
-        ("inbox", one(ITEM, item.encode_to_vec())),
         ("posted", one(POSTED, br#"{"data":"AAAA"}"#.to_vec())),
         // A point of the group: its base point.
         (

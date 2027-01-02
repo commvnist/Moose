@@ -18,7 +18,7 @@ export async function account(method: string, path: string, body?: unknown): Pro
   return hub.authed(token, method, path, body);
 }
 
-/// Whether the inbox item `item`, which says to be by the account `sender`, is:
+/// Whether the opened inbox item `item`, which says to be by the account `sender`, is:
 /// by the steps of that account as a place shared with them has them, or as
 /// its home does. Only then a device of that account signed it. "away" where
 /// nobody says.
@@ -77,22 +77,10 @@ export function limitOf(path: string): { signal?: AbortSignal } {
   return LARGE.test(path) ? {} : { signal: AbortSignal.timeout(ACCOUNT_TIMEOUT_MS) };
 }
 
-/// Lets `identity` send this account answers and invites: for good as a
-/// friend, else for a while as someone asked.
-export async function allow(identity: string, friend: boolean) {
-  await refusal(await account("PUT", `/v1/inbox/contacts/${identity}`, { friend }));
-}
-
 /// Throws what the server said when it didn't take a change.
 export async function refusal(response: Response) {
   if (response.ok) return;
   throw new Problem(await refusalOf(response, "Your server"));
-}
-
-/// Stops `identity` sending this account answers and invites; refused
-/// changes nothing here, so the person can try again.
-export async function forgetContact(identity: string) {
-  await refusal(await account("DELETE", `/v1/inbox/contacts/${identity}`));
 }
 
 type FriendFields = Partial<Omit<FriendEntry, "identity" | "addedAt" | "removedAt">>;

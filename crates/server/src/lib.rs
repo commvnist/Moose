@@ -506,12 +506,7 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/link", post(link::make))
         .route("/v1/link/{id}/{slot}", put(link::put).get(link::get))
-        .route(
-            "/v1/account/settings",
-            get(inbox::settings).put(inbox::put_settings),
-        )
         .route("/v1/inbox", get(inbox::list))
-        // Anyone's app posts to an inbox; only its owner deletes from it.
         .route(
             "/v1/inbox/{key}",
             delete(inbox::delete).merge(
@@ -519,10 +514,8 @@ pub fn router(app: Arc<App>) -> Router {
                     .layer(axum::extract::DefaultBodyLimit::max(inbox::MAX_POST_BYTES)),
             ),
         )
-        .route(
-            "/v1/inbox/contacts/{identity}",
-            put(inbox::put_contact).delete(inbox::delete_contact),
-        )
+        .route("/v1/inbox/to/{account}", delete(inbox::withdraw))
+        .route("/v1/inbox/open", put(inbox::put_open))
         .route("/.well-known/moose/account/{id}", get(changes::by_id))
         .route(
             "/v1/account/profile",

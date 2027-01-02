@@ -1,7 +1,6 @@
-use moose_identity::inbox::SEALED_BYTES;
 use moose_proto::Message;
 use moose_proto::v1::automod_rule::Trigger;
-use moose_proto::v1::inbox_item::Kind;
+use moose_proto::v1::inbox_item::Asks;
 use moose_proto::v1::{self as pb};
 
 use super::{Seeds, input};
@@ -12,23 +11,23 @@ use crate::log::bot_card;
 use crate::people::{people, unsigned};
 
 pub fn items() -> Seeds {
-    let item = |kind| {
+    let item = |asks| {
         pb::InboxItem {
-            id: vec![1; 16],
             sender: people()[0].id(),
             recipient: people()[1].id(),
             sent_at: 100_000,
-            kind: Some(kind),
+            name: "Ann".into(),
+            asks: Some(asks),
             device: people()[0].device.public().to_vec(),
         }
         .encode_to_vec()
     };
-    let invite = Kind::ConversationInvite(pb::ConversationInvite {
+    let invite = Asks::Invite(pb::SpaceInvite {
         space: 5,
         root: vec![2; 32],
-        invite_code: vec![3; 16],
-        kind: pb::SpaceKind::Group as i32,
-        sealed: vec![7; SEALED_BYTES],
+        code: vec![3; 16],
+        names_key: vec![4; 32],
+        title: "Hike".into(),
     });
     let message = pb::Sealed {
         body: Some(unsigned(&pb::SealedBody {
@@ -107,9 +106,9 @@ pub fn items() -> Seeds {
         ..Default::default()
     };
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
-    let friend = Kind::FriendRequest(pb::FriendRequest {
-        sealed: vec![7; SEALED_BYTES],
-    });
+    // Opened by the second person, whom it is for.
+    let to_second = |asks| input(&[], &[(INBOX + KINDS, item(asks))]);
+    let friend = Asks::Friend(pb::FriendRequest {});
     // Of the first person's account, over `subject`.
     let proof = |choice: u8, subject: &[u8]| {
         let side = [&b"home.example"[..], &[0], subject].join(&0xff);
@@ -135,8 +134,8 @@ pub fn items() -> Seeds {
                 sides.join(&0xff)
             }),
         ),
-        ("friend", one(INBOX, item(friend))),
-        ("invite", one(INBOX, item(invite))),
+        ("friend", to_second(friend)),
+        ("invite", to_second(invite)),
         ("report", one(REPORT, report.encode_to_vec())),
         ("report key", one(REPORT_KEY, report_key.encode_to_vec())),
         ("card", one(CARD, card.body)),

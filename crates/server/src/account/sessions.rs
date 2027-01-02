@@ -339,6 +339,16 @@ pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
     }))
 }
 
+/// Opens the inbox of the account `name`, or closes it (`inbox.rs`).
+pub(crate) async fn open_inbox(pool: &PgPool, name: &str, open: bool) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE home_accounts SET inbox_open = $2 WHERE name = $1")
+        .bind(name)
+        .bind(open)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// `PUT /v1/account/quiet {until}`: the account's devices get no pushes
 /// until then, from this server or any that asks it; this server compares
 /// the time itself, so they start again with no device open. New devices

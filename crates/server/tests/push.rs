@@ -15,7 +15,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::tags::push_by;
 use common::*;
 use hkdf::Hkdf;
-use moose_core::inbox::{Kind, SEALED_BYTES, sign_item};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -202,19 +201,11 @@ async fn an_inbox_item_pushes_a_signed_content_free_wake() {
         .await;
     assert_eq!(status, 204);
 
-    account_for(&server.pool, &bea).await;
-    let (kind, sealed) = (Kind::FriendRequest, vec![7; SEALED_BYTES]);
-    let item = sign_item(bea.signer(), [1; 16], erin.id(), now(), kind, sealed);
-    let erins = format!("/v1/inbox/{}", B64.encode(erin.id().as_bytes()));
-    let (status, body) = http
-        .call(
-            reqwest::Method::POST,
-            &erins,
-            None,
-            Some(json!({ "item": B64.encode(moose_proto::Message::encode_to_vec(&item)) })),
-        )
-        .await;
-    assert_eq!(status, 204, "{body}");
+    let beas = session(&server, &bea, "bea").await;
+    let item = common::inbox::request(&bea, &erin, 1);
+    let posts = common::home::Http::new(&server);
+    let posted = common::inbox::put_in(&posts, &beas, &erin, &item).await;
+    assert_eq!(posted.status, 204, "{posted:?}");
 
     let push = next(&mut pushes).await;
     assert_eq!(push.path, "/sub/erin");
@@ -247,49 +238,6 @@ async fn an_inbox_item_pushes_a_signed_content_free_wake() {
         serde_json::from_slice(&B64.decode(signed.split_once('.').unwrap().1).unwrap()).unwrap();
     assert_eq!(claims["aud"], endpoint);
     assert_eq!(claims["sub"], format!("https://{DOMAIN}"));
-}
-
-#[tokio::test]
-async fn an_answer_from_who_is_a_friend_already_is_kept_and_wakes_nobody() {
-    let server = push_server().await;
-    let http = Http::new(&server);
-    let (bea, cal, erin) = (Person::new(), Person::new(), Person::new());
-    let token = session(&server, &erin, "erin").await;
-    let (endpoint, mut pushes) = push_service(201).await;
-    let browser = Browser::new();
-    let subscription = browser.subscription(&format!("{endpoint}/sub/erin"));
-    let put = async |path: &str, body: Value| {
-        let put = reqwest::Method::PUT;
-        let (status, _) = http.call(put, path, Some(&token), Some(body)).await;
-        assert_eq!(status, 204);
-    };
-    put("/v1/push/subscription", subscription).await;
-    let contact = |who: &Person| format!("/v1/inbox/contacts/{}", B64.encode(who.id().as_bytes()));
-    for who in [&bea, &cal] {
-        account_for(&server.pool, who).await;
-    }
-    let answer = async |who: &Person, id: u8| {
-        let kind = Kind::FriendAccept;
-        let sealed = vec![7; SEALED_BYTES];
-        let item = sign_item(who.signer(), [id; 16], erin.id(), now(), kind, sealed);
-        let body = json!({ "item": B64.encode(moose_proto::Message::encode_to_vec(&item)) });
-        let post = reqwest::Method::POST;
-        let erins = format!("/v1/inbox/{}", B64.encode(erin.id().as_bytes()));
-        let (status, _) = http.call(post, &erins, None, Some(body)).await;
-        assert_eq!(status, 204);
-    };
-    // First, as pushes soon after another are left out anyway.
-    put(&contact(&bea), json!({ "friend": true })).await;
-    answer(&bea, 1).await;
-    none(&mut pushes).await;
-    // Asked, and so waited for.
-    put(&contact(&cal), json!({ "friend": false })).await;
-    answer(&cal, 2).await;
-    assert_eq!(next(&mut pushes).await.path, "/sub/erin");
-    let (_, inbox) = http
-        .call(reqwest::Method::GET, "/v1/inbox", Some(&token), None)
-        .await;
-    assert_eq!(inbox["items"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]

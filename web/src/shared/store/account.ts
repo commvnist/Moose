@@ -195,6 +195,9 @@ export interface SavedSpace {
   intent: string | null;
   /// Invites still to send once the conversation is founded.
   invites: { identity: string; name: string; code: string }[];
+  /// Those of a group that its log holds by now, whose person is still to be
+  /// told of it.
+  untold?: { identity: string; name: string; code: string }[];
   /// People this device added to the group after it began, by hex
   /// identity: how far its log went then, so an earlier join of theirs
   /// isn't taken for the one this invite waits for.
@@ -210,6 +213,17 @@ export interface SavedSpace {
   timer?: number;
 }
 
+/// What an invited person is told of a conversation: where it is, its log's
+/// root, the code that lets them alone in, the key of its names, and what a
+/// group is called.
+export interface SpaceInvite {
+  space: string;
+  root: string;
+  inviteCode: string;
+  namesKey: string | null;
+  title: string;
+}
+
 /// An item waiting to reach another account's inbox. It is signed
 /// and sealed afresh at each try, keeping its id, so the inbox stores it once.
 export interface OutboxItem {
@@ -218,10 +232,9 @@ export interface OutboxItem {
   name: string;
   /// The recipient's account, base64url.
   recipient: string;
-  kind: Record<string, unknown>;
-  /// What the recipient alone reads of a conversation: the key of its names,
-  /// and what it is called.
-  told?: { namesKey?: string; title?: string };
+  /// The conversation of the two, which answers that they asked. Without it
+  /// this is a friend request.
+  invite?: SpaceInvite;
   firstAt: number;
   nextAt: number;
   tries: number;

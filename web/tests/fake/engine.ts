@@ -493,7 +493,7 @@ export const way_public = (exportKey?: string, recovery?: string) => {
   return `public of ${recovery ?? exportKey}`;
 };
 export const vault_id = (vaultKey: string) => `id of ${vaultKey}`;
-export const inbox_item_is_by = (item: string, account: string) => (readAgain(item) as { sender: string }).sender === accountOf(account).id;
+export const inbox_item_is_by = (item: string, account: string) => (JSON.parse(item) as { sender: string }).sender === accountOf(account).id;
 /// A file is sealed by 16 bytes more in each chunk, which say its place.
 const CHUNK = 65_536;
 export const attachment_chunk = () => [CHUNK, CHUNK + 16];
@@ -530,9 +530,9 @@ export const vault_join = (_key: string, pieces: string) => {
   const given = JSON.parse(pieces) as { name: string; sealed: string }[];
   return JSON.stringify({ items: given.map(({ name, sealed }) => ({ ...(readAgain(sealed) as object), pieces: [name] })), unopened: [] });
 };
-export const open_inbox_item = (item: string) => JSON.stringify(readAgain(item));
-export const inbox_item = (_account: string, _seed: string, id: string, recipient: string, _now: number, kind: string, told: string) =>
-  readable({ id, recipient, kind: JSON.parse(kind), told: JSON.parse(told) });
+export const open_inbox_item = (sealed: string) => JSON.stringify(readAgain(sealed));
+export const inbox_item = (_id: string, _seed: string, _recipient: string, _now: number, name: string, invite?: string) =>
+  readable({ name, invite: invite ? JSON.parse(invite) : null });
 /// A card is its own JSON.
 export const server_card = (card: Uint8Array) => new TextDecoder().decode(card);
 export const invite_id = (code: string) => `id of ${code}`;

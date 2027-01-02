@@ -352,6 +352,8 @@ export type ArrivedMessage = Omit<ChatMessage, "attachments" | "replyTo" | "targ
   library?: LibraryNote | null;
   poll: Poll | null;
   vote: NonNullable<ChatMessage["vote"]> | null;
+  /// Asks this person into a group; shown nowhere as a message.
+  invite: SpaceInvite | null;
   tags?: number[] | null;
   attachments: ArrivedFile[];
   replyTo: number | null;

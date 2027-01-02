@@ -26,6 +26,7 @@ pub use moose_e2ee::encryption::{Device, Group, Head, Readers};
 
 pub mod files;
 pub mod home;
+pub mod inbox;
 pub mod kept;
 pub mod line;
 pub mod restore;

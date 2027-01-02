@@ -1,66 +1,50 @@
 syntax = "proto3";
 
-// A person's inbox: friend requests, their answers and invitations to
-// conversations, posted by other people's apps to the server
-// (POST /v1/inbox/{id}) and fetched by the recipient's devices.
+// A person's inbox: what somebody asks of them who shares no conversation with
+// them yet. The server keeps an item sealed to the account it is for, until its
+// person has dealt with it (/v1/inbox), and can't tell who it is from or what it
+// asks.
 package moose.v1;
 
-import "moose/v1/community.proto";
 import "moose/v1/signed.proto";
 
-// Signed by a device of the sender (context "moose.v1 inbox-item").
+// Signed by a device of the sender (context "moose.v1 inbox-item"). Sealed to the
+// key that the secrets of the recipient's account give
+// (crates/identity/src/inbox.rs), always of one size.
 message InboxItem {
-  // 16 random bytes, kept across retries so the server stores one item.
-  bytes id = 1;
-  reserved 2;
-  reserved "sender_document";
+  reserved 1, 2, 5, 6, 7, 8;
+  reserved "id", "sender_document", "friend_request", "friend_accept", "conversation_invite";
   // The recipient's account, 32 bytes.
   bytes recipient = 3;
-  // Unix seconds; the server refuses an item over 5 minutes from its clock.
+  // Unix seconds, by the sender's clock.
   uint64 sent_at = 4;
-  oneof kind {
-    FriendRequest friend_request = 5;
-    FriendAccept friend_accept = 6;
-    ConversationInvite conversation_invite = 7;
-  }
-  reserved 8;
   // The key of the sender's device that signs this item. Their chain says
   // whether it is theirs.
   bytes device = 9;
   // The sender's account.
   bytes sender = 10;
+  string name = 11; // what the sender is called
+  oneof asks {
+    FriendRequest friend = 12;
+    SpaceInvite invite = 13; // into the conversation of the two
+  }
 }
 
+// Asks to be friends. Whoever accepts starts the conversation of the two and
+// answers with the invite to it.
 message FriendRequest {
-  reserved 1;
-  bytes sealed = 2; // a `ForRecipient`
+  reserved 1, 2;
+  reserved "sealed";
 }
 
-message FriendAccept {
-  reserved 1;
-  bytes sealed = 2; // a `ForRecipient`
-}
-
-// An invite, bound to the recipient, to a conversation.
-message ConversationInvite {
-  reserved 1;
-  uint64 space = 2;
-  // The hash of the conversation's founding entry, which the joiner pins.
-  bytes root = 3;
-  bytes invite_code = 4;
-  SpaceKind kind = 5;
-  reserved 6;
-  reserved "name";
-  bytes sealed = 7; // a `ForRecipient`
-}
-
-// What an item says to its recipient alone, sealed to the key that the newest
-// secrets of their account give (crates/identity/src/inbox.rs), always of one
-// size.
-message ForRecipient {
-  string name = 1;  // what the sender is called
-  // Of an invite: the key that opens the conversation's names and seals the
-  // name of who joins, 32 bytes, and what the conversation is called.
-  bytes names_key = 2;
-  string title = 3;
+// The conversation somebody is asked into. It lets in the account alone that the
+// conversation's log names with the code.
+message SpaceInvite {
+  uint64 space = 1;
+  // The hash of its founding entry, which the joiner pins.
+  bytes root = 2;
+  bytes code = 3;
+  // Opens the conversation's names and seals the name of who joins, 32 bytes.
+  bytes names_key = 4;
+  string title = 5; // what it is called; empty where it has no name
 }

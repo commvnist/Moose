@@ -26,8 +26,8 @@ const WORDS: Record<StrictChoice, { name: string; cost: string }> = {
   },
   hidePush: { name: "Hide text and sender in notifications", cost: "They say only that something came." },
   noStrangers: {
-    name: "No friend requests from strangers",
-    cost: "Only people you share a community or group with can ask. Others need another way to reach you.",
+    name: "No friend requests",
+    cost: "Nobody can ask to be your friend, and whoever tries is told so. People you ask can still answer.",
   },
   stripMusic: { name: "Remove hidden data from songs too", cost: "Songs arrive without title and cover." },
   vanishing: { name: "Start new direct chats with disappearing messages", cost: "Messages go after 30 days, for both. Either of you can change it in the chat." },

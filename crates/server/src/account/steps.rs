@@ -131,16 +131,6 @@ pub(crate) async fn named(
         .ok_or_else(|| ServerError::Corrupt("an account without steps".into()))
 }
 
-/// Whether `account` lists `device`, by the newest chain this server holds.
-pub(crate) async fn lists_device(
-    pool: &PgPool,
-    account: &PublicKey,
-    device: &PublicKey,
-) -> Result<bool, ServerError> {
-    let chain = held(pool, account).await?;
-    Ok(chain.is_some_and(|chain| chain.device(device).is_some()))
-}
-
 /// Whether an account here has this id.
 pub(crate) async fn holds_account(
     db: impl sqlx::PgExecutor<'_>,

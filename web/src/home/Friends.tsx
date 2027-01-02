@@ -65,7 +65,7 @@ export function Friends({
   const [busy, setBusy] = useState(false);
   // The request being accepted goes as its friend comes, not once the server
   // has forgotten it too: what stands below would move under a press.
-  const [accepting, setAccepting] = useState<number | null>(null);
+  const [accepting, setAccepting] = useState<string | null>(null);
   const requests = home.requests.filter((r) => r.id !== accepting || !home.friends.some((f) => f.hex === r.hex));
 
   async function run(action: () => Promise<unknown>) {
@@ -211,7 +211,7 @@ export function Friends({
                     onClick={async () => {
                       const yes = await ask({
                         title: `Remove ${f.name} from your friends?`,
-                        about: "To be friends again, one of you sends a new request.",
+                        about: "They aren't told, and your messages stay. You can add them again.",
                         act: "Remove",
                       });
                       if (yes) void run(() => client.request({ op: "removeFriend", identity: f.identity }));

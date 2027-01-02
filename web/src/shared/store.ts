@@ -69,6 +69,7 @@ export type {
   ConversationEntry,
   SavedSpace,
   OutboxItem,
+  SpaceInvite,
   Saved,
   SavedNotify,
   ReadMarks,

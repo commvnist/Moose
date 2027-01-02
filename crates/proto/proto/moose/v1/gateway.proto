@@ -1484,7 +1484,7 @@ message Event {
   repeated SealedName names = 90;
 }
 
-// Space 0, to the account's signed-in devices: their home inbox, vault or
+// Space 0, to the account's signed-in devices: their inbox, vault or
 // chain changed; fetch them (GET /v1/inbox, GET /v1/account/vault,
 // GetSteps).
 message InboxChanged {}

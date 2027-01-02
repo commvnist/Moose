@@ -305,15 +305,6 @@ export class NoticesService {
     }
   }
 
-  /// Whether the account shares a community or a group with the person `hex`, as
-  /// far as this device knows. A request of anyone else stays with the home,
-  /// unseen, while strangers may not ask: it shows once they may, or once they
-  /// are met.
-  isMet(hex: string): boolean {
-    const views = [conn?.screen.view, ...allSpaces().map((s) => s.screen.view)];
-    return views.some((v) => v?.member && v.community?.members.some((m) => !m.former && m.id === hex));
-  }
-
   /// Whether no name may be kept for the service worker.
   hidesNames(): boolean {
     return strict("hidePush") || (!!store?.isLockSet() && !saved?.notify?.text);

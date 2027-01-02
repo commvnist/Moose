@@ -1360,6 +1360,8 @@ impl Session {
     /// message events give it, and one that publishes a release set names it
     /// in `set` (base64url). `sendId` (16 random bytes, base64url) makes
     /// later tries of it one message: those have the same one, and `again`.
+    /// `kind: "invite"` asks the other of a conversation of two into the group
+    /// `invite` ([`inbox::invite_of`]).
     /// `disappearsAfter` is what the message a reaction or edit names has,
     /// with its `serverTime` as `targetTime`, or what the first try of a text
     /// sent again had; a text without one stays as the timer says now.
@@ -1408,6 +1410,9 @@ impl Session {
                 poll: poll_of(&m["poll"])?,
                 ..text_library(&m["library"])?
             }),
+            Some("invite") => {
+                pb::content::Kind::SpaceInvite(inbox::invite_of(&m["invite"])?.to_proto())
+            }
             Some("vote") => pb::content::Kind::PollVote(pb::PollVote {
                 target: target()?,
                 target_ref: target_ref()?,
@@ -3233,6 +3238,12 @@ fn event_json(event: &Event) -> Value {
                 rich::Kind::PostState { target, closed, solved } => {
                     json!({"target": target, "closed": closed, "solved": solved})
                 }
+                _ => Value::Null,
+            },
+            // Asks this person into a group, in the conversation with who sent
+            // it; shown nowhere as a message.
+            "invite": match &m.kind {
+                rich::Kind::Invite(invite) => inbox::invite_json(invite),
                 _ => Value::Null,
             },
             "byModerator": m.by_moderator,

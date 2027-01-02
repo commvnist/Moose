@@ -7,6 +7,7 @@
 //! dropping the rest; [`check`] refuses a malformed one before it is
 //! queued, so a sender learns at once.
 
+use moose_core::inbox::Invite;
 use moose_proto::v1 as pb;
 
 use super::library::{self, Library};
@@ -59,6 +60,9 @@ pub enum Kind {
     /// This sender's vote on the poll `target`, in place of any before; no
     /// choices take it back. Devices count it ([`Shown::poll`]).
     Vote { target: u64, choices: Vec<u32> },
+    /// Asks the other of a conversation of two into a group. It is shown
+    /// nowhere as a message, and counts only there.
+    Invite(Box<Invite>),
 }
 
 /// What a deletion says in the message's place to apps that know none and
@@ -197,6 +201,21 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             poll: None,
             library: None,
         }),
+        pb::content::Kind::SpaceInvite(invite) => Some(Shown {
+            kind: Kind::Invite(Box::new(Invite::read(invite)?)),
+            text: String::new(),
+            title: String::new(),
+            tags: None,
+            attachments: Vec::new(),
+            reply_to: None,
+            target_ref: None,
+            emoji: Vec::new(),
+            previews: Vec::new(),
+            profile_key: Vec::new(),
+            call: pb::CallNote::None,
+            library: None,
+            poll: None,
+        }),
         pb::content::Kind::PostState(s) => Some(Shown {
             kind: Kind::PostState {
                 target: s.target,
@@ -300,6 +319,10 @@ pub fn check(content: &pb::Content) -> Result<(), &'static str> {
         }
         Some(pb::content::Kind::PostState(_)) => Ok(()),
         Some(pb::content::Kind::PollVote(v)) => polls::vote_problem(v).map_or(Ok(()), Err),
+        Some(pb::content::Kind::SpaceInvite(invite)) => match Invite::read(invite) {
+            Some(_) => Ok(()),
+            None => Err("That invites nobody anywhere."),
+        },
         _ => Err("That isn't a message."),
     }
 }

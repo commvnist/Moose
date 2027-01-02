@@ -24,8 +24,7 @@ export function YourFriendLink() {
       </Setting>
       {noStrangers && (
         <p className="fine">
-          You take no friend requests from strangers, so you aren't told when someone adds you by it. Ask for theirs and add them
-          too: then you're friends.
+          You take no friend requests, so nobody can add you by it. Ask for theirs and add them: you're friends once they accept.
         </p>
       )}
       {copying.failure && <input readOnly value={link} aria-label="Your friend link" onFocus={(e) => e.target.select()} />}

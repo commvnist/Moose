@@ -22,15 +22,13 @@ pub const PAYMENT: u8 = 1;
 pub const BODY: u8 = 2;
 /// A change of a vault.
 pub const VAULT: u8 = 3;
-/// An `InboxItem` its sender signs and posts.
-pub const ITEM: u8 = 4;
-/// A post or a linked device's message as it is.
-pub const POSTED: u8 = 5;
+/// A linked device's message as it is.
+pub const POSTED: u8 = 4;
 /// What OPAQUE seals; which is in the tag.
-pub const PASSWORD: u8 = 6;
+pub const PASSWORD: u8 = 5;
 /// A `PublishKeyPackages`.
-pub const PACKAGES: u8 = 7;
-pub const KINDS: u8 = 8;
+pub const PACKAGES: u8 = 6;
+pub const KINDS: u8 = 7;
 
 pub const NONCE: [u8; 32] = [1; 32];
 pub const HERE: &str = "home.example";
@@ -72,15 +70,7 @@ pub fn requests(data: &[u8]) {
                     reached("vault");
                 }
             }
-            ITEM => {
-                let item = B64.encode(people::item(bytes).encode_to_vec());
-                let post = serde_json::json!({ "item": item }).to_string();
-                if fuzzing::inbox_post(post.as_bytes(), NOW).is_some() {
-                    reached("inbox post");
-                }
-            }
             POSTED => {
-                fuzzing::inbox_post(bytes, NOW);
                 if fuzzing::link_message(bytes).is_some() {
                     reached("link message");
                 }
