@@ -163,8 +163,10 @@ impl Community {
                 _ => Err(NotMoved::Older),
             };
         }
-        // An entry this log would hold if it were the server's.
-        if entry.sequence <= self.head_sequence {
+        // An entry this log would hold if it were the server's; or one dated to
+        // before what it holds, when a lost device or an old recovery key
+        // counted still.
+        if entry.sequence <= self.head_sequence || entry.created_at < self.head_time {
             return Err(NotMoved::Unproven);
         }
         let mut known = self.clone();
@@ -181,7 +183,11 @@ impl Community {
         }
         for since in &moved.handed {
             let taken = since.taken.as_ref().and_then(|t| open_entry(t).ok());
-            let Some((taken, to)) = taken.filter(|(t, _)| t.sequence < entry.sequence) else {
+            let between = |t: &CommunityEntry| {
+                t.sequence < entry.sequence
+                    && (self.head_time..=entry.created_at).contains(&t.created_at)
+            };
+            let Some((taken, to)) = taken.filter(|(t, _)| between(t)) else {
                 continue;
             };
             let made = known.made_by(&to, since, None, taken.created_at);
@@ -355,6 +361,20 @@ mod tests {
         ] {
             assert_eq!(away.moved_to(&wrong), Err(NotMoved::Unproven));
         }
+        // Nor one dated to before what the app knows.
+        let dated = |at: u64| {
+            let next = away.head_sequence + 1;
+            let way = Some((&owner.password, root));
+            let head = Some(away.head_hash);
+            let entry = sign_approved(owner.signer(), way, next, head, at, to(NEW), None);
+            pb::Moved {
+                entry: Some(entry),
+                ..by_owner.clone()
+            }
+        };
+        assert!(away.moved_to(&dated(away.head_time)).is_ok());
+        let back = dated(away.head_time - 1);
+        assert_eq!(away.moved_to(&back), Err(NotMoved::Unproven));
         // A password that was replaced, by what the app knows, speaks no more.
         let mut renewed = owner.clone();
         renewed.renew(&[]);
