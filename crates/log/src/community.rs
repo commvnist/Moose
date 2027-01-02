@@ -397,9 +397,9 @@ pub struct Community {
     /// a thief, so none of them may join again or be rotated to.
     pub retired: BTreeSet<PublicKey>,
     /// The key each of those was changed to, and the way back.
-    renamed: carried::Renamed,
+    renamed: keys::Renamed,
     /// The same as it went on losing sides of failovers.
-    elsewhere: carried::Renamed,
+    elsewhere: keys::Renamed,
     /// Bots removed since they were last added: none of them may join as a
     /// person; only another `AddBot` brings one back.
     pub removed_bots: BTreeSet<PublicKey>,
@@ -758,8 +758,8 @@ impl Community {
             invites: BTreeMap::new(),
             disputed: BTreeMap::new(),
             retired: BTreeSet::new(),
-            renamed: carried::Renamed::default(),
-            elsewhere: carried::Renamed::default(),
+            renamed: keys::Renamed::default(),
+            elsewhere: keys::Renamed::default(),
             removed_bots: BTreeSet::new(),
             been_members: BTreeSet::from([author]),
             listings: Arc::default(),
@@ -3549,10 +3549,12 @@ pub struct ReplayBenchmark {
 
 mod carried;
 mod hidden;
+mod keys;
 mod later_fields;
 mod lengths;
 mod onward;
 mod parted;
+mod places;
 mod shadow;
 pub use carried::{Carried, Given};
 pub use lengths::check_lengths;

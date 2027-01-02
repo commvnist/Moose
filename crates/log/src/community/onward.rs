@@ -22,8 +22,8 @@
 //! named as well, but for what this record took away itself: nothing is
 //! followed in silence because a case was forgotten.
 
-use super::carried::Place;
 use super::parted::{Lack, Lacked};
+use super::places::Place;
 use super::*;
 
 /// Something that is so in the server's record and that nobody entitled to it,
