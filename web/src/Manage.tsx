@@ -14,6 +14,7 @@ import { Access } from "./Access";
 import { Audit } from "./Audit";
 import { noTimerHere, TimerChoice } from "./Disappearing";
 import { Invites } from "./Invites";
+import { NewAddress } from "./NewAddress";
 import { RolePlace } from "./RolePlace";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
 import { isUnread, markOf, nameOfBan } from "./shared/names";
@@ -573,6 +574,7 @@ function Overview({
           about={`After a week without you, whoever writes in a private channel is asked first, until two moderators besides them have been here. Three are enough for everyone, and you have ${["none", "one", "two"][moderators]}. Moderators have a role that can remove or ban members, or manage roles.`}
         />
       )}
+      {owns && <NewAddress screen={screen} community={community} />}
       <div className="apart">
         {onLeave ? (
           <Setting name="Leave community" about="The messages your devices kept of it are deleted.">

@@ -214,10 +214,22 @@ fn runs(machine: &Machine, state: &State, settings: &Settings, found: &mut Findi
             return false;
         }
         Wanted::Moved => {
-            found.look(
-                "The server went to another machine, so it stays stopped here",
-                "If it didn't after all: sudo moose start --not-moved",
-            );
+            match run::says_where(machine) {
+                Ok(true) if !machine.docker.parts().is_ok_and(|parts| {
+                    run::part(&parts, run::CLOSED).is_some_and(|part| part.is_well())
+                }) => found.wrong(
+                    "The server went to another address, and what says so here doesn't run",
+                    "It is started again each minute. To see why it ends: sudo docker logs moose-closed-1",
+                ),
+                Ok(true) => found.look(
+                    "The server went to another address, and all that runs here is what says so",
+                    "Once everybody is there: sudo moose uninstall",
+                ),
+                _ => found.look(
+                    "The server went to another machine, so it stays stopped here",
+                    "If it didn't after all: sudo moose start --not-moved",
+                ),
+            }
             return false;
         }
     }

@@ -7,6 +7,7 @@ import { Problem } from "../problem";
 import { b64 } from "../shared/bytes";
 import type { AccountDevice, AccountInfo, LastRenewal } from "../shared/pieces";
 import type { HomeScreen } from "../shared/protocol";
+import { APP } from "../shared/name";
 import { isOutdated } from "../shared/newKey";
 import { nameIn } from "../shared/ownName";
 import { refusalOf } from "../shared/refusal";
@@ -70,20 +71,30 @@ export function devices(state: Saved): HomeScreen["devices"] {
 }
 
 /// The devices that `info` lists, for somebody on the device `own` to look at.
-export const shownDevices = ({ devices, waiting }: AccountInfo, own: string | null): HomeScreen["devices"] =>
-  devices.map(({ device, label, addedAt, letInBy }) => ({
-    ...{ device, label, addedAt, letInBy, current: device === own },
-    ...(waiting?.by === device ? { newKeyDue: waiting.due } : {}),
-  }));
+export const shownDevices = ({ all, devices, waiting }: AccountInfo, own: string | null): HomeScreen["devices"] =>
+  devices.map(({ device, label, kind, addedAt, letInBy }) => {
+    const left = all.find((d) => d.device === letInBy && d.gone);
+    return {
+      ...{ device, label, addedAt, letInBy, current: device === own },
+      ...(left ? { letInByLeft: left.label } : {}),
+      ...(kind === "browser" ? { browser: true } : {}),
+      ...(waiting?.by === device ? { newKeyDue: waiting.due } : {}),
+    };
+  });
 
 /// The account's names a new password mustn't hold.
 export const ownNames = (state: Saved): string[] => [homeName(state), ownName(state)];
 
-/// This browser's name in the device list, such as "Chrome on Linux".
+/// Whether the page comes from the server, as in a browser, and not with an
+/// app. A new device says it of itself.
+export const IN_BROWSER = import.meta.env?.VITE_MOOSE_PACKAGED !== "1";
+
+/// This device's name in the device list, such as "Chrome on Linux", or in an
+/// app "Moose on Linux".
 export function deviceLabel(): string {
   const agent = navigator.userAgent;
   const first = (names: [RegExp, string][]) => names.find(([is]) => is.test(agent))?.[1];
-  const browser = first([
+  const browser = !IN_BROWSER ? APP : first([
     [/Edg\//, "Edge"],
     [/Firefox\//, "Firefox"],
     [/Chrome\//, "Chrome"],

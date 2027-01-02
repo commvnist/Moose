@@ -19,6 +19,9 @@ import { useWayIn } from "./WayIn";
 
 export const deviceName = (label: string) => claimedName(label) || "Unnamed device";
 
+/// Beside a device that says it is a browser.
+export const BROWSER = " · In a browser";
+
 /// The account's devices, each to be ticked but the one in use. `title`: what
 /// a tick means.
 export function DeviceTicks({
@@ -42,12 +45,14 @@ export function DeviceTicks({
       <legend>{title}</legend>
       <p className="fine">{about}</p>
       {devices.map((d) => {
-        const from = names.get(d.letInBy ?? "");
+        const left = d.letInByLeft;
+        const from = names.get(d.letInBy ?? "") ?? (left !== undefined && `${deviceName(left)}, which left`);
         const what = (
           <span>
             <strong>{names.get(d.device)}</strong>
             <small className="muted">
               Added {date(d.addedAt)}
+              {d.browser && BROWSER}
               {from && ` · Signed in by ${from}`}
               {d.current && " · This device"}
               {d.newKeyDue && ` · Asked for a new recovery key, which counts from ${dayOf(d.newKeyDue)}`}

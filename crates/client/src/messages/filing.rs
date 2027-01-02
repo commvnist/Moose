@@ -241,7 +241,7 @@ impl Around<'_> {
                 continue;
             };
             let owner = (c.members.iter())
-                .find_map(|(id, m)| m.account.device(&device).map(|d| (*id, d.added_at)))
+                .find_map(|(id, m)| Some((*id, m.account.known()?.device(&device)?.added_at)))
                 .filter(|(id, _)| whose.lists(id, &device));
             let Some((member, added)) = owner else {
                 continue;

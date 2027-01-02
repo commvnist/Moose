@@ -24,7 +24,7 @@ use crate::records::Records;
 use crate::sealing::{boxed, derived, public, with_nonce};
 
 const KEY: [u8; 32] = [21; 32];
-const FIELDS: [Field; 12] = [
+const FIELDS: [Field; 13] = [
     Field::CommunityName,
     Field::CategoryName,
     Field::ChannelName,
@@ -37,6 +37,7 @@ const FIELDS: [Field; 12] = [
     Field::Status,
     Field::TagName,
     Field::Automod,
+    Field::Proof,
 ];
 
 /// What a record is the content of.
@@ -221,6 +222,7 @@ pub fn name(key: &NamesKey, field: Field, plain: &[u8]) -> Vec<u8> {
         Field::Status => b"moose.v1 name status",
         Field::TagName => b"moose.v1 name tag",
         Field::Automod => b"moose.v1 name automod",
+        Field::Proof => b"moose.v1 name proof",
     };
     // A seal starts with what names its key.
     let named = names::check(key);

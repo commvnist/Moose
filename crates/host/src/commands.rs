@@ -62,8 +62,12 @@ pub fn main(machine: &Machine, typed: &[String]) -> Exit {
         Command::Import {
             from,
             key_file,
+            new_address,
             settings,
-        } => return export::import(machine, typed, &from, key_file.as_ref(), &settings),
+        } => {
+            let (key_file, new_address) = (key_file.as_ref(), new_address.as_deref());
+            return export::import(machine, typed, &from, key_file, new_address, &settings);
+        }
         Command::Tick => return tick::tick(machine),
         Command::AutoUpdate { on } => return release::auto_update(machine, on),
         Command::Releases { forget } => return release::command(machine, forget),

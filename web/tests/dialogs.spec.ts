@@ -1132,6 +1132,20 @@ for (const [when, way] of Object.entries(WAYS)) {
   });
 }
 
+test("a browser on the account is marked as one, with what its server could read there, and who let a device in though it left", async ({ page }) => {
+  const [phone, laptop, tablet] = threeDevices.devices;
+  const devices = [phone, { ...laptop, browser: true }, { ...tablet, letInBy: "dd".repeat(32), letInByLeft: "Old phone" }];
+  await open(page, { home: { ...threeDevices, devices, browserAt: 1_700_000_000 } as never, recoveryState: "held" }, ofThree);
+  const its = await settings(page);
+  const list = its.getByRole("list", { name: "Your devices" });
+  await expect(list.getByRole("listitem").filter({ hasText: "In a browser" })).toHaveText([/^Old laptop/]);
+  await expect(its.getByText(/^A browser was last signed in or given your password on .*2023\./)).toBeVisible();
+  await its.getByRole("button", { name: "Remove Old laptop" }).click();
+  const ticks = page.getByRole("dialog", { name: "Remove a device" }).getByRole("group", { name: "Your devices" });
+  await expect(ticks.getByText("In a browser")).toHaveCount(1);
+  await expect(ticks.getByText("Signed in by Old phone, which left")).toHaveCount(1);
+});
+
 test("a new recovery key by the password alone is told of on every device, which offers to lock out the one that asked", async ({ page }) => {
   const due = 1_900_000_000;
   const newKey = { due, counts: false, by: "bb".repeat(32), device: "Old laptop", here: false };

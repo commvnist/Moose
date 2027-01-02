@@ -31,6 +31,7 @@ import { useUnreadSound } from "../conversation/arrivals";
 import { Home } from "../home/Home";
 import { ServerRail } from "./ServerRail";
 import { AddServer, JoinDialog } from "./AddServer";
+import { MoveNotices } from "../NewAddress";
 import { AccountWarning } from "./AccountWarning";
 
 /// Locks a locked device again after its chosen time without input, by
@@ -124,6 +125,7 @@ export function Shell({
         <NoticeBar />
         <ListsFrom at={screen.home?.listsFrom ? screen.home.listsFrom / 1000 : null} />
         <AccountWarning screen={screen} />
+        <MoveNotices screen={screen} />
         <MachineNotices host={screen.home?.hostState} />
         <EditsWithout screen={screen} />
         <NeedsOwner home={screen.home} />

@@ -36,6 +36,7 @@ import { SignIn } from "./entry/SignInForms";
 import { type LockedInfo, PuttingBack, KeyStoreSlow, Unlock } from "./entry/Unlock";
 import { Unread, CopyInTheWay, CopyLeft, Lost } from "./entry/Damaged";
 import { Onboarding } from "./entry/Onboarding";
+import { ClosedHere, Moved } from "./entry/Moved";
 import { StartedOver } from "./entry/StartedOver";
 import { Shell } from "./shell/Shell";
 
@@ -96,6 +97,9 @@ export function App() {
   // whether the person went on to the app with it all the same.
   const [before, setBefore] = useState<boolean | null>(null);
   const [oldKept, setOldKept] = useState(false);
+  /// Where a closed server says that it went, to somebody without an account.
+  const [closedTo, setClosedTo] = useState<string | null>(null);
+  const [stayed, setStayed] = useState(false);
   const keyStoreSlow = useKeyStoreSlow();
   useNotifications(client, screen?.notify);
   useOpenedFor(client, screen);
@@ -118,7 +122,10 @@ export function App() {
       quietly(
         client
           .request<boolean>({ op: "signupOpen" })
-          .then((open) => setSignup((now) => (open && now === "closed" ? "open" : now))),
+          .then(async (open) => {
+            setSignup((now) => (open && now === "closed" ? "open" : now));
+            if (!open) setClosedTo(await client.request<string | null>({ op: "closedTo" }));
+          }),
       );
     }
   };
@@ -307,6 +314,7 @@ export function App() {
       />
     );
   }
+  if (!account && closedTo) return <ClosedHere address={closedTo} />;
   // One who signs in here goes on with the link; others take it with them.
   if (here.page === "friend" && !account) {
     return (
@@ -325,6 +333,10 @@ export function App() {
         <p className="muted">Loading…</p>
       </Centered>
     );
+  }
+  const moved = screen?.moved;
+  if (account && moved && moved !== "unclear" && moved.there && !stayed) {
+    return <Moved address={moved.address} page={moved.page} onKeep={() => setStayed(true)} />;
   }
   const linked = arrived && (here.page === "claim" || here.page === "invite");
   if (linked && before === null) {

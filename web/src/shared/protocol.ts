@@ -335,6 +335,8 @@ export type Request =
   | { op: "checkRecovery"; recovery: string }
   /// Whether this server takes accounts without an invite.
   | { op: "signupOpen" }
+  /// Where this page's server says that it went, if it was closed.
+  | { op: "closedTo" }
   /// Whether the setup link with `token` may still set this server up.
   | { op: "setupLinkWorks"; token: string }
   /// Saves this account's profile (shared, sealed, with whoever reads its
@@ -602,6 +604,9 @@ export type Action =
   /// The owner names who may start over in their place; without `member`,
   /// nobody.
   | { kind: "nameDeputy"; member?: string }
+  /// The owner says where the server will be, by its own key, which the worker
+  /// fills in; without an address: it stays where it is.
+  | { kind: "newAddress"; address?: string; serverKey?: string }
   | { kind: "addBot"; card: string; channels: ChannelGrant[] }
   | { kind: "editBot"; member: string; channels: ChannelGrant[] }
   | { kind: "removeBot"; member: string };
@@ -1050,6 +1055,8 @@ export interface View {
     offeredTo: string | null;
     /// Who may start over in the owner's place, hex.
     deputy: string | null;
+    /// Where the owner said that the server will be, or is.
+    newAddress?: string | null;
     /// How long messages stay that are sent from now on, in seconds; 0: for
     /// good.
     messageTimer: number;
@@ -1398,6 +1405,10 @@ export interface Screen {
   /// The home was set up anew since it had this account, so nothing of the
   /// account is there and it can't come back with a backup.
   startedOver: boolean;
+  /// The server was closed as it went on elsewhere: where to, by its owner's
+  /// word, whether this device saw it there, and the address of its page;
+  /// "unclear" where the owner's word can't be told from a made-up one.
+  moved?: { address: string; there: boolean; page: string } | "unclear" | null;
   notice: string | null;
   /// Why the join under way here isn't through yet, while it is tried again.
   joinWaits: string | null;
@@ -1654,8 +1665,8 @@ export type WayIn =
   | { recovery: string };
 
 /// What takes such a way beside a signed-in device: giving rights that lead to
-/// more, and what `offerCommunity`, `nameDeputy` and `startOver` do.
-export type GraveKind = "power" | "offer" | "deputy" | "noDeputy" | "startOver";
+/// more, and what `offerCommunity`, `nameDeputy`, `newAddress` and `startOver` do.
+export type GraveKind = "power" | "offer" | "deputy" | "noDeputy" | "newAddress" | "sameAddress" | "startOver";
 
 /// When a device of the account was last used, as its home says, in seconds.
 export interface LastUse {
@@ -1672,8 +1683,10 @@ export interface HomeScreen {
   conversation: ConversationScreen | null;
   /// The account's devices, oldest first: when each came, in seconds, and the
   /// one that let it in, null where it came by the password or the recovery
-  /// key. `newKeyDue`: it brought a new recovery key that waits until then.
-  devices: { device: string; label: string; addedAt: number; letInBy: string | null; current: boolean; newKeyDue?: number }[];
+  /// key. `letInByLeft`: what that one was called, where it left since.
+  /// `browser`: it is one, by its own word. `newKeyDue`: it brought a new
+  /// recovery key that waits until then.
+  devices: { device: string; label: string; addedAt: number; letInBy: string | null; letInByLeft?: string; browser?: true; current: boolean; newKeyDue?: number }[];
   /// This account: its id, hex, what its person signs in with, followed by its
   /// home (nobody else is told), and what they are called.
   hex: string;
@@ -1687,6 +1700,9 @@ export interface HomeScreen {
   /// A device left the account by itself since its last renewal: it is to be
   /// renewed.
   renewalDue: boolean;
+  /// When a browser last came onto the account or used its password or its
+  /// recovery key, in seconds, unless an app renewed the account since.
+  browserAt?: number;
   /// A new recovery key that the password alone brought, while the account's
   /// devices tell of it.
   newKey?: NewKey;

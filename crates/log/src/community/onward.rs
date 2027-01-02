@@ -120,7 +120,7 @@ fn of(all: Option<&BTreeMap<Subject, Overwrite>>, subject: &Subject) -> Overwrit
 
 pub(super) fn is_open(invite: &Invite, now: u64) -> bool {
     !invite.revoked
-        && (invite.expires_at == 0 || invite.expires_at > now)
+        && (invite.expires_at == 0 || invite.expires_at >= now)
         && (invite.max_uses == 0 || invite.uses < invite.max_uses)
 }
 
@@ -240,9 +240,8 @@ impl Onward {
     fn by_their_keys(&self, author: &PublicKey, entry: &CommunityEntry, change: &PbChange) -> bool {
         let at = entry.created_at;
         let brings = self.there.brings(author, change, at).ok().flatten();
-        let brings = brings.filter(|account| account.account() == author);
-        let there = brings.as_ref().or_else(|| self.there.account(author));
-        let there = there.map(|account| &**account);
+        let brings = brings.filter(|account| account.id() == author);
+        let there = brings.as_ref().or_else(|| self.there.behind(author));
         let here = &self.here;
         key(&entry.device).is_ok_and(|device| here.takes_device(author, &device, there))
             && (entry.approver.is_empty()
@@ -253,10 +252,10 @@ impl Onward {
     fn by_right(&self, author: &PublicKey, change: &PbChange, at: u64) -> bool {
         let (there, here) = (&self.there, &self.here);
         // Their account there is the one here, or takes it further.
-        let goes_on = |who: &PublicKey, after: Option<&AccountState>| {
-            let account = after.or(there.members.get(who).map(|m| &*m.account));
-            match (here.account(who), account) {
-                (Some(mine), Some(account)) => follows(mine, account),
+        let goes_on = |who: &PublicKey, after: Option<&Behind>| {
+            let account = after.or(there.members.get(who).map(|m| &m.account));
+            match (here.behind(who), account) {
+                (Some(mine), Some(account)) => mine.follows(account),
                 (None, account) => account.is_some() && self.came.contains(who),
                 (Some(_), None) => false,
             }
@@ -271,13 +270,17 @@ impl Onward {
                         .is_some_and(|i| is_open(i, at) && !here.maker_out(i))
                 });
                 let account = there.brings(author, change, at).ok().flatten();
-                let same = { here.account(author) }
-                    .is_none_or(|mine| account.is_some_and(|account| follows(mine, &account)));
+                let same = { here.behind(author) }
+                    .is_none_or(|mine| account.is_some_and(|account| mine.follows(&account)));
                 open && same && !here.bans.contains_key(author)
             }
             PbChange::Account(c) => {
                 let account = there.brings(author, change, at).ok().flatten();
-                key(&c.account).is_ok_and(|who| goes_on(&who, account.as_deref()))
+                key(&c.account).is_ok_and(|who| goes_on(&who, account.as_ref()))
+            }
+            PbChange::MaskDevices(_) => {
+                let mask = there.brings(author, change, at).ok().flatten();
+                goes_on(author, mask.as_ref())
             }
             PbChange::SetCommunity(c) if c.offer_to.as_ref().is_some_and(|to| !to.is_empty()) => {
                 self.is_entitled(author, at) && here.acts_as_owner(author) && goes_on(author, None)
@@ -314,7 +317,9 @@ impl Onward {
             | PbChange::CreateWebhook(_)
             | PbChange::RotateWebhook(_)
             | PbChange::DeleteWebhook(_) => Vec::new(),
-            PbChange::CreateCategory(_) | PbChange::RevokeInvite(_) => {
+            PbChange::CreateCategory(_)
+            | PbChange::RevokeInvite(_)
+            | PbChange::NewAddress(_) => {
                 all(vec![Some(Undue::Else(*author))])
             }
             PbChange::Join(_) => all(vec![
@@ -322,6 +327,7 @@ impl Onward {
                 Some(Undue::Devices(*author)),
             ]),
             PbChange::Account(c) => all(vec![who(&c.account).map(Undue::Devices)]),
+            PbChange::MaskDevices(_) => all(vec![Some(Undue::Devices(*author))]),
             PbChange::Leave(_) => all(vec![Some(Undue::Gone(*author))]),
             PbChange::Kick(c) => all(vec![who(&c.member).map(Undue::Gone)]),
             PbChange::RemoveBot(c) => all(vec![who(&c.bot).map(Undue::Gone)]),
@@ -520,7 +526,7 @@ impl Onward {
             Undue::TimedOut(who) => both(who)
                 .is_some_and(|(a, b)| a.timeout_until > now && a.timeout_until > b.timeout_until),
             Undue::Approved(who) => both(who).is_some_and(|(a, b)| a.approved && !b.approved),
-            Undue::Devices(who) => both(who).is_some_and(|(a, b)| !follows(&b.account, &a.account)),
+            Undue::Devices(who) => both(who).is_some_and(|(a, b)| !b.account.follows(&a.account)),
             Undue::Owner => there.owner != here.owner,
             Undue::Offered(to) => there.offered_to == Some(*to) && here.offered_to != Some(*to),
             Undue::Deputy(who) => there.deputy == Some(*who) && here.deputy != Some(*who),
@@ -576,7 +582,11 @@ impl Onward {
             }
             Undue::Grants(bot) => !self.grants_more(bot).is_empty(),
             Undue::Invite(hash) => {
-                let is = |c: &Community| c.invites.get(hash).is_some_and(|i| is_open(i, now));
+                let is = |c: &Community| {
+                    c.invites
+                        .get(hash)
+                        .is_some_and(|i| is_open(i, c.by_day(now)))
+                };
                 is(there) && !is(here)
             }
             Undue::Joining => there.join_policy != here.join_policy,
@@ -663,6 +673,7 @@ impl Onward {
             }
         }
         for (hash, invite) in &there.invites {
+            let now = here.by_day(now);
             if is_open(invite, now) && here.invite_ended(hash, there, &self.base, now) {
                 all.push(Undue::Invite(*hash));
             }
@@ -823,16 +834,6 @@ impl Onward {
             deny: deny.0,
         }))
     }
-}
-
-/// Whether who holds `mine` of an account takes `there` too: it is the same, a
-/// part of it, or what the account's rules let take its place.
-fn follows(mine: &AccountState, there: &AccountState) -> bool {
-    let offer = mine.offer_all(there);
-    matches!(
-        offer,
-        Ok(Offer::Known | Offer::Newer(_) | Offer::Replaces(_))
-    )
 }
 
 /// What `a` lets somebody do and `b` doesn't.

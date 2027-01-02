@@ -1,4 +1,4 @@
-//! Mentions in a text's body, as the app writes them: `<@{identity key in
+//! Mentions in a text's body, as the app writes them: `<@{account id in
 //! hex}>` names a member, `<@&{role id}>` a role, and `@everyone` and
 //! `@here` (whole words) their groups. The body is encrypted with the rest
 //! of the message; the server learns only the wake hints made here, so it
@@ -101,7 +101,7 @@ pub(crate) fn may_mention_everyone(
         .contains(Permissions::MENTION_EVERYONE)
 }
 
-/// 64 hex digits as 32 bytes: an identity key as mentions write it.
+/// 64 hex digits as 32 bytes: an account's id as mentions write it.
 pub fn hex32(text: &str) -> Option<Vec<u8>> {
     if text.len() != 64 {
         return None;

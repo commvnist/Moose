@@ -112,7 +112,6 @@ pub async fn renew(
         .bind(&name)
         .execute(&mut *tx)
         .await?;
-    sessions::end_tickets(&mut tx, &name).await?;
     steps::commit(&app, tx, changed).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

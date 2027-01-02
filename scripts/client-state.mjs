@@ -330,6 +330,8 @@ const PINNED_IMPORTED = {
     [42, "singular NewBeginning new_beginning"],
     [43, "singular Account account"],
     [44, "singular NameDeputy deputy"],
+    [45, "singular NewAddress new_address"],
+    [46, "singular MaskDevices mask_devices"],
     [80, "singular AddBot add_bot"],
     [81, "singular EditBot edit_bot"],
     [82, "singular RemoveBot remove_bot"],
@@ -445,6 +447,8 @@ const PINNED_IMPORTED = {
     [30, "singular bytes names_key_id"],
     [31, "singular bytes sealed_name"],
     [32, "singular bytes sealed_own_name"],
+    [40, "singular bytes root"],
+    [41, "repeated MaskDevice devices"],
   ],
   "HubMove": [
     [1, "singular uint64 space"],
@@ -459,6 +463,8 @@ const PINNED_IMPORTED = {
     [10, "singular bytes code_proof"],
     [11, "singular bytes code_hash"],
     [12, "singular bytes sealed_name"],
+    [40, "singular bytes root"],
+    [41, "repeated MaskDevice devices"],
   ],
   "KeyringDelivery": [[1, "singular bytes device_key"], [2, "singular bytes request_seal_key"], [3, "singular bytes sealed_keyring"]],
   "KeyringRequest": [
@@ -497,8 +503,14 @@ const PINNED_IMPORTED = {
   "Links": [[1, "repeated string allowed_domains"]],
   "LostBranch": [[1, "repeated Signed entries"]],
   "MarkedText": [[1, "singular uint64 epoch"], [2, "singular bytes nonce"], [3, "singular bytes key_mark"]],
+  "MaskDevice": [[1, "singular bytes key"], [2, "singular bytes consent"], [3, "singular bytes sealed_proof"]],
+  "MaskDevices": [[1, "repeated MaskDevice add"], [2, "repeated bytes remove"], [3, "singular bytes new_root"]],
   "MoveRole": [[1, "singular uint64 role"], [2, "singular uint32 position"]],
   "NameDeputy": [[1, "singular bytes member"]],
+  "NewAddress": [
+    [1, "singular string address"],
+    [2, "singular bytes server_key"],
+  ],
   "NamesKeyStep": [[1, "singular bytes key_id"], [2, "repeated OlderKey older"]],
   "NewBeginning": [
     [1, "singular uint64 replaces_sequence"],

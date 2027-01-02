@@ -52,7 +52,7 @@ import * as stores from "./shared/store";
 import { readOwnProfile } from "./worker/profiles";
 globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, get conn() { return conn; }, way, saver, finishAccount, readyForAccount, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, sealItems, lookAtHome, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, profilesCame, readOwnProfile, storeProfile, kept: () => history, store: () => store, enqueue, flushOutbox, setFriend, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, learnProfileKey, syncInbox, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait.
-Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: () => requests });
+Object.assign(inside, { movedTo, rejoin, fail, waits: (r) => setRequests(r), requests: () => requests });
 /// Whether a founding invite of this secret is shown, and signing in with a
 /// recovery key.
 Object.assign(inside, { invitesOf, signInRecovery, made: (key) => (unsaved = key), showsKey: () => unsavedRecovery(), invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret) });
@@ -8329,6 +8329,85 @@ test("what gives power takes the password or recovery key, asked again while it 
   expect(await act({ kind: "nameDeputy" })).toBe(false);
   expect(await askedWays(app)).toEqual([{ kind: "deputy", wrong: null }, null, { kind: "noDeputy", wrong: null }, null]);
   expect(await signed()).toEqual([["nameDeputy", null, "my key"]]);
+});
+
+test("an app keeps the old address until the new one proves itself, and an old server put back wins nobody", async ({ context }) => {
+  await device(context, true, { token: "a token" });
+  const app = await tab(context);
+  const { worker } = app;
+  /// What the servers say from now on, by address; null for nothing.
+  const answers = (said: Record<string, string | null>, movesTo: object | null) =>
+    worker.evaluate(
+      ([said, movesTo]) => {
+        const g = globalThis as any;
+        g.movesTo = movesTo;
+        g.asked = [];
+        g.now ??= performance.now.bind(performance);
+        g.ahead = (g.ahead ?? 0) + 61_000;
+        performance.now = () => g.now() + g.ahead;
+        g.fetch = (from: unknown) => {
+          const url = new URL(String(from), g.location.href);
+          const at = url.pathname === "/v1/moved" && url.host === g.location.host ? "here" : `${url.host}${url.pathname}`;
+          g.asked.push(at);
+          const answer = said[at];
+          return answer === undefined || answer === null ? Promise.reject(new TypeError("offline")) : Promise.resolve(new Response(answer, { headers: { "content-type": answer === "a page" ? "text/html" : "application/x-protobuf" } }));
+        };
+      },
+      [said, movesTo] as const,
+    );
+  /// Has the connection that is tried end before this device is signed in.
+  const notLetIn = () => worker.evaluate(() => (globalThis as any).sockets.at(-1).onclose({ code: 1006, reason: "" }));
+  const shown = () => worker.evaluate(() => (globalThis as any).inside.movedTo(false));
+  const kept = () => worker.evaluate(() => (globalThis as any).inside.saved().moved ?? null);
+  const tried = () => connections(app, HOME);
+  const again = async () => {
+    const before = await tried();
+    await ask(app, { op: "door", door: null }).catch(() => {});
+    await expect.poll(tried, { timeout: 20_000 }).toBeGreaterThan(before);
+  };
+  const to = (address: string, sequence: number) => ({ address, sequence, asks: ["AAAA", "AAAA"] });
+
+  // A network that answers everything with its own page.
+  await answers({ here: "a page" }, null);
+  await notLetIn();
+  await expect.poll(() => worker.evaluate(() => (globalThis as any).asked)).toEqual(["here"]);
+  expect(await shown()).toBeNull();
+  await again();
+
+  // Closed, and the owner signed nothing that this device can follow.
+  await answers({ here: "evil.example" }, null);
+  await notLetIn();
+  await expect.poll(shown).toBe("unclear");
+  expect(await kept()).toBeNull();
+
+  // Signed, and nobody is there, or somebody else.
+  for (const answer of [null, "no"]) {
+    await again();
+    await answers({ here: "new.example", "new.example/v1/holds": answer }, to("new.example", 5));
+    await notLetIn();
+    await expect.poll(shown).toMatchObject({ address: "new.example", there: false });
+    expect(await kept()).toBeNull();
+  }
+
+  await again();
+  await answers({ here: "new.example", "new.example/v1/holds": "yes" }, to("new.example", 5));
+  await notLetIn();
+  await expect.poll(shown).toMatchObject({ address: "new.example", there: true });
+  expect(await kept()).toEqual({ address: "new.example", sequence: 5 });
+  expect(await worker.evaluate(() => (globalThis as any).asked)).toEqual(["here", "new.example/v1/holds", "new.example/v1/holds"]);
+
+  // From here on it goes only where the new one says, and not back in time.
+  const before = await tried();
+  const comes = () => ask(app, { op: "door", door: null }).catch(() => {});
+  await answers({ "new.example/v1/moved": "x", "new.example/v1/holds": "yes" }, to("new.example", 5));
+  await comes();
+  await expect.poll(() => worker.evaluate(() => (globalThis as any).asked.length)).toBe(3);
+  expect(await tried()).toBe(before);
+  expect(await kept()).toEqual({ address: "new.example", sequence: 5 });
+  await answers({ "new.example/v1/moved": "x", "third.example/v1/holds": "yes" }, to("third.example", 9));
+  await comes();
+  await expect.poll(kept).toEqual({ address: "third.example", sequence: 9 });
+  expect(await tried()).toBe(before);
 });
 
 test("whoever joins a community again keeps the keys of its older messages, unless another is there now or it is refused", async ({ context }) => {

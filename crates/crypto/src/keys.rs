@@ -20,6 +20,7 @@ pub enum Purpose {
     Message,
     InboxItem,
     ServerCard,
+    ServerHolds,
     CallAsk,
     CallSetup,
     InviteProof,
@@ -35,6 +36,8 @@ pub enum Purpose {
     WayProof,
     WayOrder,
     VaultRenewed,
+    MaskConsent,
+    ConversationProof,
     LineSpace,
 }
 
@@ -50,6 +53,7 @@ impl Purpose {
             Purpose::Message => b"moose.v1 message",
             Purpose::InboxItem => b"moose.v1 inbox-item",
             Purpose::ServerCard => b"moose.v1 server-card",
+            Purpose::ServerHolds => b"moose.v1 server-holds",
             Purpose::CallAsk => b"moose.v1 call-ask",
             Purpose::CallSetup => b"moose.v1 call-setup",
             Purpose::InviteProof => b"moose.v1 invite-proof",
@@ -65,6 +69,8 @@ impl Purpose {
             Purpose::WayProof => b"moose.v1 way-proof",
             Purpose::WayOrder => b"moose.v1 way-order",
             Purpose::VaultRenewed => b"moose.v1 vault-renewed",
+            Purpose::MaskConsent => b"moose.v1 mask-consent",
+            Purpose::ConversationProof => b"moose.v1 conversation-proof",
             Purpose::LineSpace => b"moose.v1 line-space",
         }
     }
