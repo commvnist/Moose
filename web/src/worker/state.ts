@@ -2,12 +2,9 @@
 // things up in them: what the worker and its features all read. A `let` is set
 // only through its setter. Nothing runs as this loads.
 
-import { domainOf, hostNaming, parseHost } from "../shared/links";
 import type { ChatMessage, FriendRequest } from "../shared/protocol";
 import type { PendingMessage } from "../shared/protocol/files";
-import { present } from "../shared/standing";
 import type { Held, History, Place, Saved, Store } from "../shared/store";
-import { anyDoorOf } from "../shared/ways";
 import type { Session } from "../wasm/moose_wasm.js";
 import { type Conn, type Keeper, type Space } from "./conn";
 import { hub } from "./hub";
@@ -28,14 +25,17 @@ export function setSaved(to: Saved | null) {
   saved = to;
 }
 
-/// Communities' connections, by host.
-export const conns = new Map<string, Conn>();
+/// The connection to the account's server.
+export let conn: Conn | null = null;
+export function setConn(to: Conn | null) {
+  conn = to;
+}
 
-/// Connections signed in with the identity, for conversations hosted on a
-/// server whose community this account takes part in under a member key:
-/// that community's connection, in `conns`, signs in with the member key,
-/// so the server never sees the two keys on one connection.
-export const identityConns = new Map<string, Conn>();
+/// The host of the account's server, or of this page's without an account.
+export const here = (): string => saved?.home ?? location.host;
+
+/// The connection, where `where` names the community and no conversation.
+export const connAt = (where: string): Conn | null => (conn?.host === where ? conn : null);
 
 /// This account's identity key, base64url and hex.
 export let me: { identity: string; hex: string } | null = null;
@@ -47,12 +47,6 @@ export function setMe(to: typeof me) {
 export let requests: FriendRequest[] = [];
 export function setRequests(to: FriendRequest[]) {
   requests = to;
-}
-
-/// The server shown.
-export let active = "";
-export function setActive(to: typeof active) {
-  active = to;
 }
 
 /// Home is shown, with this conversation open in it.
@@ -71,28 +65,13 @@ export function setJudged(to: typeof judged) {
   judged = to;
 }
 
-/// The connection the conversations hosted on `host` use.
-export function spaceConn(host: string): Conn | undefined {
-  return identityConns.get(host) ?? conns.get(host);
-}
-
-/// Every connection: communities' and conversations'.
-export function allConns(): Conn[] {
-  return [...conns.values(), ...identityConns.values()];
-}
-
 /// Every conversation open here.
 export function allSpaces(): Space[] {
-  return allConns().flatMap((c) => [...c.spaces.values()]);
-}
-
-/// The connection `s` is reached on now, if it is open.
-export function connOf(s: Space): Conn | undefined {
-  return spaceConn(s.host);
+  return [...(conn?.spaces.values() ?? [])];
 }
 
 export function findSpace(key: string): Space | null {
-  return (key.includes("/") && spaceConn(hostOf(key))?.spaces.get(key)) || null;
+  return conn?.spaces.get(key) ?? null;
 }
 
 /// The host of conversation `key`.
@@ -105,32 +84,8 @@ export function spaceOf(key: string): string {
   return key.slice(key.lastIndexOf("/") + 1);
 }
 
-/// The host this app reaches server `domain` at: one it already uses for
-/// that server (a development server answers at a port), else the domain.
-export function hostFor(domain: string): string | null {
-  return hostNaming([...conns.keys(), ...Object.keys(saved?.servers ?? {})], domain) ?? parseHost(domain);
-}
-
-/// A host of `domain`'s that this device deals with anyway: a server in its
-/// list, or a private one whose door it has, of a friend or somebody it asked
-/// to be one. Null for one that others named, which would learn this device's
-/// network address from being asked anything.
-export function knownHost(domain: string): string | null {
-  const joined = hostNaming(conns.keys(), domain);
-  if (joined) return joined;
-  return anyDoorOf(domain) && (homeOfFriend(domain) || homeOfAsked(domain)) ? domain : null;
-}
-
-export function homeOfFriend(domain: string): boolean {
-  return present(saved?.friends ?? []).some((f) => domainOf(f.address) === domain);
-}
-
-export function homeOfAsked(domain: string): boolean {
-  return Object.values(saved?.asked ?? {}).some((a) => domainOf(a.address) === domain);
-}
-
 /// The community or conversation known by `where`, as the page names it.
-export const placeKnown = (where: string) => (where.includes("/") ? findSpace(where) : conns.get(where));
+export const placeKnown = (where: string) => (where.includes("/") ? findSpace(where) : connAt(where));
 
 /// Where `k`'s messages are kept: under its log's root, read from the
 /// session where the shown view has none yet.
@@ -144,7 +99,7 @@ export function placeOf(where: string, k: Keeper, kept: History | Held | null = 
 /// Whether what the session of `where` asks for now gets to its server.
 export function reaches(where: string): boolean {
   const s = findSpace(where);
-  const c = s ? connOf(s) : conns.get(where);
+  const c = s ? conn : connAt(where);
   return !!c?.signedIn && (!s || s.signedInOn === null || s.signedInOn === c.socket);
 }
 
@@ -158,11 +113,11 @@ export function sessionOf(where: string): {
 } | null {
   if (where.includes("/")) {
     const s = findSpace(where);
-    const c = s && connOf(s);
+    const c = conn;
     if (!s?.session || !c) return null;
     return { session: s.session, conn: c, host: s.host, screen: s.screen, flush: () => hub.afterSpace(c, s) };
   }
-  const c = conns.get(where);
+  const c = connAt(where);
   if (!c?.session) return null;
   return { session: c.session, conn: c, host: c.host, screen: c.screen, flush: () => hub.after(c) };
 }

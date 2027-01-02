@@ -4,7 +4,7 @@
 // side has a Java twin: android/native/.../Routes.java; change both).
 
 /// The paths the web app answers itself (entry/route.tsx `route()`).
-const APP_PATHS = new Set(["/", "/invite", "/claim", "/join", "/friend"]);
+const APP_PATHS = new Set(["/", "/invite", "/claim", "/friend"]);
 
 /// A private server's door: the first part of the path in a link people
 /// send (`https://chat.example/<door>/invite#…`), the end of the fragment in
@@ -13,8 +13,6 @@ const APP_PATHS = new Set(["/", "/invite", "/claim", "/join", "/friend"]);
 const DOOR = "[0-9a-f]{32}";
 const DOOR_FIRST = new RegExp(`^/(${DOOR})(/.*)?$`);
 const DOOR_LAST = new RegExp(`!(${DOOR})$`);
-/// The pages whose address can hold the door of the server they are on.
-const LETS_IN = ["/", "/invite", "/claim", "/friend"];
 
 /**
  * The page's own address for `url`, where that is a page behind a door;
@@ -23,7 +21,7 @@ const LETS_IN = ["/", "/invite", "/claim", "/friend"];
  */
 export function pageOf(url) {
   const [, door, page = "/"] = DOOR_FIRST.exec(url.pathname) ?? [];
-  if (!door || !LETS_IN.includes(page) || DOOR_LAST.test(url.hash)) return url;
+  if (!door || !APP_PATHS.has(page) || DOOR_LAST.test(url.hash)) return url;
   if (page === "/" ? url.hash.length > 1 || url.search : url.hash.length <= 1) return url;
   const its = new URL(url);
   its.pathname = page;
@@ -32,12 +30,11 @@ export function pageOf(url) {
 }
 
 /**
- * The door of `url`'s own server, where the link has it, or null. The door at
- * the end of `/join`'s fragment is the other server's.
+ * The door of `url`'s server, where the link has it, or null.
  * @param {URL} url
  */
 export function doorOf(url) {
-  const last = LETS_IN.includes(url.pathname) ? DOOR_LAST.exec(url.hash)?.[1] : undefined;
+  const last = APP_PATHS.has(url.pathname) ? DOOR_LAST.exec(url.hash)?.[1] : undefined;
   return DOOR_FIRST.exec(url.pathname)?.[1] ?? last ?? null;
 }
 
@@ -70,25 +67,6 @@ export function isAppOrigin(url) {
  */
 export function isAppPage(url) {
   return isAppOrigin(url) && APP_PATHS.has(url.pathname);
-}
-
-/**
- * Whether `url` is the page that takes in an account that moves to its server
- * (entry/Onboarding.tsx `MoveHere`). Only a window of its own shows it (`mayMove`).
- * @param {URL} url
- */
-export function isMovePage(url) {
-  return isAppOrigin(url) && url.pathname === "/move" && !url.search && url.hash.replace(DOOR_LAST, "").length <= 1;
-}
-
-/**
- * Whether the page at `from` may open the window at `to` that an account
- * moves in, once its person said where to (Settings.tsx `startMove`).
- * @param {URL} from
- * @param {URL} to
- */
-export function mayMove(from, to) {
-  return isAppRoot(from) && isMovePage(to) && to.origin !== from.origin;
 }
 
 /**
@@ -219,8 +197,6 @@ export function linkFromAppLink(text) {
  */
 export function mayNavigate(from, to) {
   if (from.protocol === "moose-app:") return linkToOpen(to.href) !== null || isAppRoot(to);
-  // The window an account moves in, loading its page again.
-  if (isMovePage(from)) return to.href === from.href;
   if (!isAppPage(from) || !isAppPage(to)) return false;
   return to.pathname !== "/" || to.origin === from.origin || linkToOpen(to.href) !== null;
 }

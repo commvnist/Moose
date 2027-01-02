@@ -182,13 +182,14 @@ fn every_request() -> Vec<Request> {
 // -- Who may ask ------------------------------------------------------------
 
 /// Whoever has an account on the server, and isn't in its community, gets
-/// nothing that is its members'. Nor does whoever was banned from it.
+/// nothing that is its members'. Whoever was banned from it isn't even
+/// connected any more.
 #[tokio::test]
 async fn nobody_from_outside_is_answered_what_members_are() {
     let mut scene = scene(1).await;
     let (mut outside, _) = Client::login(&scene.server, &Person::new()).await;
     let requests = every_request();
-    assert!(requests.len() > 50, "{}", requests.len());
+    assert!(requests.len() > 40, "{}", requests.len());
     let of_members = |request: &&Request| requests_table::of(request).who == Who::Members;
     for request in requests.iter().filter(of_members) {
         let refused = outside.request(request.clone()).await;
@@ -200,9 +201,10 @@ async fn nobody_from_outside_is_answered_what_members_are() {
     change(&mut scene.client, &scene.owner, ban(mallory))
         .await
         .unwrap();
-    let asked = Request::GetEntries(pb::GetEntries::default());
-    let refused = theirs.request(asked).await.unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::Banned);
+    assert!(
+        theirs.closes().await,
+        "the connection of whoever was banned"
+    );
 }
 
 // -- How much ---------------------------------------------------------------
@@ -384,10 +386,12 @@ async fn an_unban_doesnt_end_the_operators_suspension() {
             .await
             .unwrap();
     }
-    let still: bool = sqlx::query_scalar("SELECT suspended_at IS NOT NULL FROM home_accounts")
-        .fetch_one(&scene.server.pool)
-        .await
-        .unwrap();
+    let still: bool = sqlx::query_scalar(
+        "SELECT suspended_at IS NOT NULL FROM home_accounts WHERE name = 'mallory'",
+    )
+    .fetch_one(&scene.server.pool)
+    .await
+    .unwrap();
     assert!(still);
 }
 
@@ -453,7 +457,7 @@ async fn a_ban_by_an_older_key_of_somebody_above_suspends_nobody() {
     assert_eq!(suspended, 0);
     // A stranger's account they may.
     let stranger = Person::new();
-    make_strangers_account(&scene.server, &stranger, "stranger").await;
+    make_home_account(&scene.server, &stranger, "stranger").await;
     change(theirs, mallory, ban(&stranger)).await.unwrap();
 }
 

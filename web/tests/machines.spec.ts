@@ -181,7 +181,7 @@ const general: Channel = {
 const screen = (hostState?: HostState, more: Partial<Screen> = {}): Screen => ({
   ...baseScreen(),
   host: "here.example",
-  servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
+  server: { host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, member: true, out: null, confirmed: true, heard: true },
   view: {
     ...{ me, member: true, removed: false, hubClears: true, serverAhead: 0, newestSent: 0 },
     community: {
@@ -192,8 +192,8 @@ const screen = (hostState?: HostState, more: Partial<Screen> = {}): Screen => ({
   },
   ready: [1],
   home: {
-    ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices: [] },
-    ...{ address: "ada@here.example", displayName: "Ada", moved: null, notice: null, passwordChanged: null, newSignIns: null, heardMove: null },
+    ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
+    ...{ address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null, heardRemoval: false },
     ...{ heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false, ...(hostState ? { hostState } : {}) },
   },
   ...more,

@@ -5,8 +5,7 @@
 //! nobody and ends like the others with a ban, a removal or a suspension. Each
 //! is good for so many bytes, and a member gets so many an hour.
 //!
-//! Files of conversations need none: whoever is in one may have their account
-//! on another server.
+//! Files of conversations need none.
 
 use axum::http::HeaderMap;
 use base64::Engine as _;

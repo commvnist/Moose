@@ -394,7 +394,6 @@ function KeyStoreOffer({ system, locked, copied, onChanged }: { system: SystemSt
         ? `${KEYRING_AWAY}${locked ? "" : ` Until then ${COPY_OPENS_ALL}`}`
         : `This system has no key storage the app can use${locked ? "." : `, so ${COPY_OPENS_ALL} Set a password and have it asked each time.`}`,
     failed: `${upper(storage)} didn't start this time. The app tries again after you quit it and open it again.`,
-    moved: "Your account moved to another server. What's stored here is what it left behind.",
     room:
       system.short == null
         ? `${upper(storage)} can't start yet: the app couldn't tell how much room this device has left. Update the app, or quit it and open it again.`

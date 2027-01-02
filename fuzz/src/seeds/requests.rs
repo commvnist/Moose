@@ -44,10 +44,7 @@ pub fn requests() -> Seeds {
         sender_document: Some(unsigned(&me.document(1))),
         recipient: people()[1].id(),
         sent_at: NOW,
-        kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {
-            dms_at_home: true,
-        })),
-        sealed_door: vec![7; 160],
+        kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {})),
         device: me.device.public().to_vec(),
     };
     let packages = pb::PublishKeyPackages {
@@ -118,18 +115,16 @@ pub fn requests() -> Seeds {
             "settings",
             bodies(
                 18,
-                &[r#"{"friend_requests":"nobody","dms_at_home":true}"#.into()],
+                &[r#"{"friend_requests":"nobody"}"#.into()],
             ),
         ),
         (
-            "locks and wakes",
+            "locks",
             bodies(
                 19,
                 &[
                     r#"{"id":"AAAA","share":"AAAA","auths":["AAAA"],"keep":"AAAA"}"#.into(),
                     r#"{"id":"AAAA","auth":"AAAA"}"#.into(),
-                    r#"{"wakes":[{"token":"AAAA","kind":"mention"}]}"#.into(),
-                    r#"{"gone":[0,99]}"#.into(),
                 ],
             ),
         ),

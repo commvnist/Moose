@@ -87,8 +87,8 @@ test("a change is named, also one in the compressed copy or a header alone", asy
   await expect(said.getByRole("listitem")).toHaveText(["/assets/index-0100.js"]);
   await expect(said).toContainText("don't type your password or recovery key on that website");
 
-  change = (at, reply) => (at === "/join" ? { ...reply, headers: [...reply.headers, ["Content-Security-Policy", "script-src *"]] } : reply);
-  await expect((await check()).getByRole("listitem")).toHaveText(["/join"]);
+  change = (at, reply) => (at === "/friend" ? { ...reply, headers: [...reply.headers, ["Content-Security-Policy", "script-src *"]] } : reply);
+  await expect((await check()).getByRole("listitem")).toHaveText(["/friend"]);
   // A redirect counts, also one that leads to the right file.
   change = (at, reply) => {
     if (at === "/sw.js") return { status: 302, headers: [["Location", "/moved"]], body: "" };
@@ -196,8 +196,6 @@ test("a private server's link with its door is checked past the blank page, and 
     headers.cookie === `__Host-way=${door}` ? reply : { status: at === "/" ? 200 : 404, headers: [], body: "" };
   await expect(await check()).toContainText("sent a blank page");
   await expect(await check(`${site.origin}/${door}/`)).toContainText("The website is the released one");
-  // The door of the server that a link to /join is for goes to that one alone.
-  await expect(await check(`${site.origin}/join?server=friend.example#code!${door}`)).toContainText("sent a blank page");
   // Not kept from one check to the next.
   await expect(await check()).toContainText("sent a blank page");
   change = (at, reply) => (at === "/invite" ? { ...reply, status: 503 } : reply);

@@ -53,7 +53,7 @@ export function GroupDetails({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const me = community.members.find((m) => m.id === group.view?.me);
-  const fixed = group.gone || group.replaced || !group.view?.member;
+  const fixed = group.replaced || !group.view?.member;
   const run = (request: Parameters<typeof client.request>[0], then?: () => void) => {
     setBusy(true);
     setError(null);

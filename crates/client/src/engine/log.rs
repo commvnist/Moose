@@ -194,14 +194,6 @@ impl Engine {
         if let LogEffect::IdentityRotated { old, new } = &effect {
             self.renamed(*old, *new);
         }
-        if let LogEffect::IdentityRotated { old, new } = &effect
-            && *old != self.identity()
-        {
-            self.out.tell(Event::MemberKeysChanged {
-                old: *old,
-                new: *new,
-            });
-        }
         if let LogEffect::IdentityRotated { old, .. } = &effect
             && *old == self.identity()
             && let Some(Change::RotateIdentity(pb::RotateIdentity {

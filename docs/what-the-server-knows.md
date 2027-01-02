@@ -31,11 +31,8 @@ such as your network address and who sends each message signed in.
 
 ## How to read the tables
 
-- **A person's key** is the public key of their identity. Someone whose account
-  is on another server joins a community under a *member key*, made for that
-  community alone. The server sees that key and not whose it is. People at
-  home on the community's server, its founder, and everybody in a direct or
-  group conversation take part under their own identity.
+- **A person's key** is the public key of their identity, under which they take
+  part in the community and in every conversation.
 - **A space** is a community or a conversation, by number. Space 0 is the
   server's own community.
 - **A hash** of something lets the server recognise it, but not read it back.
@@ -53,7 +50,7 @@ such as your network address and who sends each message signed in.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `home_accounts` | `name`, `identity_key`, `created_at`, `open_signup` | Who has an account here: the name, the person's public key, when it was made, and whether by open sign-up. | The account is deleted, also if the person has moved to another server. |
+| `home_accounts` | `name`, `identity_key`, `created_at`, `open_signup` | Who has an account here: the name, the person's public key, when it was made, and whether by open sign-up. | The account is deleted. |
 | `home_accounts` | `opaque_record` | A record that checks the password. It isn't the password. Whoever has it and the server's secret can test guesses only of the password and the account code together, and the code can't be guessed. | The account is renewed, as with each new password or recovery key and each removal of a device, or with the account. |
 | `home_accounts` | `suspended_at`, `suspended_by_ban` | Since when the account is suspended, and whether that came from a ban in the server's community. | The suspension ends, or with the account. |
 | `home_accounts` | `quiet_until` | Until when the person wants no notifications. | That time is over or the person ends it, or with the account. |
@@ -62,9 +59,8 @@ such as your network address and who sends each message signed in.
 | `account_wraps` | `name`, `way`, `sealed`, `recovery_key` | The key to those pieces, sealed once for the password with the account code and once for the recovery key, and the recovery key's word on which account it is for, each with the public half of the recovery key the account had then. | It is replaced, or with the account. |
 | `device_wraps` | `name`, `device_key`, `sealed` | The key to those pieces, sealed to each device the account had when it was last renewed. | The account is renewed again, the device leaves it, or with the account. |
 | `profiles` | `name`, `sealed`, `updated_at` | The person's picture, status line and description, sealed and padded to one size, and when they last changed them. | It is replaced, or with the account. |
-| `account_settings` | `name`, `friend_requests`, `dms_at_home` | Whether the person takes friend requests, and whether their direct conversations are to be on this server. | It is changed, or with the account. |
+| `account_settings` | `name`, `friend_requests` | Whether the person takes friend requests. | It is changed, or with the account. |
 | `account_admissions` | `code_hash`, `name` | By which invite the account was made, as a hash of its code. With the log, this tells who made that invite. | With the account. |
-| `account_member_keys` | `member_key`, `name` | Which member keys belong to the account, for someone who was a member here before they moved their account here. | With the account. |
 | `account_sessions` | `id`, `name`, `token_hash`, `created_at`, `expires_at`, `signed_in_at`, `used_at` | Each place where the account is signed in: a hash of the secret it shows, when that was last renewed, when it ends, when the person signed in, and the day it was last used. | Sign-out, removal of the device, a suspension, or with the account. Else 180 days after the last use for a device that showed its key, and 30 days after the last renewal for others. |
 | `account_sessions` | `device_key`, `proved_device`, `made_under`, `linked_by`, `door_known` | Which device it is, whether it showed that it holds its key, the key it first named, which device linked it, and a hash of the private link it last came in by. | As above. |
 | `sign_in_places` | `name`, `place`, `last_at`, `sealed` | The networks the account signed in from, each as a hash, with the day of the last sign-in. Part of the key to the hash is in a file outside the database and its backups. Whoever has both can find IPv4 addresses by trying them all. | 100 days after the last sign-in from there. Only the last 10 are kept. |
@@ -80,14 +76,12 @@ such as your network address and who sends each message signed in.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `identities` | `identity_key`, `document`, `version`, `recovery_key`, `address`, `updated_at`, `door_known` | The signed document of each person who has an account here or signed in: public keys, address, display name, devices with the day each was added, and devices that were removed. The names of devices are sealed in it. Also when it was stored, and a hash of the private link the person last came in by. For a member key it has no address or display name. | For people with an account or a place in a space here, as long as that lasts. For others 90 days after it was last stored. |
+| `identities` | `identity_key`, `document`, `version`, `recovery_key`, `address`, `updated_at`, `door_known` | The signed document of each person who has an account here or signed in: public keys, address, display name, devices with the day each was added, and devices that were removed. The names of devices are sealed in it. Also when it was stored, and a hash of the private link the person last came in by. | For people with an account or a place in a space here, as long as that lasts. For others 90 days after it was last stored. |
 | `identity_rotations` | `old_identity_key`, `statement`, `created_at` | That a person changed their keys: the old one, the new one and when. | With the account. |
-| `listed_devices` | `identity_key`, `device_key`, `turn`, `left_itself`, `listed_at` | Every device the account has ever had, in which order and since when, and whether it signed itself out. | With the account. |
+| `listed_devices` | `identity_key`, `device_key`, `turn`, `listed_at` | Every device the account has ever had, in which order and since when. | With the account. |
 | `signed_out_devices` | `identity_key`, `device_key`, `at` | Devices that are no longer on the account, and since when. | With the account. |
 | `removed_devices` | `identity_key`, `device_key`, `at`, `lapses_at` | Devices that the person removed and wants erased, and since when. | With the account, and then 180 days more, so that the device still hears it. |
 | `device_locks` | `id`, `name`, `device_key`, `share`, `auth_hashes`, `failures` | For each device with remote wipe on: the part it needs from the server to open what it keeps, hashes of what it shows to get it, and the wrong tries so far. | The device is removed, its lock changed or turned off, the account's keys changed, or after 10 wrong tries. After the account is deleted a row can stay for good, without the name and the device's key. |
-| `announced_moves` | `identity_key`, `address`, `version`, `lapses_at` | To which address the person moved their account. | They move on or come back. After the account here is deleted, 180 days. |
-| `moves_allowed` | `name`, `device_key`, `host`, `until` | To which server a device may move the account. | A day. |
 
 ## Friends and invitations
 
@@ -106,7 +100,7 @@ Each entry says who made the change, on which of their devices, when, and what
 it was. Readable in it
 are: founding, joining and leaving, kicks, bans and time-outs; each member's
 signed document, with their address and display name unless they joined under a
-member key; members' roles, and what each role may do; each channel's kind,
+key made for that community, as apps before 0.19 did; members' roles, and what each role may do; each channel's kind,
 place and settings; invites, as hashes, with their limits; the numbers of
 messages that moderators deleted; bots with their names and commands; the rules of automatic moderation, with their words and links; and the
 name of the server's own community. Other names, topics and reasons are sealed.
@@ -190,9 +184,9 @@ is closed. What is pushed doesn't say who wrote or what.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `push_subscriptions` | `session`, `endpoint`, `p256dh`, `auth`, `updated_at` | Where a signed-in device gets its notifications: the address at its push service, which shows whose service it is, and the keys to encrypt them for it. | Notifications are turned off, the push service says that it is gone, or with the sign-in. |
-| `push_tokens` | `id`, `hash`, `session`, `created_at` | That a device let other servers wake it through this one, and since when, but not which servers. | With the sign-in. Only the last 2,000 are kept. |
+| `push_tokens` | `id`, `hash`, `session`, `created_at` | That a device has itself woken for a community or conversation here, and since when. | With the sign-in. Only the last 2,000 are kept. |
 | `push_waiting` | `session`, `place`, `kind`, `id`, `at` | That a notification waits for an Android phone that connects to this server itself, of which kind, and since when. | The phone has it, or a day. |
-| `push_wakes` | `space`, `device`, `home`, `token`, `level`, `places`, `updated_at` | Which devices to wake for a space: the server their account is on, what they want to hear of, and which channels and threads they chose, muted or follow. | They turn it off, or 30 days after the device last connected. |
+| `push_wakes` | `space`, `device`, `token`, `level`, `places`, `updated_at` | Which devices to wake for a space: the server their account is on, what they want to hear of, and which channels and threads they chose, muted or follow. | They turn it off, or 30 days after the device last connected. |
 | `push_vapid` | `id`, `secret` | The server's own key towards push services. | For ever. It names nobody. |
 
 ## Reports

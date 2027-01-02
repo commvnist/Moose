@@ -1,7 +1,7 @@
 // Which of the app's keys names a server itself.
 
 import { test, expect } from "@playwright/test";
-import { friendLink, hasDoor, hostNaming, joinLink, parseFriendLink, parseInvite, parseServer, parseServerLink, splitDoor, typedUrl } from "../src/shared/links";
+import { friendLink, hasDoor, parseFriendLink, parseInvite, parseServer, parseServerLink, splitDoor, typedUrl } from "../src/shared/links";
 import { claimedName, withNames } from "../src/shared/names";
 import type { View } from "../src/shared/protocol";
 import { watchConsole } from "./console";
@@ -56,13 +56,6 @@ test("a friend link holds whom it is for and their whole key, and nothing else i
   global.location = { protocol: "http:" };
 });
 
-test("a community hosted at a server is never taken for the server itself", () => {
-  // The key of a community joined at its hub comes before the hub's own
-  // connection, as it does when the hub is first opened for that community.
-  expect(hostNaming(["home.example", "b.example!7", "b.example:8443"], "b.example")).toBe("b.example:8443");
-  expect(hostNaming(["home.example", "b.example!7"], "b.example")).toBeUndefined();
-});
-
 const DOOR = "0123456789abcdef0123456789abcdef";
 
 test("a private server's door is read from either place in a link, and nothing else is taken for one", () => {
@@ -82,7 +75,6 @@ test("a private server's door is read from either place in a link, and nothing e
   expect(parseServerLink(`http://b.example/${DOOR}`)).toEqual({ host: "b.example", door: DOOR });
   expect(parseServerLink("http://b.example/")).toBeNull();
   expect(splitDoor(`http://b.example/#!${DOOR}`)).toEqual({ url: "http://b.example/", door: DOOR });
-  expect(joinLink("a.example", "b.example", "code", DOOR)).toBe(`http://a.example/join?server=b.example#code!${DOOR}`);
 });
 
 test("a link with a door is told from others, so that it gets no preview", () => {

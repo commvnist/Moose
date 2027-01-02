@@ -3,6 +3,7 @@ use crate::address::Address;
 use crate::identity::{
     DocumentContent, RecoveryKey, issue_device_certificate, says_it_lists, sign_document,
 };
+use moose_crypto::keys::SigningKey;
 
 struct Sender {
     key: SigningKey,
@@ -49,20 +50,6 @@ impl Sender {
         )
     }
 
-    /// Signs a request to `bob` that holds `door`.
-    fn ask(&self, bob: PublicKey, door: Option<&str>) -> Signed {
-        let kind = Kind::FriendRequest { dms_at_home: true };
-        sign_item_with_door(
-            self.signer(),
-            self.document(),
-            [3; ID_BYTES],
-            bob,
-            1_000,
-            kind,
-            door,
-        )
-    }
-
     /// Signs `item` as given, with this sender's document filled in.
     fn sign(&self, mut item: pb::InboxItem) -> Signed {
         item.sender_document = Some(self.document());
@@ -73,7 +60,6 @@ impl Sender {
 
 fn invite() -> pb::ConversationInvite {
     pb::ConversationInvite {
-        host: "a.example:8443".into(),
         space: 7,
         root: vec![9; 32],
         invite_code: vec![1; 16],
@@ -90,7 +76,6 @@ fn item(kind: inbox_item::Kind) -> pb::InboxItem {
         recipient: SigningKey::generate().public().to_vec(),
         sent_at: 1_000,
         kind: Some(kind),
-        sealed_door: Vec::new(),
         device: Vec::new(),
     }
 }
@@ -100,10 +85,9 @@ fn each_kind_of_item_opens_with_what_its_sender_signed() {
     let alice = Sender::new();
     let bob = SigningKey::generate().public();
     let kinds = [
-        Kind::FriendRequest { dms_at_home: true },
-        Kind::FriendAccept { dms_at_home: false },
+        Kind::FriendRequest,
+        Kind::FriendAccept,
         Kind::ConversationInvite {
-            host: Host::parse("a.example:8443").unwrap(),
             space: 7,
             root: [9; 32],
             invite_code: vec![1; 16],
@@ -128,49 +112,6 @@ fn each_kind_of_item_opens_with_what_its_sender_signed() {
         assert_eq!(opened.sent_at, 1_000);
         assert_eq!(opened.kind, kind);
     }
-}
-
-const DOOR: &str = "0123456789abcdef0123456789abcdef";
-
-#[test]
-fn a_door_opens_for_the_recipient_alone_and_no_carrier_reads_it() {
-    let alice = Sender::new();
-    let bob = SigningKey::generate();
-    let signed = alice.ask(bob.public(), Some(DOOR));
-    let holds = |bytes: &[u8]| bytes.windows(8).any(|w| w == &DOOR.as_bytes()[..8]);
-    assert!(!holds(&signed.encode_to_vec()));
-    let item = open_item(&signed).unwrap();
-    assert_eq!(item.kind, Kind::FriendRequest { dms_at_home: true });
-    assert_eq!(item.door(&bob).as_deref(), Some(DOOR));
-    assert_eq!(item.door(&SigningKey::generate()), None);
-    assert_eq!(item.door(&alice.key), None);
-    for none in [
-        None,
-        Some(""),
-        Some("../../etc"),
-        Some(&DOOR.to_uppercase()[..]),
-    ] {
-        let item = open_item(&alice.ask(bob.public(), none)).unwrap();
-        assert!(item.sealed_door.is_empty());
-        assert_eq!(item.door(&bob), None);
-    }
-}
-
-#[test]
-fn a_door_taken_from_another_item_does_not_open() {
-    let (alice, mallory) = (Sender::new(), Sender::new());
-    let bob = SigningKey::generate();
-    let theirs = open_item(&alice.ask(bob.public(), Some(DOOR))).unwrap();
-    let with = |id: u8, sender: &Sender| {
-        let mut body = item(inbox_item::Kind::FriendRequest(pb::FriendRequest::default()));
-        body.id = vec![id; ID_BYTES];
-        body.sealed_door = theirs.sealed_door.clone();
-        open_item(&sender.sign(body)).unwrap().door(&bob)
-    };
-    // Its own sender, in the item it was sealed for.
-    assert_eq!(with(3, &alice).as_deref(), Some(DOOR));
-    assert_eq!(with(4, &alice), None);
-    assert_eq!(with(3, &mallory), None);
 }
 
 #[test]
@@ -198,7 +139,7 @@ fn inbox_item_by_a_device_its_document_does_not_list_is_refused() {
     let bob = SigningKey::generate().public();
     let refused = Err(InboxError::Document(IdentityError::UnknownDevice));
     let send = |document: Signed, by: Signer<'_>| {
-        let kind = Kind::FriendRequest { dms_at_home: true };
+        let kind = Kind::FriendRequest;
         open_item(&sign_item(by, document, [3; ID_BYTES], bob, 1_000, kind))
     };
     let both = [&alice.device, &lost];
@@ -343,17 +284,6 @@ fn malformed_fields_are_refused_and_their_limits_taken() {
             invite_with(|c| c.root = vec![9; 31]),
             false,
         ),
-        (
-            "host in capitals",
-            invite_with(|c| c.host = "A.example".into()),
-            false,
-        ),
-        (
-            "host an IP address",
-            invite_with(|c| c.host = "10.0.0.1".into()),
-            false,
-        ),
-        ("no host", invite_with(|c| c.host = String::new()), false),
     ];
     for (name, body, ok) in cases {
         let opened = open_item(&alice.sign(body));

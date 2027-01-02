@@ -3,12 +3,12 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { WorkerError } from "./client";
-import { noteAccount, notingFirst } from "./keep";
+import { notingFirst } from "./keep";
 import { clearBrowser } from "./notify";
 import { passwordProblem } from "./password";
 import { ShowAccountCode } from "./AccountCode";
 import { NewPassword } from "./NewPassword";
-import type { Deleted, HomeScreen, Screen } from "./shared/protocol";
+import type { HomeScreen, Screen } from "./shared/protocol";
 import { Leaving, useOnceLeft, useStays } from "./Leaving";
 import { client } from "./session";
 import { KEY_HERE } from "./recovery";
@@ -348,21 +348,12 @@ export function DeleteAccount({ home, keyHere, onClose }: { home: HomeScreen; ke
   const stays = useStays();
   /// Once deleted: the communities and groups that go on listing it.
   const [listing, setListing] = useState<string[] | null>(null);
-  /// Communities that this device knows nothing of now, to be asked about.
-  const [unread, setUnread] = useState<string[]>([]);
   async function remove(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      const done = await notingFirst(() => client.request<Deleted>({ op: "deleteAccount", recovery, confirmed: unread }));
-      if (!done.deleted) {
-        noteAccount();
-        setUnread(done.unread);
-        setBusy(false);
-        return;
-      }
-      setListing(done.listing);
+      setListing(await notingFirst(() => client.request<string[]>({ op: "deleteAccount", recovery })));
       await clearBrowser();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -386,7 +377,7 @@ export function DeleteAccount({ home, keyHere, onClose }: { home: HomeScreen; ke
     <Dialog title="Delete your account?" onClose={onClose}>
       <form className="stack" onSubmit={remove}>
         <p>
-          {home.address} is deleted from its server, with your friends list and settings, and you leave your communities and
+          {home.address} is deleted from its server, with your friends list and settings, and you leave your community and
           groups. Your devices delete the messages and files they kept. This can't be undone, and nobody can use the name
           again.
         </p>
@@ -403,14 +394,8 @@ export function DeleteAccount({ home, keyHere, onClose }: { home: HomeScreen; ke
           />
           <small className="muted">{keyHere && `${KEY_HERE} `}Asked for so that nobody who only learned your password can do this.</small>
         </label>
-        {unread.length > 0 && (
-          <Notice kind="error">
-            This device can't read {unread.join(", ")} now. You'd stay on the member list there, and a community you own
-            would be left with nobody to manage it. Delete your account anyway?
-          </Notice>
-        )}
         {error && <Notice kind="error">{error}</Notice>}
-        <FormEnd action={unread.length > 0 ? "Delete anyway" : "Delete account"} danger busy={busy && "Deleting…"} disabled={!recovery.trim()} onCancel={onClose} />
+        <FormEnd action="Delete account" danger busy={busy && "Deleting…"} disabled={!recovery.trim()} onCancel={onClose} />
       </form>
     </Dialog>
   );

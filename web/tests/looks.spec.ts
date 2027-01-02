@@ -36,7 +36,7 @@ const tab = (n: number, name: string): ConversationTab =>
 const talk = (n: number, name: string) =>
   ({
     ...{ key: `c${n}`, name, kind: "direct", blocked: null, connection: "online", view: view(name, [channel(1, "chat")], [ada, member(n, name)]) },
-    ...{ messages: { 1: [] }, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, gone: false, replaced: false },
+    ...{ messages: { 1: [] }, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, replaced: false },
     ...{ joining: null, invited: [], people: {}, host: "here.example", keyChange: null },
   }) as unknown as ConversationScreen;
 
@@ -45,14 +45,14 @@ async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeo
   const screen: Screen = {
     ...baseScreen(),
     host: "here.example",
-    servers: [{ host: "here.example", name: "Book club", connection: "online", unread: true, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
+    server: { host: "here.example", name: "Book club", connection: "online", unread: true, mentions: 0, member: true, out: null, confirmed: true, heard: true },
     view: view("Book club", [channel(1, "general", "What we read this month, and where we meet to talk about it")], [ada, ...friends, member(5, "Weather bot", { bot: { commands: [], grants: [], reads: [1] } })]),
     ready: [1],
     contacts: { verified: [who(2), who(3)], changed: [] },
     home: {
       friends: friends.map((f, i) => ({ identity: f.identity, hex: f.id, address: f.address, name: f.name, conversation: `c${i + 2}`, waiting: false })),
-      ...{ requests: [], asked: [], conversations: friends.map((f, i) => ({ ...tab(i + 2, f.name), call })), conversation: talking, dmsAtHome: false, devices: [] },
-      ...{ address: "ada@here.example", displayName: "Ada", moved: null, notice: null, passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false },
+      ...{ requests: [], asked: [], conversations: friends.map((f, i) => ({ ...tab(i + 2, f.name), call })), conversation: talking, devices: [] },
+      ...{ address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false },
       ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
     } as unknown as Screen["home"],
     ...more,

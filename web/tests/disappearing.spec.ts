@@ -50,16 +50,16 @@ async function shows(page: Page, set: Set, kind?: "direct" | "group", more: Part
       const conversation: ConversationScreen = {
         ...{ key: "here/1", name: kind === "group" ? "Patches" : "Ana", kind, blocked: null, connection: "online", view },
         ...{ messages: fake.screen.messages, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null },
-        ...{ gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here" },
+        ...{ replaced: false, joining: null, invited: [], people: {}, host: "here" },
         ...{ keyChange: null },
         ...more,
       };
       fake.set({
         atHome: true,
         home: {
-          ...{ friends: [], requests: [], asked: [], conversations: [], conversation, dmsAtHome: true, devices: [] },
-          ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null, newSignIns: null },
-          ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+          ...{ friends: [], requests: [], asked: [], conversations: [], conversation, devices: [] },
+          ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
+          ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
         },
       });
     },
@@ -104,7 +104,7 @@ for (const [who, set, kind, more, said] of [
   ["a member who doesn't manage the community", {}, undefined, {}, "Only people who may manage this community can change this."],
   ["a group's member", {}, "group", {}, "Only the group's owner can change this."],
   ["one of two, before the other's app allows it", {}, "direct", {}, "Ana has to update Moose before either of you can change this."],
-  ["one of two, with the server away", { may: true }, "direct", { gone: true }, "This can't be changed right now."],
+  ["one of two, with the server away", { may: true }, "direct", { connection: "offline" }, "This can't be changed right now."],
 ] as [string, Set, "direct" | "group" | undefined, Partial<ConversationScreen>, string][]) {
   test(`how long messages stay can't be changed by ${who}, who is told why`, async ({ page }) => {
     await shows(page, { timer: WEEK, ...set }, kind, more);

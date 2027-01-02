@@ -713,10 +713,9 @@ async fn an_accounts_devices_hear_whether_any_of_them_is_in_use() {
     let (_older, _) = Client::login_saying(&server, &alice, pb::Hidden::NotKnown).await;
     while !activity(&mut phone).await {}
 
-    // Neither a member nor someone at home elsewhere hears of it.
-    idle(&mut at_owner, true).await;
+    // No other member hears of it: the owner's own device is always in use.
     at_owner.head().await;
     let heard = at_owner.events.iter();
-    let heard = heard.filter(|e| matches!(e.event, Some(Event::AccountActivity(_))));
+    let heard = heard.filter(|e| matches!(&e.event, Some(Event::AccountActivity(a)) if !a.active));
     assert_eq!(heard.count(), 0);
 }

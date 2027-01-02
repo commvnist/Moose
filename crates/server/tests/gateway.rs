@@ -342,6 +342,34 @@ async fn a_banned_persons_invite_lets_nobody_in_even_dated_back_and_vouched_for(
     );
 }
 
+/// A bot has no account: it signs in while the server's community has it.
+#[tokio::test]
+async fn a_bot_signs_in_only_while_the_community_has_it() {
+    let (server, owner, mut client) = founded_with(|c| c.bots = true).await;
+    let bot = Person::new();
+    let listed = bot.document_at("weather@bot.invalid", 1);
+    let signs_in = async || {
+        let (_, ready) = Client::login_without_account(&server, &bot, listed.clone()).await;
+        ready.map(|_| ()).map_err(|e| code(&e))
+    };
+    assert_eq!(signs_in().await, Err(ErrorCode::NotAuthenticated));
+    let card =
+        moose_core::community::sign_card(&bot.device, listed.clone(), "Weather", [7; 32], &[]);
+    let add = Change::AddBot(pb::AddBot {
+        card: Some(card),
+        ..Default::default()
+    });
+    let entry = client.entry(owner.signer(), add).await;
+    client.submit(entry).await.unwrap();
+    assert_eq!(signs_in().await, Ok(()));
+    let removed = Change::RemoveBot(pb::RemoveBot {
+        bot: bot.id().to_vec(),
+    });
+    let entry = client.entry(owner.signer(), removed).await;
+    client.submit(entry).await.unwrap();
+    assert_eq!(signs_in().await, Err(ErrorCode::NotAuthenticated));
+}
+
 /// Apps of 0.8.0 take any other refusal of a change given back for a server
 /// hiding changes, and stop sending.
 #[tokio::test]
@@ -1737,18 +1765,18 @@ async fn a_class_behind_one_address_joins_and_stays_connected() {
         client.submit(entry).await.unwrap();
         class.push((person, client));
     }
-    // Accounts here in no community hold nobody up, and aren't held up.
+    // Accounts an invite made, in no community, hold nobody up, and aren't held up.
     let mut strangers = Vec::new();
     for n in 0..=NON_MEMBER_SOCKETS_PER_NETWORK {
         let person = Person::new();
-        // Signed in once, elsewhere, as making an account does.
+        // Signed in once, at another site, as making an account does.
         let document = person.document(1, vec![]);
         let (_, ready) = Client::login_from(&server, &person, document, Some("198.51.100.1")).await;
-        ready.expect("signed in elsewhere");
+        ready.expect("signed in at another site");
         make_home_account(&server, &person, &format!("person{n}")).await;
         strangers.push(sign_in(&person).await.expect("an account here"));
     }
-    // Whoever is neither still has only the few places there are.
+    // Accounts of open sign-up have only the few places there are.
     for _ in 0..NON_MEMBER_SOCKETS_PER_NETWORK {
         strangers.push(sign_in(&Person::new()).await.expect("a place is free"));
     }
@@ -1970,7 +1998,7 @@ async fn devices_a_member_listed_first_still_join_with_their_owner() {
 /// `person`'s account here, with a session of their device, which showed that
 /// it holds its key (`proved`).
 async fn account_with_session(server: &TestServer, name: &str, person: &Person, proved: bool) {
-    make_strangers_account(server, person, name).await;
+    make_home_account(server, person, name).await;
     let device = person.device.public().to_vec();
     sqlx::query(
         "INSERT INTO account_sessions (token_hash, name, expires_at, device_key, proved_device)

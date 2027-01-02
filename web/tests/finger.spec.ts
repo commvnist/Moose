@@ -13,9 +13,9 @@ const screen = {
   host: "here.example",
   atHome: true,
   home: {
-    friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices: [],
-    address: "ada@here.example", displayName: "Ada", moved: null, notice: null,
-    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
+    friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [],
+    address: "ada@here.example", displayName: "Ada", notice: null,
+    passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
   },
 } as unknown as Screen;
 

@@ -25,13 +25,6 @@ export function serverName(host: string): string {
   return new URL(originOf(host)).hostname;
 }
 
-/// The first of `hosts` that names server `domain` itself (at a port,
-/// perhaps), or undefined.
-export function hostNaming(hosts: Iterable<string>, domain: string): string | undefined {
-  for (const h of hosts) if (serverName(h) === domain) return h;
-  return undefined;
-}
-
 /// A private server's door, a secret its addresses have as the first part of
 /// their path in links people send (`https://name/<door>/invite#…`), and at
 /// the end of the fragment inside the app (`https://name/invite#…!<door>`),
@@ -175,15 +168,6 @@ function parseLink(text: string): { url: URL; host: string; door: string | null 
   if (url.protocol !== location.protocol || url.username || url.password) return null;
   const host = parseHost(url.host);
   return host ? { url, host, door } : null;
-}
-
-/// Where an account homed on `domain` joins `host` with `code`: its own
-/// app, which holds its keys. `door` is `host`'s, which `domain` never sees.
-export function joinLink(domain: string, host: string, code: string, door: string | null = null): string {
-  const url = new URL(`${location.protocol}//${domain}/join`);
-  url.searchParams.set("server", host);
-  url.hash = door ? `${code}!${door}` : code;
-  return url.toString();
 }
 
 /// How long a server may take to say that it is one.

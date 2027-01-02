@@ -1,38 +1,30 @@
-//! Content-free push: the home sends a Web Push (RFC 8030) to its
-//! account's devices when something should notify them while the app is
+//! Content-free push: the server sends a Web Push (RFC 8030) to its
+//! accounts' devices when something should notify them while the app is
 //! closed. Record 0011 and design 0011 give the reasons.
 //!
 //! A device stores its subscription here (`PUT /v1/push/subscription`),
 //! made with this server's VAPID key (`GET /v1/push/key`), and asks for a
-//! wake token for each server it uses (`POST /v1/push/tokens`). A server
-//! that stores a message for the device posts the token back here
-//! (`POST /v1/push/wake`), and this server sends the push. The push is
-//! encrypted to the device (RFC 8291) and always 64 bytes before
-//! encryption: the token's id, which the device alone maps to a server,
-//! and the kind of wake. It carries no content, sender or server name.
-//!
-//! The other half is here too: as any server, this one keeps, for each
-//! device that asked (`SetWake`), its home and a token, and after storing
-//! a message posts the token of each reader device it should wake, and
-//! that isn't connected to this process, to that device's home: batched
-//! per home, 100 to a request. One that is connected is woken later, if it
-//! turns out to have vanished (missed.rs).
+//! wake token for each place it wants to hear of (`POST /v1/push/tokens`),
+//! which it then names there (`SetWake`). After storing a message, the
+//! server pushes to each reader device that asked and isn't connected. One
+//! that is connected is woken later, if it turns out to have vanished
+//! (missed.rs). The push is encrypted to the device (RFC 8291) and always
+//! 64 bytes before encryption: the token's id, which the device alone maps
+//! to a place, and the kind of wake. It carries no content, sender or name.
 //!
 //! A device is pushed at most once each 30 seconds for one place (a wake
 //! token, or this server's own inbox) and 20 times a minute in all; a
 //! mention or direct message after a wake for "all messages" still goes.
 //! Pushes are sent
 //! from a queue off the request path, accounts in turn and the slow ones
-//! apart ([`crate::turns`]), as wakes are to homes; a full queue drops
-//! them, logged, since a wake is only a hint: the device catches up when
+//! apart ([`crate::turns`]); a full queue drops them, logged, since a wake is only a hint: the device catches up when
 //! opened.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -42,7 +34,6 @@ use sqlx::PgPool;
 use tokio::sync::mpsc;
 
 use moose_crypto::keys::PublicKey;
-use moose_identity::address::Host;
 use moose_proto::v1::{self as pb, ErrorCode};
 
 use crate::account::{Failure, bearer_hash, signed_in};
@@ -50,16 +41,15 @@ use crate::community::{CommunityService, Failure as Refusal, Mentioned, Mentione
 use crate::config::Config;
 use crate::error::ApiError;
 use crate::error::ServerError;
-use crate::gateway::client_ip;
 use crate::identity::Session;
 use crate::json::Json;
-use crate::limits::{ClientLimiter, Limiter};
+use crate::limits::Limiter;
 use crate::notify::places::{Places, stored_level};
 use crate::public_only::{Names, PublicOnly};
 use crate::{App, push_line, random_bytes};
 
-/// The shortest time between two pushes to one device for one place: a
-/// server it gave a wake token, or this one's own. By place, so that none
+/// The shortest time between two pushes to one device for one place: one it
+/// gave a wake token, or the account itself. By place, so that none
 /// can keep the others' from going.
 pub const PUSH_EVERY: Duration = Duration::from_secs(30);
 /// The pushes one device gets a minute from all its places, and at once.
@@ -68,17 +58,11 @@ const PUSHES_PER_MINUTE: f64 = 20.0;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Wake tokens one session keeps; past it the oldest go.
 const TOKENS_PER_SESSION: i64 = 2000;
-/// Wakes in one `POST /v1/push/wake`.
-pub const WAKES_PER_REQUEST: usize = 100;
-/// `POST /v1/push/wake` requests per sending network, each second and at
-/// once: a server sends one per batch of up to 100 wakes.
-const WAKE_PER_SECOND: f64 = 100.0;
-const WAKE_BURST: f64 = 200.0;
 /// The plaintext of every push, padded to this size.
 const PAYLOAD_LEN: usize = 64;
 /// How long a push service keeps an undelivered push: a day.
 const TTL_SECONDS: u32 = 86_400;
-/// A token's id, the part the device maps to a server.
+/// A token's id, the part the device maps to a place.
 const TOKEN_ID_LEN: usize = 8;
 /// A whole token: its id, then 32 random bytes.
 pub const TOKEN_LEN: usize = TOKEN_ID_LEN + 32;
@@ -87,28 +71,21 @@ const VAPID_FOR: u64 = 12 * 3600;
 
 /// How long a wake row lives unrenewed.
 pub const WAKE_ROWS_KEPT_DAYS: i32 = 30;
-/// Of this server's own devices, those woken by one query.
-const OWN_AT_ONCE: usize = 1000;
-/// One wake request to a home: connecting, the answer and its body.
-const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// The most of a home's answer to wakes that is read: naming all 100 as
-/// gone takes under 400 bytes. A member chooses their home, so it may be
-/// any server.
-const WAKES_ANSWER_BYTES: usize = 4096;
+/// Devices woken by one query.
+const WOKEN_AT_ONCE: usize = 1000;
 /// `SetWake` levels as stored. A row is at NONE only while some channel has
 /// another level.
 pub(crate) const LEVEL_NONE: i16 = 0;
 pub(crate) const LEVEL_MENTIONS: i16 = 1;
 pub(crate) const LEVEL_ALL: i16 = 2;
 
-/// A wake's home, token, level and places.
-type WakeRow = (String, Vec<u8>, i16, Vec<u8>);
+/// A wake's token, level and places.
+type WakeRow = (Vec<u8>, i16, Vec<u8>);
 /// The same after the device it is of.
-type DeviceRow = (Vec<u8>, String, Vec<u8>, i16, Vec<u8>);
+type DeviceRow = (Vec<u8>, Vec<u8>, i16, Vec<u8>);
 
-/// Why a device is woken. Serialized lowercase in requests and pushes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// Why a device is woken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// A conversation's message, or an inbox item.
     Message,
@@ -116,12 +93,9 @@ pub enum Kind {
     Mention,
     /// Any message, where the device asked for every one.
     All,
-    /// The account's password was changed. Only this server says so, of its
-    /// own accounts: no request can ask for one.
-    #[serde(skip_deserializing)]
+    /// The account's password was changed.
     Account,
-    /// A new sign-in to the account, as with `Account`.
-    #[serde(skip_deserializing)]
+    /// A new sign-in to the account.
     SignIn,
 }
 
@@ -191,7 +165,7 @@ struct Job {
     /// The account session (its token's hash) whose subscription is pushed.
     session: Vec<u8>,
     kind: Kind,
-    /// The id of the token that asked, if a server asked.
+    /// The id of the place's token; none for the account itself.
     token_id: Option<Vec<u8>>,
 }
 
@@ -200,10 +174,10 @@ struct Job {
 type StoredSubscription = (String, Vec<u8>, Vec<u8>, bool);
 
 /// A session, by its token's hash, and a place it is pushed for: a wake
-/// token's id, or empty for this server.
+/// token's id, or empty for the account itself.
 type SessionPlace = (Vec<u8>, Vec<u8>);
 
-/// The home's push sender.
+/// The push sender.
 pub struct Push {
     key: p256::ecdsa::SigningKey,
     /// The VAPID public key, an uncompressed P-256 point.
@@ -224,51 +198,9 @@ pub struct Push {
     /// Pushes waiting, each with its account.
     queue: mpsc::Sender<(String, Job)>,
     jobs: Mutex<Option<mpsc::Receiver<(String, Job)>>>,
-    /// `POST /v1/push/wake` per sending network.
-    pub wake_limits: ClientLimiter,
     /// When each device was last woken from each space here, and whether
     /// that wake was urgent.
     woken: Mutex<HashMap<(u64, PublicKey), (Instant, bool)>>,
-    /// The wakes other servers asked for that wait to be made ([`Held`]).
-    held: Held,
-    /// Wakes to post, each with its device's home.
-    outbound: mpsc::Sender<(String, Outbound)>,
-    outbound_jobs: Mutex<Option<mpsc::Receiver<(String, Outbound)>>>,
-}
-
-/// A wake to post to a device's home: its token and kind.
-type Outbound = (Vec<u8>, Kind);
-
-/// By token, when a wake was last held back as its account was quiet, and of
-/// what kind: the first urgent one's. Each is waited for ([`rested`]) and
-/// made then.
-type Held = Mutex<HashMap<Vec<u8>, (tokio::time::Instant, Kind)>>;
-
-/// Notes that a wake of `kind` was held back now; whether none waits yet.
-fn note_held(held: &Held, token: &[u8], kind: Kind) -> bool {
-    let mut held = held.lock().expect("held lock");
-    let before = held.get(token).map(|(_, kind)| *kind);
-    let kind = before.filter(|k| k.urgent()).unwrap_or(kind);
-    held.insert(token.to_vec(), (tokio::time::Instant::now(), kind));
-    before.is_none()
-}
-
-/// Waits until the server that asked for `token`'s last held wake may ask
-/// for another, and takes it: until then its device's messages come to
-/// nothing here.
-async fn rested(held: &Held, token: &[u8]) -> Kind {
-    loop {
-        let until = {
-            let mut held = held.lock().expect("held lock");
-            let (at, kind) = held[token];
-            if at.elapsed() >= PUSH_EVERY {
-                held.remove(token);
-                return kind;
-            }
-            at + PUSH_EVERY
-        };
-        tokio::time::sleep_until(until).await;
-    }
 }
 
 /// Whether a wake of `kind` for `key` goes now: none went within 30
@@ -323,7 +255,6 @@ impl Push {
             .expect("an uncompressed P-256 point is 65 bytes");
         let client = outward(config.push_any_endpoint);
         let (queue, jobs) = mpsc::channel(crate::turns::WAITING);
-        let (outbound, outbound_jobs) = mpsc::channel(crate::turns::WAITING);
         Ok(Self {
             key,
             public,
@@ -335,11 +266,7 @@ impl Push {
             by_session: Limiter::new(PUSHES_PER_MINUTE / 60.0, PUSHES_PER_MINUTE),
             queue,
             jobs: Mutex::new(Some(jobs)),
-            wake_limits: ClientLimiter::new(WAKE_PER_SECOND, WAKE_BURST),
             woken: Mutex::new(HashMap::new()),
-            held: Mutex::new(HashMap::new()),
-            outbound,
-            outbound_jobs: Mutex::new(Some(outbound_jobs)),
         })
     }
 
@@ -568,13 +495,9 @@ pub async fn run(app: Arc<App>) {
     let Some(jobs) = app.push.jobs.lock().expect("jobs lock").take() else {
         return;
     };
-    crate::turns::run(jobs, 1, "pushes", |_, batch| {
+    crate::turns::run(jobs, "pushes", |_, job| {
         let app = app.clone();
-        async move {
-            for job in batch {
-                app.push.send(&app, job).await;
-            }
-        }
+        async move { app.push.send(&app, job).await }
     })
     .await;
 }
@@ -757,7 +680,7 @@ pub async fn unsubscribe(
 pub struct Token {
     /// The token's id, as pushes name it.
     pub id: String,
-    /// The whole token, to give one server.
+    /// The whole token, to name in one place.
     pub token: String,
 }
 
@@ -794,88 +717,19 @@ pub async fn token(
     }))
 }
 
-// -- HTTP: wakes from servers ---------------------------------------------------
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct Wake {
-    pub token: String,
-    pub kind: Kind,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Wakes {
-    pub wakes: Vec<Wake>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Default)]
-pub struct WakesAnswer {
-    /// The places in `wakes` of tokens this server doesn't know.
-    pub gone: Vec<usize>,
-}
-
-/// `POST /v1/push/wake`: wakes each token's device. The token is the
-/// capability: no session, no signature.
-pub async fn wake(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(w): Json<Wakes>,
-) -> Result<Json<WakesAnswer>, Failure> {
-    let ip = client_ip(app.config.behind_proxy, peer, &headers);
-    app.push
-        .wake_limits
-        .take(ip, Instant::now())
-        .map_err(Failure::limited)?;
-    if w.wakes.len() > WAKES_PER_REQUEST {
-        return Err(Failure::bad_request("Send at most 100 wakes at once."));
-    }
-    let mut tokens = Vec::with_capacity(w.wakes.len());
-    for wake in &w.wakes {
-        let token = B64
-            .decode(&wake.token)
-            .ok()
-            .filter(|t| t.len() == TOKEN_LEN)
-            .ok_or_else(|| Failure::bad_request("A wake token isn't valid."))?;
-        tokens.push((token, wake.kind));
-    }
-    Ok(Json(WakesAnswer {
-        gone: {
-            let woken = wake_tokens(&app, &tokens).await?;
-            for index in woken.held {
-                wake_later(&app, tokens[index].clone());
-            }
-            woken.gone
-        },
-    }))
-}
-
-/// Wakes the device of `token`, held back now as its account is quiet, once
-/// the server that asked may ask for it again, if it isn't quiet by then:
-/// what it had to say meanwhile it kept to itself, as it isn't told.
-fn wake_later(app: &Arc<App>, (token, kind): (Vec<u8>, Kind)) {
-    if !note_held(&app.push.held, &token, kind) {
-        return;
-    }
-    let app = app.clone();
-    tokio::spawn(async move {
-        let kind = rested(&app.push.held, &token).await;
-        if let Err(e) = wake_tokens(&app, &[(token, kind)]).await {
-            tracing::warn!(error = %e, "waking a device after its quiet time failed");
-        }
-    });
-}
+// -- Gateway: devices' wakes -----------------------------------------------------
 
 /// The places of tokens that weren't woken.
-#[derive(Default)]
-struct Unwoken {
+#[derive(Debug, Default)]
+pub struct Unwoken {
     /// This server doesn't know them (never made, or their session ended).
-    gone: Vec<usize>,
+    pub gone: Vec<usize>,
     /// Their account is quiet.
-    held: Vec<usize>,
+    pub held: Vec<usize>,
 }
 
 /// Wakes each token's device.
-async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Unwoken, ServerError> {
+pub async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Unwoken, ServerError> {
     let ids: Vec<Vec<u8>> = tokens
         .iter()
         .map(|(t, _)| t[..TOKEN_ID_LEN].to_vec())
@@ -899,7 +753,6 @@ async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Unwoken, S
             Some((_, hash, session, account, quiet))
                 if hash.as_slice() == Sha256::digest(token).as_slice() =>
             {
-                // Held back, and answered as any other: who asks isn't told.
                 if *quiet {
                     unwoken.held.push(index);
                 } else {
@@ -913,11 +766,8 @@ async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Unwoken, S
     Ok(unwoken)
 }
 
-// -- Gateway: devices' wakes here -----------------------------------------------
-
 /// Answers `SetWake`: keeps (or, with an empty token, or level NONE and no
-/// channel that notifies, drops) this device's wake in this space, naming
-/// the member's home as the log does.
+/// channel that notifies, drops) this device's wake in this space.
 pub async fn set_wake(
     app: &App,
     community: &CommunityService,
@@ -940,22 +790,14 @@ pub async fn set_wake(
     let device = session.device.as_bytes().as_slice();
     match keep {
         true => {
-            let home = community.inspect(|c| {
-                let member = c.members.get(&session.identity)?;
-                Some(member.identity.document().address.host().to_string())
-            });
-            let Some(home) = home.await.flatten() else {
-                return Err(ApiError::not_permitted().into());
-            };
             sqlx::query(
-                "INSERT INTO push_wakes (space, device, home, token, level, places, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, now())
+                "INSERT INTO push_wakes (space, device, token, level, places, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, now())
                  ON CONFLICT (space, device) DO UPDATE
-                 SET home = $3, token = $4, level = $5, places = $6, updated_at = now()",
+                 SET token = $3, level = $4, places = $5, updated_at = now()",
             )
             .bind(space)
             .bind(device)
-            .bind(home)
             .bind(&w.token)
             .bind(level)
             .bind(Places::kept(w))
@@ -992,7 +834,7 @@ pub async fn after_message(
     }
     let space = community.space();
     let rows: Vec<DeviceRow> = match sqlx::query_as(
-        "SELECT device, home, token, level, places FROM push_wakes WHERE space = $1",
+        "SELECT device, token, level, places FROM push_wakes WHERE space = $1",
     )
     .bind(space as i64)
     .fetch_all(&app.pool)
@@ -1010,13 +852,10 @@ pub async fn after_message(
     let Some(readers) = community.readers(m.channel) else {
         return;
     };
-    let here = app.config.domain.to_string();
-    // This server's own devices are woken without a place in the queue to
-    // other homes: it may be the home of most of a community.
-    let (mut own, mut places) = (Vec::new(), Vec::new());
+    let (mut woken, mut places) = (Vec::new(), Vec::new());
     let hints = m.wake.clone().unwrap_or_default();
     let mentioned = community.mentioned(sender, m.channel, &hints, now).await;
-    for (device, home, token, level, chosen) in rows {
+    for (device, token, level, chosen) in rows {
         let Ok(device) = PublicKey::from_bytes(&device) else {
             continue;
         };
@@ -1044,20 +883,17 @@ pub async fn after_message(
         if !fresh(&app.push.woken, &(space, device), kind) {
             continue;
         }
-        if home == here {
-            own.push((token, kind));
-            places.push((space, device));
-            continue;
-        }
-        if let Err(e) = app.push.outbound.try_send((home, (token, kind))) {
-            tracing::warn!(error = %e, "wake queue full; wake dropped (the device catches up when opened)");
-        }
+        woken.push((token, kind));
+        places.push((space, device));
     }
-    if !own.is_empty() {
+    if !woken.is_empty() {
         let app = app.clone();
         tokio::spawn(async move {
-            for (batch, places) in own.chunks(OWN_AT_ONCE).zip(places.chunks(OWN_AT_ONCE)) {
-                wake_own(&app, batch, places).await;
+            for (batch, places) in woken
+                .chunks(WOKEN_AT_ONCE)
+                .zip(places.chunks(WOKEN_AT_ONCE))
+            {
+                wake_in(&app, batch, places).await;
             }
         });
     }
@@ -1075,13 +911,13 @@ pub(crate) async fn wake_missed(
     since: Instant,
 ) -> Option<Instant> {
     let row: Result<Option<WakeRow>, _> = sqlx::query_as(
-        "SELECT home, token, level, places FROM push_wakes WHERE space = $1 AND device = $2",
+        "SELECT token, level, places FROM push_wakes WHERE space = $1 AND device = $2",
     )
     .bind(space as i64)
     .bind(device.as_bytes().as_slice())
     .fetch_optional(&app.pool)
     .await;
-    let (home, token, level, places) = match row {
+    let (token, level, places) = match row {
         Ok(row) => row?,
         Err(e) => {
             tracing::warn!(error = %e, space, "reading a device to wake late failed; no wake for it");
@@ -1110,18 +946,14 @@ pub(crate) async fn wake_missed(
             .filter(|(at, _)| *at < since)
             .map(|(at, _)| *at + PUSH_EVERY);
     }
-    if home == app.config.domain.to_string() {
-        wake_own(app, &[(token, kind)], &[key]).await;
-    } else if let Err(e) = app.push.outbound.try_send((home, (token, kind))) {
-        tracing::warn!(error = %e, "wake queue full; wake dropped (the device catches up when opened)");
-    }
+    wake_in(app, &[(token, kind)], &[key]).await;
     None
 }
 
-/// Wakes devices whose home is this server, each in its space of `places`,
-/// and forgets the rows of tokens it doesn't know. One held back doesn't
-/// count as woken, so the first message after the quiet time wakes it.
-async fn wake_own(app: &App, batch: &[(Vec<u8>, Kind)], places: &[(u64, PublicKey)]) {
+/// Wakes devices, each in its space of `places`, and forgets the rows of
+/// tokens nobody has. One held back doesn't count as woken, so the first
+/// message after the quiet time wakes it.
+async fn wake_in(app: &App, batch: &[(Vec<u8>, Kind)], places: &[(u64, PublicKey)]) {
     match wake_tokens(app, batch).await {
         Ok(unwoken) => {
             {
@@ -1132,106 +964,8 @@ async fn wake_own(app: &App, batch: &[(Vec<u8>, Kind)], places: &[(u64, PublicKe
             }
             forget_gone(app, batch, &unwoken.gone).await;
         }
-        Err(e) => tracing::warn!(error = %e, "waking this server's own devices failed"),
+        Err(e) => tracing::warn!(error = %e, "waking devices failed"),
     }
-}
-
-/// Posts queued wakes to homes, batched per home, until the server stops.
-pub async fn run_wakes(app: Arc<App>) {
-    let Some(jobs) = app.push.outbound_jobs.lock().expect("jobs lock").take() else {
-        return;
-    };
-    crate::turns::run(jobs, WAKES_PER_REQUEST, "wakes", |home, batch| {
-        let app = app.clone();
-        async move { post_wakes(&app, &home, &batch).await }
-    })
-    .await;
-}
-
-/// Posts `batch`'s tokens to `home`, and forgets the rows of those it calls
-/// gone.
-async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
-    let Ok(host) = Host::parse(home) else {
-        tracing::warn!("a stored wake names no valid home; skipped");
-        return;
-    };
-    let body = Wakes {
-        wakes: batch
-            .iter()
-            .map(|(token, kind)| Wake {
-                token: B64.encode(token),
-                kind: *kind,
-            })
-            .collect(),
-    };
-    let scheme = match app.push.any_endpoint {
-        true => "http",
-        false => "https",
-    };
-    let request = app
-        .push
-        .client
-        .post(format!("{scheme}://{host}/v1/push/wake"));
-    let answer = request.timeout(WAKE_TIMEOUT).json(&body).send().await;
-    let answer = match body_within(answer, WAKES_ANSWER_BYTES).await {
-        Ok(a) if a.status.is_success() => a.body,
-        Ok(a) => {
-            tracing::warn!(status = %a.status, "a home refused wakes; dropped");
-            return;
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "a home gave no answer to wakes that can be read; dropped");
-            return;
-        }
-    };
-    match serde_json::from_slice::<WakesAnswer>(&answer) {
-        Ok(a) => forget_gone(app, batch, &a.gone).await,
-        Err(e) => {
-            tracing::warn!(error = %e, "a home's answer to wakes didn't parse");
-        }
-    }
-}
-
-/// The most the refusal of a server a wake goes to may take.
-const REFUSAL_BYTES: usize = 4096;
-
-/// What a server a wake went to answered.
-pub struct Answer {
-    pub status: reqwest::StatusCode,
-    pub body: Vec<u8>,
-}
-
-/// What went wrong with a request to a server, without the address it
-/// was sent to: a private server's has its secret in it, a path may name a
-/// person, and where people are at home isn't for the log.
-pub(crate) fn said(e: reqwest::Error) -> String {
-    e.without_url().to_string()
-}
-
-/// What `answer`, to a request to a server, says, failing past
-/// `max_bytes` of body.
-pub(crate) async fn body_within(
-    answer: reqwest::Result<reqwest::Response>,
-    max_bytes: usize,
-) -> Result<Answer, String> {
-    let mut response = answer.map_err(said)?;
-    // Why it refuses may take more than the small file asked for.
-    let max_bytes = if response.status().is_success() {
-        max_bytes
-    } else {
-        max_bytes.max(REFUSAL_BYTES)
-    };
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(said)? {
-        if body.len() + chunk.len() > max_bytes {
-            return Err(format!("it answered more than {max_bytes} bytes"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(Answer {
-        status: response.status(),
-        body,
-    })
 }
 
 /// Forgets the wakes at the places `gone` of `batch`.
@@ -1363,22 +1097,5 @@ mod tests {
             );
             assert_eq!(Push::payload(kind, None).len(), PAYLOAD_LEN);
         }
-    }
-
-    /// A server that asks again just before the first wake is due waits its
-    /// 30 seconds from then on, and so does its device.
-    #[tokio::test(start_paused = true)]
-    async fn a_wake_held_back_again_is_made_30_seconds_after_the_last() {
-        let held = Held::default();
-        assert!(note_held(&held, b"token", Kind::All));
-        let first = tokio::time::Instant::now();
-        let again = async {
-            tokio::time::sleep(Duration::from_millis(29_900)).await;
-            assert!(!note_held(&held, b"token", Kind::Mention));
-        };
-        let (kind, ()) = tokio::join!(rested(&held, b"token"), again);
-        assert_eq!(kind, Kind::Mention);
-        assert!(first.elapsed() >= Duration::from_millis(59_900));
-        assert!(note_held(&held, b"token", Kind::All));
     }
 }

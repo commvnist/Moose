@@ -34,10 +34,6 @@ const MIGRATIONS = fileURLToPath(new URL("../crates/server/migrations/", import.
 /// Tables written through a `{table}` SQL placeholder, by file. Keep in step
 /// with the table arrays beside each format! call.
 const DYNAMIC_TABLES = {
-  // account/operator.rs: account deletion/suspension loops over these tables.
-  "account/operator.rs": ["removed_devices", "announced_moves"],
-  // account.rs: an account returning here clears lapses on these tables.
-  "account.rs": ["removed_devices", "announced_moves"],
   // account/signin.rs: renewing a sign-in moves its notices and seen marks.
   "account/signin.rs": ["account_notices", "account_notices_seen"],
 };
@@ -50,13 +46,11 @@ const OWNERS = {
   slow_turns: "delivery",
   read_passes: "media",
   account_admissions: "account",
-  account_member_keys: "account",
   account_notices: "account",
   account_notices_seen: "account",
   account_sessions: "account",
   account_settings: "directory",
   account_wraps: "account",
-  announced_moves: "account",
   attestations: "community",
   ban_prefixes: "community",
   blobs: "media",
@@ -95,7 +89,6 @@ const OWNERS = {
   member_presence: "community",
   member_statuses: "presence",
   messages: "delivery",
-  moves_allowed: "account",
   profiles: "directory",
   push_subscriptions: "notify",
   push_tokens: "notify",

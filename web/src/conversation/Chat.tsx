@@ -16,9 +16,9 @@ import { unreadCount } from "../appBadge";
 import { client } from "../session";
 import { ErrorBoundary, Part, Row } from "../ErrorBoundary";
 import { ask, withdraw } from "../ui/ask";
-import { Centered, Logo } from "../ui/Card";
+import { Centered } from "../ui/Card";
 import { Dialog, DialogPart } from "../ui/Dialog";
-import { Notice, Told, orSay, quietly } from "../ui/Notice";
+import { Told, orSay, quietly } from "../ui/Notice";
 import { CategorySettings, ChannelSettings, CommunitySettings, CreateCategory, CreateChannel, MemberCard, takeOver } from "../Manage";
 import { can } from "../community";
 import { FlagIcon, FolderPlusIcon, PlusIcon, SettingsIcon, ShieldCheckIcon, UsersIcon } from "../icons/index";
@@ -31,13 +31,12 @@ import { ReportDialog, ReportsDialog } from "../Reports";
 import { WaitingDialog, waitingIn } from "../Waiting";
 import { P } from "../shared/permissions";
 import { useNamed } from "../memberGroups";
-import { serverName } from "../shared/links";
 import { SearchDialog } from "../SearchDialog";
 import { nameExactly } from "../unnamed";
 import type { Badge, ChatMessage, Member, Screen } from "../shared/protocol";
 import { label, former } from "../memberLabel";
 import { Count, plural } from "../counts";
-import { sortedChannels, TextChannel, OutOfCommunity, RemoveServer } from "./ChannelList";
+import { sortedChannels, TextChannel, OutOfCommunity } from "./ChannelList";
 import { useMembersBeside, MemberList, Me, MemberProfile } from "./MemberList";
 import { useIncomingSound, useViewing } from "./arrivals";
 import { type Pane, usePaneFocus, BackButton } from "../ui/pane";
@@ -143,22 +142,7 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
     showChannel,
   );
 
-  if (!community && screen.halted) {
-    const home = screen.servers.find((s) => s.host === screen.host)?.home ?? true;
-    return (
-      <Centered>
-        <Logo />
-        <h1>This server can't be opened</h1>
-        <Notice kind="error">{screen.halted}</Notice>
-        {!home && (
-          <div className="row">
-            <RemoveServer host={screen.host} name={serverName(screen.host)} />
-          </div>
-        )}
-      </Centered>
-    );
-  }
-  const tab = screen.servers.find((s) => s.host === screen.host);
+  const tab = screen.server;
   if (tab?.out) return <OutOfCommunity screen={screen} tab={tab} onJoin={onJoin} />;
   if (!community) {
     return (

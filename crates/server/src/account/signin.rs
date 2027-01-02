@@ -1,9 +1,8 @@
 //! What a sign-in alone, which someone may have copied, can't have done: a
-//! device's fresh signature renews its own sign-in, and a way in (the password or the recovery key) stands behind a
-//! move.
+//! device's fresh signature renews its own sign-in, and the password or the
+//! recovery key renews the account.
 
 use moose_identity::account::DeviceOrder;
-use moose_identity::address::Host;
 
 use super::*;
 
@@ -291,73 +290,7 @@ pub(super) async fn guessed<T>(
     }
 }
 
-// -- Moving ------------------------------------------------------------------
-
-/// The server an account is to move to.
-#[derive(Deserialize, Serialize, Debug)]
-pub struct MoveAllow {
-    pub to: String,
-    pub proof: Proof,
-}
-
-/// `POST /v1/account/move/allow`: the asking device, which `may_move`, may
-/// name the server `to` as the account's home for a day.
-pub async fn move_allow(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<MoveAllow>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let to = Host::parse(&body.to).map_err(|_| Failure::malformed())?;
-    let session = bearer_hash(&headers)?;
-    guessed(&app, peer, &headers, &name, &body.proof, async {
-        let shown = body.proof.take(&app, &name).await?;
-        let mut tx = app.pool.begin().await?;
-        lock_account(&mut tx, &name, &headers).await?;
-        let device = may_move_now(&mut tx, &name, &headers).await?;
-        let order = RecoveryOrder::Move(&to);
-        shown.check(&app, &mut tx, &name, order, &session).await?;
-        sqlx::query(
-            "INSERT INTO moves_allowed (name, device_key, host, until)
-             VALUES ($1, $2, $3, now() + interval '1 day')
-             ON CONFLICT (name) DO UPDATE SET device_key = $2, host = $3, until = excluded.until",
-        )
-        .bind(&name)
-        .bind(&device)
-        .bind(to.as_str())
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(StatusCode::NO_CONTENT)
-    })
-    .await
-}
-
-/// Whether `device` may name `to` as the home of the account with this
-/// identity key: its person showed a way in for that, or the account was
-/// said to be there already.
-pub(super) async fn move_allowed(
-    conn: &mut sqlx::PgConnection,
-    identity: &[u8],
-    device: &[u8],
-    to: &address::Address,
-) -> Result<bool, ServerError> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM moves_allowed m JOIN home_accounts a USING (name)
-                        WHERE a.identity_key = $1 AND m.device_key = $2 AND m.host = $3
-                          AND m.until > now())
-             OR EXISTS (SELECT 1 FROM announced_moves WHERE identity_key = $1 AND address = $4)",
-    )
-    .bind(identity)
-    .bind(device)
-    .bind(to.host().as_str())
-    .bind(to.to_string())
-    .fetch_one(conn)
-    .await?)
-}
-
-// -- Documents from elsewhere -------------------------------------------------
+// -- Documents brought by devices ----------------------------------------------
 
 /// The devices on the account by the document `before` that aren't by
 /// `after`, and those it newly revokes: a document may only leave one out.

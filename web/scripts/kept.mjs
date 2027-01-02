@@ -13,7 +13,7 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 /// these, wherever they stand. Adding a use adds its line here.
 const PROTOCOL = [
   // Signatures (crates/crypto/src/keys.rs).
-  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,call-ask,call-setup,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
+  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,member-proof,server-card,call-ask,call-setup,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
     // An account's steps, its ways and its vault's id (crates/identity/src/chain.rs, ways.rs).
     .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,way password,vault-id")
     // A renewed account's secrets and the vault key sealed to its devices (crates/identity/src/secrets.rs).
@@ -22,7 +22,7 @@ const PROTOCOL = [
     .concat(",vault-wrap password,vault-piece,account-code,vault-wrap recovery,recovery sign,recovery seal,recovery account,member-device,member-recovery,member-salt,identity-commitment")
     .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive")
     .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name profile,name older-key,name status,name tag")
-    .concat(",friend door,bot command,invite code key,report seal,report,send-token,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id,allowances")
+    .concat(",bot command,invite code key,report seal,report,send-token,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id,allowances")
     // Giving frame keys in a call (crates/e2ee/src/call_keys.rs).
     .concat(",call-setup\\0,call-key")
     // The web app's device lock.
@@ -49,8 +49,6 @@ const KEPT = {
     .concat(`"moose-lock"`, `"moose-key-store"`, `"moose-recovery"`, `"moose-recovery-copy"`)
     // In the account's vault, which every device of it reads.
     .concat(`"device-key/"`),
-  "web/src/entry/Onboarding.tsx": [`"moose-move"`, `"moose-move-ready"`],
-  "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
   "web/src/shared/store/connection.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`],
   "web/src/shared/store/lock.ts": [`RECOVERY_COPY = "recovery-copy"`],
@@ -72,7 +70,6 @@ const KEPT = {
     `DATA_SEEN = "moose.dataSeen"`,
     `ADMIN_SEEN = "moose.adminSeen"`,
   ],
-  "web/src/shared/moveTries.ts": [`"moose-move-tries"`],
   "web/sw/sw.js": [`\`moose-\${RELEASE}\``, `startsWith("moose-")`, `"moose-push"`],
   "web/public/manifest.webmanifest": ['"id": "/"'],
   // The apps: another id is another app beside the first, without its data.

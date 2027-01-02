@@ -2,9 +2,7 @@
 // document is all that is done here; taking a new one in is worker.ts's.
 
 import { legible } from "../legible";
-import { domainOf, hostNaming, serverName } from "../shared/links";
 import type { HomeScreen } from "../shared/protocol";
-import { present } from "../shared/standing";
 import type { Saved } from "../shared/store";
 import { document_info, public_key_of } from "../wasm/moose_wasm.js";
 import { saved } from "./state";
@@ -74,22 +72,8 @@ export function info(document: string): DocumentInfo {
   return known;
 }
 
-/// The account's name at this device's home, from its document until the
-/// account moves away.
+/// The account's name at its server.
 export function homeName(state: Saved): string {
-  if (state.nameHere) return state.nameHere;
-  const address = info(keysOf(state).document).address;
+  const address = addressOf(state);
   return address.slice(0, address.lastIndexOf("@"));
-}
-
-/// Where this account moved, when its newest document names another
-/// server than this device's home, with the host this device reaches that
-/// server at.
-export function movedTo(): { address: string; host: string } | null {
-  if (!saved) return null;
-  const address = info(keysOf(saved).document).address;
-  const domain = domainOf(address);
-  if (!domain || domain === serverName(saved.home)) return null;
-  const host = hostNaming(present(saved.list).map((e) => e.server), domain) ?? domain;
-  return { address, host };
 }

@@ -7,7 +7,7 @@ import { useInCall } from "../calls/live";
 import { client } from "../session";
 import { Dialog } from "../ui/Dialog";
 import { FormEnd } from "../ui/FormEnd";
-import { Notice, orSay, quietly, wordsOf } from "../ui/Notice";
+import { Notice, quietly, wordsOf } from "../ui/Notice";
 import { INVITE_AGAIN_MS, isRefusedInvite, isToWait } from "../shared/refusal";
 import { behindDoor, domainOf, isServer, originOf, parseInvite, parseServer, parseServerLink, serverName, suggesting, typedUrl } from "../shared/links";
 
@@ -17,41 +17,35 @@ interface Invite {
   door: string | null;
 }
 
-/// Whether this account is at `host` already: at home there, or as a member.
-const isIn = (host: string) => host === location.host || !!client.screen()?.servers.some((s) => s.host === host);
-
-/// Has the worker keep the door that `invite` holds, if any.
-const keepDoor = ({ host, door }: Invite) => (door ? client.request({ op: "door", host, door }) : Promise.resolve());
-
-/// Joining a server from an invite link someone sent.
+/// Joining the community here, or opening another server beside this one, from
+/// a link someone sent.
 export function AddServer({ waits, onClose }: { waits: string | null; onClose: () => void }) {
   const [link, setLink] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [invite, setInvite] = useState<Invite | null>(null);
-  /// The invite is to be joined by with the account at hand.
-  const [joins, setJoins] = useState(false);
-  /// A server's bare address, which joins nothing.
-  const [bare, setBare] = useState<string | null>(null);
+  /// Another server's own address or link, which joins nothing.
+  const [bare, setBare] = useState<{ server: string; link: string } | null>(null);
   const [asking, setAsking] = useState(false);
-  if (invite && !joins) return <OtherServer invite={invite} onJoin={() => orSay(keepDoor(invite).then(() => setJoins(true)))} onClose={onClose} />;
-  if (invite) return <JoinDialog host={invite.host} code={invite.code} waits={waits} onClose={onClose} />;
+  if (invite && invite.host !== location.host) return <OtherServer invite={invite} onClose={onClose} />;
+  if (invite) return <JoinDialog code={invite.code} waits={waits} onClose={onClose} />;
   async function next(event: FormEvent) {
     event.preventDefault();
     if (asking) return;
     setError(null);
     setBare(null);
     const own = parseServerLink(typedUrl(link));
+    if (own && own.host !== location.host) {
+      return setBare({ server: serverName(own.host), link: behindDoor(`${originOf(own.host)}/`, own.door) });
+    }
     if (own) {
-      // A private server's link: for one the account is on that shut it out.
-      const { leads, known, refused } = await client.request<{ leads: boolean; known: boolean; refused: boolean }>({ op: "door", ...own, wait: true });
-      if (leads && known) onClose();
+      // For a device that this private server shut out.
+      const { leads, refused } = await client.request<{ leads: boolean; refused: boolean }>({ op: "door", door: own.door, wait: true });
+      if (leads) onClose();
       else
         setError(
-          leads
-            ? `That link opens ${serverName(own.host)}. To join a community there, you need an invite link. You can now add friends there by their address.`
-            : refused
-              ? `${serverName(own.host)} didn't let this device in with that link. Ask its owner for the newest one.`
-              : `${serverName(own.host)} can't be reached right now. Check your connection, then try again.`,
+          refused
+            ? `${serverName(own.host)} didn't let this device in with that link. Ask its owner for the newest one.`
+            : `${serverName(own.host)} can't be reached right now. Check your connection, then try again.`,
         );
       return;
     }
@@ -62,7 +56,7 @@ export function AddServer({ waits, onClose }: { waits: string | null; onClose: (
         setAsking(true);
         const found = await isServer(server);
         setAsking(false);
-        if (found === "yes") return setBare(server);
+        if (found === "yes") return setBare({ server, link: originOf(server) });
         if (found === "away") return setError(`${server} can't be reached right now. Check your connection, then try again.`);
         setError(
           `No Moose server answers at ${server}. To join a community, paste the invite link you were sent, like ${location.protocol}//chat.example/invite#…, also for a private server.${link.includes("@") ? " An e-mail address doesn't lead to one." : ""}`,
@@ -72,10 +66,7 @@ export function AddServer({ waits, onClose }: { waits: string | null; onClose: (
       setError(`That isn't an invite link. They look like ${location.protocol}//chat.example/invite#…`);
       return;
     }
-    if (isIn(parsed.host)) {
-      await keepDoor(parsed);
-      setJoins(true);
-    }
+    if (parsed.host === location.host && parsed.door) await client.request({ op: "door", door: parsed.door });
     setInvite(parsed);
   }
   return (
@@ -90,12 +81,12 @@ export function AddServer({ waits, onClose }: { waits: string | null; onClose: (
         )}
         {bare && (
           <Notice kind="info">
-            {bare} is a server's address. To join a community there, you need an invite link from
-            someone in it, like {originOf(bare)}/invite#…{" "}
+            {bare.server} is another server. To join a community there, you need an invite link from
+            someone in it, like {originOf(bare.server)}/invite#…{" "}
             {appServers ? (
               <>
                 If you have another account there,{" "}
-                <button type="button" className="link" onClick={() => appServers!.show(bare)}>
+                <button type="button" className="link" onClick={() => appServers!.show(bare.server)}>
                   sign in to it
                 </button>
                 .
@@ -103,8 +94,8 @@ export function AddServer({ waits, onClose }: { waits: string | null; onClose: (
             ) : (
               <>
                 If you have another account there, sign in to it at{" "}
-                <a href={originOf(bare)} target="_blank" rel="noreferrer">
-                  {bare}
+                <a href={bare.link} target="_blank" rel="noreferrer">
+                  {bare.server}
                 </a>
                 .
               </>
@@ -118,9 +109,9 @@ export function AddServer({ waits, onClose }: { waits: string | null; onClose: (
 }
 
 /// An invite to a server this account isn't at. An account of its own is made
-/// there, on that server's own page. Until the person says otherwise nothing
-/// is asked of it, as each request names the server this page is of.
-function OtherServer({ invite, onJoin, onClose }: { invite: Invite; onJoin: () => void; onClose: () => void }) {
+/// there, on that server's own page. Nothing is asked of it from here, as each
+/// request names the server this page is of.
+function OtherServer({ invite, onClose }: { invite: Invite; onClose: () => void }) {
   const inCall = useInCall();
   const domain = serverName(invite.host);
   const name = client.screen()?.home?.displayName ?? "";
@@ -141,9 +132,6 @@ function OtherServer({ invite, onJoin, onClose }: { invite: Invite; onJoin: () =
             Open {domain} in a new tab
           </a>
         )}
-        <button type="button" className="link start" onClick={onJoin}>
-          Join with the account you have
-        </button>
         {appServers ? (
           <FormEnd action={`Open ${domain}`} onAction={() => appServers!.open(link)} onCancel={onClose} />
         ) : (
@@ -161,13 +149,11 @@ function OtherServer({ invite, onJoin, onClose }: { invite: Invite; onJoin: () =
 /// An invite's community, and joining it with this account. `waits` says why
 /// the join isn't through yet, while it is tried again.
 export function JoinDialog({
-  host,
   code,
   waits,
   onJoin,
   onClose,
 }: {
-  host: string;
   code: string;
   waits: string | null;
   onJoin?: () => void;
@@ -182,7 +168,7 @@ export function JoinDialog({
   function look() {
     setLooking(true);
     client
-      .request<{ name: string; member_count: number }>({ op: "preview", inviteCode: code, host })
+      .request<{ name: string; member_count: number }>({ op: "preview", inviteCode: code })
       .then(
         (p) => {
           setError(null);
@@ -197,7 +183,7 @@ export function JoinDialog({
       )
       .finally(() => setLooking(false));
   }
-  useEffect(look, [host, code]);
+  useEffect(look, [code]);
   useEffect(() => {
     if (!toWait) return;
     const timer = setTimeout(look, INVITE_AGAIN_MS);
@@ -208,7 +194,7 @@ export function JoinDialog({
     setWorking(true);
     setError(null);
     try {
-      await client.request({ op: "join", host, inviteCode: code });
+      await client.request({ op: "join", inviteCode: code });
       onClose();
     } catch (e) {
       setWorking(false);
@@ -217,15 +203,15 @@ export function JoinDialog({
     }
   }
   function cancel() {
-    if (working) quietly(client.request({ op: "cancelJoin", host, inviteCode: code }));
+    if (working) quietly(client.request({ op: "cancelJoin" }));
     onClose();
   }
   return (
-    <Dialog title={preview ? `Join ${preview.name}` : "Join a server"} onClose={cancel}>
+    <Dialog title={preview ? `Join ${preview.name}` : "Join a community"} onClose={cancel}>
       <div className="stack">
         {preview && (
           <p className="muted">
-            {preview.name} is on <strong>{serverName(host)}</strong> and has {preview.member_count}{" "}
+            {preview.name} is on <strong>{location.hostname}</strong> and has {preview.member_count}{" "}
             {preview.member_count === 1 ? "member" : "members"}. You'll join with the account you have; your messages there are
             end-to-end encrypted.
           </p>

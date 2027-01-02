@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
-use moose_core::address::Host;
 use moose_server::doors::{self, Door};
 use sha2::{Digest, Sha256};
 
@@ -34,8 +33,7 @@ async fn checked(server: &TestServer) -> Vec<String> {
         .unwrap()
 }
 
-/// Alice's conversation on `server`, her home, with Bob, whose home is
-/// another's.
+/// A conversation of Alice's with Bob, each with their address.
 async fn conversation(server: &TestServer, alice: (&Person, &str), bob: (&Person, &str)) -> u64 {
     let (mut a, _) = Client::login_with(server, alice.0, alice.0.document_at(alice.1, 1)).await;
     let space = a.create_space(pb::SpaceKind::Direct).await.unwrap();
@@ -128,14 +126,24 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
     make_home_account(&server, &owner, "owner").await;
     let laptop = session(&server, "owner").await;
     session(&server, "owner").await;
-    // From elsewhere.
     let entry = client.entry(owner.signer(), invite(b"open")).await;
     client.submit(entry).await.unwrap();
-    let guest = Person::new();
-    let (mut joining, ready) = Client::login(&server, &guest).await;
-    assert_eq!(ready.door, "", "a stranger was given the door");
-    let entry = joining.entry(guest.signer(), join(&guest, b"open")).await;
-    joining.submit(entry).await.unwrap();
+    let (_visiting, ready) = Client::login(&server, &Person::new()).await;
+    assert_eq!(
+        ready.door, "",
+        "someone who isn't a member was given the door"
+    );
+    // A bot has no account.
+    let bot = Person::new();
+    let listed = bot.document_at("weather@bot.invalid", 1);
+    let card =
+        moose_core::community::sign_card(&bot.device, listed.clone(), "Weather", [7; 32], &[]);
+    let add = Change::AddBot(pb::AddBot {
+        card: Some(card),
+        ..Default::default()
+    });
+    let entry = client.entry(owner.signer(), add).await;
+    client.submit(entry).await.unwrap();
     let counts = async |server: &TestServer| checked(server).await[..3].join(", ");
     let outside = "devices: 2, elsewhere: 1, invites: 1";
     assert_eq!(counts(&server).await, outside);
@@ -154,17 +162,15 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
         .unwrap();
     assert_eq!(refused.status().as_u16(), 401);
 
-    // A member's app that connects, and then through the door.
-    Client::login(&server, &guest).await;
+    // The bot's program connects, and then through the door.
+    let (_, ready) = Client::login_without_account(&server, &bot, listed.clone()).await;
+    ready.unwrap();
     let one = "devices: 1, elsewhere: 1, invites: 1";
     assert_eq!(counts(&server).await, one);
     let (mut came, challenge) = Client::open_through(&server, FIRST).await;
-    let ready = came
-        .sign_in(&guest, guest.document(1, vec![]), challenge)
-        .await
-        .unwrap();
+    let ready = came.sign_in(&bot, listed, challenge).await.unwrap();
     assert_eq!(ready.door, FIRST);
-    until("the member's app is counted in", async || {
+    until("the bot's program is counted in", async || {
         counts(&server).await == "devices: 1, elsewhere: 0, invites: 1"
     })
     .await;
@@ -203,12 +209,11 @@ async fn the_setup_link_carries_the_door_while_private() {
 #[tokio::test]
 async fn someone_banned_gets_no_new_door() {
     let (server, owner, mut client) = founded_with(|c| c.door = Door::parse(FIRST)).await;
-    // Bob is a member with an account here, and has a conversation here with
-    // Mallory, whose home is elsewhere.
+    // Bob is a member, and has a conversation with Mallory, who is none.
     let entry = client.entry(owner.signer(), invite(b"open")).await;
     client.submit(entry).await.unwrap();
     let (bob, mallory) = (Person::new(), Person::new());
-    let (home, away) = (format!("bob@{DOMAIN}"), "mallory@far.example");
+    let (home, away) = (format!("bob@{DOMAIN}"), format!("mallory@{DOMAIN}"));
     let token = account(&server, &bob, &home).await;
     let (mut at, _) = Client::login_with(&server, &bob, bob.document_at(&home, 1)).await;
     let joined = Change::Join(pb::Join {
@@ -218,7 +223,7 @@ async fn someone_banned_gets_no_new_door() {
     });
     let entry = at.entry(bob.signer(), joined).await;
     at.submit(entry).await.unwrap();
-    let space = conversation(&server, (&bob, &home), (&mallory, away)).await;
+    let space = conversation(&server, (&bob, &home), (&mallory, &away)).await;
     let door = async |server: &TestServer| -> serde_json::Value {
         let answer = reqwest::Client::new()
             .get(format!("http://{}/v1/account/door", server.addr))
@@ -265,111 +270,4 @@ async fn someone_banned_gets_no_new_door() {
     client.submit(entry).await.unwrap();
     assert_eq!(door(&server).await["door"], SECOND);
     assert_eq!(in_conversation(&server).await, SECOND);
-}
-
-/// People of other servers may be in no community here, only in a
-/// conversation.
-#[tokio::test]
-async fn someone_who_only_shares_a_conversation_is_counted_until_they_come_through() {
-    let server = TestServer::start_configured(fresh_database().await, |c| {
-        c.domain = Host::parse("a.example").unwrap();
-        c.door = Door::parse(FIRST);
-    })
-    .await;
-    let (alice, bob) = (Person::new(), Person::new());
-    account(&server, &alice, "alice@a.example").await;
-    let space = conversation(
-        &server,
-        (&alice, "alice@a.example"),
-        (&bob, "bob@b.example"),
-    )
-    .await;
-    assert!(checked(&server).await.contains(&"elsewhere: 1".into()));
-    let (mut came, challenge) = Client::open_through(&server, FIRST).await;
-    let document = bob.document_at("bob@b.example", 1);
-    came.sign_in(&bob, document, challenge).await.unwrap();
-    assert!(checked(&server).await.contains(&"elsewhere: 1".into()));
-    assert!(came.open_space(space).await.unwrap().member);
-    assert!(checked(&server).await.contains(&"elsewhere: 0".into()));
-}
-
-/// A ban names one key: the person's others count as banned too, those they
-/// changed to and the one they take part under with their account.
-#[tokio::test]
-async fn a_banned_persons_other_keys_get_no_new_door_either() {
-    let (server, owner, mut client) = founded_with(|c| c.door = Door::parse(FIRST)).await;
-    let (carol, changed, dave, member) =
-        (Person::new(), Person::new(), Person::new(), Person::new());
-    let with_changed = account(&server, &changed, &format!("carol@{DOMAIN}")).await;
-    let with_member = account(&server, &dave, &format!("dave@{DOMAIN}")).await;
-    let (from, to) = (carol.id(), changed.id());
-    let statement = moose_core::identity::sign_rotation(&carol.recovery, from, to, now());
-    sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
-        .bind(carol.id().to_vec())
-        .bind(statement.encode_to_vec())
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO account_member_keys (name, member_key) VALUES ('dave', $1)")
-        .bind(member.id().to_vec())
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    let doors = async || {
-        let mut doors = Vec::new();
-        for token in [&with_changed, &with_member] {
-            let answer = reqwest::Client::new()
-                .get(format!("http://{}/v1/account/door", server.addr))
-                .bearer_auth(token)
-                .send();
-            let answer: serde_json::Value = answer.await.unwrap().json().await.unwrap();
-            doors.push(answer["door"].as_str().map(str::to_owned));
-        }
-        doors
-    };
-    assert_eq!(doors().await, [Some(FIRST.into()), Some(FIRST.into())]);
-    for person in [&carol, &member] {
-        let ban = Change::Ban(pb::Ban {
-            member: person.id().to_vec(),
-            ..Default::default()
-        });
-        let entry = client.entry(owner.signer(), ban).await;
-        client.submit(entry).await.unwrap();
-    }
-    assert_eq!(doors().await, [None, None]);
-}
-
-/// Someone banned can found a conversation, and be in it as somebody else
-/// too, whom nobody here knows.
-#[tokio::test]
-async fn a_conversation_nobody_of_this_servers_own_is_in_tells_no_door() {
-    let (server, owner, mut client) = founded_with(|c| c.door = Door::parse(FIRST)).await;
-    let (mallory, other) = (Person::new(), Person::new());
-    let home = format!("mallory@{DOMAIN}");
-    account(&server, &mallory, &home).await;
-    let who = ((&mallory, home.as_str()), (&other, "other@far.example"));
-    let space = conversation(&server, who.0, who.1).await;
-    let door = async || {
-        let document = other.document_at("other@far.example", 1);
-        let (mut at, _) = Client::login_with(&server, &other, document).await;
-        at.open_space(space).await.unwrap().door
-    };
-    assert_eq!(door().await, FIRST);
-    let ban = Change::Ban(pb::Ban {
-        member: mallory.id().to_vec(),
-        ..Default::default()
-    });
-    let entry = client.entry(owner.signer(), ban).await;
-    client.submit(entry).await.unwrap();
-    assert_eq!(door().await, "");
-    let unban = Change::Unban(pb::Unban {
-        member: mallory.id().to_vec(),
-    });
-    let entry = client.entry(owner.signer(), unban).await;
-    client.submit(entry).await.unwrap();
-    assert_eq!(door().await, FIRST);
-    moose_server::operator::suspend(&server.pool, "mallory")
-        .await
-        .unwrap();
-    assert_eq!(door().await, "");
 }

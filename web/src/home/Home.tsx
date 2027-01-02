@@ -36,20 +36,16 @@ function addressOf(home: HomeScreen, c: ConversationTab): string {
   return friend?.address ?? c.key;
 }
 
-/// A conversation whose server has been out of reach for a week, or that
-/// another one replaced: what this device kept of it can be read. A gone
-/// group can be started again here with the same friends; a replaced
-/// conversation or a gone group can be removed from the list.
-function GoneBanner({
+/// A conversation that another one replaced, or a group this account isn't in:
+/// what this device kept of it can be read, and it can be removed from the list.
+function OverBanner({
   conversation,
   kind,
-  gone,
   replaced,
   out,
 }: {
   conversation: string;
   kind: "direct" | "group";
-  gone: boolean;
   replaced: boolean;
   /// A group this account isn't in: taken out of it, or its join is yet to
   /// be taken or was refused.
@@ -80,18 +76,13 @@ function GoneBanner({
             "You couldn't join this group",
             "You couldn't join this group. It may be full, its owner may have taken you out, or others were changing it at the same moment. Someone in it can add you again.",
           ]
-        : out === "waiting"
-          ? ["You haven't joined this group yet", "You haven't joined this group yet. It opens here by itself once you have."]
-          : [
-              "This conversation's server is gone",
-              "This conversation's server is gone: it hasn't been reachable for a week. You can still read the messages this device received.",
-            ];
+        : ["You haven't joined this group yet", "You haven't joined this group yet. It opens here by itself once you have."];
   return (
     <div className="banner" role="region" aria-label={label}>
       <p>{about}</p>
       {/* Until its server answers, this account may be in it already, through
           another device. */}
-      {(replaced || (kind === "group" && (gone || out !== "waiting"))) && (
+      {(replaced || (kind === "group" && out !== "waiting")) && (
         <div className="row">
           <button
             disabled={busy}
@@ -106,11 +97,6 @@ function GoneBanner({
           >
             Remove from list
           </button>
-          {!replaced && !out && (
-            <button disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
-              Start a new group
-            </button>
-          )}
         </div>
       )}
       {error && (
@@ -143,10 +129,10 @@ export function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
     <>
       {/* Without its messages yet, its page says so itself. */}
       {open?.view?.community && !screen.storageFails && <ConnectionBanner key={open.key} connection={open.connection} />}
-      {open && (open.gone || outOf(open)) && (
-        <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
+      {open && (open.replaced || outOf(open)) && (
+        <OverBanner conversation={open.key} kind={open.kind} replaced={open.replaced} out={outOf(open)} />
       )}
-      {open && !open.gone && <WentOn key={`went on ${open.key}`} where={open.key} view={open.view} group={open.kind === "group"} />}
+      {open && !open.replaced && <WentOn key={`went on ${open.key}`} where={open.key} view={open.view} group={open.kind === "group"} />}
       {open?.blocked && <BlockedBanner key={open.key} conversation={open.key} person={{ identity: open.blocked, name: open.name }} />}
     </>
   );

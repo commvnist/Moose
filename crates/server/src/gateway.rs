@@ -98,10 +98,10 @@ pub const SOCKETS_PER_IDENTITY: usize = 32;
 /// a frame arriving on each holds at most 4 GiB per network.
 pub const SOCKETS_PER_NETWORK: usize = 256;
 pub const SOCKETS_PER_SITE: usize = 512;
-/// Of those, sockets of identities that are neither a member of this
-/// server's community nor an account here ([`SocketHeld::recount`]). Such
-/// an identity costs nothing to make, so these get far fewer: a network's
-/// hold at most 128 MiB in frames.
+/// Of those, sockets of accounts made by open sign-up that aren't a member
+/// of this server's community ([`SocketHeld::recount`]). Such an account
+/// costs no more than waiting, so these get far fewer: a network's hold at
+/// most 128 MiB in frames.
 pub const NON_MEMBER_SOCKETS_PER_NETWORK: usize = 8;
 pub const NON_MEMBER_SOCKETS_PER_SITE: usize = 16;
 
@@ -200,7 +200,7 @@ impl Default for SocketPlaces {
 }
 
 /// How long an answer to whether an identity is an account's here stands:
-/// the account may change its key or be taken over by another.
+/// the account may change its key.
 const ACCOUNT_STANDS: Duration = Duration::from_secs(60);
 
 /// How often a device may say whether it is in use: at once, and a second
@@ -208,41 +208,52 @@ const ACCOUNT_STANDS: Duration = Duration::from_secs(60);
 const SET_IDLE_BURST: f64 = 10.0;
 const SET_IDLE_PER_SECOND: f64 = 0.1;
 
-/// Whether one connection's identity is that of a member, as last read
-/// while the community's state was as it is, and of an account here, as
-/// last asked of the database: a document names any home it likes.
+/// What one connection's identity is here, as last read: whether it is a
+/// member and a bot of the server's community while that's state is as it is,
+/// and of which account, as last asked of the database.
 #[derive(Default)]
 struct AccountHere {
-    member: Option<(u64, bool)>,
-    account: Option<(bool, Instant)>,
+    member: Option<(u64, bool, bool)>,
+    account: Option<(Option<bool>, Instant)>,
+}
+
+/// What a signed-in identity is here now.
+struct Standing {
+    /// Whether it may be signed in at all: it has an account here, or is a
+    /// bot that the server's community names.
+    belongs: bool,
+    /// Whether it cost something to get: a member's of the server's
+    /// community, or an account's that an invite or the setup link made. One
+    /// made by open sign-up costs no more than waiting.
+    vouched: bool,
 }
 
 impl AccountHere {
-    /// Whether `identity` is one that cost something to get: a member of
-    /// the server's community, or an account here that an invite, the setup
-    /// link or a move made.
-    async fn vouches(&mut self, app: &App, identity: &PublicKey) -> Result<bool, sqlx::Error> {
+    async fn standing(&mut self, app: &App, identity: &PublicKey) -> Result<Standing, sqlx::Error> {
         // Asked before each frame: read again only once the state changed.
         let written = app.community.written();
-        let member = match self.member {
-            Some((at, member)) if at == written => member,
+        let (member, bot) = match self.member {
+            Some((at, member, bot)) if at == written => (member, bot),
             _ => {
                 let member = app.community.is_member(identity).await;
-                self.member = Some((written, member));
-                member
+                let bot = app.community.is_bot(identity).await;
+                self.member = Some((written, member, bot));
+                (member, bot)
             }
         };
-        if member {
-            return Ok(true);
-        }
-        if let Some((here, asked)) = self.account
-            && asked.elapsed() < ACCOUNT_STANDS
-        {
-            return Ok(here);
-        }
-        let here = crate::account::is_here(&app.pool, identity).await?;
-        self.account = Some((here, Instant::now()));
-        Ok(here)
+        let openly = match self.account {
+            _ if bot => None,
+            Some((openly, asked)) if asked.elapsed() < ACCOUNT_STANDS => openly,
+            _ => {
+                let openly = crate::account::signed_up_openly(&app.pool, identity).await?;
+                self.account = Some((openly, Instant::now()));
+                openly
+            }
+        };
+        Ok(Standing {
+            belongs: bot || openly.is_some(),
+            vouched: member || openly == Some(false),
+        })
     }
 }
 
@@ -754,7 +765,7 @@ async fn opened_ready(
         key_packages_held,
         message_timer: true,
         server_time: now_seconds(),
-        door: door_for(app, community, member, &session.identity).await,
+        door: door_for(app, member, &session.identity).await,
         statuses: true,
         hidden: crate::status::opened(app, community, &session.identity).await,
         max_file: app.media.max_file(),
@@ -789,18 +800,12 @@ async fn tokens_ended(app: &App) -> u64 {
 
 /// This server's door, for a member: also where it isn't private, so that
 /// apps have it before they need it. None for someone banned from this
-/// server's community, in any conversation, and for nobody in one that no
-/// one of this server's own is in.
-async fn door_for(
-    app: &App,
-    space: &CommunityService,
-    member: bool,
-    identity: &PublicKey,
-) -> String {
+/// server's community, in any conversation.
+async fn door_for(app: &App, member: bool, identity: &PublicKey) -> String {
     let Some(door) = app.config.door.as_ref().filter(|_| member) else {
         return String::new();
     };
-    match crate::doors::tell_in(app, space, identity).await {
+    match crate::doors::tell_for(app, identity).await {
         crate::doors::Tell::Door => door.as_str().to_owned(),
         crate::doors::Tell::Nothing => String::new(),
     }
@@ -931,13 +936,16 @@ async fn run(
         let _ = tx.send(try_again(wait, SIGN_INS_FROM_NETWORK)).await;
         return Err("auth rate limited");
     }
-    let known = match auth
+    let (known, bot) = match auth
         .identity_document
         .as_ref()
         .and_then(|d| moose_identity::identity::verify_document(d).ok())
     {
-        Some(d) => app.community.member_identity(&d.identity_key).await,
-        None => None,
+        Some(d) => (
+            app.community.member_identity(&d.identity_key).await,
+            app.community.is_bot(&d.identity_key).await,
+        ),
+        None => (None, false),
     };
     // Before the device is checked, so a removal stored from then on
     // closes this connection.
@@ -950,7 +958,7 @@ async fn run(
         &nonce,
         &auth,
         known,
-        || app.newcomers.keeps(ip),
+        bot,
     )
     .await
     {
@@ -971,8 +979,8 @@ async fn run(
     session.way = way;
     let through_door = crate::doors::newest(&app, session.way.as_ref());
     let mut account = AccountHere::default();
-    let vouched = match account.vouches(&app, &session.identity).await {
-        Ok(vouched) => vouched,
+    let vouched = match account.standing(&app, &session.identity).await {
+        Ok(standing) => standing.vouched,
         Err(e) => {
             let _ = tx
                 .send(COMMUNITY.error(request_id, &ApiError::internal(), &e.to_string()))
@@ -1017,13 +1025,7 @@ async fn run(
     let mut returns = app.events.returns();
     let greeted = async {
         let connected = Connected::new(&app, session.identity, said).await;
-        let in_use = match crate::account::at_home(&app.pool, &session.identity).await {
-            Ok(at_home) => at_home.then(|| InUse::new(&app, session.identity)),
-            Err(e) => {
-                tracing::warn!(error = %e, "whether a connection's account is at home here couldn't be read; it doesn't count as in use");
-                None
-            }
-        };
+        let in_use = (!bot).then(|| InUse::new(&app, session.identity));
         let member = app.community.is_member(&session.identity).await;
         let (last_resort_held, key_packages_held) =
             crate::delivery::key_packages_held(&app.pool, 0, &session.device).await;
@@ -1037,7 +1039,7 @@ async fn run(
             key_packages_held,
             message_timer: true,
             server_time: now_seconds(),
-            door: door_for(&app, &app.community, member, &session.identity).await,
+            door: door_for(&app, member, &session.identity).await,
             statuses: true,
             hidden: crate::status::opened(&app, &app.community, &session.identity).await,
             max_file: app.media.max_file(),
@@ -1092,8 +1094,13 @@ async fn run(
                 line.heard();
                 // Before each frame, a ping too, so nobody keeps a member's
                 // place long after leaving or being removed.
-                match events.during(account.vouches(&app, &session.identity)).await {
-                    Ok(vouched) if socket.recount(&app.sockets, ip, vouched).is_err() => {
+                match events.during(account.standing(&app, &session.identity)).await {
+                    // It reconnects, and hears at sign-in why it may not.
+                    Ok(Standing { belongs: false, .. }) => {
+                        let _ = tx.send(WsMessage::Close(None)).await;
+                        return Err("no account here any more");
+                    }
+                    Ok(Standing { vouched, .. }) if socket.recount(&app.sockets, ip, vouched).is_err() => {
                         // First what is on its way, as that it was removed.
                         let told = async {
                             while let Ok(out) = events.next().await {
@@ -1915,7 +1922,6 @@ async fn handle(
             match identity::publish(
                 &app.pool,
                 &app.events,
-                &app.config.domain.to_string(),
                 session,
                 &document,
                 known,

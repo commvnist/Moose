@@ -9,6 +9,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
+use moose_server::push::Kind;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ struct Phone {
     http: reqwest::Client,
     token: String,
     line: String,
+    app: std::sync::Arc<moose_server::App>,
 }
 
 impl Phone {
@@ -47,6 +49,7 @@ impl Phone {
             http: reqwest::Client::new(),
             token: B64.encode(token),
             line: random().iter().map(|b| format!("{b:02x}")).collect(),
+            app: server.app.clone(),
         };
         assert_eq!(
             phone.subscribe(&format!("moose-line:{}", phone.line)).await,
@@ -77,17 +80,22 @@ impl Phone {
             .0
     }
 
-    /// A wake token, as the phone gives one to each server.
+    /// A wake token, as the phone gives one to each space.
     async fn wake_token(&self) -> String {
         let (status, made) = self.call(Method::POST, "/v1/push/tokens", None).await;
         assert_eq!(status, 200);
         made["token"].as_str().unwrap().to_owned()
     }
 
-    async fn wake(&self, token: &str, kind: &str) {
-        let body = json!({ "wakes": [{ "token": token, "kind": kind }] });
-        let (status, answer) = self.call(Method::POST, "/v1/push/wake", Some(body)).await;
-        assert_eq!((status, answer), (200, json!({ "gone": [] })));
+    /// Wakes the device of `token`; whether this server knows it.
+    async fn wakes(&self, token: &str, kind: Kind) -> bool {
+        let wake = (B64.decode(token).unwrap(), kind);
+        let unwoken = moose_server::push::wake_tokens(&self.app, &[wake]).await;
+        unwoken.unwrap().gone.is_empty()
+    }
+
+    async fn wake(&self, token: &str, kind: Kind) {
+        assert!(self.wakes(token, kind).await);
     }
 
     async fn ask(&self, line: &str, query: &str) -> reqwest::Response {
@@ -188,7 +196,7 @@ async fn a_push_reaches_the_phone_over_its_line() {
     let phone = Phone::new(&server, "erin").await;
     let token = phone.wake_token().await;
     let mut line = phone.listen().await;
-    phone.wake(&token, "message").await;
+    phone.wake(&token, Kind::Message).await;
     let (_, body) = line.soon().await;
     // As a push service gets it: the phone alone opens it.
     assert_eq!(body.len(), 16 + 4 + 1 + 65 + 64 + 1 + 16);
@@ -200,8 +208,8 @@ async fn what_came_while_the_line_was_down_comes_once_it_is_back() {
     let server = server().await;
     let phone = Phone::new(&server, "erin").await;
     let (one, other) = (phone.wake_token().await, phone.wake_token().await);
-    phone.wake(&one, "all").await;
-    phone.wake(&other, "message").await;
+    phone.wake(&one, Kind::All).await;
+    phone.wake(&other, Kind::Message).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let mut line = phone.listen().await;
     let (first, _) = line.soon().await;
@@ -229,7 +237,7 @@ async fn a_phone_names_only_what_it_was_sent() {
         Phone::new(&server, "bea").await,
     );
     let token = erin.wake_token().await;
-    erin.wake(&token, "all").await;
+    erin.wake(&token, Kind::All).await;
     let mut line = erin.listen().await;
     let (old, _) = line.soon().await;
     // A newer one of the same place and kind, under an id of its own.
@@ -264,7 +272,7 @@ async fn of_many_pushes_for_a_place_the_newest_of_each_kind_waits() {
     let server = server().await;
     let phone = Phone::new(&server, "erin").await;
     let token = phone.wake_token().await;
-    for kind in ["all", "mention"] {
+    for kind in [Kind::All, Kind::Mention] {
         phone.wake(&token, kind).await;
     }
     let mut line = phone.listen().await;
@@ -281,7 +289,7 @@ async fn a_newer_line_ends_the_older_one() {
     let mut new = phone.listen().await;
     old.ends().await;
     let token = phone.wake_token().await;
-    phone.wake(&token, "message").await;
+    phone.wake(&token, Kind::Message).await;
     new.soon().await;
 }
 
@@ -306,8 +314,7 @@ async fn a_line_ends_with_its_sign_in() {
         .await
         .unwrap();
     assert_eq!(stays.ask(&stays.line, "").await.status(), 401);
-    let body = json!({ "wakes": [{ "token": token, "kind": "message" }] });
-    stays.call(Method::POST, "/v1/push/wake", Some(body)).await;
+    assert!(!stays.wakes(&token, Kind::Message).await);
     other.nothing().await;
 }
 
@@ -378,7 +385,7 @@ async fn a_line_belongs_to_one_account() {
     let mut other = Phone::new(&server, "eve").await;
     let stolen = format!("moose-line:{}", phone.line);
     assert_eq!(other.subscribe(&stolen).await, 409);
-    phone.wake(&token, "message").await;
+    phone.wake(&token, Kind::Message).await;
     line.soon().await;
     // Refused, theirs is as it was.
     other.listen().await;

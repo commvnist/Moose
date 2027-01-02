@@ -8,7 +8,6 @@
 import type { AppServers, OtherServer } from "../appServers";
 import type { MooseFinger } from "../finger";
 import type { PhoneCall } from "../phoneCall";
-import type { MooseMove } from "../phoneMove";
 import type { MoosePush } from "../phonePush";
 
 /// The Android app's bridge for saving files into Downloads, whose WebView
@@ -20,11 +19,6 @@ export interface SaveBridge {
   write(handle: string, base64: string): string;
   finish(handle: string): string;
   abort(handle: string): void;
-}
-
-/// What the window of an account that moves says to the app.
-export interface MooseMoving {
-  postMessage(message: string): void;
 }
 
 /// The Android app's list of servers (ServersBridge.java). `list` has it tell
@@ -54,6 +48,4 @@ export function serversBridge(): AppServers | undefined {
 export const fingerBridge = (): MooseFinger | undefined => (globalThis as { mooseFinger?: MooseFinger }).mooseFinger;
 export const filesBridge = (): SaveBridge | undefined => (globalThis as { mooseFiles?: SaveBridge }).mooseFiles;
 export const callBridge = (): PhoneCall | undefined => (globalThis as { mooseCall?: PhoneCall }).mooseCall;
-export const moveBridge = (): MooseMove | undefined => (globalThis as { mooseMove?: MooseMove }).mooseMove;
-export const movingBridge = (): MooseMoving | undefined => (globalThis as { mooseMoving?: MooseMoving }).mooseMoving;
 export const pushBridge = (): MoosePush | undefined => (globalThis as { moosePush?: MoosePush }).moosePush;

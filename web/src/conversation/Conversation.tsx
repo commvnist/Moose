@@ -155,10 +155,10 @@ export function Conversation({
   title?: string;
   /// A conversation's call under way.
   call?: ConversationCall | null;
-  /// Its server is gone, another conversation replaced it, this account is
+  /// Another conversation replaced it, this account is
   /// no longer or not yet in it, or blocked the other person: nothing can be
   /// sent.
-  readOnly?: "gone" | "replaced" | "removed" | "waiting" | "refused" | "blocked" | null;
+  readOnly?: "replaced" | "removed" | "waiting" | "refused" | "blocked" | null;
   /// Goes back to the list of channels or conversations, named `backLabel`.
   onBack: () => void;
   backLabel: string;
@@ -245,7 +245,7 @@ export function Conversation({
   const messages = useMemo(() => listing.listed(shownAll, root, threaded, span), [listing, shownAll, root, threaded, span]);
 
   const bell: Target | null = conversation
-    ? readOnly === "removed" || readOnly === "gone" || readOnly === "blocked"
+    ? readOnly === "removed" || readOnly === "blocked"
       ? null
       : { kind: onDetails ? "group" : "direct", where, name: title ?? channel.name }
     : root
@@ -1170,8 +1170,6 @@ export function Conversation({
                   ? "You haven't joined this group"
                 : readOnly === "blocked"
                   ? `You blocked ${title}`
-                : readOnly === "gone"
-                  ? "Its server is gone"
                     : held
                       ? "Paused: read the notice above"
                       : threadGone

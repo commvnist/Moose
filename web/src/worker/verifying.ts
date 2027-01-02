@@ -6,7 +6,6 @@ import { entriesOf } from "../blocked";
 import { b64OfHex, hexOf } from "../shared/bytes";
 import type { HeldKey } from "../shared/keyChecks";
 import { personName } from "../shared/clean";
-import { domainOf } from "../shared/links";
 import { shownName } from "../shared/names";
 import type { Contacts, KeyChange, Member, View } from "../shared/protocol";
 import { present } from "../shared/standing";
@@ -17,19 +16,10 @@ import { Problem } from "../problem";
 import { mark_entry } from "../wasm/moose_wasm.js";
 import type { Session } from "../wasm/moose_wasm.js";
 import { blockedChanged, describeBlocked } from "./blocking";
-import { movedTo } from "./document";
 import { hub as up } from "./hub";
 import { checkKeysSoon, keyChecks } from "./keyDoubts";
 import { blocked, FOLLOW_FOR_MS, strict } from "./people";
-import { conns, findSpace, me, saved } from "./state";
-
-/// The name a community view shows for whichever of `identities`
-/// (base64url) is a member of it.
-export function memberName(view: View | null, ...identities: string[]): string | null {
-  const hexes = identities.map(hexOf);
-  const m = view?.community?.members.find((m) => hexes.includes(m.id));
-  return m ? m.nickname || m.name : null;
-}
+import { conn, findSpace, me, saved } from "./state";
 
 export function isVerified(identity: string): boolean {
   return present(saved?.verified ?? []).some((v) => v.identity === identity && !v.changedTo);
@@ -133,7 +123,6 @@ export function keyChangeSeen(identity: string) {
   if (!saved) return;
   for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
   void up.keepChoice();
-  void up.tellFriends();
   up.push();
 }
 
@@ -227,7 +216,7 @@ export function withKeysTold(view: View): View {
 /// behind which another identity stands: a log tells only of the keys made for it, not of the identity a
 /// friend or a verified person is known by.
 export function learnChanged(view: View) {
-  checkKeysSoon(movedTo);
+  checkKeysSoon();
   for (const m of view.community?.members ?? []) {
     if (!saved || !m.was?.length) continue;
     const next = b64OfHex(m.identity);
@@ -269,8 +258,8 @@ export function settleDoubts(session: Session, view: View) {
     const { held, fresh } = doubt;
     const shows = () => {
       // It may have closed, or been read again, while the home answered.
-      const c = [...conns.values()].find((one) => one.session === session);
-      if (!c) return;
+      const c = conn;
+      if (c?.session !== session) return;
       up.after(c);
       // Nothing the engine tells of changed where only the wait is over.
       if (c.session === session) c.screen.view = up.viewOf(session);
@@ -291,13 +280,13 @@ export function settleDoubts(session: Session, view: View) {
       if ((doubtsAsked.get(pair) ?? 0) > Date.now()) continue;
       doubtsAsked.set(pair, Date.now() + DOUBT_AGAIN_MS);
       void keyChecks
-        .judge(held.address, named(held), named(seen), [domainOf(held.address) ?? held.address])
+        .judge(held.address, named(held), named(seen))
         .then((verdict) => {
           // It holds between these two. Where another counts by now, the engine
           // takes nothing from it, and that one's view asks for itself.
           if (verdict !== "same" && verdict !== "moved") return aloud();
           // Freed with its connection, it would throw.
-          if (![...conns.values()].some((c) => c.session === session)) return;
+          if (conn?.session !== session) return;
           if (session.settle_doubt(id, held.key, seen.key, verdict === "moved")) shows();
         })
         .catch((e: unknown) => {

@@ -178,6 +178,10 @@ impl Engine {
                 self.out.tell(Event::DeviceRevoked);
                 self.fail(None, e.message);
             }
+            Pending::Auth if code == ErrorCode::NotAuthenticated => {
+                self.set_fetching_entries(false);
+                self.out.tell(Event::NoAccount { message: e.message });
+            }
             Pending::Auth | Pending::Head | Pending::Publish => {
                 if matches!(pending, Pending::Publish) {
                     // Nobody can let this device in without them: they go

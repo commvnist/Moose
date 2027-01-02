@@ -140,12 +140,11 @@ bodies! {
     account: PasswordRegisterStart, PasswordRegisterFinish, PasswordLoginStart, PasswordLoginFinish;
     renew: RenewStart, Renewal;
     account: RecoveryLoginStart, RecoveryLoginFinish, AccountDeletion, NoticesSeen, InviteCode,
-        SessionDevice, SessionProof, Move;
+        SessionDevice, SessionProof;
     vault: VaultChange;
     account: SessionRequest, IdentityPut;
     inbox: Contact, Settings;
     device_lock: LockPut, LockOpen;
-    push: Wakes, WakesAnswer;
     account: Quiet;
     vault: WrapPut;
 }

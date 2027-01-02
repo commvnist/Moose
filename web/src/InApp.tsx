@@ -4,7 +4,7 @@
 
 import { useEffect, useState } from "react";
 import { arrivedWith, cameThrough } from "./arrive";
-import { behindDoor, originOf, splitDoor } from "./shared/links";
+import { behindDoor, splitDoor } from "./shared/links";
 import { APP } from "./shared/name";
 import { client } from "./session";
 import { CopyButton, useCopy } from "./ui/Copy";
@@ -42,24 +42,24 @@ export function systemOf(agent: string): System | null {
   return /Linux/.test(agent) && !/CrOS|Tizen|Web0S|SmartTV/.test(agent) ? "Linux" : null;
 }
 
-/// The whole invite to `host`, with its door where that is private; null
+/// The whole invite, with the server's door where that is private; null
 /// until that is known, and where this page doesn't know the door, without
 /// which the invite is of no use.
-export function useWholeInvite(host: string, code: string): string | null {
+export function useWholeInvite(code: string): string | null {
   const [whole, setWhole] = useState<string | null>(null);
   useEffect(() => {
-    const invite = `${originOf(host)}/invite#${code}`;
-    client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host, path: "/" }).then(({ link, needsDoor }) => {
-      const door = doorTo(host, link, needsDoor);
+    const invite = `${location.origin}/invite#${code}`;
+    client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", path: "/" }).then(({ link, needsDoor }) => {
+      const door = doorTo(link, needsDoor);
       if (door || !needsDoor) setWhole(door ? behindDoor(invite, door) : invite);
     }, () => undefined);
-  }, [host, code]);
+  }, [code]);
   return whole;
 }
 
 /// The door that `linkTo` answered with or this page came through.
-export const doorTo = (host: string, link: string, needsDoor: boolean): string | null =>
-  arrivedWith ?? doorIn(link) ?? (needsDoor && host === location.host ? cameThrough() : null);
+const doorTo = (link: string, needsDoor: boolean): string | null =>
+  arrivedWith ?? doorIn(link) ?? (needsDoor ? cameThrough() : null);
 
 function doorIn(link: string): string | null {
   try {
@@ -75,8 +75,8 @@ const inTheApp = (url: string) => url.replace(/^https?:/, "moose:");
 
 /// For someone signed in only in one of the apps, where a link they tap
 /// doesn't lead: the invite, to open or paste there.
-export function JoinInApp({ host, code }: { host: string; code: string }) {
-  const whole = useWholeInvite(host, code);
+export function JoinInApp({ code }: { code: string }) {
+  const whole = useWholeInvite(code);
   const copying = useCopy(whole ?? "", "link");
   if (!whole) return null;
   return (
@@ -93,8 +93,8 @@ export function JoinInApp({ host, code }: { host: string; code: string }) {
 
 /// On an invite page: the app for the visitor's system, and this invite in
 /// it once they have it.
-export function OfferApp({ host, code }: { host: string; code: string }) {
-  const whole = useWholeInvite(host, code);
+export function OfferApp({ code }: { code: string }) {
+  const whole = useWholeInvite(code);
   const [taken, setTaken] = useState(false);
   const system = systemOf(navigator.userAgent);
   if (!whole || !system) return null;

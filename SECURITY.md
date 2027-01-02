@@ -67,17 +67,16 @@ server sees is under [Security model](README.md#security-model).
   anyway does so for a week, then it asks again; "Don't send while nobody in
   charge is around" stops it there
   ([record 0017](docs/adr/0017-asking-while-nobody-in-charge-is-seen.md)).
-- **A home server that gives a false key for someone** is found out by the
+- **A server that gives a false key for someone** is found out by the
   apps of those who share a community or conversation with that person, knew
   them as a friend before or have their friend link. It isn't found out where
   it lies to one person about somebody they share no place with, or lied to
   everyone from the start and the person is known by lookups there alone.
-  The app can also warn though all is honest, where a friend changed their
-  keys, moved, and their old server is gone for good.
   Compare safety numbers, or use a friend link
   ([record 0016](docs/adr/0016-finding-swapped-keys.md)).
-- **Who is behind a name in a community.** The name of a member whose home is
-  another server is certain only once their app has tied their key there to who
+- **Who is behind a name in a community.** The name of a member who joined
+  under a key made for that community, as apps before 0.19 did from other
+  servers, is certain only once their app has tied their key there to who
   they are, and this device has read something they wrote with it. Until then
   it says "(not confirmed yet)", and they can't be verified there.
 - **"(may be someone else)"** means that more than one person was seen under a
@@ -143,7 +142,7 @@ server sees is under [Security model](README.md#security-model).
 - **"Was this you?"** is answered for all your devices by any one that was on
   the account before that sign-in, also by one in a thief's hands.
 - **"No friend requests from strangers"** only hides them. Such a request still
-  reaches your home server, and may wake your devices.
+  reaches your server, and may wake your devices.
 - **A recovery key you haven't saved** lies on the device that made it, sealed so
   that only the password opens it. Someone with the files of that device, if it
   isn't locked, can guess at the password, slowed down by the server, and
@@ -224,8 +223,7 @@ server sees is under [Security model](README.md#security-model).
   channels sometimes by minutes, and what was written meanwhile can stay
   unreadable for some until an app that has its key is open. They can also
   claim another person's device as theirs, so that it isn't let in, but only
-  one that the server hasn't seen that person use, such as that of somebody
-  invited to a conversation from another server. They read nothing by it, and
+  one that the server hasn't seen that person use. They read nothing by it, and
   it ends once they are removed.
 - **Until 1 February 2027** apps still read messages in the history without the
   mark that ties each to one wording, as 0.17.2 wrote none. Until then a member

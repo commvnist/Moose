@@ -27,7 +27,7 @@ const NewsDot = () => <span className="dot" aria-hidden="true" />;
 function useOthers(screen: Screen): OtherServer[] {
   const [others, setOthers] = useState<OtherServer[]>([]);
   useEffect(() => appServers?.list(setOthers), []);
-  const own = screen.servers.find((s) => s.host === location.host);
+  const own = screen.server;
   const name = screen.strict.hidePush || !own ? "" : own.name;
   // Null while this page doesn't know it: what the app has stays.
   useEffect(() => {
@@ -57,6 +57,29 @@ function Other({ origin, name, news }: OtherServer) {
   );
 }
 
+function Community({ tab, active }: { tab: ServerTab; active: boolean }) {
+  const name = tab.name ?? serverName(tab.host);
+  const label = `${name}${tab.mentions ? `, ${plural(tab.mentions, "mention")}` : ""}${tab.unread ? ", new messages" : ""}${tab.connection === "offline" ? ", offline" : ""}`;
+  return (
+    <li>
+      <button
+        className={active ? "server active" : "server"}
+        {...(tab.member ? placeRow({ kind: "community", where: tab.host, name }) : {})}
+        aria-current={active ? "page" : undefined}
+        title={`${name} (${serverName(tab.host)})`}
+        onClick={() => orSay(client.request({ op: "community" }))}
+      >
+        {/* The initials stand in for the server's picture, so they are named
+            as one, by the server's name. */}
+        <span role="img" aria-label={label}>
+          {initials(name)}
+        </span>
+        {tab.mentions > 0 ? <Count n={tab.mentions} /> : tab.unread && <NewsDot />}
+      </button>
+    </li>
+  );
+}
+
 export function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
   const others = useOthers(screen);
   const waiting = screen.home?.conversations.reduce((n, c) => n + (c.unread && !c.muted ? c.count : 0), 0) ?? 0;
@@ -73,28 +96,7 @@ export function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => voi
         {waiting > 0 ? <Count n={waiting} /> : !screen.atHome && !!screen.home?.requests.length && <NewsDot />}
       </button>
       <ul>
-        {screen.servers.map((s: ServerTab) => {
-          const name = s.name ?? serverName(s.host);
-          const label = `${name}${s.mentions ? `, ${plural(s.mentions, "mention")}` : ""}${s.unread ? ", new messages" : ""}${s.connection === "offline" ? ", offline" : ""}`;
-          return (
-            <li key={s.host}>
-              <button
-                className={s.host === screen.host && !screen.atHome ? "server active" : "server"}
-                {...(s.member ? placeRow({ kind: "community", where: s.host, name }) : {})}
-                aria-current={s.host === screen.host && !screen.atHome ? "page" : undefined}
-                title={`${name} (${serverName(s.host)})`}
-                onClick={() => orSay(client.request({ op: "switch", host: s.host }))}
-              >
-                {/* The initials stand in for the server's picture, so they
-                    are named as one, by the server's name. */}
-                <span role="img" aria-label={label}>
-                  {initials(name)}
-                </span>
-                {s.mentions > 0 ? <Count n={s.mentions} /> : s.unread && <NewsDot />}
-              </button>
-            </li>
-          );
-        })}
+        {screen.server && <Community tab={screen.server} active={!screen.atHome} />}
         {others.map((o) => (
           <Other key={o.origin} {...o} />
         ))}

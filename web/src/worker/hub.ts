@@ -8,7 +8,6 @@ import type { Session } from "../wasm/moose_wasm.js";
 import type { Conn, Space } from "./conn";
 
 export interface Hub {
-  tellFriends: () => Promise<unknown>;
   syncInbox: () => Promise<void>;
   viewOf: (session: Session) => View;
   keepChoice: () => Promise<void>;
@@ -16,14 +15,14 @@ export interface Hub {
   settleStatuses: () => void;
   wakeAnew: (key: string, s: Space) => unknown;
   api: <T>(path: string, body: unknown) => Promise<T>;
-  admissionBody: (admission: { claimToken: string }, name: string) => object;
+  admissionBody: (admission: { claimToken: string }) => object;
   persist: () => Promise<void>;
   look: (vault: Vault) => Promise<void>;
   push: () => void;
   after: (c: Conn) => void;
   afterSpace: (c: Conn, s: Space) => void;
   authed: (token: string, method: string, path: string, body?: unknown) => Promise<Response>;
-  published: (domain: string, what: "id" | "profile" | "rotation", name: string, fresh?: boolean) => Promise<Response | null>;
+  published: (what: "id" | "profile" | "rotation", name: string, fresh?: boolean) => Promise<Response>;
 }
 
 const early = (name: keyof Hub) => (): never => {
@@ -39,7 +38,6 @@ export const hub: Hub = {
   published: early("published"),
   authed: early("authed"),
   api: early("api"),
-  tellFriends: early("tellFriends"),
   syncInbox: early("syncInbox"),
   viewOf: early("viewOf"),
   keepChoice: early("keepChoice"),

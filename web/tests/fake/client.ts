@@ -215,9 +215,7 @@ const screen: Screen = {
   places: {},
   strict: strictOf([]),
   host: location.host,
-  servers: [
-    { host: location.host, name: "Perf", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true },
-  ] as unknown as Screen["servers"],
+  server: { host: location.host, name: "Perf", connection: "online", unread: false, mentions: 0, heard: true, member: true, out: null, confirmed: true },
   connection: "online",
   view: {
     me: ME,
@@ -269,7 +267,6 @@ const screen: Screen = {
     wrote: true,
   vaultLocked: "unknown",
   renamed: null,
-  keyTakenIn: [],
   warning: null,
   warningEnds: false,
   repairable: null,
@@ -277,7 +274,6 @@ const screen: Screen = {
   signIn: null,
   startedOver: false,
   notice: null,
-  halted: null,
   joinWaits: null,
     joinsAgain: false,
 

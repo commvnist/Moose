@@ -13,7 +13,6 @@ import type { KeyAskEntry } from "../keyAsk";
 import type { StrictEntry } from "../strict";
 import type { VaultSeen } from "../vault";
 import { begun, turnOn } from "../turns";
-import type { KeptWay } from "../ways";
 import {
   DB,
   STORE,
@@ -84,7 +83,7 @@ import {
 import { MESSAGES, openRows } from "./rows";
 import { HISTORY_LIMIT, type Rescued, type Unwritten, UNWRITTEN_MAX, weight, Held, History } from "./history";
 
-/// One server this account is on, as this browser keeps it.
+/// The community this account is in or joining, as this browser keeps it.
 export interface SavedServer {
   /// The engine's last snapshot, base64url; null before the first one.
   snapshot: string | null;
@@ -118,8 +117,8 @@ export interface SavedServer {
   setup?: string;
 }
 
-/// An entry of the server list every device of the account shares (the
-/// vault item `servers`): a server is listed while `addedAt` is later than
+/// The community in the list that every device of the account shares (the
+/// vault item `servers`): it is listed while `addedAt` is later than
 /// `removedAt`. Times in milliseconds.
 export interface ListEntry {
   server: string;
@@ -128,37 +127,8 @@ export interface ListEntry {
   /// The community's root (founding entry's hash), base64url: a device
   /// opening the server takes only that community.
   root?: string;
-  /// The account left this community, its home server's, which stays
-  /// listed: its other devices, not told why they are out, can say so.
+  /// The account left this community, which stays listed: its other devices, not told why they are out, can say so.
   left?: boolean;
-  /// Whether the account takes part there under a member key: a device that
-  /// hasn't got it yet waits for it. Not there where nobody looked yet.
-  member?: boolean;
-  /// The server's door, where one is known, for the account's new devices.
-  door?: string;
-}
-
-/// A member key the account takes part in one community under (decision
-/// record 0006), as the vault item `members` every device of the account
-/// shares holds it, by the community's root.
-export interface MemberEntry {
-  /// The community's root (founding entry's hash), base64url.
-  root: string;
-  /// The member key's seed, base64url.
-  seed: string;
-  /// The member recovery key's public half (encoded), base64url.
-  recovery: string;
-  /// The member recovery key's seed, sealed to the identity's recovery key.
-  sealedRecovery: string;
-  /// The recovery key it is sealed to (its public signing key), where that is
-  /// known: an account whose document names another can't replace this
-  /// member key.
-  sealedTo?: string;
-  /// The identity keys the account had before while this member key stayed,
-  /// oldest first: the community's log may bind it to one of them.
-  former?: string[];
-  addedAt: number;
-  removedAt?: number;
 }
 
 /// A friend, as the vault item `friends` every device of the account
@@ -172,24 +142,9 @@ export interface FriendEntry {
   removedAt?: number;
   /// The direct conversation with this friend (a conversation key).
   dm?: string;
-  /// The version of the friend's document whose home last confirmed
-  /// `address` after a move: an address from an older one is never taken.
-  addressVersion?: number;
-  /// The servers that were their home before this one, as this account saw
-  /// them move: what they invite to takes the place of a direct conversation
-  /// hosted there.
-  homes?: string[];
-  /// The direct conversation this account's own move started again, which
-  /// theirs may cross.
-  again?: string;
   /// When the friend sent the invite to a direct conversation taken last,
   /// by their clock: an older one that waited longer changes nothing.
   invitedAt?: number;
-  /// The door of the friend's home, where that is private, and which server
-  /// it is of: never tried at another, where the friend may have moved.
-  door?: { host: string; door: string };
-  /// The door of this account's home that the friend was told last.
-  toldDoor?: string;
   /// Their key with the recovery key their document named, by which their
   /// honest key changes are told from another's key (decision record 0016).
   held?: HeldKey;
@@ -281,7 +236,7 @@ export interface SavedSpace {
   timer?: number;
 }
 
-/// An item waiting to reach another account's home inbox. It is signed
+/// An item waiting to reach another account's inbox. It is signed
 /// afresh at each try, keeping its id, so the inbox stores it once.
 export interface OutboxItem {
   id: string;
@@ -292,19 +247,17 @@ export interface OutboxItem {
   firstAt: number;
   nextAt: number;
   tries: number;
-  /// Sent by the app on its own: nobody is told if it can't be delivered.
-  unasked?: true;
 }
 
-/// What this browser keeps for its account. Servers are named by host:
-/// their domain, with a port only where one is needed.
+/// What this browser keeps for its account. The server is named by host: its
+/// domain, with a port only where one is needed.
 export interface Saved {
   /// The server this account lives on, which serves this app.
   home: string;
   /// The identity's keys as the WebAssembly module made them (JSON).
   identity: string;
-  /// The servers this device is on or joining.
-  servers: Record<string, SavedServer>;
+  /// Its community, where this device is in it or joining.
+  server?: SavedServer;
   /// The shared server list as last merged here.
   list: ListEntry[];
   /// The key that seals vault items, and a session token for the home
@@ -362,33 +315,17 @@ export interface Saved {
   conversations: ConversationEntry[];
   spaces: Record<string, SavedSpace>;
   /// People this account sent a friend request to, by identity key.
-  asked: Record<string, { address: string; name: string; at: number; toldDoor?: string }>;
+  asked: Record<string, { address: string; name: string; at: number }>;
   outbox: OutboxItem[];
   /// Friends whose direct conversation this side is to start and hasn't.
   dmsToStart: string[];
-  /// On a move's new home's device: the old home's host, kept until every
-  /// friend may reach this account here and each direct conversation the
-  /// old home hosted is started again here.
-  movedFrom?: string;
-  /// The same home and the account's name there, for good: a sign-in there
-  /// makes it the account's home again.
-  cameFrom?: { host: string; name: string };
-  /// A document of this identity that names another address or leaves this
-  /// device out, while the home has no word of a signed-in device doing so:
-  /// followed only once it has, or the person says it was them.
-  heardMove?: string;
-  /// Once the account moved away: the name it has at this device's home,
-  /// the document it had there last, and whether the person said on this
-  /// device that they moved it.
-  nameHere?: string;
-  documentHere?: string;
-  moveMine?: boolean;
+  /// A document of this identity that leaves this device out, while the home
+  /// has no word of a signed-in device doing so: followed only once it has, or
+  /// the person says it was them.
+  heardRemoval?: string;
   /// A log says the account's keys were changed, and no home does: the
   /// person is asked.
   heardKeys?: boolean;
-  /// On a move's new home's device: the name the account had, where it was
-  /// taken there, until the person has read that.
-  renamedFrom?: string;
   /// On the device a new account was made on: the user name it was to have,
   /// which was taken, until the person has read which it got.
   nameTaken?: string;
@@ -400,19 +337,11 @@ export interface Saved {
   /// The last copy of the recovery key whose public half is `of` came to its
   /// end here, and whether the person was told.
   copyEnded?: { of: string; told: boolean };
-  /// On a move's new home's device: the profile handed over (its picture
-  /// base64url), kept until it is stored at the new home.
-  profileToMove?: { status: string; about: string; picture: string | null; pictureType: string | null };
-  /// Hosts by when a connection there was last lost and none signed in
-  /// since: a group whose host stays out of reach a week is shown as gone.
-  unreachable?: Record<string, number>;
-  /// The doors of other servers this device was told of, by host (ways.ts).
-  doors?: Record<string, KeptWay>;
+  /// The profile as it was before the account was made again here (its picture
+  /// base64url), kept until it is stored.
+  profileToStore?: { status: string; about: string; picture: string | null; pictureType: string | null };
   /// The emoji last used on this device, the newest first.
   emoji?: string[];
-  /// Whether direct conversations with new friends should be hosted on
-  /// this account's server.
-  dmsAtHome: boolean;
   /// Key changes of others that logs reported, base64url identity keys,
   /// kept until the person's home confirms the new key (or 30 days).
   /// `followed` marks one taken whose old key's contact is still to go.
@@ -431,8 +360,6 @@ export interface Saved {
   keysTold?: string[];
   /// Profile keys others' messages carried, by their address.
   profileKeys?: Record<string, string>;
-  /// Member keys, as the vault item `members` last merged here.
-  members?: MemberEntry[];
   /// The highest counters this device saw in the vault (vault.ts).
   vaultSeen?: VaultSeen;
   /// When the home last gave this device an older copy of the lists;
@@ -456,9 +383,6 @@ export interface Saved {
   /// has the answer. `at`: the notice's own time, as a home started over from
   /// a backup may give its number to another.
   answered?: { id: number; at: number }[];
-  /// This device asked for a PIN or a password at the home the account moved
-  /// from, until the person locked it here or has read that it isn't.
-  lockLeft?: true;
   /// The system's key store is to keep this device's key: the person proved
   /// here that they have the account's password, or a password of the
   /// device's own, which open it where the store is lost.
@@ -466,7 +390,7 @@ export interface Saved {
   /// The vault item of the secret that opened this device, until it is
   /// emptied: the device goes on without the system's key store.
   keyToEmpty?: string;
-  /// What this device has read, by server host or conversation key.
+  /// What this device has read, by the server's host or conversation key.
   read?: Record<string, ReadMarks>;
   notify?: SavedNotify;
 }
@@ -506,7 +430,6 @@ export function socialDefaults() {
     asked: {} as Saved["asked"],
     outbox: [] as OutboxItem[],
     dmsToStart: [] as string[],
-    dmsAtHome: false,
   };
 }
 

@@ -2,10 +2,8 @@
 
 import { memo } from "react";
 import { NameHere } from "../NamesAnew";
-import { client } from "../session";
-import { ask } from "../ui/ask";
 import { Centered, Logo } from "../ui/Card";
-import { Told, orSay } from "../ui/Notice";
+import { Told } from "../ui/Notice";
 import { ForumIcon, HashIcon, LibraryIcon } from "../icons/index";
 import { MutedMark, placeRow } from "../PlaceMenu";
 import { serverName } from "../shared/links";
@@ -108,11 +106,9 @@ export function OutOfCommunity({
     removed: "You were removed from this community. To come back, ask someone in it for an invite link.",
     banned: "You were banned from this community. No invite link works until someone who manages it lifts the ban.",
     out: "You're out of this community. To come back, ask someone in it for an invite link.",
-    waiting:
-      "Open Moose on a device where you're in this community, and it opens here too. If you have no such device any more, ask someone there for a new invite link.",
     never: "To join it, ask someone in it for an invite link.",
   };
-  const title = tab.out === "waiting" ? `${serverName(screen.host)} is waiting for its key` : tab.out === "never" ? `You're not in ${serverName(screen.host)}'s community` : `You're no longer in ${name ?? `${serverName(screen.host)}'s community`}`;
+  const title = tab.out === "never" ? `You're not in ${serverName(screen.host)}'s community` : `You're no longer in ${name ?? `${serverName(screen.host)}'s community`}`;
   return (
     <Centered>
       <Logo />
@@ -120,7 +116,6 @@ export function OutOfCommunity({
       <p className="muted">{about[tab.out!]}</p>
       <Told notice={screen.notice} />
       <div className="row">
-        {!tab.home && <RemoveServer host={screen.host} name={name ?? serverName(screen.host)} />}
         {tab.out !== "banned" && (
           <button className="primary" onClick={onJoin}>
             Use an invite link…
@@ -131,21 +126,3 @@ export function OutOfCommunity({
   );
 }
 
-/// Takes a server that isn't the account's home off the list of every device.
-export function RemoveServer({ host, name }: { host: string; name: string }) {
-  return (
-    <button
-      className="danger"
-      onClick={async () => {
-        const yes = await ask({
-          title: `Remove ${name} from your servers?`,
-          about: "The messages your devices kept of it are deleted.",
-          act: "Remove",
-        });
-        if (yes) orSay(client.request({ op: "forget", host }));
-      }}
-    >
-      Remove from your servers
-    </button>
-  );
-}

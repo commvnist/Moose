@@ -20,13 +20,13 @@ import { client } from "./session";
 import { Renew } from "./renew";
 import { Devices, LinkDevice } from "./devices";
 import { DeviceLock, KeptByBrowser } from "./deviceLock";
-import { LOCK_CHANGED, useRun, type Part } from "./settingsState";
+import { LOCK_CHANGED, type Part } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
 import { AccountCodeSetting } from "./AccountCode";
 import { StricterDialog, StrictToggle, useLockState } from "./Stricter";
 import { platform } from "./platform";
 import { useListsHere } from "./ui/listsHere";
-import { Notice, orSay } from "./ui/Notice";
+import { orSay } from "./ui/Notice";
 
 export type { Part };
 
@@ -152,13 +152,12 @@ function GettingBackIn({ screen, covered, onOpen }: { screen: Screen; covered: b
   );
 }
 
-function WhatOthersLearn({ home }: { home: HomeScreen | null }) {
+function WhatOthersLearn() {
   const previews = usePreviewSetting();
-  const { busy, error, run } = useRun();
   return (
     <>
       <p className="muted">
-        Only the people in a chat can read it. The servers it's on see who is in it, when messages come and roughly how large
+        Only the people in a chat can read it. Your server sees who is in it, when messages come and roughly how large
         they are, and your network address.
       </p>
       <NotifyWay client={client} />
@@ -174,24 +173,6 @@ function WhatOthersLearn({ home }: { home: HomeScreen | null }) {
           </span>
         </label>
       )}
-      {home && (
-        <label className="toggle">
-          <input
-            type="checkbox"
-            checked={home.dmsAtHome}
-            disabled={busy}
-            onChange={(e) => {
-              const dmsAtHome = e.target.checked;
-              void run(() => client.request({ op: "settings", dmsAtHome }));
-            }}
-          />
-          <span>
-            <strong>Keep direct messages on my server</strong>
-            <small className="muted">New direct conversations go on your server instead of your friend's.</small>
-          </span>
-        </label>
-      )}
-      {error && <Notice kind="error">{error}</Notice>}
     </>
   );
 }
@@ -234,7 +215,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
       <StrictToggle choice="noStrangers" />
       <BlockedPeople screen={screen} />
       {heading("others", "What others learn")}
-      <WhatOthersLearn home={home} />
+      <WhatOthersLearn />
       {heading("stricter", "Advanced")}
       <Setting name="Make this stricter" about="For people at higher risk. A list of choices, each with what it costs.">
         <button type="button" aria-label="Make this stricter: choose…" onClick={() => setOpen("stricter")}>

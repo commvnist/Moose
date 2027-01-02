@@ -18,7 +18,7 @@ import { blockedIn } from "./blocking";
 import { serverNow, type Keeper } from "./conn";
 import { hub } from "./hub";
 import { blocked, conversationTitle, formerly, formerOf, strict } from "./people";
-import { allConns, conns, history, placeOf, saved, store } from "./state";
+import { allSpaces, conn, connAt, history, placeOf, saved, store } from "./state";
 
 /// What the notices service asks of the worker around it: what is the
 /// worker's own, beside what it calls through the hub.
@@ -97,7 +97,7 @@ export class NoticesService {
     const list = saved!.inThreads ?? [];
     if (list.at(-1) === key) return;
     saved!.inThreads = [...list.filter((other) => other !== key), key].slice(-IN_THREADS);
-    const c = conns.get(place);
+    const c = connAt(place);
     // Once the events at hand are dealt with, as it goes through the session.
     if (c) queueMicrotask(() => void this.wake(c.host, c, false));
   }
@@ -279,9 +279,9 @@ export class NoticesService {
       this.wakeRefused.delete(place);
       session.set_wake(token, level, told.places, Date.now());
     }
-    const c = allConns().find((c) => c === k);
-    if (c) hub.after(c);
-    for (const at of allConns()) for (const s of [...at.spaces.values()]) if (s === k) hub.afterSpace(at, s);
+    const c = conn;
+    if (c === k) hub.after(c);
+    else if (c) for (const s of [...c.spaces.values()]) if (s === k) hub.afterSpace(c, s);
   }
 
   /// What a push from `place` calls it.
@@ -308,7 +308,7 @@ export class NoticesService {
   /// unseen, while strangers may not ask: it shows once they may, or once they
   /// are met.
   isMet(hex: string): boolean {
-    const views = allConns().flatMap((c) => [c.screen.view, ...[...c.spaces.values()].map((s) => s.screen.view)]);
+    const views = [conn?.screen.view, ...allSpaces().map((s) => s.screen.view)];
     return views.some((v) => v?.member && v.community?.members.some((m) => !m.former && (m.identity === hex || m.id === hex)));
   }
 
@@ -337,16 +337,14 @@ export class NoticesService {
     return [...this.wakeRefused].map((place) => {
       const title = conversationTitle(place);
       if (title !== null) return title;
-      return conns.get(place)?.screen.view?.community?.name ?? serverName(place);
+      return connAt(place)?.screen.view?.community?.name ?? serverName(place);
     });
   }
 
   /// Every place's wake, again: after a change of settings or of push.
   wakeAll() {
     if (this.hidesNames() && Object.keys(saved?.notify?.tokens ?? {}).length > 0) this.forgetNames();
-    for (const c of allConns()) {
-      void this.wake(c.host, c, false);
-      for (const s of c.spaces.values()) void this.wake(s.key, s, true);
-    }
+    if (conn) void this.wake(conn.host, conn, false);
+    for (const s of allSpaces()) void this.wake(s.key, s, true);
   }
 }

@@ -1,27 +1,22 @@
 // Transport: each server's socket, its reconnect waits, the notices a frame
 // brings, closing it at once when asked, and the private-server door's sign-in
-// probe. It owns the set of connections closed for a door or for a new
-// network, those closed as what rested on them couldn't be stored, and the
+// probe. It owns the set of connections closed for a new network, those closed as what rested on them couldn't be stored, and the
 // end handlers of sockets. It reads state.ts and the features it needs, calls
 // upwards through the hub, and never depends on the page.
 
 import type { Connection, Push } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";
-import { ShutOut, afterFailing, asksFirst, doorOf, enter, fetch, shutOut, socketAt } from "../shared/ways";
+import { ShutOut, fetch, way } from "../shared/ways";
 import { originOf, serverName } from "../shared/links";
 import { StaleKey, storageFailed } from "../shared/store";
 import { awaitsMuch, sessionsOf, type Conn } from "./conn";
 import { hub } from "./hub";
-import { saved } from "./state";
 
 /// How long a server has to give its card, or to list its network.
 const CARD_TIMEOUT_MS = 3_000;
 /// How long a server may say nothing while a connection is made and signed in.
 const SIGN_IN_MS = 45_000;
-/// How long after joining that is, so that what joining sends is through.
-const HEAR_DOOR_MS = 2_000;
 const OWN_NETWORK = /from your network/;
-const OUT_WAITS_MS = 15 * 60_000;
 /// The longest a timer can wait: with more, the browser runs it at once,
 /// again and again. What is due later is looked at again then.
 export const LONGEST_WAIT_MS = 2 ** 31 - 1;
@@ -61,8 +56,6 @@ export interface TransportHost {
 export class TransportService {
   /// What each connection does as it ends.
   private readonly endings = new WeakMap<WebSocket, () => void>();
-  /// The connections closed to hear a door (`hearDoorSoon`).
-  private readonly closedForDoor = new WeakSet<WebSocket>();
   /// Those closed as the network changed while they were being made.
   private readonly closedAnew = new WeakSet<WebSocket>();
   /// The connections closed as what rested on them couldn't be stored.
@@ -93,38 +86,13 @@ export class TransportService {
     this.hangUp(ws);
   }
 
-  /// Notes that `conn`'s server couldn't be reached, and since when, before
-  /// `offline` shows it.
-  private unreachable(conn: Conn, offline: () => void) {
-    if (saved && !saved.unreachable?.[conn.host]) {
-      (saved.unreachable ??= {})[conn.host] = Date.now();
-      const shows = () => {
-        if (!conn.socket) offline();
-      };
-      void hub.persist().then(shows, shows);
-    } else offline();
-  }
-
   /// Connects `c` again at once where a door was found that lets this device in.
   private async lookForDoor(c: Conn) {
-    const found = await afterFailing(c.host);
+    const found = await way.afterFailing();
     if (found === "out") hub.push();
-    if (found !== "in" || c.socket || c.closed || c.halted) return;
+    if (found !== "in" || c.socket || c.closed) return;
     if (c.retryTimer) clearTimeout(c.retryTimer);
     this.connect(c);
-  }
-
-  /// A server says its door as a member signs in, and `c` joined after it had:
-  /// signs in there again, or this device doesn't get in once the server is
-  /// private. The home says its own (`askHomesDoor`).
-  hearDoorSoon(c: Conn) {
-    const { socket } = c;
-    if (!socket || c.host === (saved?.home ?? null) || doorOf(c.host)) return;
-    setTimeout(() => {
-      if (c.socket !== socket || !c.signedIn || doorOf(c.host)) return;
-      this.closedForDoor.add(socket);
-      this.hangUp(socket);
-    }, HEAR_DOOR_MS);
   }
 
   connect(c: Conn) {
@@ -136,17 +104,17 @@ export class TransportService {
     this.setConnection(c, "connecting");
     // Connected by `settleKeys`.
     if (this.host.keysUnsettled()) return;
-    if (asksFirst(c.host)) {
+    if (way.asksFirst()) {
       if (this.entering.has(c)) return;
       this.entering.add(c);
-      void enter(c.host).finally(() => {
+      void way.enter().finally(() => {
         this.entering.delete(c);
         if (!c.socket) this.connect(c);
       });
       return;
     }
     for (const session of sessionsOf(c)) this.host.apart(c.host, session, (session) => this.host.beginStatus(session));
-    const ws = new WebSocket(socketAt(c.host));
+    const ws = new WebSocket(way.socketAt(c.host));
     ws.binaryType = "arraybuffer";
     const take = (data: ArrayBuffer) => {
       if (!c.session || c.socket !== ws) return;
@@ -205,14 +173,14 @@ export class TransportService {
         void this.keepJoining(c, c.joining, busy, this.closedAnew.has(ws) || this.closedUnstored.has(ws));
         return;
       }
-      if (this.closedUnstored.has(ws) || this.closedForDoor.has(ws)) {
+      if (this.closedUnstored.has(ws)) {
         this.setConnection(c, "offline");
-        if (!c.closed && !c.halted) this.connect(c);
+        if (!c.closed) this.connect(c);
         return;
       }
       c.failedAt = Date.now();
-      this.unreachable(c, () => this.setConnection(c, "offline"));
-      if (c.closed || c.halted) return;
+      this.setConnection(c, "offline");
+      if (c.closed) return;
       // Back off, with jitter, so a restarted server isn't met by every
       // client at once; at least as long as a server that turned this
       // sign-in away asked (close 1013, its reason starting with the whole
@@ -220,13 +188,8 @@ export class TransportService {
       const asked = closed.code === 1013 ? Number.parseInt(closed.reason, 10) : NaN;
       const floor = Number.isFinite(asked) ? Math.min(Math.max(asked, 0), 3600) * 1000 : 0;
       let wait = Math.max(c.backoff * (0.5 + Math.random()), floor * (1 + Math.random() / 2));
-      // Out of the only thing it is connected for, and told so: it needs no
-      // place that others wait for, and looks now and then for a return by
-      // another of the account's devices.
-      const out = !!(c.screen.view?.removed || saved?.servers[c.host]?.banned);
-      if (out && (c.turnedAway || closed.code === 1013) && c.host !== (saved?.home ?? null) && c.spaces.size === 0) wait = Math.max(wait, OUT_WAITS_MS);
       c.backoff = Math.min(c.backoff * 2, 30_000);
-      c.awayUntil = floor > 0 || wait >= OUT_WAITS_MS ? Date.now() + wait : 0;
+      c.awayUntil = floor > 0 ? Date.now() + wait : 0;
       c.retryTimer = setTimeout(() => this.connect(c), wait);
       if (!wasSignedIn) void this.lookForDoor(c);
     };
@@ -252,7 +215,7 @@ export class TransportService {
     if (!there || (late && anew)) {
       return this.host.fail(
         c,
-        shutOut(c.host) ? new ShutOut(c.host).message : `${serverName(c.host)} can't be reached right now. Try again later.`,
+        way.shutOut ? new ShutOut().message : `${serverName(c.host)} can't be reached right now. Try again later.`,
         "JOIN_WAITED",
       );
     }

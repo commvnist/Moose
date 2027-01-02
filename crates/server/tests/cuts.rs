@@ -364,6 +364,7 @@ impl World {
     }
 
     async fn connect(&mut self, app: usize) {
+        account_for_engine(&self.server.pool, &self.apps[app].engine).await;
         let url = format!("ws://{}/v1/gateway", self.server.addr);
         let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         self.apps[app].socket = Some(socket);

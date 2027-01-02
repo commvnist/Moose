@@ -18,13 +18,11 @@ pub fn items() -> Seeds {
             recipient: people()[1].id(),
             sent_at: 100_000,
             kind: Some(kind),
-            sealed_door: vec![7; 160],
             device: people()[0].device.public().to_vec(),
         }
         .encode_to_vec()
     };
     let invite = Kind::ConversationInvite(pb::ConversationInvite {
-        host: "home.example".into(),
         space: 5,
         root: vec![2; 32],
         invite_code: vec![3; 16],
@@ -106,13 +104,13 @@ pub fn items() -> Seeds {
         }],
     };
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
-    let friend = Kind::FriendRequest(pb::FriendRequest { dms_at_home: true });
+    let friend = Kind::FriendRequest(pb::FriendRequest {});
     let proof = |choice: u8, subject: &[u8]| {
         let side = [&b"home.example"[..], b"ada", subject].join(&0xff);
         one(PROOF + choice * KINDS, [&side[..], &side].join(&0xff))
     };
     vec![
-        ("move proof", proof(0, &[0, 0, 5])),
+        ("member proof", proof(0, &[0, 0, 5])),
         ("session proof", proof(1, b"")),
         ("order to erase", proof(2, b"")),
         ("order to sign in", proof(2, b"a")),

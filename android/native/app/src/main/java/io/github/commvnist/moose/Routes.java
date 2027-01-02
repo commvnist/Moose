@@ -20,7 +20,7 @@ final class Routes {
     static final String SETUP_ORIGIN = "https://localhost";
 
     /** The paths the web app answers itself (web/src/entry/route.tsx `route()`). */
-    private static final Set<String> APP_PATHS = Set.of("/", "/invite", "/claim", "/join", "/friend");
+    private static final Set<String> APP_PATHS = Set.of("/", "/invite", "/claim", "/friend");
 
     /**
      * A private server's door: the first part of the path in a link people
@@ -48,11 +48,10 @@ final class Routes {
      * Whether a request that the app's own files don't answer is refused
      * rather than sent to the network. A page from there, whatever led the view
      * to it, would have the app's bridges in reach, so no page comes from it:
-     * only Capacitor's setup page, and that not in the window an account moves
-     * in (`moves`).
+     * only Capacitor's setup page.
      */
-    static boolean refused(boolean mainFrame, String url, boolean moves) {
-        return mainFrame && (moves || !isSetup(url));
+    static boolean refused(boolean mainFrame, String url) {
+        return mainFrame && !isSetup(url);
     }
 
     /** `text` as a URI, or null when it isn't one. */
@@ -149,25 +148,6 @@ final class Routes {
     static boolean isAppPage(String url) {
         URI uri = parse(url);
         return appOrigin(url) != null && APP_PATHS.contains(pathOf(uri));
-    }
-
-    /**
-     * Whether `url` is the page that takes in an account that moves to its
-     * server (web/src/entry/Onboarding.tsx `MoveHere`). Only a window of its own shows it
-     * (MoveWindow).
-     */
-    static boolean isMovePage(String url) {
-        URI uri = parse(url);
-        return appOrigin(url) != null && pathOf(uri).equals("/move") && uri.getRawQuery() == null
-                && DOOR_LAST.matcher(fragmentOf(uri)).replaceFirst("").isEmpty();
-    }
-
-    /**
-     * Whether the page at `from` may open the window at `to` that an account
-     * moves in, once its person said where to (web/src/Settings.tsx `startMove`).
-     */
-    static boolean mayMove(String from, String to) {
-        return isAppRoot(from) && isMovePage(to) && !appOrigin(to).equals(appOrigin(from));
     }
 
     private static String pathOf(URI uri) {

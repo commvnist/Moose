@@ -18,7 +18,7 @@ export interface Check {
 }
 
 export interface Facts {
-  screen: Pick<Screen, "recoveryState" | "vaultLocked" | "home" | "servers">;
+  screen: Pick<Screen, "recoveryState" | "vaultLocked" | "home" | "connection">;
   /// Where the account is signed in, as its server said just now; null where
   /// it didn't.
   signIns: SignedIn[] | null;
@@ -44,7 +44,7 @@ const check = (id: string, state: Check["state"], text = "", fix?: Fix): Check =
 
 export function checksOf({ screen, signIns, system, asks, forgets }: Facts): Check[] {
   const { home, recoveryState, vaultLocked } = screen;
-  if (!home) return [check("account", "unknown", "Your home server hasn't been reached yet, so nothing could be checked.")];
+  if (!home) return [check("account", "unknown", "Your server hasn't been reached yet, so nothing could be checked.")];
   // A second device is a way back in.
   const alone = home.devices.length < 2;
   const recovery: Check =
@@ -63,7 +63,7 @@ export function checksOf({ screen, signIns, system, asks, forgets }: Facts): Che
       : vaultLocked === "signedOut"
         ? check("vault", "todo", "Sign in again on this device, so your recovery key can open what your server keeps for you.")
         : check("vault", "unknown", "Whether your recovery key opens what your server keeps for you couldn't be checked yet.");
-  const online = screen.servers.find((s) => s.home)?.connection === "online";
+  const online = screen.connection === "online";
   const strangers = signIns?.some((s) => s.device === null && !s.current);
   const devices: Check =
     !signIns || !online

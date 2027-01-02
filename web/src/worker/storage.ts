@@ -25,7 +25,7 @@ import { freeUp, type KeyStoreAnswer, type KeyStoreCall } from "../shared/keySto
 import { Problem } from "../problem";
 import type { Conn } from "./conn";
 import { hub } from "./hub";
-import { allConns, history } from "./state";
+import { conn, history } from "./state";
 
 /// This member's edits not taken yet (each with the tab whose engine sends
 /// it) or not at all (with `why`), by `editKey`, each with its message's ref,
@@ -301,12 +301,11 @@ export class StorageService {
     // Where the kept messages didn't open, the app's copy may still have them.
     if (history || !this.host.keepHistory()) void this.host.askSystem("mendOver");
     // What wasn't sent says so itself.
-    for (const c of allConns()) {
-      for (const { screen } of [c, ...c.spaces.values()]) {
-        if (screen.notice === NOT_STORED || screen.notice === EDIT_NOT_STORED) screen.notice = null;
-      }
+    const c = conn;
+    for (const { screen } of c ? [c, ...c.spaces.values()] : []) {
+      if (screen.notice === NOT_STORED || screen.notice === EDIT_NOT_STORED) screen.notice = null;
     }
-    for (const c of allConns()) if (!c.socket && !c.retryTimer && !c.closed && !c.halted) this.host.reconnect(c);
+    if (c && !c.socket && !c.retryTimer && !c.closed) this.host.reconnect(c);
     hub.push();
   }
 

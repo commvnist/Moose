@@ -102,14 +102,6 @@ final class AppWebViewClient extends BridgeWebViewClient {
         finger.listen(bridge.getWebView());
     }
 
-    private MoveWindow move;
-
-    /** Has the pages opened from now on reach the window an account moves in. */
-    void setMove(MoveWindow window) {
-        move = window;
-        move.listen(appOrigins);
-    }
-
     /** Runs whenever a page starts loading: the page before it is gone. */
     private Runnable pageStarted = () -> {};
 
@@ -146,7 +138,6 @@ final class AppWebViewClient extends BridgeWebViewClient {
             keys.listen(view);
             pushes.listen(view);
             finger.listen(view);
-            move.listen(appOrigins);
         }
         view.loadUrl(url);
     }
@@ -156,39 +147,27 @@ final class AppWebViewClient extends BridgeWebViewClient {
         return opened.contains(origin);
     }
 
-    /** Gives `window`, which is about to show the page an account moves to at `origin`, that page and its way to the key store. */
-    void prepare(WebView window, String origin) {
-        appOrigins.add(origin);
-        keys.listen(window);
-    }
-
-    /** Whether the app's own page speaks, as KeyBridge asks it. */
-    boolean isAppsOwn(String source, boolean isMainFrame, String page) {
-        return KeyBridge.pageOrigin(source, isMainFrame, page, appOrigins) != null;
-    }
-
     @Override
     public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-        WebResourceResponse own = answer(request, false);
+        WebResourceResponse own = answer(request);
         return own != null ? own : super.shouldInterceptRequest(view, request);
     }
 
     /**
      * What `request` gets in place of the network: the app's own file, or
      * nothing where it asks for another page. Null for what goes to the network
-     * and for the setup page, which is Capacitor's to answer. `moves`: in the
-     * window an account moves in.
+     * and for the setup page, which is Capacitor's to answer.
      */
-    WebResourceResponse answer(WebResourceRequest request, boolean moves) {
+    private WebResourceResponse answer(WebResourceRequest request) {
         String url = request.getUrl().toString();
         String origin = Routes.appOrigin(url);
         if ("GET".equals(request.getMethod()) && origin != null && appOrigins.contains(origin)) {
             String path = request.getUrl().getPath();
-            String asset = Routes.isAppPage(url) || (moves && Routes.isMovePage(url)) ? "index.html" : path != null && !path.contains("..") ? path.substring(1) : null;
+            String asset = Routes.isAppPage(url) ? "index.html" : path != null && !path.contains("..") ? path.substring(1) : null;
             WebResourceResponse file = asset == null || asset.isEmpty() ? null : open(asset);
             if (file != null) return file;
         }
-        if (!Routes.refused(request.isForMainFrame(), url, moves)) return null;
+        if (!Routes.refused(request.isForMainFrame(), url)) return null;
         return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", HEADERS, new ByteArrayInputStream(new byte[0]));
     }
 
@@ -209,7 +188,6 @@ final class AppWebViewClient extends BridgeWebViewClient {
     @Override
     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
         String asked = request.getUrl().toString();
-        if (request.isForMainFrame() && move.strays(asked)) return true;
         // Behind a door: opened at the page's own address, never asked of the server.
         String to = Routes.pageOf(asked);
         if (request.isForMainFrame() && Routes.mayNavigate(view.getUrl(), to)) {

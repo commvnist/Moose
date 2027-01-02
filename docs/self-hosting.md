@@ -165,7 +165,7 @@ Some settings people look for (all are [below](#every-setting)):
   quarter of the rest for your members' conversations. Files in
   conversations are refused once their part is full, so raise the limit if
   your people mostly write each other directly. Of what is left, no one
-  person or other server takes more than a share: what someone sent in
+  person takes more than a share: what someone sent in
   conversations counts for 30 to 60 days, or until it disappears by itself
   if that is sooner. It counts no longer once they delete it. Files that others
   delete, or that go when a report is closed, go on counting for that time,
@@ -314,18 +314,6 @@ Invite links made before stop working, so make new ones. A bot needs the new
 address too: what stands after the `/` in your link goes right after the
 server's name (`https://chat.example.org/<the 32 characters>/v1/…`).
 
-**Friends on other servers.** A friend request or an answer from one of your
-people takes the link along, sealed so that only the friend's app can read
-it: without it, the friend couldn't answer. With it, the friend's app reaches
-your server as anyone with the link does. A new link reaches friends the next
-time your people's apps are open, while the old one still works. Someone from
-elsewhere who wants to add one of your people first needs the link, pasted
-under "Add a server".
-
-So a new link doesn't shut out your people's friends. If one of them gave the
-link away, whoever has them as a friend must remove or block them first, and
-you make the new link after that.
-
 **If the link got out,** `sudo moose private new-link` makes another, and
 people's apps change over the next time they are open. Bots and open invites
 don't: those with the old link in their address stop when it ends. So give
@@ -337,17 +325,10 @@ If the server doesn't run with the new link, that change is undone, and nobody i
 shut out. Type `sudo moose private new-link` again: it goes on with the link it
 had made.
 
-If someone shouldn't have the new link, see to that before you make it:
-
-- **With an account on this server,** ban them from the community, or type
-  `sudo moose accounts suspend <name>`. A banned account doesn't get the new
-  link, and is out once the old one ends; lifting the ban gives it the link.
-  Removing someone without a ban isn't enough.
-- **With an account on another server,** a ban isn't enough. They still get the
-  link while they share a conversation with your people here, and a friend's
-  server may pass it on to them. To keep them out for sure, take them out of
-  those conversations too.
-
+If someone shouldn't have the new link, see to that before you make it: ban
+them from the community, or type `sudo moose accounts suspend <name>`. A banned
+account doesn't get the new link, and is out once the old one ends; lifting the
+ban gives it the link. Removing someone without a ban isn't enough.
 If you see your own server's empty page, `sudo moose private link` on its
 machine always shows the way in.
 
@@ -1392,8 +1373,7 @@ others too:
   delete it, as before;
 - for 180 days, an order to erase a device that the person had given before,
   with that device's public key, so that a stolen phone still gets it the next
-  time it's online; and for someone who moved, where they went, so that a
-  device that was off can follow.
+  time it's online.
 
 Backups made before still hold the account, and putting one back brings it
 back: delete it again then, once members' apps have connected ([Putting a
@@ -1404,8 +1384,7 @@ recovery key. The app then leaves their communities and groups first, and
 their devices delete what they kept, also those from before a change of keys.
 For that the server remembers the public keys of those devices for 180 days,
 and it deletes what devices with remote wipe on need to open what they kept.
-Someone who moved to another server and deletes what they left here tells
-their devices nothing by it. Someone who owns a community with other
+Someone who owns a community with other
 members hands it over first. The owner of this server's own community can't
 delete their account in the app even with nobody else in it: use the command
 above with `--owner`.
@@ -1436,11 +1415,9 @@ minute.
 A push carries no message: only which of the device's wake tokens woke it
 and whether it was a message or a mention, encrypted to the device and
 padded to one size. The push service sees when a device is woken and which
-home server sent the push. It also sees the device's network address, as the
+server sent the push. It also sees the device's network address, as the
 device stays connected to it, and which accounts, on whichever servers, share
-one device. It sees nothing else. Servers send these wakes to their
-members' homes over HTTPS (`POST /v1/push/wake`); the home pushes to its own
-accounts' devices only. The server holding a community learns which members
+one device. It sees nothing else. The server learns which members
 each message mentions, so it can wake them; it stores none of it. In a
 community's channels it isn't told who sent the message (README.md, "Who
 wrote a message"). So that nobody can wake others without end that way, each

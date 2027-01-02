@@ -16,11 +16,9 @@ Caddy (for HTTPS).
 
 ## Features
 
-- **One account, many servers.** Your account lives on a home server. Join
-  communities on other servers from an invite link with the same account;
-  your list of servers is saved and appears on every device you sign in on.
-  Or have an account of its own on each: the desktop and Android apps list
-  those side by side.
+- **An account on each server you use.** An account belongs to the server it
+  was made on. An invite of another server makes you one there, and the desktop
+  and Android apps list your servers side by side.
 - **Communities.** Text and voice channels, forum and library channels,
   categories that group them, roles, per-channel permissions by role and
   member, and a member list grouped by role that shows who is online.
@@ -89,14 +87,13 @@ Caddy (for HTTPS).
   password and account code, or link one by QR code from a signed-in device.
   Take a lost device off with your password or your recovery key: your account
   gets new keys, and what that device holds opens nothing of what comes after.
-  Change the password, replace the recovery key, and move your account to another server you belong
-  to. The app asks now and then whether you still have your recovery key.
+  Change the password and replace the recovery key. The app asks now and then whether you still have your recovery key.
 - **One page for privacy and security.** Its first line says that you're
   protected, or names the one thing to do. "Make this stricter" there lists
   what people at higher risk can hold tighter, each choice with its cost.
 - **Device lock.** Lock what a device keeps with a PIN or a password, and on
   Android open it with your fingerprint or face.
-  With remote wipe on, the device also needs your home server to unlock,
+  With remote wipe on, the device also needs your server to unlock,
   so removing it from your account, or 10 wrong tries, leaves its data
   unopenable.
 - **Offline start.** The web app opens with no network from its saved state.
@@ -141,18 +138,18 @@ is wrong, and every setting.
     your community and yourself. **Invite people** gives you a link that
     works for 7 days; **Options** has others, also one that doesn't expire.
   - As a new user, open an invite link, type what people should call you,
-    and choose a password. That server becomes your home. On a server whose owner turned on open sign-up,
+    and choose a password. Your account is on that server. On a server whose owner turned on open sign-up,
     **Create an account** on its front page does the same with no invite.
   - **Settings** (the gear beside your name, or your picture at the top on a
     phone) edits your profile. **Privacy and security** there shows where
     you're signed in and how you get back in.
-  - Already have an account on another server? On the invite page, enter
-    your address (`you@your.server`); you join from your own server's app.
+  - Have an account on another server? It doesn't count here: make one of its
+    own, with a password of its own.
   - Rather use the desktop or Android app? The invite page offers the one for
     your system, from this project's releases, and opens the invite in it.
-  - Add a friend by their address under **Home**; join more servers with
-    **Add a server**. An invite to another server opens that server's page,
-    where you make an account of its own, or you join with the one you have.
+  - Add a friend by their address under **Home**. Both of you need an account on
+    the same server. **Add a server** takes an invite; one of another server
+    opens that server's page, where you make an account.
 - **Desktop.** On first start, type your server's name (`chat.example`) to
   sign in to an account you have, or paste an invite link or your server's
   setup link. **File › Open a Server or Link…** adds another or takes one off
@@ -190,8 +187,10 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   either, nobody can take a lost one off.
 - **A removed device keeps what it had,** if it never connects again: the
   messages on it, and the lists your account had until then.
-- **If your account's server is gone for good,** only a device that is still
-  signed in can move the account, to another server you belong to.
+- **An account can't move.** If its server is gone for good, so is the account:
+  make a new one on another server and add your friends there again.
+- **People on two servers don't reach each other.** Who wants to write with
+  somebody, or join their community, needs an account on that server.
 
 **Messages**
 
@@ -418,7 +417,7 @@ machine, and a full disk; with their names it runs only those
   learns it. Keys live only on your devices and in a vault
   encrypted under them; each removal of a device gives the account a new key to that vault.
 - **App code.** A browser runs the code its server serves, so you trust
-  your home server's web app. The desktop and Android apps carry their own
+  your server's web app. The desktop and Android apps carry their own
   copy of the app and never load code from a server. They ask GitHub, not
   your server, whether a newer version is out, and install one only if it is
   signed and you let them; see

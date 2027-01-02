@@ -24,7 +24,6 @@ import { AddFirst, PasteLink } from "./HomeScreen";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, noteDamaged } from "./keep";
 import { forgetDoor, openedAt } from "./arrive";
 import { stirred } from "./quiet";
-import { JoinInApp } from "./InApp";
 import { openAnyway, useKeyStoreSlow } from "./system";
 import { forgetOldNames } from "./typedName";
 import { platform } from "./platform";
@@ -36,11 +35,11 @@ import { triedAgain, noteReload, saidStays, sayStays } from "./entry/reload";
 import { SignIn } from "./entry/SignInForms";
 import { type LockedInfo, PuttingBack, KeyStoreSlow, Unlock } from "./entry/Unlock";
 import { Unread, CopyInTheWay, CopyLeft, Lost } from "./entry/Damaged";
-import { Onboarding, MoveHere } from "./entry/Onboarding";
+import { Onboarding } from "./entry/Onboarding";
 import { StartedOver } from "./entry/StartedOver";
 import { Shell } from "./shell/Shell";
 
-const { inApp, inPhoneApp } = platform;
+const { inPhoneApp } = platform;
 
 showUnreadOnIcon(client);
 watchUse(client, () => calls.snapshot().call !== null);
@@ -80,7 +79,6 @@ export function App() {
   useEffect(() => {
     if (goesOn && !leaving) location.reload();
   }, [goesOn, leaving]);
-  const [moved, setMoved] = useState(false);
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
   const [locked, setLocked] = useState<LockedInfo | null>(null);
   const here = useMemo(route, []);
@@ -327,31 +325,6 @@ export function App() {
       />
     );
   }
-  if (here.page === "move") {
-    if (account && !moved) {
-      return (
-        <Centered>
-          <Logo />
-          <h1>This {inApp ? "app" : "browser"} already has an account here</h1>
-          <p className="muted">
-            To move another account to {location.hostname}, use a browser that isn't signed in here, or{" "}
-            {inApp ? "sign out of the one here" : "remove this device from its account"} first.
-          </p>
-        </Centered>
-      );
-    }
-    if (!account) {
-      return (
-        <MoveHere
-          onDone={() => {
-            forgetLink();
-            setMoved(true);
-            setAccount(true);
-          }}
-        />
-      );
-    }
-  }
   // One who signs in here goes on with the link; others take it with them.
   if (here.page === "friend" && !account) {
     return (
@@ -381,14 +354,12 @@ export function App() {
   }
   // One that left the community here, or was put out of it, is told that:
   // it may have joined since.
-  const leftHere = /^(left|removed|banned)$/.test(screen?.servers.find((s) => s.home)?.out ?? "");
-  // Without a link, an account in use on other servers goes on: a banner in
-  // the app says it.
+  const leftHere = /^(left|removed|banned)$/.test(screen?.server?.out ?? "");
   if (
     account &&
     screen &&
     !oldKept &&
-    (linked ? before : screen.startedOver && !leftHere && screen.servers.every((s) => s.home))
+    (linked ? before : screen.startedOver && !leftHere)
   ) {
     return <StartedOver screen={screen} leftHere={leftHere} next={linked ? openedAt.href : null} onKeep={() => setOldKept(true)} />;
   }
@@ -396,8 +367,7 @@ export function App() {
     return (
       <Shell
         screen={screen}
-        join={here.page === "join" ? here : here.page === "invite" && arrived ? { host: location.host, code: here.code } : null}
-        hosted={here.page === "invite"}
+        join={here.page === "invite" && arrived ? here.code : null}
         link={here.page === "link" ? here.link : null}
         befriends={here.page === "friend"}
       />
@@ -425,20 +395,6 @@ export function App() {
         >
           Sign in on this device instead
         </button>
-      </SignedOut>
-    );
-  }
-  if (here.page === "join") {
-    return (
-      <SignedOut>
-        <Logo />
-        <h1>Sign in to join</h1>
-        <p className="muted">
-          You aren't signed in to {location.hostname} {inApp ? "in this app" : "in this browser"} yet. Sign in, and the join
-          continues.
-        </p>
-        <SignIn onDone={() => setAccount(true)} />
-        {!inApp && <JoinInApp host={here.host} code={here.code} />}
       </SignedOut>
     );
   }

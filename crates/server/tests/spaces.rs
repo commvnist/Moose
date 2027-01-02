@@ -30,8 +30,12 @@ async fn group_with_bob() -> (TestServer, Person, Client, Person, Client, u64) {
 }
 
 #[tokio::test]
-async fn only_home_accounts_start_conversations() {
+async fn only_who_has_an_account_starts_conversations() {
     let (server, owner, mut client) = founded().await;
+    sqlx::query("DELETE FROM home_accounts")
+        .execute(&server.pool)
+        .await
+        .unwrap();
     let refused = client
         .create_space(pb::SpaceKind::Direct)
         .await

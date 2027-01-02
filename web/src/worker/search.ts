@@ -15,7 +15,7 @@ import { blockedIn } from "./blocking";
 import type { Keeper } from "./conn";
 import { devices } from "./document";
 import { blocked, conversationTitle, peopleOf } from "./people";
-import { conns, findSpace, history, placeOf, saved } from "./state";
+import { connAt, findSpace, history, placeOf, saved } from "./state";
 import { nameOf } from "./verifying";
 
 /// What the search service asks of the worker around it: what of a place's
@@ -31,7 +31,7 @@ export class SearchService {
   /// One place's part in a search: what of it may be shown, and by which
   /// names.
   searchable(where: string, conversation: boolean) {
-    const k = conversation ? findSpace(where) : conns.get(where);
+    const k = conversation ? findSpace(where) : connAt(where);
     const place = k ? placeOf(where, k) : null;
     const view = k ? k.screen.view : null;
     const own = conversation ? conversationChannel(view) : null;
@@ -97,7 +97,7 @@ export class SearchService {
     if (!kept || !account) return null;
     const all = everywhere
       ? [
-          ...Object.keys(account.servers).map((host) => [host, false] as const),
+          ...(account.server ? [[account.home, false] as const] : []),
           // One with someone blocked is hidden, so nothing in it is found.
           ...account.conversations.filter((e) => !blockedIn(e)).map((e) => [e.conversation, true] as const),
         ]

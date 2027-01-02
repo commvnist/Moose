@@ -178,15 +178,15 @@ test("a poll works in a channel, a thread and a conversation", async ({ page }) 
     const conversation: ConversationScreen = {
       ...{ key: "here/1", name: "Ana", kind: "direct", blocked: null, connection: "online", view: fake.screen.view },
       ...{ messages: fake.screen.messages, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null },
-      ...{ gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here" },
+      ...{ replaced: false, joining: null, invited: [], people: {}, host: "here" },
       ...{ keyChange: null },
     };
     fake.set({
       atHome: true,
       home: {
-        ...{ friends: [], requests: [], asked: [], conversations: [], conversation, dmsAtHome: true, devices: [] },
-        ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null, newSignIns: null },
-        ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+        ...{ friends: [], requests: [], asked: [], conversations: [], conversation, devices: [] },
+        ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
+        ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
       },
     });
   });

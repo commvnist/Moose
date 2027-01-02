@@ -322,29 +322,6 @@ async fn the_first_message_after_a_quiet_time_wakes_at_once() {
     assert_eq!(c.erin_browser.next().await["k"], "mention");
 }
 
-/// Another server isn't told that its wake was held back, and asks for none
-/// for 30 seconds after: the home wakes the device then, once.
-#[tokio::test]
-async fn a_device_whose_wake_from_elsewhere_was_held_back_is_woken_once_it_may_be_again() {
-    let mut c = community(pb::WakeLevel::Mentions).await;
-    let http = reqwest::Client::new();
-    let wake = async || {
-        let url = format!("http://{}/v1/push/wake", c.server.addr);
-        let token = B64.encode(&c.erin_token);
-        let body = json!({ "wakes": [{ "token": token, "kind": "mention" }] });
-        let answer = http.post(url).json(&body).send().await.unwrap();
-        assert_eq!(answer.json::<Value>().await.unwrap(), json!({ "gone": [] }));
-    };
-    set_quiet(&c.server, true).await;
-    wake().await;
-    wake().await;
-    set_quiet(&c.server, false).await;
-    c.erin_browser.none().await;
-    tokio::time::sleep(Duration::from_secs(23)).await;
-    assert_eq!(c.erin_browser.next().await["k"], "mention");
-    c.erin_browser.none().await;
-}
-
 /// A message sent with no sender wakes those it names only as far as its
 /// token pays for, and those who asked for every message.
 #[tokio::test]
@@ -541,71 +518,6 @@ async fn set_wake_is_for_members_with_whole_tokens_and_none_removes_it() {
         .unwrap();
     assert_eq!(rows, 0);
     let _ = &mut c.at_carol;
-}
-
-/// A member's own home may answer a wake with anything, so little of it is
-/// read: this one would answer 256 MiB.
-#[tokio::test]
-async fn an_endless_answer_from_a_member_s_home_is_read_no_further_than_an_answer_goes() {
-    struct Ended(mpsc::UnboundedSender<usize>, usize);
-    impl Drop for Ended {
-        fn drop(&mut self) {
-            let _ = self.0.send(self.1);
-        }
-    }
-    let (ended, mut read) = mpsc::unbounded_channel();
-    let answering = axum::Router::new().fallback(move || {
-        let ended = Ended(ended.clone(), 0);
-        async move {
-            axum::body::Body::from_stream(futures_util::stream::unfold(ended, |mut e| async {
-                (e.1 < 256).then(|| {
-                    e.1 += 1;
-                    let spaces = axum::body::Bytes::from(vec![b' '; 1 << 20]);
-                    (Ok::<_, std::io::Error>(spaces), e)
-                })
-            }))
-        }
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let home = format!("localhost:{}", listener.local_addr().unwrap().port());
-    tokio::spawn(async move { axum::serve(listener, answering).await.unwrap() });
-    let (server, bea, mut at_bea) = founded_with(|c| {
-        c.group_mode = GroupMode::PerChannel;
-        c.push_any_endpoint = true;
-    })
-    .await;
-    change(&mut at_bea, &bea, invite(b"welcome")).await;
-    let erin = Person::new();
-    let document = erin.document_at(&format!("erin@{home}"), 1);
-    let (mut at_erin, _) = Client::login_with(&server, &erin, document.clone()).await;
-    let joined = Change::Join(pb::Join {
-        invite_code: b"welcome".to_vec(),
-        identity_document: Some(document),
-        ..Default::default()
-    });
-    change(&mut at_erin, &erin, joined).await;
-    let general = pb::CreateChannel {
-        name: "general".into(),
-        ..Default::default()
-    };
-    let general = change(&mut at_bea, &bea, Change::CreateChannel(general)).await;
-    let epoch = start_group(&mut at_bea, &bea, general).await;
-    set_wake(&mut at_erin, &[5; 40], pb::WakeLevel::All)
-        .await
-        .unwrap();
-    drop(at_erin);
-    until("Erin's connection closing", || {
-        let (app, device) = (server.app.clone(), erin.device.public());
-        async move { !app.events.is_connected(0, &device) }
-    })
-    .await;
-    send(&mut at_bea, general, epoch, None).await;
-    let sent = tokio::time::timeout(Duration::from_secs(10), read.recv())
-        .await
-        .expect("the answer ends within 10 seconds")
-        .unwrap();
-    // What the connection's own buffers take is sent, too.
-    assert!(sent < 64, "the server took {sent} MiB of an answer");
 }
 
 // -- Devices that vanish while connected ------------------------------------------
@@ -961,8 +873,9 @@ async fn an_item_sent_again_rings_no_phone() {
     make_home_account(&server, &bob, "bob").await;
     let http = reqwest::Client::new();
     let alice = Person::new();
+    account_for(&server.pool, &alice.document(1, vec![])).await;
     let post = async || {
-        let kind = Kind::FriendRequest { dms_at_home: false };
+        let kind = Kind::FriendRequest;
         let document = alice.document(1, vec![]);
         let item = sign_item(alice.signer(), document, [1; 16], bob.id(), now(), kind);
         let url = format!("http://{}/v1/inbox/bob", server.addr);

@@ -70,6 +70,7 @@ impl App {
     }
 
     pub async fn connect(server: &TestServer, engine: Engine, ahead_ms: i64) -> Self {
+        account_for_engine(&server.pool, &engine).await;
         let url = format!("ws://{}/v1/gateway", server.addr);
         let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         Self {

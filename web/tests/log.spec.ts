@@ -308,9 +308,9 @@ test("what can't be shown is tried again by every button that says so, and shows
     await expect(composer).toBeVisible();
   };
   const home = {
-    ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: true, devices: [] },
-    ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null, newSignIns: null },
-    ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+    ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
+    ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
+    ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
   };
   const set = (change: object) => page.evaluate((change) => (window as unknown as { fake: { set: (change: object) => void } }).fake.set(change), change);
 
@@ -335,10 +335,10 @@ test("what can't be shown is tried again by every button that says so, and shows
   // The app itself.
   const starts = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.starts);
   const before = await starts();
-  const servers = await page.evaluate(() => (window as unknown as { fake: Fake }).fake.screen.servers);
-  await set({ servers: null });
+  const strict = await page.evaluate(() => (window as unknown as { fake: Fake }).fake.screen.strict);
+  await set({ strict: null });
   await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
-  await tried(page.getByRole("heading", { name: "Something went wrong" }), () => set({ servers }));
+  await tried(page.getByRole("heading", { name: "Something went wrong" }), () => set({ strict }));
   // What the worker runs goes on: started again, it would all run twice.
   expect(await starts()).toBe(before);
 });
@@ -750,8 +750,8 @@ const keptDrafts = (page: Page) =>
 
 for (const [gone, how] of [
   ["its channel is deleted", (fake: Fake) => fake.set({ view: { ...fake.screen.view!, community: { ...fake.screen.view!.community!, channels: fake.screen.view!.community!.channels.filter((c) => c.id !== 1) } } })],
-  ["the person is removed from its community", (fake: Fake) => fake.set({ servers: [{ ...fake.screen.servers[0], member: false, out: "removed" }] })],
-  ["its community is left", (fake: Fake) => fake.set({ servers: [{ ...fake.screen.servers[0], member: false, out: "left" }] })],
+  ["the person is removed from its community", (fake: Fake) => fake.set({ server: { ...fake.screen.server!, member: false, out: "removed" } })],
+  ["its community is left", (fake: Fake) => fake.set({ server: { ...fake.screen.server!, member: false, out: "left" } })],
 ] as const) {
   test(`an edit under way as ${gone} is told of, with its words to copy, but not one of a message that disappears`, async ({ page }) => {
     await page.addInitScript(() => {
@@ -790,9 +790,9 @@ test("an edit whose channel or community is only late, as the app starts or a co
   const drafts = await keptDrafts(page);
   const said = page.getByRole("region", { name: "An edit that wasn't saved" });
   const late: [string, (fake: Fake) => unknown][] = [
-    ["not heard of yet", (fake) => fake.set({ servers: [] })],
-    ["no connection", (fake) => fake.set({ servers: [{ ...fake.screen.servers[0], connection: "connecting", confirmed: false, out: "left" }] })],
-    ["not read yet", (fake) => fake.set({ servers: [{ ...fake.screen.servers[0], member: false, confirmed: false, out: "never" }] })],
+    ["not heard of yet", (fake) => fake.set({ server: null })],
+    ["no connection", (fake) => fake.set({ server: { ...fake.screen.server!, connection: "connecting", confirmed: false, out: "left" } })],
+    ["not read yet", (fake) => fake.set({ server: { ...fake.screen.server!, member: false, confirmed: false, out: "never" } })],
     ["the channel not read yet", (fake) => fake.set({ ready: [], view: { ...fake.screen.view!, community: { ...fake.screen.view!.community!, channels: fake.screen.view!.community!.channels.filter((c) => c.id !== 1) } } })],
   ];
   for (const [what, how] of late) {
@@ -1159,9 +1159,9 @@ test("on a phone a new sign-in is asked about beside what stands open", async ({
     const { fake } = window as unknown as { fake: Fake };
     fake.set({
       home: {
-        ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: true, devices: [] },
-        ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null },
-        ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+        ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
+        ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null },
+        ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
         newSignIns: { ids: [1], at: Math.floor(Date.now() / 1000), device: null },
       },
     } as never);
@@ -2366,9 +2366,9 @@ test("on a phone a warning about the account counts as seen once it is in sight,
   await page.goto(`${origin}?n=10`);
   await page.waitForFunction(() => "fake" in window);
   const home = {
-    ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: true, devices: [] },
-    ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null, newSignIns: null },
-    ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+    ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
+    ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
+    ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
   };
   const set = (change: object) => page.evaluate((change) => (window as unknown as { fake: { set: (change: object) => void } }).fake.set(change), change);
   const warned = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.warned);
@@ -2776,13 +2776,13 @@ test("a number compared for someone isn't there to mark their new key by, once t
     const [me, bea] = view!.community!.members;
     const conversation = (id: string) => ({
       key: "with", name: "Bea", kind: "direct", blocked: null, connection: "online", messages: { 1: messages[1] }, pending: [], uploads: [], ready: [1], waiting: [], awaits: {},
-      lacking: [], earlier: [], spans: {}, notice: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "a.example",
+      lacking: [], earlier: [], spans: {}, notice: null, replaced: false, joining: null, invited: [], people: {}, host: "a.example",
       keyChange: null,
       view: { ...view!, me: me.id, community: { ...view!.community!, members: [me, { ...bea, id, identity: id }] } },
     });
     const home = (id: string) => ({
-      friends: [], requests: [], asked: [], conversations: [], conversation: conversation(id), dmsAtHome: false, devices: [], address: "ada@a.example", displayName: "Ada", moved: null, notice: null,
-      passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
+      friends: [], requests: [], asked: [], conversations: [], conversation: conversation(id), devices: [], address: "ada@a.example", displayName: "Ada", notice: null,
+      passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
     });
     (window as unknown as { keyed: (id: string) => void }).keyed = (id) => fake.set({ atHome: true, home: home(id) as never });
     (window as unknown as { keyed: (id: string) => void }).keyed("aa".repeat(32));

@@ -1,7 +1,7 @@
 //! What a sign-in alone can't have done: linking, renewing and a move.
 
 use super::*;
-use moose_core::account::{DeviceOrder, RecoveryOrder};
+use moose_core::account::DeviceOrder;
 use moose_core::address::Host;
 
 fn here() -> Host {
@@ -63,32 +63,6 @@ pub async fn password_shown(http: &Http, name: &str, password: &str) -> Value {
     };
     let ceremony = &started.body["ceremony"];
     json!({ "password": { "ceremony": ceremony, "finalization": B64.encode(finalization) } })
-}
-
-/// Has the account of `token` allowed to move to `to`, by its password.
-pub async fn allow_move(http: &Http, token: &str, name: &str, password: &str, to: &str) -> u16 {
-    let proof = password_shown(http, name, password).await;
-    let body = json!({ "to": to, "proof": proof });
-    let reply = http
-        .post_json_as("/v1/account/move/allow", token, body)
-        .await;
-    reply.status
-}
-
-/// As if the person of `name` had shown a way in for a move to `to` on
-/// `device`.
-pub async fn move_let(server: &TestServer, name: &str, device: &SigningKey, to: &str) {
-    sqlx::query(
-        "INSERT INTO moves_allowed (name, device_key, host, until)
-         VALUES ($1, $2, $3, now() + interval '1 day')
-         ON CONFLICT (name) DO UPDATE SET device_key = $2, host = $3",
-    )
-    .bind(name)
-    .bind(device.public().to_vec())
-    .bind(to)
-    .execute(&server.pool)
-    .await
-    .unwrap();
 }
 
 /// A server with the account "owner", whose password is "pw", on a laptop
@@ -422,59 +396,6 @@ async fn showing_a_key_ends_that_device_s_earlier_sign_ins() {
     let again = sign_in(&a.http, &a.phone_key).await;
     assert_eq!(a.me(&a.phone).await, 401);
     assert_eq!(a.me(&again).await, 200);
-}
-
-#[tokio::test]
-async fn a_move_needs_a_way_in() {
-    let a = Settled::new().await;
-    let http = &a.http;
-    let there = "owner@elsewhere.example";
-    let moved = document_listing(
-        &a.owner,
-        there,
-        3,
-        &[a.phone_key.public()],
-        &a.owner.recovery,
-    );
-    let says = json!({ "address": there, "version": 3 });
-    let say = async || {
-        http.put_as("/v1/account/move", &a.laptop, says.clone())
-            .await
-            .status
-    };
-    assert_eq!(say().await, 403);
-    assert_eq!(put_identity(http, &a.laptop, &moved).await.status, 403);
-    let (_, ready) = Client::login_with(&a.server, &a.owner, moved.clone()).await;
-    ready.unwrap();
-    assert_eq!(served_document(http, "owner").await.version, 2);
-
-    assert_eq!(
-        allow_move(http, &a.laptop, "owner", "no", "elsewhere.example").await,
-        401
-    );
-    // A newer device may not, by any way in.
-    assert_eq!(
-        allow_move(http, &a.phone, "owner", "pw", "elsewhere.example").await,
-        403
-    );
-    assert_eq!(
-        allow_move(http, &a.laptop, "owner", "pw", "third.example").await,
-        204
-    );
-    assert_eq!(say().await, 403, "only where it was allowed");
-    let recovery = async |to: &str| {
-        let token = B64.decode(&a.laptop).unwrap();
-        let named = Host::parse(to).unwrap();
-        let key = a.owner.recovery.signing_key();
-        let order = RecoveryOrder::Move(&named).sign(&key, &here(), &token);
-        let body = json!({ "to": "elsewhere.example", "proof": { "recovery": B64.encode(order) } });
-        let path = "/v1/account/move/allow";
-        http.post_json_as(path, &a.laptop, body).await.status
-    };
-    assert_eq!(recovery("third.example").await, 403);
-    assert_eq!(recovery("elsewhere.example").await, 204);
-    assert_eq!(say().await, 204);
-    assert_eq!(put_identity(http, &a.laptop, &moved).await.status, 204);
 }
 
 /// Gone back to, 0.15.2 ends no sign-in renewed here before its time, and

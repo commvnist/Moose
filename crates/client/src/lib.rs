@@ -485,18 +485,13 @@ pub enum Event {
     /// `statement` is that statement, for the app to check against the
     /// recovery key its own document pins before deleting anything.
     KeysChanged { statement: Signed },
-    /// A log moved another identity key, `old`, to `new`, by a statement
-    /// the recovery key the log knows for `old` signed. That recovery key
-    /// is whichever one `old` first showed this log, so a holder of a
-    /// stolen `old` can make this happen in a log of their own: the app
-    /// follows a friend only once the friend's home names `new`. Engines
-    /// of a device that changed keys also raise it for the account's own
-    /// old key, which is no friend.
-    MemberKeysChanged { old: PublicKey, new: PublicKey },
     /// The server refused this device's sign-in as revoked. Only a
     /// signed document can show that (the app reads its home's), so it is
     /// a reason to look, not proof.
     DeviceRevoked,
+    /// The server knows no account of this identity, nor a bot its community
+    /// added, and let nobody in.
+    NoAccount { message: String },
     /// The server made an empty space for a conversation; found it with
     /// [`Engine::in_space`] and [`Intent::Start`].
     SpaceCreated { space: u64 },

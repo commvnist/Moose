@@ -1,9 +1,8 @@
 syntax = "proto3";
 
-// A person's home inbox: friend requests, their answers and invitations
-// to conversations, posted by other people's apps to the recipient's
-// home server (POST /v1/inbox/{name}) and fetched by the recipient's
-// devices.
+// A person's inbox: friend requests, their answers and invitations to
+// conversations, posted by other people's apps to the server
+// (POST /v1/inbox/{name}) and fetched by the recipient's devices.
 package moose.v1;
 
 import "moose/v1/community.proto";
@@ -25,36 +24,22 @@ message InboxItem {
     FriendAccept friend_accept = 6;
     ConversationInvite conversation_invite = 7;
   }
-  // The door of the sender's home, where that is private: a `HomeDoor`
-  // sealed to the recipient's identity key, so that neither home reads it.
-  // An app or a server that doesn't know the field reads the item as before.
-  bytes sealed_door = 8;
+  reserved 8;
   // The key of the sender's device that signs this item.
   bytes device = 9;
 }
 
-// What the recipient needs to reach the sender's home. It names the item it
-// came in, its sender and the server it is of, so that nobody else can send
-// it on as theirs and be told the door by whoever tries it.
-message HomeDoor {
-  string door = 1;
-  bytes sender = 2;
-  bytes item = 3;
-  string host = 4;
-}
-
 message FriendRequest {
-  // Whether the sender wants direct conversations hosted on its home.
-  bool dms_at_home = 1;
+  reserved 1;
 }
 
 message FriendAccept {
-  bool dms_at_home = 1;
+  reserved 1;
 }
 
-// An invite, bound to the recipient, to a conversation hosted on `host`.
+// An invite, bound to the recipient, to a conversation.
 message ConversationInvite {
-  string host = 1;
+  reserved 1;
   uint64 space = 2;
   // The hash of the conversation's founding entry, which the joiner pins.
   bytes root = 3;

@@ -604,10 +604,8 @@ message Wake {
   bool everyone = 3;
 }
 
-// Wakes this device, through its home, when a message here should notify
-// it while it isn't connected to this server: a push from the home (see
-// POST /v1/push/wake). The home is the member's home as the log names it.
-// Replaces the device's earlier one in this space; an empty token removes
+// Wakes this device by a push when a message here should notify it while it
+// isn't connected. Replaces the device's earlier one in this space; an empty token removes
 // it. NOT_PERMITTED for a device that isn't a member's here; MALFORMED for
 // a token that isn't 40 bytes.
 message SetWake {

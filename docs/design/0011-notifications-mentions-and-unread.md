@@ -1,5 +1,7 @@
 # Notifications, mentions and unread badges
 
+> **An account belongs to one server since 0.19.0.** A server wakes the devices of its own accounts alone ([record 0025](../adr/0025-an-account-belongs-to-one-server.md)). What follows on other servers is how it was.
+
 > **Parts removed since 0.19.0.** No conversation is relayed through a home any more: a device sets its wake at the conversation's own server, over its own connection. No conversation moves or is copied to another server. What follows on these is how it was.
 
 - Status: approved (2026-12-15, under the owner's delegation: "Go with your recommendation"; three plan reviews)

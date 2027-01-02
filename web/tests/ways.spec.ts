@@ -12,6 +12,14 @@ const global = globalThis as any;
 const real = { fetch: global.fetch, now: Date.now };
 let ways: typeof import("../src/shared/ways");
 
+/// The way to the server at `host`, whose door was `door` when the app last ran.
+function wayTo(host: string, door: string | null = null) {
+  const way = new ways.Way(host);
+  way.door = door;
+  way.hidden = door !== null;
+  return way;
+}
+
 /// A server at `host`: the doors it opens to, and what happens first to a
 /// request.
 interface Server {
@@ -35,7 +43,6 @@ test.beforeAll(async () => {
       return asked;
     },
   };
-  // As from another site: what the wall answers can't be read.
   global.fetch = async (url: string, init: RequestInit = {}) => {
     const { host, pathname } = new URL(url);
     const there = servers.get(host);
@@ -45,8 +52,7 @@ test.beforeAll(async () => {
     if (first) return first;
     const door = pathname.match(/^\/([0-9a-f]{32})\//)?.[1];
     if (door && there.doors.includes(door)) return new Response(pathname.endsWith("/enter") ? null : "ok", { status: pathname.endsWith("/enter") ? 204 : 200 });
-    if (init.mode === "no-cors") return new Response("");
-    throw new TypeError("closed");
+    return new Response("", { status: 404 });
   };
   ways = await import("../src/shared/ways");
 });
@@ -67,12 +73,12 @@ for (const [what, open] of [
     let go = () => undefined as void;
     const held = new Promise<void>((done) => (go = done));
     server(host, [...open], (path) => (path === `/${FIRST}/enter` ? held : undefined));
-    ways.takeWays({ [host]: { door: FIRST, hidden: true } });
-    const entering = ways.enter(host);
-    await ways.offer(host, SECOND);
+    const way = wayTo(host, FIRST);
+    const entering = way.enter();
+    await way.offer(SECOND);
     go();
     expect(await entering).toBe(SECOND);
-    expect(ways.doorOf(host)).toBe(SECOND);
+    expect(way.door).toBe(SECOND);
   });
 
 test("what a server may have taken isn't sent twice, though the answer and a door's word were lost", async () => {
@@ -88,8 +94,8 @@ test("what a server may have taken isn't sent twice, though the answer and a doo
     Date.now = () => real.now() + 60_000;
     throw new TypeError("lost");
   });
-  ways.takeWays({ "slow.example": { door: FIRST, hidden: true } });
-  await expect(ways.fetch("https://slow.example/v1/inbox/bea", { method: "POST", body: "{}" })).rejects.toThrow();
+  const way = wayTo("slow.example", FIRST);
+  await expect(way.fetch("https://slow.example/v1/inbox/bea", { method: "POST", body: "{}" })).rejects.toThrow();
   expect(there.asked.filter((a) => a.startsWith("POST"))).toHaveLength(1);
 });
 
@@ -125,38 +131,33 @@ test("a door isn't turned down by a server that is asked too often to say", asyn
   const host = "often.example";
   let busy = true;
   server(host, [FIRST], () => (busy ? new Response("", { status: 429 }) : undefined));
-  await ways.offer(host, FIRST);
-  expect(await ways.enter(host)).toBeNull();
-  expect(ways.isRefused(host, FIRST)).toBe(false);
+  const way = wayTo(host);
+  await way.offer(FIRST);
+  expect(await way.enter()).toBeNull();
+  expect(way.isRefused(FIRST)).toBe(false);
   server("firm.example", []);
-  await ways.offer("firm.example", FIRST);
-  expect(await ways.enter("firm.example")).toBeNull();
-  expect(ways.isRefused("firm.example", FIRST)).toBe(true);
+  const firm = wayTo("firm.example");
+  await firm.offer(FIRST);
+  expect(await firm.enter()).toBeNull();
+  expect(firm.isRefused(FIRST)).toBe(true);
   busy = false;
   const later = Date.now() + 10 * 60_000;
   Date.now = () => later;
-  expect(await ways.enter(host)).toBe(FIRST);
+  expect(await way.enter()).toBe(FIRST);
 });
 
 test("what a wall turned away is sent through the new door", async () => {
-  const there = server("anew.example", [FIRST]);
-  ways.takeWays({ "anew.example": { door: FIRST, hidden: true } });
-  expect(await ways.enter("anew.example")).toBe(FIRST);
-  there.doors = [SECOND];
-  ways.spare("anew.example", SECOND);
-  const answer = await ways.fetch("https://anew.example/v1/inbox/bea", { method: "POST", body: "{}" });
+  const there = server("anew.example", [FIRST], async (path, { method }) => {
+    if (method !== "POST" || !path.includes(FIRST)) return;
+    // The door changes while the request is on its way.
+    there.doors = [SECOND];
+    await way.offer(SECOND);
+  });
+  const way = wayTo("anew.example", FIRST);
+  expect(await way.enter()).toBe(FIRST);
+  const answer = await way.fetch("https://anew.example/v1/inbox/bea", { method: "POST", body: "{}" });
   expect(await answer.text()).toBe("ok");
   expect(there.asked.filter((a) => a.startsWith("POST"))).toEqual([`POST /${FIRST}/v1/inbox/bea`, `POST /${SECOND}/v1/inbox/bea`]);
-});
-
-test("each door friends gave of a server is tried, and one from a stranger hides none of them", async () => {
-  const there = server("many.example", [SECOND]);
-  ways.spare("many.example", SECOND);
-  ways.spare("many.example", FIRST);
-  ways.spare("many.example", "33333333333333333333333333333333", true);
-  ways.spare("many.example", "44444444444444444444444444444444", true);
-  expect(await ways.enter("many.example")).toBe(SECOND);
-  expect(there.asked.join()).not.toMatch(/3{32}|4{32}/);
 });
 
 test("a request without a limit of its own ends once its server says nothing, at first or in the middle, and not before", async () => {

@@ -120,12 +120,12 @@ impl AccountCode {
     }
 }
 
-/// What an identity signs to make a server whose community it belongs to
-/// its home: the server, the account name it asks for there and the time
-/// (seconds since the Unix epoch), so the signature admits only that
-/// account at that server, and only briefly. Neither a host nor a name
+/// What a member signs to make their account again at a server that lost it:
+/// the server, the account name they ask for and the time (seconds since the
+/// Unix epoch), so the signature admits only that account at that server, and
+/// only briefly. Neither a host nor a name
 /// holds a NUL, so the fields cannot be shifted into one another.
-fn move_proof_body(server: &Host, name: &str, time: u64) -> Vec<u8> {
+fn member_proof_body(server: &Host, name: &str, time: u64) -> Vec<u8> {
     let mut body = Vec::with_capacity(server.as_str().len() + name.len() + 10);
     body.extend_from_slice(server.as_str().as_bytes());
     body.push(0);
@@ -135,17 +135,17 @@ fn move_proof_body(server: &Host, name: &str, time: u64) -> Vec<u8> {
     body
 }
 
-/// Signs a move proof (see [`move_proof_body`]); returns the 64-byte
+/// Signs a member proof (see [`member_proof_body`]); returns the 64-byte
 /// signature.
-pub fn sign_move_proof(identity: &SigningKey, server: &Host, name: &str, time: u64) -> Vec<u8> {
+pub fn sign_member_proof(identity: &SigningKey, server: &Host, name: &str, time: u64) -> Vec<u8> {
     identity
-        .sign(Purpose::MoveProof, move_proof_body(server, name, time))
+        .sign(Purpose::MemberProof, member_proof_body(server, name, time))
         .signature
 }
 
-/// Checks that `identity` signed a move proof for exactly this server,
+/// Checks that `identity` signed a member proof for exactly this server,
 /// name and time.
-pub fn verify_move_proof(
+pub fn verify_member_proof(
     identity: &PublicKey,
     signature: &[u8],
     server: &Host,
@@ -153,11 +153,11 @@ pub fn verify_move_proof(
     time: u64,
 ) -> Result<(), KeyError> {
     let signed = Signed {
-        body: move_proof_body(server, name, time),
+        body: member_proof_body(server, name, time),
         signature: signature.to_vec(),
         second: Vec::new(),
     };
-    identity.verify(Purpose::MoveProof, &signed).map(|_| ())
+    identity.verify(Purpose::MemberProof, &signed).map(|_| ())
 }
 
 /// What a device signs to show that it holds the key its account session
@@ -247,8 +247,6 @@ pub enum RecoveryOrder<'a> {
     Renew(&'a [u8; 32]),
     /// The account with this identity key is deleted.
     Delete(&'a PublicKey),
-    /// The account may move to this server.
-    Move(&'a Host),
     /// This is what the vault keeps as the key's word on whose it is
     /// ([`crate::identity::RecoveryAccount`]).
     Account(&'a [u8]),
@@ -267,7 +265,6 @@ impl RecoveryOrder<'_> {
             Self::SignIn(challenge) => ("sign-in", *challenge),
             Self::Renew(digest) => ("renew", *digest),
             Self::Delete(identity) => ("delete", *identity.as_bytes()),
-            Self::Move(to) => ("move", Sha256::digest(to.as_str()).into()),
             Self::Account(said) => ("account", Sha256::digest(said).into()),
             Self::Wrap(sealed) => ("wrap", Sha256::digest(sealed).into()),
         };
@@ -536,13 +533,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_move_proof_admits_only_its_own_server_name_time_and_key() {
+    fn a_member_proof_admits_only_its_own_server_name_time_and_key() {
         let identity = SigningKey::generate();
         let server = Host::parse("chat.example").unwrap();
-        let signature = sign_move_proof(&identity, &server, "ana", 1_700_000_000);
+        let signature = sign_member_proof(&identity, &server, "ana", 1_700_000_000);
         let public = identity.public();
         assert_eq!(
-            verify_move_proof(&public, &signature, &server, "ana", 1_700_000_000),
+            verify_member_proof(&public, &signature, &server, "ana", 1_700_000_000),
             Ok(())
         );
         let other_server = Host::parse("chat.example:8443").unwrap();
@@ -559,15 +556,15 @@ mod tests {
         ];
         for (key, host, name, time) in cases {
             assert_eq!(
-                verify_move_proof(key, &signature, host, name, time),
+                verify_member_proof(key, &signature, host, name, time),
                 Err(KeyError::BadSignature),
                 "{host} {name} {time}"
             );
         }
-        // The same body signed for another purpose is no move proof.
-        let other = identity.sign(Purpose::Message, move_proof_body(&server, "ana", 1));
+        // The same body signed for another purpose is no member proof.
+        let other = identity.sign(Purpose::Message, member_proof_body(&server, "ana", 1));
         assert_eq!(
-            verify_move_proof(&public, &other.signature, &server, "ana", 1),
+            verify_member_proof(&public, &other.signature, &server, "ana", 1),
             Err(KeyError::BadSignature)
         );
         // A name cannot run into the host: "a" at "b.example\0c" isn't

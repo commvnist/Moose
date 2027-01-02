@@ -2104,8 +2104,7 @@ impl CommunityService {
     /// its key packages, and they name the member it belongs to. They decide
     /// for someone who left too, or their devices could be taken while they
     /// are out. Where it has none here, the account whose session showed that
-    /// it holds the device's key decides: members who join their home's
-    /// community do so with the keys others may know from elsewhere. A device
+    /// it holds the device's key decides. A device
     /// with neither is taken as listed, and stays with whoever that lists it
     /// for until they are out. For a week after a backup was restored, no
     /// session stops an entry given back: a server from before this rule may

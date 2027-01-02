@@ -4,7 +4,7 @@
 // on to the plain address (deploy/Caddyfile); the apps put it at the end of
 // the fragment (desktop/src/setup/routes.js).
 
-import { parseHost, splitDoor, splitSuggested } from "./shared/links";
+import { splitDoor, splitSuggested } from "./shared/links";
 import { client } from "./session";
 import { quietly } from "./ui/Notice";
 
@@ -22,11 +22,8 @@ const { url, door } = splitDoor(location.href);
 /// The address the app was opened at, without a door.
 export const openedAt = new URL(url);
 
-/// The server the door is of: the page's own, except on `/join`.
-const host = openedAt.pathname === "/join" ? parseHost(openedAt.searchParams.get("server") ?? "") : location.host;
-
-/// That server's door, where the address had it.
-export const arrivedWith = host ? door : null;
+/// The server's door, where the address had it.
+export const arrivedWith = door;
 
 /// The door this browser last came to this server through, as the cookie
 /// says that the server left with it then (deploy/Caddyfile): the visitor's
@@ -37,9 +34,9 @@ export function cameThrough(): string | null {
 }
 
 // Asked before all else, so that the worker's first request goes through it.
-if (host && door) {
+if (door) {
   quietly(
-    client.request({ op: "door", host, door }).then(() => {
+    client.request({ op: "door", door }).then(() => {
       // Once it is kept. One in the fragment stays until the link has done its
       // job: the Android app opens the page again by its address.
       if (splitDoor(location.href).door && !location.hash.endsWith(`!${door}`)) history.replaceState(history.state, "", url);

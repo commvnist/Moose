@@ -36,8 +36,7 @@ origin. Only the page shown runs, and no push reaches this app. So the mark
 beside a server says that something was unread there when its page was last
 open, and not what came since. The names and marks are in `state.json`.
 
-Servers' pages show in one window. Only an account that moves home gets a second, for the
-two servers' pages to talk (`src/setup/routes.js` `mayMove`).
+Servers' pages show in one window.
 
 Links of the form `moose://chat.example/invite#…` (or `…/claim#…`)
 open the app at that invite or setup link: the app registers the scheme

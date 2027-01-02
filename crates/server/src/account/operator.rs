@@ -1,4 +1,4 @@
-//! What the server's operator does to the accounts whose home is here:
+//! What the server's operator does to the accounts here:
 //! list, suspend, resume and delete them (`moosed accounts`). The command
 //! runs beside the server, so it tells every running process through the
 //! database, and each closes the account's connections.
@@ -34,13 +34,7 @@ pub struct Account {
     pub used: Option<String>,
     pub sign_ins: i64,
     pub suspended: Option<String>,
-    /// The server its person made their home since, as far as this one knows.
-    pub moved: Option<String>,
 }
-
-/// The host in the address of the account's document `i`, unless it is this
-/// server, `$1`.
-const MOVED: &str = "nullif(split_part(i.address, '@', 2), $1)";
 
 /// Why an account wasn't changed.
 #[derive(Debug, thiserror::Error)]
@@ -60,27 +54,24 @@ impl From<sqlx::Error> for Refusal {
 }
 
 /// Every account, by name.
-pub async fn list(pool: &PgPool, domain: &Host) -> Result<Vec<Account>, ServerError> {
+pub async fn list(pool: &PgPool) -> Result<Vec<Account>, ServerError> {
     const DAY: &str = "'YYYY-MM-DD'";
     let accounts = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT a.name, to_char(a.created_at AT TIME ZONE 'UTC', {DAY}) AS made,
                 to_char(max(s.used_at) AT TIME ZONE 'UTC', {DAY}) AS used,
                 count(s.id) AS sign_ins,
-                to_char(a.suspended_at AT TIME ZONE 'UTC', {DAY}) AS suspended,
-                {MOVED} AS moved
+                to_char(a.suspended_at AT TIME ZONE 'UTC', {DAY}) AS suspended
          FROM home_accounts a
-         LEFT JOIN identities i USING (identity_key)
          LEFT JOIN account_sessions s ON s.name = a.name AND s.expires_at > now()
-         GROUP BY a.name, i.address ORDER BY a.name"
+         GROUP BY a.name ORDER BY a.name"
     )))
-    .bind(domain.to_string())
     .fetch_all(pool)
     .await?;
     Ok(accounts)
 }
 
 /// Signs `name` out here and lets none of its devices in here until
-/// [`resume`]. Its data stays, and people elsewhere still see it.
+/// [`resume`]. Its data stays.
 pub async fn suspend(pool: &PgPool, name: &str) -> Result<(), Refusal> {
     let mut tx = pool.begin().await?;
     if !shut(&mut tx, name, false).await? {
@@ -105,11 +96,10 @@ async fn shut(tx: &mut sqlx::PgConnection, name: &str, by_ban: bool) -> Result<b
     .bind(by_ban)
     .execute(&mut *tx)
     .await?;
-    let keys = keys_here(&mut *tx, name).await?;
-    if keys.is_empty() {
+    let Some(key) = key_of(&mut *tx, name).await? else {
         return Ok(false);
-    }
-    let keys = with_earlier(&mut *tx, &keys).await?;
+    };
+    let keys = with_earlier(&mut *tx, &[key]).await?;
     sqlx::query("DELETE FROM account_sessions WHERE name = $1")
         .bind(name)
         .execute(&mut *tx)
@@ -123,14 +113,10 @@ async fn named_by(
     tx: &mut sqlx::PgConnection,
     keys: &[Vec<u8>],
 ) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT name FROM home_accounts WHERE identity_key = ANY($1)
-         UNION SELECT name FROM account_member_keys WHERE member_key = ANY($1)
-         ORDER BY name",
-    )
-    .bind(keys)
-    .fetch_all(tx)
-    .await
+    sqlx::query_scalar("SELECT name FROM home_accounts WHERE identity_key = ANY($1) ORDER BY name")
+        .bind(keys)
+        .fetch_all(tx)
+        .await
 }
 
 /// Suspends the account here of whoever has one of `keys`, if there is one,
@@ -188,7 +174,7 @@ pub async fn delete(pool: &PgPool, domain: &Host, name: &str, owner: bool) -> Re
         return Err(Refusal::Owner(name.into()));
     }
     let mut tx = pool.begin().await?;
-    if !erase(&mut tx, domain, name, false).await? {
+    if !erase(&mut tx, name, false).await? {
         return Err(Refusal::Unknown(name.into()));
     }
     tx.commit().await?;
@@ -198,19 +184,17 @@ pub async fn delete(pool: &PgPool, domain: &Host, name: &str, owner: bool) -> Re
 /// Whether `name` owns this server's community, as its log in the database
 /// says.
 async fn owns_the_community(pool: &PgPool, domain: &Host, name: &str) -> Result<bool, Refusal> {
-    let keys = keys_here(&mut *pool.acquire().await?, name).await?;
-    if keys.is_empty() {
-        return Err(Refusal::Unknown(name.into()));
-    }
+    let key = key_of(&mut *pool.acquire().await?, name).await?;
+    let key = key.ok_or_else(|| Refusal::Unknown(name.into()))?;
     let (events, here) = (crate::events::Events::new(1), domain.clone());
     let community = CommunityService::load(pool.clone(), events, here).await?;
-    Ok(owns(&community, &keys).await)
+    Ok(owns(&community, &key).await)
 }
 
-/// Whether the holder of `keys` owns `community`, this server's own, so that
+/// Whether the holder of `key` owns `community`, this server's own, so that
 /// others would miss them.
-pub(crate) async fn owns(community: &CommunityService, keys: &[Vec<u8>]) -> bool {
-    let owner = community.inspect(|c| keys.iter().any(|k| c.owner.as_bytes().as_slice() == k));
+pub(crate) async fn owns(community: &CommunityService, key: &[u8]) -> bool {
+    let owner = community.inspect(|c| c.owner.as_bytes().as_slice() == key);
     owner.await == Some(true)
 }
 
@@ -218,23 +202,15 @@ pub(crate) async fn owns(community: &CommunityService, keys: &[Vec<u8>]) -> bool
 /// as long as a device may stay away and come back.
 const WORD_DAYS: i32 = crate::account::signin::RETURN_DAYS;
 
-/// The keys by which `name` takes part here: its identity key, first, and
-/// the member keys it showed when it made this server its home. None for a
-/// name without an account.
-pub(crate) async fn keys_here(
+/// The identity key of `name`'s account; `None` for a name without one.
+pub(crate) async fn key_of(
     tx: &mut sqlx::PgConnection,
     name: &str,
-) -> Result<Vec<Vec<u8>>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT key FROM (
-             SELECT identity_key AS key, 0 AS place FROM home_accounts WHERE name = $1
-             UNION ALL
-             SELECT member_key, 1 FROM account_member_keys WHERE name = $1) k
-         ORDER BY place, key",
-    )
-    .bind(name)
-    .fetch_all(tx)
-    .await
+) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+        .bind(name)
+        .fetch_optional(tx)
+        .await
 }
 
 /// `keys`, and each that they replaced by a key change here.
@@ -257,8 +233,7 @@ async fn with_earlier(
 }
 
 /// Whether a session of `device`, which showed that it holds its key, is
-/// signed in to an account here that none of `keys` is or was the key of. One
-/// that moved away may have changed its key there, so it doesn't count.
+/// signed in to an account here that none of `keys` is or was the key of.
 pub(crate) async fn signed_in_to_another(
     pool: &PgPool,
     device: &PublicKey,
@@ -266,8 +241,7 @@ pub(crate) async fn signed_in_to_another(
 ) -> Result<bool, sqlx::Error> {
     let accounts: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT DISTINCT a.identity_key FROM account_sessions s JOIN home_accounts a USING (name)
-         WHERE s.proved_device = $1 AND s.device_key = $1
-           AND NOT EXISTS (SELECT 1 FROM announced_moves m WHERE m.identity_key = a.identity_key)",
+         WHERE s.proved_device = $1 AND s.device_key = $1",
     )
     .bind(device.to_vec())
     .fetch_all(pool)
@@ -287,31 +261,22 @@ pub(crate) async fn signed_in_to_another(
 /// and reports hold of it, which are theirs. Devices that aren't told so go
 /// on opening what they keep, so their remote-wipe shares stay, naming
 /// nobody. Its document goes once no space here lists it
-/// (`identity::expire`). What someone left behind who made another server
-/// their home goes alone: they stay who they are in spaces here, and their
-/// devices still hear where they went, for as long.
+/// (`identity::expire`).
 /// Returns false for a name without an account.
 pub(crate) async fn erase(
     tx: &mut sqlx::PgConnection,
-    domain: &Host,
     name: &str,
     devices: bool,
 ) -> Result<bool, ServerError> {
-    let moved: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT {MOVED} IS NOT NULL
-         FROM home_accounts a LEFT JOIN identities i USING (identity_key)
-         WHERE a.name = $2 FOR UPDATE OF a"
-    )))
-    .bind(domain.to_string())
-    .bind(name)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(moved) = moved else {
+    let key: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1 FOR UPDATE")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(key) = key else {
         return Ok(false);
     };
-    let keys = keys_here(&mut *tx, name).await?;
-    let keys = with_earlier(&mut *tx, &keys).await?;
-    let devices = devices && !moved;
+    let keys = with_earlier(&mut *tx, std::slice::from_ref(&key)).await?;
     // An account from before the table may have none of its devices noted.
     for document in documents_of(&mut *tx, &keys).await? {
         crate::identity::note_listed(&mut *tx, &document).await?;
@@ -342,43 +307,33 @@ pub(crate) async fn erase(
         .execute(&mut *tx)
         .await?;
     }
-    if !moved {
-        erase_from_spaces(tx, &keys).await?;
-        sqlx::query("DELETE FROM announced_moves WHERE identity_key = ANY($1)")
-            .bind(&keys)
-            .execute(&mut *tx)
-            .await?;
-    }
-    for table in ["removed_devices", "announced_moves"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE {table} SET lapses_at = now() + make_interval(days => $2)
-             WHERE identity_key = ANY($1)"
-        )))
-        .bind(&keys)
-        .bind(WORD_DAYS)
-        .execute(&mut *tx)
-        .await?;
-    }
+    erase_from_spaces(tx, &keys).await?;
+    sqlx::query(
+        "UPDATE removed_devices SET lapses_at = now() + make_interval(days => $2)
+         WHERE identity_key = ANY($1)",
+    )
+    .bind(&keys)
+    .bind(WORD_DAYS)
+    .execute(&mut *tx)
+    .await?;
     crate::identity::erase_listed(&mut *tx, &keys).await?;
     sqlx::query("DELETE FROM signed_out_devices WHERE identity_key = ANY($1)")
         .bind(&keys)
         .execute(&mut *tx)
         .await?;
-    if !moved {
-        ended(tx, &keys).await?;
-        let own = keys.first().and_then(|k| PublicKey::from_bytes(k).ok());
-        let by = own
-            .as_ref()
-            .filter(|_| devices)
-            .map_or(By::Operator, By::Member);
-        crate::delivery::ended::raise(tx, by).await?;
-    }
+    ended(tx, &keys).await?;
+    let own = PublicKey::from_bytes(&key).ok();
+    let by = own
+        .as_ref()
+        .filter(|_| devices)
+        .map_or(By::Operator, By::Member);
+    crate::delivery::ended::raise(tx, by).await?;
     Ok(true)
 }
 
 /// Every key of the people whom the keys `banned` name: those they changed
-/// to since, and those by which an account here takes part. Asked for each
-/// conversation someone opens, so it reads nobody else's.
+/// to since. Asked for each conversation someone opens, so it reads nobody
+/// else's.
 pub(crate) async fn all_keys_of(
     pool: &PgPool,
     banned: Vec<Vec<u8>>,
@@ -402,21 +357,6 @@ pub(crate) async fn all_keys_of(
             }
         }
     }
-    if named.is_empty() {
-        return Ok(named);
-    }
-    let theirs: Vec<Vec<u8>> = sqlx::query_scalar(
-        "WITH accounts AS (
-             SELECT name FROM home_accounts WHERE identity_key = ANY($1)
-             UNION SELECT name FROM account_member_keys WHERE member_key = ANY($1))
-         SELECT identity_key FROM home_accounts WHERE name IN (SELECT name FROM accounts)
-         UNION SELECT member_key FROM account_member_keys
-               WHERE name IN (SELECT name FROM accounts)",
-    )
-    .bind(named.iter().cloned().collect::<Vec<_>>())
-    .fetch_all(pool)
-    .await?;
-    named.extend(theirs);
     Ok(named)
 }
 
@@ -530,10 +470,6 @@ pub(crate) async fn shut_out_since(
                  ON position(r.old_identity_key IN l.statement) > 0)
          SELECT (SELECT floor(extract(epoch FROM min(suspended_at)))::bigint FROM (
                      SELECT identity_key AS key, suspended_at FROM home_accounts
-                     WHERE suspended_at IS NOT NULL
-                     UNION ALL
-                     SELECT member_key, suspended_at FROM account_member_keys
-                     JOIN home_accounts USING (name)
                      WHERE suspended_at IS NOT NULL) suspended
                  WHERE key = ANY($1)
                     OR EXISTS (SELECT 1 FROM later
@@ -558,7 +494,7 @@ pub(crate) async fn shut_out_since(
 }
 
 /// Every key that `identity` is known by in a space here: a log may hold a
-/// key change that this server, as the account's home, doesn't.
+/// key change that the account doesn't.
 pub(crate) async fn keys_anywhere(app: &App, identity: &PublicKey) -> Vec<PublicKey> {
     let known = app.community.member_identity(identity).await;
     let mut keys = keys_of(identity, known.as_ref());

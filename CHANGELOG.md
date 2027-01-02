@@ -58,12 +58,19 @@ or before isn't carried over by it: install anew.
 - **The update deletes the copies** your server kept of other servers'
   conversations. A conversation that once moved to your server can't be opened
   any more: start a new one.
-- **Passing traffic on to other servers.** Your app connects to the server a
-  conversation is on, which then sees your network address, rather than through
-  your own. `MOOSE_RELAY` does nothing any more.
-- **Looking people up on servers you don't use.** To add somebody from another
-  server as a friend, your app has to be signed in to that server. Until now
-  your own server asked there for you.
+- **One account on several servers.** An account now belongs to the server it was
+  made on. To take part on another one, open an invite of its: you make an
+  account of its own there, with its own password and recovery key. The
+  desktop and Android apps list your servers side by side.
+- **Friends on other servers.** Two people write to each other where both have an
+  account. Your friends from elsewhere, and the communities you joined there,
+  are no longer in the app: ask for an invite of their server.
+- **Moving an account** to another server, and following a friend who moved.
+- **What only served several servers at once:** the page `/join`, "Keep direct
+  messages on my server", and `MOOSE_RELAY`, which does nothing any more. The
+  server process sends requests to push services and its own call server alone.
+- **What the app kept of more than one server.** An app that did says that it
+  can't go on from it: delete what it kept there and sign in again.
 
 ### Added
 

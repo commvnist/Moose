@@ -87,11 +87,9 @@ export function ConversationPane({
           ? "replaced"
           : out
             ? out
-            : conversation.gone
-              ? "gone"
-              : conversation.blocked
-                ? "blocked"
-                : null
+            : conversation.blocked
+              ? "blocked"
+              : null
       }
       screen={conversation}
       where={conversation.key}

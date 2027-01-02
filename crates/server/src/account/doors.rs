@@ -60,26 +60,6 @@ pub(crate) async fn tell_for(app: &App, person: &PublicKey) -> Tell {
     told_if(app, may).await
 }
 
-/// What may be told to `person`, a member of `space`, in it: as
-/// [`tell_for`], where someone of this server's own is in it too: anyone may
-/// be in one that none of them is in any more.
-pub(crate) async fn tell_in(app: &App, space: &CommunityService, person: &PublicKey) -> Tell {
-    let may = async || {
-        let barred = barred(&app.pool, &app.community).await?;
-        let person = person.as_bytes().as_slice();
-        if barred.contains(person) {
-            return Ok(false);
-        }
-        if space.space() == 0 || any_of_ours(app, &barred, vec![person.to_vec()]).await? {
-            return Ok(true);
-        }
-        let members = |c: &Community| c.members.keys().map(PublicKey::to_vec).collect::<Vec<_>>();
-        let members = space.inspect(members);
-        any_of_ours(app, &barred, members.await.unwrap_or_default()).await
-    };
-    told_if(app, may).await
-}
-
 async fn told_if(app: &App, may: impl AsyncFnOnce() -> Result<bool, ServerError>) -> Tell {
     if app.config.door.is_none() {
         return Tell::Nothing;
@@ -92,31 +72,6 @@ async fn told_if(app: &App, may: impl AsyncFnOnce() -> Result<bool, ServerError>
             Tell::Nothing
         }
     }
-}
-
-/// Whether one of `keys` is someone of this server's own: with an account
-/// here that isn't suspended or in its community, and not banned from that.
-async fn any_of_ours(
-    app: &App,
-    barred: &HashSet<Vec<u8>>,
-    mut keys: Vec<Vec<u8>>,
-) -> Result<bool, ServerError> {
-    keys.retain(|key| !barred.contains(key));
-    let account: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM home_accounts
-                        WHERE identity_key = ANY($1) AND suspended_at IS NULL)",
-    )
-    .bind(&keys)
-    .fetch_one(&app.pool)
-    .await?;
-    if account {
-        return Ok(true);
-    }
-    let keys = keys
-        .iter()
-        .filter_map(|key| PublicKey::from_bytes(key).ok());
-    let members = app.community.members_of(&keys.collect::<Vec<_>>()).await;
-    Ok(!members.is_empty())
 }
 
 /// `address`, one of this server's own, for someone signed in here who may
@@ -227,11 +182,12 @@ pub(crate) async fn let_in(app: &App, member: &PublicKey) -> Result<(), sqlx::Er
     Ok(())
 }
 
-async fn members_of(community: &CommunityService) -> HashSet<Vec<u8>> {
-    community
-        .inspect(|c| c.members.keys().map(PublicKey::to_vec).collect())
-        .await
-        .unwrap_or_default()
+async fn bots_of(community: &CommunityService) -> HashSet<Vec<u8>> {
+    let bots = |c: &Community| {
+        let bots = c.members.keys().filter(|key| c.is_bot(key));
+        bots.map(PublicKey::to_vec).collect()
+    };
+    community.inspect(bots).await.unwrap_or_default()
 }
 
 /// The invites `community` made that still work, by their entries.
@@ -293,78 +249,48 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
         .as_ref()
         .ok_or_else(|| ServerError::Corrupt("MOOSE_DOOR is not set".into()))?
         .hash();
-    let domain = config.domain.to_string();
-    let load = |space| {
-        let (pool, here) = (pool.clone(), Some(config.domain.clone()));
-        CommunityService::load_space(pool, crate::events::Events::new(1), space, None, here)
-    };
-    let community = load(0).await?;
+    let (events, here) = (crate::events::Events::new(1), Some(config.domain.clone()));
+    let community = CommunityService::load_space(pool.clone(), events, 0, None, here).await?;
     let barred = barred(&pool, &community).await?;
     let barred: Vec<Vec<u8>> = barred.into_iter().collect();
     // A device is one, however many sessions it left behind.
     let devices: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM (
              SELECT FROM account_sessions s JOIN home_accounts a USING (name)
-             LEFT JOIN identities i USING (identity_key)
              WHERE s.expires_at > now() AND a.suspended_at IS NULL
-               AND split_part(coalesce(i.address, '@' || $2), '@', 2) = $2
-               AND a.identity_key <> ALL($3)
+               AND a.identity_key <> ALL($2)
              GROUP BY s.name, coalesce(s.device_key, s.token_hash)
              HAVING NOT bool_or(s.door_known IS NOT DISTINCT FROM $1)) AS outside",
     )
     .bind(&door)
-    .bind(&domain)
     .bind(&barred)
     .fetch_one(&pool)
     .await?;
     // Accounts signed in here that aren't told a new door.
     let banned: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM home_accounts a LEFT JOIN identities i USING (identity_key)
-         WHERE a.identity_key = ANY($2) AND a.suspended_at IS NULL
-           AND split_part(coalesce(i.address, '@' || $1), '@', 2) = $1
+        "SELECT count(*) FROM home_accounts a
+         WHERE a.identity_key = ANY($1) AND a.suspended_at IS NULL
            AND EXISTS (SELECT 1 FROM account_sessions s
                        WHERE s.name = a.name AND s.expires_at > now())",
     )
-    .bind(&domain)
     .bind(&barred)
     .fetch_one(&pool)
     .await?;
-    let mut members = members_of(&community).await;
     let invites = invites_of(&community, now_seconds()).await;
-    // Nor would the people of other servers who only share a conversation
-    // hosted here.
-    let hosted: Vec<i64> = sqlx::query_scalar("SELECT id FROM spaces ORDER BY id")
-        .fetch_all(&pool)
-        .await?;
-    for space in hosted {
-        let service = match load(space as u64).await {
-            Ok(service) => service,
-            // Nobody gets into one that can't be read.
-            Err(ServerError::Corrupt(_)) => continue,
-            Err(e) => return Err(e),
-        };
-        members.extend(members_of(&service).await);
-    }
+    let mut bots = bots_of(&community).await;
     for key in &barred {
-        members.remove(key);
+        bots.remove(key);
     }
-    let members: Vec<Vec<u8>> = members.into_iter().collect();
-    // Members whose app hasn't come through the door yet. At home here are
-    // the accounts that haven't moved away, known also by the member keys
-    // they showed; one who joined under a member key they never showed
-    // counts here, and their devices above.
+    let bots: Vec<Vec<u8>> = bots.into_iter().collect();
+    // Bots, which have no account, whose program hasn't come through the door
+    // yet.
     let elsewhere: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM unnest($3::bytea[]) AS member (key)
-         LEFT JOIN identities i ON i.identity_key = member.key
-         WHERE i.door_known IS DISTINCT FROM $1
-           AND NOT EXISTS (SELECT 1 FROM home_accounts a
-                           WHERE a.identity_key = member.key
-                             AND split_part(coalesce(i.address, '@' || $2), '@', 2) = $2)
-           AND NOT EXISTS (SELECT 1 FROM account_member_keys k WHERE k.member_key = member.key)",
+        "SELECT count(*) FROM unnest($2::bytea[]) AS bot (key)
+         LEFT JOIN identities i ON i.identity_key = bot.key
+         WHERE i.door_known IS DISTINCT FROM $1",
     )
     .bind(&door)
-    .bind(&domain)
-    .bind(members)
+    .bind(bots)
     .fetch_one(&pool)
     .await?;
     let kept = crate::db::setting(&pool, LINKS).await?;

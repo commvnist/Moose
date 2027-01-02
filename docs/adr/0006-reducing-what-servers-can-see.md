@@ -10,6 +10,8 @@ decision-makers: Nick (project owner; approved the four changes on 2026-12-15, c
 
 > **Parts removed since 0.19.0.** A home no longer reads identity documents, sealed profiles or key changes on other servers for its accounts, and passes no requests on (`ToHub`). The app asks only servers it deals with anyway, and nobody is found on any other. It times no round trips. No conversation or community moves, is copied to another server or fails over ([record 0024](0024-a-server-stands-alone.md)). What follows on these is how it was.
 
+> **An account belongs to one server since 0.19.0.** Nobody takes part on a server without an account there, so nobody joins under a member key any more ([record 0025](0025-an-account-belongs-to-one-server.md)): a server knows who of its accounts is in its community. What logs and messages from before say of member keys is still read. What follows on member keys is how it was.
+
 ## Context and Problem Statement
 
 Message content, call media and attachments are end-to-end encrypted, but every server still learns a great deal around them. Before this record, a community's server:

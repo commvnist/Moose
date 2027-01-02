@@ -78,7 +78,7 @@ export function useViewing(place: string, channel: number | null) {
 /// new messages: as its unread mark appears.
 export function useUnreadSound(screen: Screen) {
   const marked =
-    screen.servers.filter((s) => s.unread && s.heard).length + (screen.home?.conversations.filter((c) => c.unread && c.heard).length ?? 0);
+    (screen.server?.unread && screen.server.heard ? 1 : 0) + (screen.home?.conversations.filter((c) => c.unread && c.heard).length ?? 0);
   const before = useRef(marked);
   useEffect(() => {
     if (marked > before.current) chime();
