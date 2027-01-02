@@ -255,6 +255,12 @@ impl<'m> Releases<'m> {
         }
     }
 
+    /// As the program of another version has it.
+    #[cfg(test)]
+    pub fn of_program(self, own: Version) -> Releases<'m> {
+        Releases { own, ..self }
+    }
+
     /// The newest release there is, for a server in this state or, without
     /// one, for a first install. Refuses one that is older than what ran here
     /// and, unless the owner says `though_held`, any after a rollback.
