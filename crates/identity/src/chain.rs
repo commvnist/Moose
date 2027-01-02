@@ -735,7 +735,10 @@ impl AccountState {
     /// Whether `key` is a device listed now, or was taken off no earlier than
     /// `at`, give or take what clocks may differ by.
     pub fn had_device(&self, key: &PublicKey, at: u64) -> bool {
-        self.devices.contains_key(key) || self.removed_at(key).is_some_and(|left| at <= left.saturating_add(CLOCK_SLACK))
+        self.devices.contains_key(key)
+            || self
+                .removed_at(key)
+                .is_some_and(|left| at <= left.saturating_add(CLOCK_SLACK))
     }
 
     /// Every device that is listed now or was.
