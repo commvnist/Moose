@@ -10,7 +10,6 @@ pub mod encryption;
 pub mod gossip;
 pub mod names;
 pub mod permissions;
-pub mod placement;
 pub mod report;
 pub mod status;
 #[cfg(any(test, feature = "test-fixtures"))]

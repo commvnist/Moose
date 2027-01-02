@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use moose_crypto::keys::{PublicKey, Purpose};
+use moose_crypto::keys::Purpose;
 use moose_crypto::tokens::{Blinded, Class, Token, TokenKey, info};
 use moose_e2ee::bot_commands::{self, CommandSecret};
 use moose_e2ee::report::{self, Listed};
@@ -13,7 +13,6 @@ use moose_identity::address::Host;
 use moose_identity::inbox::open_item;
 use moose_log::automod;
 use moose_log::community::open_card;
-use moose_log::placement::{self, Load, Measurement, Placement};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 use sha2::{Digest, Sha256};
@@ -41,8 +40,7 @@ pub const ISSUED: u8 = 8;
 pub const PAID: u8 = 9;
 /// The two sides of a proof ([`proof`]).
 pub const PROOF: u8 = 10;
-pub const MEASURED: u8 = 11;
-pub const KINDS: u8 = 12;
+pub const KINDS: u8 = 11;
 
 pub fn items(data: &[u8]) {
     static KEY: OnceLock<TokenKey> = OnceLock::new();
@@ -129,7 +127,6 @@ pub fn items(data: &[u8]) {
                 let _ = read("answer", taken);
             }
             PROOF => proof(tag / KINDS, bytes),
-            MEASURED => placed(bytes),
             _ => {
                 if let Ok(paid) = pb::TokenPayment::decode(bytes) {
                     for token in paid.tokens.into_iter().take(4) {
@@ -260,43 +257,4 @@ fn proof(choice: u8, bytes: &[u8]) {
     };
     assert_eq!(good.is_ok(), same, "a proof serves for something else");
     let _ = read("proof", good);
-}
-
-/// Measurements members shared, for a hub and where it may move.
-fn placed(bytes: &[u8]) {
-    let Ok(all) = pb::ClientState::decode(bytes) else {
-        return;
-    };
-    let mut measurements = vec![];
-    for kept in all.measurements.into_iter().take(200) {
-        if let (Ok(device), Some(m)) = (PublicKey::from_bytes(&kept.device), kept.measurements) {
-            let round_trips = m.round_trips.iter();
-            measurements.push(Measurement {
-                device,
-                at: m.at,
-                round_trips: round_trips
-                    .filter_map(|r| Some((Host::parse(&r.domain).ok()?, r.ms)))
-                    .collect(),
-                weight: m.activity_weight,
-            });
-        }
-    }
-    let now = measurements.iter().map(|m| m.at).max().unwrap_or(0);
-    let [hub, other] = ["home.example", "other.example"].map(|h| Host::parse(h).expect("a host"));
-    let placement = Placement {
-        hub: &hub,
-        candidates: &[hub.clone(), other.clone()],
-        measurements: &measurements,
-        last_moved_at: None,
-    };
-    let load = Load {
-        at: now,
-        cpu_spare_pct: 50,
-    };
-    if let Some(to) = placement.choose(&[(other.clone(), load)].into(), now) {
-        assert_eq!(to, other, "it moves to where it is");
-        reached("moves");
-    }
-    let signer = placement::signer(&measurements, now);
-    assert!(signer.is_none_or(|who| measurements.iter().any(|m| m.device == who)));
 }

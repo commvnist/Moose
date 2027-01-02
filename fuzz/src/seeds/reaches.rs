@@ -300,17 +300,6 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "message_open",
-        "measurements",
-        &[
-            "Measurements",
-            "opened",
-            "opened live",
-            "opened older",
-            "verified",
-        ],
-    ),
-    (
-        "message_open",
         "history",
         &[
             "Text",
@@ -362,7 +351,6 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ("items", "order to sign in", &["proof"]),
     ("items", "order of a password", &["proof"]),
     ("items", "order to delete", &["proof"]),
-    ("items", "measured", &["moves"]),
     ("items", "friend", &["inbox item"]),
     ("items", "invite", &["inbox item"]),
     ("items", "report", &["report opened", "report verified"]),
@@ -422,7 +410,6 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
         &["MessageAccepted", "a names key told", "told Message"],
     ),
     ("engine", "invited", &["Welcome", "told Message"]),
-    ("engine", "relayed", &["told Message", "told RelayEnded"]),
     (
         "engine",
         "joining",
@@ -520,12 +507,10 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ("peer", "door", &["door"]),
     ("peer", "card", &["card", "list"]),
     ("client_frame", "parts", &["part"]),
-    ("client_frame", "relayed", &["relayed"]),
-    ("client_frame", "own status", &["relayed", "status set"]),
+    ("client_frame", "own status", &["status set"]),
     ("client_frame", "statuses", &["statuses kept"]),
     ("copy", "moved", &["moved here", "taken"]),
     ("copy", "full", &["taken"]),
-    ("requests", "ticket", &["ticket"]),
     ("requests", "sign-in", &["sign-in"]),
     ("requests", "invite", &["invite"]),
     ("requests", "payment", &["payment"]),

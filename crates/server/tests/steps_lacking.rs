@@ -115,7 +115,7 @@ macro_rules! version {
                     self.create_space((kind as i32).try_into().unwrap(), now_ms());
                 }
                 fn calls(&mut self, channel: u64) {
-                    self.join_call(channel, "", now_ms());
+                    self.join_call(channel, now_ms());
                 }
                 fn in_room(&mut self, channel: u64, devices: &[PublicKey]) {
                     let devices: Vec<_> = devices.iter().map(key).collect();

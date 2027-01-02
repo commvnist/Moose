@@ -1035,10 +1035,7 @@ pub async fn after_message(
             continue;
         };
         if app.events.is_connected(space, &device) {
-            // One reached through its home is the home's to know of.
-            app.relay.if_not_streamed(device, space, || {
-                app.missed.waits(space, &device, m.channel, m.thread, why);
-            });
+            app.missed.waits(space, &device, m.channel, m.thread, why);
             continue;
         }
         if !fresh(&app.push.woken, &(space, device), kind) {

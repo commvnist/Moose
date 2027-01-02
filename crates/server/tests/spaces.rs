@@ -1055,7 +1055,7 @@ async fn an_unreadable_conversation_s_senders_are_forgotten_too() {
 
 /// Every table that holds something of a conversation, by the column naming
 /// which one.
-const STORED: [(&str, &str); 17] = [
+const STORED: [(&str, &str); 16] = [
     ("messages", "space"),
     ("slow_turns", "space"),
     ("deleted_sends", "space"),
@@ -1069,7 +1069,6 @@ const STORED: [(&str, &str); 17] = [
     ("member_presence", "space"),
     ("member_statuses", "space"),
     ("call_rooms", "space"),
-    ("call_servers", "space"),
     ("ban_prefixes", "space"),
     ("governance_log", "space"),
     ("spaces", "id"),
@@ -1105,8 +1104,6 @@ async fn fill(pool: &PgPool, space: u64) {
              VALUES ($1, decode(repeat('07', 32), 'hex'), 0)",
         "INSERT INTO call_rooms (room, space, channel, participants)
              VALUES ('room-' || $1::text, $1, 999, '[]')",
-        "INSERT INTO call_servers (space, channel, via, named_by)
-             VALUES ($1, 999, '', decode(repeat('07', 32), 'hex'))",
         "INSERT INTO ban_prefixes (space, prefix, ban_sequence, expires_at)
              SELECT $1, '192.0.2.0/24', min(sequence), now() + interval '1 day'
              FROM governance_log WHERE space = $1",

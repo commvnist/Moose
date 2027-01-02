@@ -9,9 +9,9 @@ use moose_proto::v1::community_entry::Change;
 use super::{Seeds, input};
 use crate::people::people;
 use crate::server::{
-    ADDRESS, BEARER, BLOB, CARD, CLAIMS, DOOR, FAILOVER, FRAME, FROM, GRANT, GRANT_HEADER, HEADER,
-    HERE, LIST, LIVEKIT, NETWORK, NOW, PART, PARTICIPANT, POST, RELAYED, ROOM, SPACE, SUBSCRIPTION,
-    TOKEN, status_tag,
+    ADDRESS, BEARER, BLOB, CARD, CLAIMS, DOOR, FAILOVER, FROM, GRANT, GRANT_HEADER, HEADER, HERE,
+    LIST, LIVEKIT, NETWORK, NOW, PART, PARTICIPANT, POST, ROOM, SPACE, SUBSCRIPTION, TOKEN,
+    status_tag,
 };
 
 /// The key of a browser, from RFC 8291's example.
@@ -155,21 +155,7 @@ pub fn client_frame() -> Seeds {
             bytes: vec![1; bytes],
             last,
         };
-        (
-            FRAME,
-            frame(Request::SubmitCommitPart(part)).encode_to_vec(),
-        )
-    };
-    let relayed = |request| {
-        let asked = pb::HubRequest {
-            hub: HERE.into(),
-            space: SPACE,
-            frame: Some(frame(request)),
-            time: NOW,
-            nonce: vec![1; 16],
-            device_key: people()[0].device.public().to_vec(),
-        };
-        (RELAYED, asked.encode_to_vec())
+        (0, frame(Request::SubmitCommitPart(part)).encode_to_vec())
     };
     let set = |sealed, hidden| {
         Request::SetStatus(pb::SetStatus {
@@ -188,27 +174,26 @@ pub fn client_frame() -> Seeds {
             input(&[], &[part(0, PART, false), part(1, 3, true)]),
         ),
         (
-            "relayed",
-            input(&[], &[relayed(Request::GetHead(pb::GetHead::default()))]),
-        ),
-        (
             "own status",
             input(
                 &[],
                 &[
-                    relayed(set(Some(vec![1; SEALED_BYTES]), None)),
-                    (FRAME, frame(set(None, Some(true))).encode_to_vec()),
+                    (
+                        0,
+                        frame(set(Some(vec![1; SEALED_BYTES]), None)).encode_to_vec(),
+                    ),
+                    (0, frame(set(None, Some(true))).encode_to_vec()),
                     // Neither is taken.
-                    relayed(set(Some(vec![1; SEALED_BYTES + 1]), None)),
-                    (FRAME, frame(set(None, None)).encode_to_vec()),
+                    (
+                        0,
+                        frame(set(Some(vec![1; SEALED_BYTES + 1]), None)).encode_to_vec(),
+                    ),
+                    (0, frame(set(None, None)).encode_to_vec()),
                 ],
             ),
         ),
         // A last byte of `kept` that holds one bit.
-        (
-            "statuses",
-            input(&[], &[(FRAME, frame(get).encode_to_vec())]),
-        ),
+        ("statuses", input(&[], &[(0, frame(get).encode_to_vec())])),
     ]
 }
 

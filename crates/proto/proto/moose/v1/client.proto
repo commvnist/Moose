@@ -10,7 +10,8 @@ import "moose/v1/encryption.proto";
 // rest by the app, since it holds the device's secrets) so that a reload
 // keeps this device's place in every channel group. Never sent anywhere.
 message ClientState {
-  reserved 69;
+  reserved 15, 69;
+  reserved "measurements";
   bytes identity_seed = 1;
   bytes device_seed = 2;
   Signed document = 3;
@@ -41,9 +42,6 @@ message ClientState {
   // working out readers there (0: none kept; the server is asked).
   uint64 names_at = 13;
   repeated GroupNames names = 14;
-  // The round trips this conversation's member devices shared in the last
-  // 7 days, this device's own included.
-  repeated KeptMeasurements measurements = 15;
   // This device's texts each hub took lately (the newest 200), so a split
   // that a failover settles against that hub sends them again.
   repeated SentText sent = 16;
@@ -427,11 +425,6 @@ message SentText {
 message EarlierWords {
   uint64 edited_in = 1; // as QueuedText.edited_in
   Edit words = 2;
-}
-
-message KeptMeasurements {
-  bytes device = 1; // the device key that sent them
-  Measurements measurements = 2;
 }
 
 message GroupNames {

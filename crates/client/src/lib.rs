@@ -353,8 +353,6 @@ const LOST_PART_BYTES: usize = 12 * 1024;
 /// carried such a part itself does.
 const LOST_ENTRY_BYTES: usize = moose_core::community::MAX_ENTRY_BYTES - 512;
 
-/// A request a home relays to no other server.
-const NOT_BY_RELAY: &str = "Your own server can't pass this on to the server this conversation is on. Try again once your app reaches that one itself.";
 /// A text or change sent while reading a replica ([`Engine::read_at`]).
 const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
 const BOT_NOT_IN: &str = "That bot can't read this channel yet. Try again in a moment. If it still can't, its program may not be running.";
@@ -528,12 +526,6 @@ pub enum Event {
         stage: MoveStage,
         to: u64,
     },
-    /// The relay of this conversation through this device's home
-    /// ([`Engine::relay_through`]) ended or was refused: `reason` says
-    /// why. What was in flight has an unknown outcome, as on a dropped
-    /// connection; open it again, or return to the hub with
-    /// [`Engine::back_to_hub`].
-    RelayEnded { reason: String },
     /// This server keeps no replica of the conversation `space` at
     /// `from` ([`Engine::ask_replica`]): `message` says why.
     ReplicaRefused {
@@ -694,14 +686,6 @@ pub enum Event {
         url: String,
         token: String,
         room: String,
-    },
-    /// `channel`'s call is held on `via`: POST `redeem` (an encoded
-    /// `RedeemTicket`) to `https://{via}/v1/calls/ticket` for the LiveKit
-    /// token, then report LiveKit's room as for any call.
-    CallTicket {
-        channel: Id,
-        via: String,
-        redeem: Vec<u8>,
     },
     /// Frame keys for LiveKit's keyring, each for one device and slot, in the
     /// order they go in: those of others' devices, and of this one, whose last is
@@ -1651,7 +1635,6 @@ fn kept_for(request: &Request) -> Keep {
         | Request::ClaimCommit(_)
         | Request::AddAnew(_)
         | Request::ClaimKeyringRequest(_)
-        | Request::CallPresence(_)
         | Request::SendCallKeys(_)
         | Request::SendMessage(_) => Keep::Soon,
         _ => Keep::State,
@@ -1734,47 +1717,6 @@ pub(crate) type Channel = messages::channel::ChannelMessages;
 /// One channel's group state.
 pub(crate) type ChannelKeys = groups::ChannelKeys;
 pub(crate) use messages::FirstOpening;
-
-/// Whether a home relays `request` to the hub, which refuses any other as
-/// one it can't read.
-fn goes_by_relay(request: &Request) -> bool {
-    matches!(
-        request,
-        // The home itself answers this one.
-        Request::OpenSpace(_)
-            | Request::GetHead(_)
-            | Request::GetEntries(_)
-            | Request::SubmitEntry(_)
-            | Request::Attest(_)
-            | Request::PublishIdentity(_)
-            | Request::PublishKeyPackages(_)
-            | Request::ClaimKeyPackage(_)
-            | Request::ClaimKeyPackages(_)
-            | Request::SubmitCommit(_)
-            | Request::GetCommits(_)
-            | Request::SendMessage(_)
-            | Request::GetHistory(_)
-            | Request::ClaimKeyringRequest(_)
-            | Request::GetWelcome(_)
-            | Request::GetAttestations(_)
-            | Request::GetPresence(_)
-            | Request::SetStatus(_)
-            | Request::GetStatuses(_)
-            | Request::JoinVoice(_)
-            | Request::GetVoice(_)
-            | Request::CreateUpload(_)
-            | Request::RemoveUpload(_)
-            | Request::OpenSet(_)
-            | Request::GetSets(_)
-            | Request::DropSet(_)
-            | Request::ClaimCommit(_)
-            | Request::GetSegments(_)
-            | Request::GetGroups(_)
-            | Request::CallPresence(_)
-            | Request::SendCallKeys(_)
-            | Request::SetWake(_)
-    )
-}
 
 /// Whether asking again for what the server refused with `code` is in vain.
 fn refuses_for_good(code: ErrorCode) -> bool {

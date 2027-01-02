@@ -16,7 +16,7 @@ import { refusalOf } from "../shared/refusal";
 import { hub } from "./hub";
 
 /// Calls this account's own server's account API.
-export async function account(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Response> {
+export async function account(method: string, path: string, body?: unknown): Promise<Response> {
   const token = saved?.token;
   if (!token) throw new Problem("Sign in again on this device to use friends.");
   // The old home of an account that moved keeps nothing new of it.
@@ -24,7 +24,7 @@ export async function account(method: string, path: string, body?: unknown, head
   if (moved && method !== "GET") {
     throw new Problem(`Your account moved to ${moved.address}. Sign in there to keep using it on this device.`);
   }
-  return hub.authed(token, method, path, body, headers);
+  return hub.authed(token, method, path, body);
 }
 
 /// A home's answer to a lookup that names nobody, as against none.
@@ -61,9 +61,8 @@ export async function answerOf(address: string, fresh = false): Promise<Found> {
   let response: Response | null;
   try {
     response = await hub.published(domain, "id", name, fresh);
-  } catch (error) {
-    // The home's own words, where it is the one that can't be asked.
-    throw error instanceof Problem ? error : away();
+  } catch {
+    throw away();
   }
   if (!response) throw away();
   if (response.status === 404) throw new Unknown(`No one has the address ${text}.`);

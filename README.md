@@ -55,8 +55,8 @@ Caddy (for HTTPS).
   encrypted messages only in the channels they are granted; a script or a
   monitoring tool posts through one with `moose-bot post`. See
   [docs/bots.md](docs/bots.md).
-- **Friends.** Add a friend on any server by their address
-  (`name@chat.example`), then message them and call them. Group
+- **Friends.** Add a friend by their address (`name@chat.example`), on your
+  server or on one your app is signed in to, then message them and call them. Group
   conversations hold up to 10 people, who can each rename the group, add
   friends and leave; a friend added can read what was written before.
   Verify a contact by a safety number you both see the same.
@@ -228,10 +228,9 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   shows a notification for that, which you can hide. It uses some battery, and
   your server sees the phone's network address all day, and so roughly where it
   is. Some phones end such connections to save power: Moose asks to be left alone
-  there. You can have an app such as ntfy deliver them instead. If the phone
-  loses its network, messages from a conversation on another server may not
-  notify you for up to two minutes. A notification stays there until you open
-  Moose, also if you read the message on another device.
+  there. You can have an app such as ntfy deliver them instead. A notification
+  stays there until you open Moose, also if you read the message on another
+  device.
 - **"Appear offline" hides your status, not what you do.** Who sees you write,
   react or join a call knows that you are there. The servers know it too.
 - **A phone with Android 15 or newer shows you as offline** a few seconds

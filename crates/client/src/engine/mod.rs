@@ -44,13 +44,13 @@ pub struct Engine {
     device: Device,
     /// The calls this device is in, of which nothing reaches saved state.
     calls: call::Calls,
-    /// Sign-in, the server and space followed, and replica/relay state.
+    /// Sign-in, the server and space followed, and the replica read.
     session: crate::session::Session,
     /// What to do when two records of the log disagree.
     pub(crate) divergence: divergence::Divergence,
     /// Names keys and what members are called.
     names: crate::names::Names,
-    /// Who is online, their statuses, and the round trips they shared.
+    /// Who is online, and their statuses.
     presence: crate::presence::Presence,
     /// The outbox: sealed sending, and slow mode.
     outbox: crate::outbox::Outbox,
