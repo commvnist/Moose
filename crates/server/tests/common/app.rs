@@ -13,6 +13,16 @@ use crate::common::*;
 /// How long [`run`] waits for what a test expects.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// How long a server may take to start, a connection to open and a request to
+/// be answered: on a busy machine many times what they take alone.
+const ANSWERS_IN: Duration = Duration::from_secs(300);
+
+/// What `work` gives; fails where it takes longer than a test waits for it.
+async fn in_time<T>(what: &str, work: impl Future<Output = T>) -> T {
+    let over = tokio::time::timeout(ANSWERS_IN, work).await;
+    over.unwrap_or_else(|_| panic!("no answer in time: {what}"))
+}
+
 /// What a test answers a request with, if anything.
 pub type Answers = Box<dyn FnMut(&Request) -> Option<Reply> + Send>;
 
@@ -72,7 +82,8 @@ impl App {
     pub async fn connect(server: &TestServer, engine: Engine, ahead_ms: i64) -> Self {
         account_for_engine(&server.pool, &engine).await;
         let url = format!("ws://{}/v1/gateway", server.addr);
-        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let socket = in_time("a connection", tokio_tungstenite::connect_async(url)).await;
+        let (socket, _) = socket.unwrap();
         Self {
             engine: Box::new(engine),
             socket,
@@ -228,7 +239,7 @@ pub async fn run<const N: usize>(
             "not in time: {what}"
         );
         for app in &mut apps {
-            app.turn().await;
+            in_time(what, app.turn()).await;
         }
     }
 }
@@ -250,9 +261,8 @@ pub async fn say<const N: usize>(from: &mut App, channel: u64, body: &str, to: [
     let mut to = to;
     while !(from.heard(body) && to.iter().all(|app| app.heard(body))) {
         assert!(tokio::time::Instant::now() < deadline, "not heard: {body}");
-        from.turn().await;
-        for app in &mut to {
-            app.turn().await;
+        for app in std::iter::once(&mut *from).chain(to.iter_mut().map(|app| &mut **app)) {
+            in_time(body, app.turn()).await;
         }
     }
 }
@@ -268,7 +278,8 @@ pub async fn set_up_at(
     ahead_ms: i64,
     configure: impl FnOnce(&mut Config),
 ) -> (TestServer, Person, App, u64) {
-    let server = TestServer::start_configured(fresh_database().await, configure).await;
+    let start = async { TestServer::start_configured(fresh_database().await, configure).await };
+    let server = in_time("the server", start).await;
     let owner = Person::new();
     let intent = Intent::Found {
         claim_token: server.claim_token.clone().unwrap(),
