@@ -4,17 +4,19 @@
 import { Problem } from "../problem";
 import { changedVault, readPieces, replaceItem, type GivenVault, type OpenedVault, type Piece, type PieceHome, type Vault, type VaultItem, type Wraps } from "../shared/pieces";
 import { refusalOf } from "../shared/refusal";
+import { vaultAt } from "../shared/rehost";
 import { counterOf } from "../shared/vault";
 import { account_code, open_as_device, vault_cut, vault_id, vault_join } from "../wasm/moose_wasm.js";
 import { keysOf, ownInfo } from "./account";
 import { account } from "./friends";
 import { hub } from "./hub";
-import { saved } from "./state";
+import { here, saved } from "./state";
 
 export const VAULT = "/v1/account/vault";
 
-/// The items in `vault`, which `vaultKey` opens.
-export const openVault = (vaultKey: string, vault: Vault): OpenedVault => JSON.parse(vault_join(vaultKey, JSON.stringify(vault.pieces))) as OpenedVault;
+/// The items in `vault`, which `vaultKey` opens, with the account's server
+/// named as it is called now.
+export const openVault = (vaultKey: string, vault: Vault): OpenedVault => vaultAt(JSON.parse(vault_join(vaultKey, JSON.stringify(vault.pieces))) as OpenedVault, here());
 
 /// The texts of vault items, sealed in pieces.
 export function sealItems(vaultKey: string, texts: Record<string, string>): Piece[] {

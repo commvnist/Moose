@@ -4223,7 +4223,6 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 60_000 });
     const bobLog = bob.getByRole("log", { name: /^Messages in Alice/ });
     await expect(bobLog.getByText("ahoy")).toBeVisible({ timeout: 30_000 });
-    await expect(bobLog.locator("img.avatar").first()).toBeVisible({ timeout: 30_000 });
     await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
     const friends = bob.getByRole("region", { name: "Your friends" });
     await expect(friends.getByText("Out sailing")).toBeVisible({ timeout: 30_000 });
@@ -4243,7 +4242,8 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await expect(friends.locator(".status-mark.away")).toBeVisible({ timeout: 45_000 });
     await alice.mouse.move(300, 300);
     await expect(friends.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
-    await expect(friends.locator("img.avatar")).toBeVisible();
+    // Her picture is for members of the community, and he is none.
+    await expect(friends.locator("img.avatar")).toHaveCount(0);
     await screen(bob, "22-friend-profile");
 
     // Bob replaces his recovery key: this device still has the first, so
@@ -4634,6 +4634,86 @@ test("a device closed as soon as it has signed in writes when it is back, and re
   } finally {
     for (const context of contexts) await context.close();
     await end();
+  }
+});
+
+test("a server moves to another address, and its people sign in there to all they had", async ({ browser }) => {
+  test.skip(!CHROMIUM, "only Chromium can be told where a name without a port leads");
+  test.setTimeout(60_000);
+  const old = { domain: "was.localhost", port: PORT + 76, db: `${DB}_was` };
+  const there = { domain: "now.localhost", port: PORT + 77 };
+  const back = `${old.db}_back`;
+  const origin = `http://${old.domain}:${old.port}`;
+  const asks = (db: string, query: string) => execFileSync("psql", [databaseUrl(db), "-tAc", query]).toString().trim();
+  const renamed = (from: string, to: string) =>
+    execFileSync("psql", [process.env.MOOSE_TEST_DATABASE_URL!, "-qc", `DROP DATABASE IF EXISTS ${to} WITH (FORCE)`, "-c", `CREATE DATABASE ${to} TEMPLATE ${from}`]);
+  freshDatabase(old.db);
+  let server = await startServer(old.db, old.domain, old.port);
+  let closed: ChildProcess | null = null;
+  // Its address names no port.
+  const knowing = await browser.browserType().launch({ args: [`--host-resolver-rules=MAP ${there.domain}:80 127.0.0.1:${there.port}`] });
+  const { page } = await person(knowing);
+  try {
+    await enters(page, setupLink(old.db, old.domain, origin), "Quilting", "Quinn");
+    const code = await keptCode(page);
+    await send(page, "from before the move");
+    await expect(log(page).getByText("from before the move")).toBeVisible();
+
+    await page.getByRole("button", { name: "Community settings" }).click();
+    const settings = page.getByRole("dialog", { name: "Community settings" });
+    await settings.getByRole("button", { name: "Move…" }).click();
+    const names = page.getByRole("dialog", { name: "Move to another address" });
+    await names.getByLabel("New address").fill(there.domain);
+    const version = () => Number(asks(old.db, "SELECT coalesce(max(version), 0) FROM vault_pieces"));
+    await names.getByRole("button", { name: "Continue" }).click();
+    await approves(page, "Sign the address");
+    await expect(names).toHaveCount(0, { timeout: 30_000 });
+    await expect(settings).toContainText(`The server moves to ${there.domain}.`);
+    const before = version();
+    await expect.poll(version, { timeout: 30_000 }).toBeGreaterThan(before);
+
+    // Closed, with the other one not there yet.
+    const env = { ...process.env, MOOSE_DATABASE_URL: databaseUrl(old.db), MOOSE_DOMAIN: old.domain, MOOSE_WEB_DIR: "dist" };
+    await stop(server);
+    const said = execFileSync("../target/debug/moosed", ["where-to"], { env }).toString();
+    const file = `${mediaDir(old.db)}/where-to`;
+    writeFileSync(file, said.match(/^moved (\S+)$/m)![1]);
+    renamed(old.db, back);
+    closed = spawn("../target/debug/moosed", ["closed", file, String(old.port)], { env, stdio: "ignore" });
+    await expect.poll(() => fetch(`http://127.0.0.1:${old.port}/healthz`).then((r) => r.ok, () => false), { timeout: 20_000 }).toBe(true);
+    await page.reload();
+    await expect(page.getByRole("region", { name: "Your server moved" })).toContainText(`is moving to ${there.domain}, and isn't there yet`, { timeout: 30_000 });
+
+    asks(old.db, `UPDATE server_settings SET value = convert_to('${there.domain}', 'UTF8') WHERE name = 'domain'`);
+    server = await startServer(old.db, there.domain, there.port, { MOOSE_WEB_ORIGIN: `http://${there.domain}` });
+    await page.reload();
+    const moved = page.getByRole("heading", { name: `${old.domain} is now at ${there.domain}` });
+    await expect(moved).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Look at what is here" }).click();
+    await expect(log(page).getByText("from before the move")).toBeVisible();
+
+    // Somebody without an account is told too, by the server's word alone.
+    const stranger = await person(browser);
+    await stranger.page.goto(origin);
+    await expect(stranger.page.getByText(`It says that it goes on at ${there.domain}.`)).toBeVisible({ timeout: 30_000 });
+    await stranger.context.close();
+
+    // An older copy of it put back there gets nobody.
+    await stop(closed);
+    closed = await startServer(back, old.domain, old.port);
+    await page.reload();
+    await expect(moved).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: `Go to ${there.domain}` }).click();
+    await page.getByLabel("Sign-in name", { exact: true }).fill("quinn");
+    await page.getByRole("textbox", { name: "Password" }).fill("correct horse battery");
+    await signInCode(page, code);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(page).getByText("from before the move")).toBeVisible({ timeout: 20_000 });
+  } finally {
+    await knowing.close();
+    await stop(server);
+    if (closed) await stop(closed);
   }
 });
 

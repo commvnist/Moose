@@ -33,7 +33,7 @@ fn nothing() -> Outgoing {
 }
 
 fn pins() -> Outgoing {
-    Outgoing::Pins(pb::Content::default())
+    Outgoing::Pins(pb::Content::default(), [3; 16])
 }
 
 fn edit(target: u64, body: &str) -> pb::Content {
@@ -56,7 +56,7 @@ fn waiting(e: &Engine, channel: Id) -> Vec<String> {
             Outgoing::Text(t) if t.said().is_empty() => t.body().into(),
             Outgoing::Text(t) => t.said().into(),
             Outgoing::Control(_) => "control".into(),
-            Outgoing::Pins(_) => "pins".into(),
+            Outgoing::Pins(..) => "pins".into(),
             Outgoing::NamesKey => "names key".into(),
         })
         .collect()

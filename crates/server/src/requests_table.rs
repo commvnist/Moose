@@ -127,7 +127,9 @@ pub const fn of(request: &Request) -> Rule {
         // space it is in.
         Request::SetReportKey(_) => ANYBODY,
         // By who reads the channel, and who moderates it.
-        Request::GetReportKeys(_) | Request::SubmitReport(_) => MEMBERS,
+        Request::GetReportKeys(_) => MEMBERS,
+        // Only with no connection (`delivery/sealed/post.rs`), and refused here.
+        Request::SubmitReport(_) | Request::GetProfiles(_) => MEMBERS,
         Request::GetReports(_) | Request::CloseReport(_) => MEMBERS,
 
         // The account's: a conversation depends on no community.

@@ -70,11 +70,15 @@ pub enum Class {
     /// As [`Class::Read`], for all of a channel's messages and not for files:
     /// for who may read its history.
     ReadOlder,
+    /// The list of a channel's pinned messages, for who may manage its messages.
+    Pin,
     /// Opening a release set in one library channel.
     Publish,
     /// [`LARGE_TOKEN_BYTES`] of files for the release sets of one library
     /// channel.
     UploadLarge,
+    /// A report to the moderators (channel 0).
+    Report,
     /// A pass to open a line with. This one and those after it are an
     /// account's, for no space ([`Class::by_line`]).
     Line,
@@ -96,7 +100,7 @@ impl Class {
     pub fn is_for_space(self, space: u64) -> bool {
         match self {
             _ if self.by_line() => true,
-            Class::Upload | Class::Mention => true,
+            Class::Upload | Class::Mention | Class::Report => true,
             Class::Read => space != 0,
             _ => false,
         }
@@ -131,8 +135,10 @@ impl Class {
             Class::MentionAll => 6,
             Class::Read => 7,
             Class::ReadOlder => 8,
+            Class::Pin => 9,
             Class::Publish => 10,
             Class::UploadLarge => 11,
+            Class::Report => 12,
             Class::Line => 13,
             Class::Talk => 14,
             Class::Begin => 15,
@@ -152,8 +158,10 @@ impl Class {
             6 => Class::MentionAll,
             7 => Class::Read,
             8 => Class::ReadOlder,
+            9 => Class::Pin,
             10 => Class::Publish,
             11 => Class::UploadLarge,
+            12 => Class::Report,
             13 => Class::Line,
             14 => Class::Talk,
             15 => Class::Begin,

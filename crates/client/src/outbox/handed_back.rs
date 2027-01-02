@@ -17,7 +17,7 @@ impl Outbox {
         self.all()
             .filter_map(|(channel, o)| match o {
                 Outgoing::Text(text) => self.as_unsent(me, channel, text),
-                Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
+                Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => None,
             })
             .collect()
     }

@@ -317,7 +317,9 @@ impl Onward {
             | PbChange::CreateWebhook(_)
             | PbChange::RotateWebhook(_)
             | PbChange::DeleteWebhook(_) => Vec::new(),
-            PbChange::CreateCategory(_) | PbChange::RevokeInvite(_) => {
+            PbChange::CreateCategory(_)
+            | PbChange::RevokeInvite(_)
+            | PbChange::NewAddress(_) => {
                 all(vec![Some(Undue::Else(*author))])
             }
             PbChange::Join(_) => all(vec![

@@ -30,6 +30,10 @@ const NEW_TEXTS: Texts = Texts {
 const MENTIONS: f64 = 40.0;
 const NEW_MENTIONS: f64 = 12.0;
 
+/// PIN tokens a member gets an hour beyond the free ones: each is a list that
+/// stays until the channel goes.
+const PINS: f64 = 60.0;
+
 /// Texts an account sends in an hour in all its conversations together, and how
 /// many conversations it starts and items it puts into inboxes in a day.
 const TALKS: f64 = 600.0;
@@ -62,6 +66,11 @@ pub(crate) struct Texts {
 /// The units of text a person gets; fewer where they are `new`.
 pub(crate) fn texts(new: bool) -> Texts {
     if new { NEW_TEXTS } else { TEXTS }
+}
+
+/// How many PIN tokens a member who may pin gets in `space`.
+pub(crate) fn pins(space: u64) -> Allowance {
+    Allowance::in_space(What::Pins, space, PINS)
 }
 
 /// How many mention tokens a member gets in `space`; fewer where they are

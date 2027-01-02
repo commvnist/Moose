@@ -457,7 +457,7 @@ machine, and a full disk; with their names it runs only those
   and messages that mention someone. The server does learn which members
   and roles a message names, so that it can notify them, and how large
   its files are, roughly. It is told the sender in a channel with slow
-  mode, of a pin, when an app
+  mode, when an app
   asks for a channel's keys or a part of the member list's log or passes them
   on (which it keeps no record of), and where it gives the app no way to
   send without and you say that it may be told. By the time and the
@@ -473,8 +473,9 @@ machine, and a full disk; with their names it runs only those
   so where slow mode is on. Where it is off the app asks you first, also for a
   file and for a deletion, and you can have it wait. Every app asks for what it
   sends with in the same amounts at the same kind of moments, so that doesn't
-  tell who is about to write. Pin lists and what bots post keep their
-  sender.
+  tell who is about to write. What bots post keeps its
+  sender. Who pins or reports a message, and whose profiles an app fetches, goes
+  to the server without a name too.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't

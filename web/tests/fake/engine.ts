@@ -178,7 +178,7 @@ class Engine {
     this.out.push(bytes({ acts: JSON.parse(action), ...(by ? { by } : {}) }));
   }
   takes_approval(action: string) {
-    return ["createRole", "offerCommunity", "nameDeputy"].includes(JSON.parse(action).kind);
+    return ["createRole", "offerCommunity", "nameDeputy", "newAddress"].includes(JSON.parse(action).kind);
   }
   take_account() {}
   account_of(): string | undefined {
@@ -186,6 +186,11 @@ class Engine {
   }
   set_sealed_sending() {}
   set_profile_key() {}
+  /// Whose profiles were asked for, a list a request.
+  profilesAsked: string[][] = [];
+  load_profiles(ids: string[]) {
+    this.profilesAsked.push(ids);
+  }
   set_own_name() {}
   set_secrets() {}
   /// The channel said to be open last, and how often the machine's state was
@@ -227,6 +232,11 @@ class Engine {
   disconnected() {}
   open_space() {}
   tick() {}
+  /// What a test has the owner's word of a move come to (`movesTo`).
+  moved_to() {
+    const to = (globalThis as { movesTo?: object }).movesTo;
+    return to && JSON.stringify(to);
+  }
   /// The keys it had, and those handed to it.
   epoch_keys() {
     return `{"of":"${this.space}"}`;
@@ -446,9 +456,9 @@ export default async () => {
 /// else that they are this account's, with this device alone.
 const accountOf = (account: string) => ({
   ...{ id: "me", hex: "me", number: 0, head: "", madeAt: 1, bot: false },
-  devices: [{ device: "device", label: "", addedAt: 1, letInBy: null, gone: null }],
+  devices: [{ device: "device", label: "", kind: "browser", addedAt: 1, letInBy: null, gone: null }],
   ways: { password: "public of an export key", recovery: "public of my key" },
-  ...{ waiting: null, byPassword: null, owesRenewal: false, vaultId: "id of a vault key", kept: "", ahead: false },
+  ...{ waiting: null, byPassword: null, owesRenewal: false, browserAt: null, vaultId: "id of a vault key", kept: "", ahead: false },
   ...(globalThis as { accounts?: Record<string, object> }).accounts?.[account],
 });
 /// Counts itself (`accountsRead`), where the worker's code can reach.
@@ -467,6 +477,9 @@ export const account_reaches = (account: string, number: number, head: string) =
 };
 /// The account goes on in steps of which a test may say more (`out`).
 export const sign_out_step = () => JSON.stringify({ step: "a step", account: "out" });
+/// A closed server's answer is the address, and a good answer of the new one "yes".
+export const says_it_moved = (moved: Uint8Array) => new TextDecoder().decode(moved);
+export const is_there = (_moved: Uint8Array, _asked: Uint8Array, answer: Uint8Array) => new TextDecoder().decode(answer) === "yes";
 export const sign_in = () => "a signature";
 export const way_order = () => "an order";
 /// One with a "?" in it is mistyped.

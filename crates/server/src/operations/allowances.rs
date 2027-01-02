@@ -55,6 +55,7 @@ pub(crate) enum What {
     Begun = 24,
     InboxItems = 25,
     Wakes = 26,
+    Pins = 27,
 }
 
 impl What {

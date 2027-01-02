@@ -42,6 +42,12 @@ const MAX_PLACE_ASKS: usize = 4;
 /// them ([`Of::Lines`]): as many as it may have connections, and for the same
 /// reason. An app keeps none over a reload.
 pub const LINES_PER_PERIOD: u32 = 32;
+/// REPORT tokens a member gets in a period, and no more: what bounds the
+/// reports they file, as nobody can say afterwards whose one was.
+pub const REPORTS_PER_PERIOD: u32 = 10;
+/// The same of a period in which tokens ended: those of before are good for
+/// nothing, so as many are given anew, up to this.
+pub const REPORTS_PER_PERIOD_AT_MOST: u32 = 30;
 /// What somebody was given in one period, held until the transaction ends: three
 /// numbers for each channel and class, which are those two and how many of
 /// them were free; for SEND how many units of text there were in the channel,
@@ -95,6 +101,8 @@ impl Given {
             Class::Send | Class::SendFiles | Class::Mention => return 0,
             Class::Line => LINES_PER_PERIOD,
             Class::Upload => 2 * UPLOADS_FETCHED,
+            // Every app fetches two at a time.
+            Class::Pin => 2 * FREE_FETCHES,
             _ if class.is_pass() => FREE_PASSES_PER_PERIOD,
             _ => FREE_FETCHES,
         };
@@ -121,6 +129,26 @@ impl Given {
             *here += units;
         }
         fits
+    }
+
+    /// Whether `count` REPORT tokens may be given still; counts them as given.
+    /// `after` rises each time tokens end.
+    fn reports(&mut self, after: u64, count: u32) -> bool {
+        let class = i64::from(Class::Report.to_u32());
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        let given = |of: Option<i64>| -> i64 {
+            let rows = self.0.chunks_exact(3);
+            let rows = rows.filter(|g| g[1] == class && of.is_none_or(|of| g[0] == of));
+            rows.map(|g| g[2]).sum()
+        };
+        let count = i64::from(count);
+        if given(Some(after)) + count > i64::from(REPORTS_PER_PERIOD)
+            || given(None) + count > i64::from(REPORTS_PER_PERIOD_AT_MOST)
+        {
+            return false;
+        }
+        self.0.extend([after, class, count]);
+        true
     }
 
     async fn keep(
@@ -158,6 +186,8 @@ fn charged_in(class: Class) -> u8 {
         Class::Inbox => 10,
         Class::Wake => 11,
         Class::ReadTalk => 12,
+        Class::Pin => 13,
+        Class::Report => 14,
     }
 }
 
@@ -185,10 +215,12 @@ pub(crate) async fn count_text(
 
 /// Counts and charges what `member` is given for the batches asked of each
 /// `(class, channel, count)`, and says which they get, or how long they wait.
+/// `after` rises each time tokens end.
 async fn pay(
     app: &App,
     member: &PublicKey,
     (space, now, new): (u64, u64, bool),
+    after: u64,
     batches: &[Option<(Class, u64, u32)>],
 ) -> Result<Vec<Result<(), Wait>>, ServerError> {
     let mut paid = vec![Err(Wait(0)); batches.len()];
@@ -204,6 +236,11 @@ async fn pay(
     let mut tx = app.pool.begin().await?;
     let mut given = Given::of(&mut tx, member, space, token::period(now)).await?;
     for (at, (class, channel, count)) in asked {
+        if class == Class::Report {
+            // Those that end give others: how long it takes isn't known.
+            paid[at] = given.reports(after, count).then_some(()).ok_or(Wait(0));
+            continue;
+        }
         let free = given.free(class, channel, count);
         let charged = count - free;
         if charged == 0 {
@@ -246,9 +283,14 @@ async fn pay(
                 let taken = app.media.charge_large(&mut tx, member, charged).await?;
                 taken.then_some(()).ok_or(Wait(0))
             }
+            Class::Pin => {
+                let pins = fair_use::pins(space);
+                pins.take_or_wait(&mut tx, member, amount).await?
+            }
             Class::Control => stored.take_or_wait(&mut tx, member, bytes).await?,
-            // Never here: [`pay_by_line`].
-            Class::Line
+            // Never here: counted above, and [`pay_by_line`].
+            Class::Report
+            | Class::Line
             | Class::Talk
             | Class::Begin
             | Class::Inbox
@@ -342,6 +384,22 @@ async fn entitled(
                     .is_member_device_of(&session.identity, &session.device)
                     .await
                 && !community.timed_out(&session.identity, now).await
+        }
+        Class::Pin => {
+            app.delivery
+                .may_send(community, session, channel, now)
+                .await
+                && community
+                    .channel_permissions(&session.identity, channel, now)
+                    .await
+                    .contains(Permissions::MANAGE_MESSAGES)
+        }
+        // Also of who is timed out: they may be the one who is harassed.
+        Class::Report => {
+            channel == 0
+                && community
+                    .is_member_device_of(&session.identity, &session.device)
+                    .await
         }
         Class::MentionAll => {
             app.delivery
@@ -537,7 +595,9 @@ pub(crate) async fn issue(
         vec![Ok(()); entitled_to.len()]
     } else {
         let new = community.is_new(&session.identity, now).await;
-        pay(app, &session.identity, (space, now, new), &entitled_to).await?
+        let after = rights.saturating_add(ended);
+        let of = (space, now, new);
+        pay(app, &session.identity, of, after, &entitled_to).await?
     };
     let publishes = !g.places.is_empty()
         && community
@@ -675,5 +735,30 @@ mod tests {
         assert_eq!(given.free(Class::Control, 1, 1), 0);
         assert_eq!(given.free(Class::Upload, 0, 64), 16);
         assert_eq!(given.free(Class::Send, 1, 8), 0, "counted, never free");
+    }
+
+    #[test]
+    fn eleventh_report_is_refused() {
+        let mut given = Given(vec![]);
+        assert!(!given.reports(5, 64), "more than there are is none");
+        for _ in 0..REPORTS_PER_PERIOD {
+            assert!(given.reports(5, 1));
+        }
+        assert!(!given.reports(5, 1));
+        // What else they are given is counted apart.
+        assert_eq!(given.free(Class::Control, 5, 9), FREE_FETCHES);
+        assert!(!given.reports(5, 1));
+    }
+
+    #[test]
+    fn reports_start_anew_where_tokens_ended_but_not_for_ever() {
+        let mut given = Given(vec![]);
+        // More at once than there are is none at all.
+        assert!(!given.reports(5, REPORTS_PER_PERIOD + 1));
+        for after in 5..8 {
+            assert!(given.reports(after, REPORTS_PER_PERIOD), "{after}");
+            assert!(!given.reports(after, 1), "{after}");
+        }
+        assert!(!given.reports(8, 1), "as many as there are in an hour");
     }
 }

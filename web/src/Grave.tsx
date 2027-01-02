@@ -32,6 +32,16 @@ const WORDS: Record<GraveKind, { title: string; about: string; act: string }> = 
     about: "Nobody else can then start over for you. Your password shows that it's you.",
     act: "End it",
   },
+  newAddress: {
+    title: "Move the server there?",
+    about: "Everybody's app goes to this address once the server here is closed. Your password shows that it's you who says so, and not just someone with your device or the server.",
+    act: "Sign the address",
+  },
+  sameAddress: {
+    title: "Stay at this address?",
+    about: "Nobody's app goes to the other one then. Your password shows that it's you.",
+    act: "Stay here",
+  },
   startOver: {
     title: "Start over with your password",
     about: "Everybody's app then follows what you chose. Your password shows that it's you.",

@@ -74,16 +74,22 @@ fn run(machine: &Machine, seen: &mut Seen) -> Done {
     let stands = if store.state().wanted == Wanted::Running {
         keep_running(machine, &mut store, &settings)
     } else {
-        keep_stopped(machine, &store)
+        keep_stopped(machine, &store, &settings)
     };
     let cleared = clear(machine, &lock, &mut store);
     let started = start_work(machine, &mut store, &settings);
     stands.and(cleared).and(started)
 }
 
-fn keep_stopped(machine: &Machine, store: &Store) -> Done {
+fn keep_stopped(machine: &Machine, store: &Store, settings: &Settings) -> Done {
     // A backup of a stopped server that was cut off ends by itself what it woke.
-    if !store.state().backup.woke && run::any_runs(&machine.docker.parts()?) {
+    if store.state().backup.woke {
+        return Ok(());
+    }
+    if store.state().wanted == Wanted::Moved {
+        return run::stand_closed(machine, settings);
+    }
+    if run::any_runs(&machine.docker.parts()?) {
         run::stop(machine, true)?;
     }
     Ok(())
@@ -151,6 +157,7 @@ fn clear(machine: &Machine, lock: &locks::Lock, store: &mut Store) -> Done {
         places.page().join("index.html"),
         places.asked().join("backup"),
         places.asked().join("update"),
+        places.where_to(),
         told::place(machine),
     ];
     for half in halves {

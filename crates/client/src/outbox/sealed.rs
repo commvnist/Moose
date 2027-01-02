@@ -11,10 +11,11 @@
 //! `/v1/sealed` ([`Engine::take_sealed`]) and whose answer it feeds back as
 //! any frame ([`Engine::receive_sealed`]). Files are uploaded the same way, each
 //! known to the server by a secret only this device holds, and a text that
-//! mentions people shows one more token, for waking them. Pins go on the
-//! connection, signed in, and so do texts where the log has slow mode, as
-//! the channel says all the time. Anything else that can't go sealed waits for
-//! the person to say that it goes with their name
+//! mentions people shows one more token, for waking them. Texts go on the
+//! connection, signed in, where the log has slow mode, as the channel says all
+//! the time. A pin list, which a person's app sends sealed or not at all, and a
+//! report are told of where they can't go. Anything else that can't go sealed
+//! waits for the person to say that it goes with their name
 //! ([`Engine::held_for_signed`]), or for tokens.
 
 use moose_core::community::{ChannelKind, Community, Id};
@@ -171,6 +172,27 @@ pub(crate) enum TextPlan {
     Ask(Option<Lacks>),
 }
 
+/// What [`Engine::pins_plan`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PinsPlan {
+    Sealed,
+    /// As a bot's, which has nobody to hide.
+    Signed,
+    /// For the tokens being fetched, or for entries still to be read.
+    Wait,
+    /// The server gives no tokens for it, and it would tell who pins.
+    Never,
+}
+
+/// What a report shows beside its token.
+pub(crate) enum ReportPass {
+    With(Box<pb::TokenPayment>),
+    /// Once this device has what it takes.
+    Later,
+    /// It can't be sent, and why.
+    Never(&'static str),
+}
+
 /// What [`Engine::deletion_plan`] found.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DeletionPlan {
@@ -217,6 +239,7 @@ impl Outbox {
             Request::SendMessage(m) => m.send_id.clone(),
             Request::CreateUpload(c) => c.read_hash.clone(),
             Request::RemoveUpload(r) => r.blob.clone(),
+            Request::SubmitReport(r) => r.body.clone(),
             Request::OpenSet(o) => o.set.clone(),
             // Whatever is read, as it says the same of the way there.
             _ => Vec::new(),
@@ -427,6 +450,66 @@ impl Outbox {
                 }
             }
         }
+    }
+
+    /// How a pin list that takes `count` tokens goes out of `channel` now.
+    pub(crate) fn pins_plan(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        channel: Id,
+        count: usize,
+    ) -> PinsPlan {
+        let Some(c) = around.community() else {
+            return PinsPlan::Wait;
+        };
+        if !self.sealing.on || c.is_bot(&around.seen.me) {
+            return PinsPlan::Signed;
+        }
+        if !self.seals_deletions(around, channel) {
+            return PinsPlan::Never;
+        }
+        match self.held_plan(around, out, channel, Class::Pin, count) {
+            Held::Yes => PinsPlan::Sealed,
+            Held::Coming => PinsPlan::Wait,
+            Held::Lacking if c.rights < self.sealing.rights => PinsPlan::Wait,
+            Held::Lacking | Held::Later(_) => PinsPlan::Never,
+        }
+    }
+
+    /// The pass that a report of a message in `channel` shows, where a token
+    /// for it is held too.
+    pub(crate) fn report_pass(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        channel: Id,
+    ) -> ReportPass {
+        if around.session.space() != 0 {
+            return ReportPass::Never("Only messages in a server's channels can be reported.");
+        }
+        match self.holds_report_token(around) {
+            Some(true) => {}
+            None => return ReportPass::Later,
+            Some(false) => {
+                return ReportPass::Never(
+                    "The server takes no more reports from you for now, so this wasn't sent. Try again in an hour.",
+                );
+            }
+        }
+        match self.reads_with(around, out, channel) {
+            super::passes::Reads::With(pass) => ReportPass::With(pass),
+            super::passes::Reads::Later => ReportPass::Later,
+            super::passes::Reads::Never => {
+                ReportPass::Never("You can't read this channel any more, so this wasn't sent.")
+            }
+        }
+    }
+
+    /// The server took the token or the pass of a report no longer.
+    pub(crate) fn report_stale(&mut self) {
+        self.sealing.clear_wallet();
+        self.passes.forget();
     }
 
     /// How long `content` is once it is sealed, or a little longer, never less:
@@ -749,6 +832,7 @@ impl Outbox {
             Request::CreateUpload(c) => c.payment.is_some() || !c.set.is_empty(),
             Request::RemoveUpload(r) => !r.attach_secret.is_empty(),
             Request::GetHistory(h) => h.pass.is_some(),
+            Request::SubmitReport(_) | Request::GetProfiles(_) => true,
             Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => true,
             _ => false,
         }

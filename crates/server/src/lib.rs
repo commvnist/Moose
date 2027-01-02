@@ -34,7 +34,7 @@ pub mod operations;
 pub(crate) use operations::allowances;
 #[doc(hidden)]
 pub use operations::allowances::mark as counted_as;
-pub use operations::{asks, budget, card, config, health, host, limits, trouble, upkeep};
+pub use operations::{asks, budget, card, config, health, host, limits, moved, trouble, upkeep};
 pub mod presence;
 pub use presence::status;
 pub mod reports;
@@ -517,11 +517,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/.well-known/moose/account/{id}", get(changes::by_id))
         .route(
             "/v1/account/profile",
-            put(profile::put).layer(axum::extract::DefaultBodyLimit::max(
-                profile::MAX_PROFILE_BYTES,
-            )),
+            put(profile::put)
+                .get(profile::own)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    profile::MAX_PROFILE_BYTES,
+                )),
         )
-        .route("/.well-known/moose/profile/{id}", get(profile::get))
         .route("/v1/invite", post(making::invite_preview))
         // Sealed files: uploads by a one-time token, fetches by the file's
         // read secret.
@@ -532,6 +533,10 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/.well-known/moose/server", get(card::card))
+        .route(
+            "/v1/holds",
+            post(moved::holds).layer(axum::extract::DefaultBodyLimit::max(moved::MOST_ASKED)),
+        )
         // Sealed sending: community requests paid with tokens, no session.
         .route(
             "/v1/sealed",

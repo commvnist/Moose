@@ -30,6 +30,7 @@ use super::wallet::WINDOW_MS;
 use super::{Around, Outbox};
 use crate::out::Out;
 use crate::random_below;
+use crate::requests::ANY_CHANNEL;
 
 /// How long after passes were asked for they may be again (ms), and twice that
 /// for each time the server took none of them since, up to some number.
@@ -121,7 +122,12 @@ impl Passes {
         scope.map(|s| (s.recent, Class::Read))
     }
 
+    /// What messages of `channel` are read with, or the profiles of members, for
+    /// [`ANY_CHANNEL`].
     fn for_messages(&self, channel: Id) -> Option<Key> {
+        if channel == ANY_CHANNEL {
+            return self.for_files(channel);
+        }
         let scope = self.scopes.get(&channel)?;
         Some(match scope.older {
             Some(older) => (older, Class::ReadOlder),
@@ -143,6 +149,11 @@ impl Passes {
     fn next_ask(&self) -> u64 {
         let wait = READ_EVERY_MS << self.refused.min(DOUBLED_AT_MOST);
         self.asked_ms.map_or(0, |at| at + wait)
+    }
+
+    /// None of those held is shown any more.
+    pub(super) fn forget(&mut self) {
+        self.held.clear();
     }
 
     /// What is under way goes with the connection, and what the server refused
@@ -254,7 +265,8 @@ impl Outbox {
         }
     }
 
-    /// What messages of `channel`, in the community, are asked for with now.
+    /// What messages of `channel`, in the community, are asked for with now, or
+    /// the profiles of its members, for [`ANY_CHANNEL`].
     pub(crate) fn reads_with(&mut self, around: &Around<'_>, out: &mut Out, channel: Id) -> Reads {
         self.look_at_scopes(around);
         let Some(key) = self.passes.for_messages(channel) else {
@@ -578,8 +590,10 @@ mod tests {
     use moose_proto::v1::{client_frame::Request, community_entry::Change};
 
     use super::*;
+    use crate::Event;
     use crate::names::names_keys::Read;
     use crate::{Pending, Reply};
+    use moose_core::keys::PublicKey;
     use moose_core::testing::Person;
 
     const HOUR_MS: u64 = tokens::PERIOD_SECONDS * 1000;
@@ -893,6 +907,106 @@ mod tests {
         let both = |&c: &Id| [(c, Class::Read), (c, Class::ReadOlder)];
         assert_eq!(asked, channels.iter().flat_map(both).collect::<Vec<_>>());
         assert_eq!(all(2).1, asked);
+    }
+
+    /// What is posted now but pages, with the engine's ids.
+    fn sent(r: &mut Read) -> Vec<(u64, Request)> {
+        r.e.pump();
+        let frames = r.e.take_sealed().into_iter().map(|(id, frame)| {
+            let frame = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+            (id, frame.request.unwrap())
+        });
+        frames.collect()
+    }
+
+    #[test]
+    fn profiles_are_asked_for_by_the_pass_of_whichever_channel() {
+        let key = TokenKey::generate();
+        let mut r = reads(1);
+        let (who, now_ms) = (Person::new().id(), r.e.now_ms());
+        r.e.load_profiles(vec![who], now_ms);
+        assert!(sent(&mut r).is_empty(), "not before there is a pass");
+        given(&mut r, &key, true);
+        let asked = sent(&mut r);
+        let [(id, Request::GetProfiles(p))] = &asked[..] else {
+            panic!("{asked:?}");
+        };
+        let pass = p.pass.as_ref().unwrap();
+        assert_eq!((pass.channel, pass.older), (r.channel, false));
+        // A void pass has it asked again, by itself.
+        answered(&mut r, *id, refusal(pb::ErrorCode::StaleToken));
+        given(&mut r, &key, true);
+        let at = r.e.next_wakeup().unwrap();
+        r.e.tick(at);
+        given(&mut r, &key, true);
+        let (id, _) = sent(&mut r).pop().expect("asked again");
+        let profile = |of: PublicKey| pb::AccountProfile {
+            account: of.to_vec(),
+            sealed: vec![1],
+        };
+        r.e.events_mut().clear();
+        let profiles = vec![profile(who), profile(Person::new().id())];
+        answered(&mut r, id, Reply::Profiles(pb::Profiles { profiles }));
+        let came = Some(vec![(who, vec![1])]);
+        let told = Event::Profiles {
+            asked: vec![who],
+            came,
+        };
+        assert_eq!(*r.e.events_mut(), [told]);
+    }
+
+    /// A report says nothing on the connection, and goes once what every app
+    /// fetches has come. Lost on the way, it goes again the same.
+    #[test]
+    fn a_report_goes_with_a_token_that_was_not_asked_for_it() {
+        let key = TokenKey::generate();
+        let mut r = reads(0);
+        r.e.set_sealed_sending(true);
+        let channel = r.channel;
+        let filing = crate::messages::filing::Filing::on(channel);
+        r.e.filings().push(filing, b"?".to_vec());
+        // Started for the second time in this hour: not at once.
+        r.e.outbox_mut().sealing.fetched_in = tokens::period(r.e.now());
+        r.e.sealing_tick();
+        let asks_keys =
+            |(_, request): &(u64, Request)| matches!(request, Request::GetReportKeys(_));
+        assert!(sent(&mut r).is_empty());
+        assert!(!r.requests().iter().any(asks_keys));
+        let at = r.e.now_ms() + WINDOW_MS;
+        r.e.tick(at);
+        let asked = given(&mut r, &key, true);
+        assert!(
+            asked.contains(&(0, Class::Report)) && asked.len() > 3,
+            "{asked:?}"
+        );
+        let owner = r.owner_key();
+        let keys = vec![moose_core::report::report_key(&owner.device)];
+        let keys = Reply::ReportKeys(pb::ReportKeys { keys });
+        r.answer(|p| matches!(p, Pending::ReportKeys), keys);
+        let first = sent(&mut r);
+        let [(id, Request::SubmitReport(report))] = &first[..] else {
+            panic!("{first:?}");
+        };
+        assert!(report.payment.is_some() && report.pass.is_some());
+        r.e.sealed_unposted(*id, at);
+        let wakes = r.e.next_wakeup().unwrap();
+        r.e.tick(wakes);
+        let again = sent(&mut r);
+        assert_eq!(again[0].1, first[0].1);
+        answered(&mut r, again[0].0, Reply::Ok(Default::default()));
+        let (_, events) = r.e.take();
+        let reported = |e: &Event| matches!(e, Event::Reported { reached: 1, .. });
+        assert!(events.iter().any(reported), "{events:?}");
+
+        // The next has no token left, and asks for none alone.
+        let filing = crate::messages::filing::Filing::on(channel);
+        r.e.filings().push(filing, b"?".to_vec());
+        assert!(sent(&mut r).is_empty());
+        assert!(given(&mut r, &key, true).is_empty());
+        let at = r.e.now_ms() + WINDOW_MS;
+        r.e.tick(at);
+        assert_eq!(given(&mut r, &key, true), asked);
+        assert_eq!(sent(&mut r).len(), 1);
     }
 
     /// What is posted leaves no gap in the numbers that the server sees.

@@ -80,6 +80,13 @@ or before isn't carried over by it: install anew.
 
 ### Added
 
+- **A server can move to another address.** The owner names it in the
+  community's settings and signs with their password or recovery key, and the
+  server moves with `moose export` and `moose import --new-address`. Everybody's
+  app then finds the new address by itself, and goes only where the owner signed
+  and the same server answers. Each device signs in there once more, so have your
+  password and account code, or your recovery key, at hand
+  ([docs/self-hosting.md](docs/self-hosting.md#move-to-another-address)).
 - **The server is backed up each hour,** always encrypted. An install shows the
   key that opens the backups and asks for it back before anything starts.
 - **A change that is cut off is finished or undone by itself,** at whatever
@@ -139,6 +146,13 @@ or before isn't carried over by it: install anew.
   many hours it is backed up) and `MOOSE_UPDATE_TIME` (when new versions are
   installed at night) take the place of `MOOSE_BACKUP_TIME`, and
   `MOOSE_COPY_EVERY` says how often backups are copied to your other machine.
+
+- **Your list of devices says which are browsers,** and when a browser was last
+  signed in or given your password. Its page comes from your server, which could
+  have read there what you typed. Change your password in the app, and that is
+  over. A device signed in by one that has left since says so too, and the
+  desktop and Android apps name themselves in the list, not the browser inside
+  them.
 
 ### Changed
 
@@ -261,7 +275,15 @@ or before isn't carried over by it: install anew.
 - **The server no longer keeps who wrote a community's text,** also where it was
   sent signed in: in slow mode, over the hourly limit, or for want of another
   way. It kept that for 7 days before, and in slow mode as long as the message.
-  Pin lists and bots are as they were.
+  Bots are as they were.
+- **The server isn't told any more who pins or reports a message, or whose
+  profile you look at.** The app does all three without your name. By the time
+  and the network address somebody who controls the server can still guess:
+  [What the server knows](docs/what-the-server-knows.md#reports) says how.
+- **Pictures and descriptions are for members of the community alone.** Friends
+  and people in a conversation who aren't in it see your name without them.
+- **A moderator sees who really signed a reported message,** and is told where
+  the message claims to be somebody else's.
 - **The server no longer knows who publishes in a library.** Releases are opened,
   uploaded and published without saying who does it, and the server keeps no
   name with them. By the time and the network address whoever runs it can often

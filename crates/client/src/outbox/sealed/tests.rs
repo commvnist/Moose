@@ -66,6 +66,54 @@ fn a_text_over_the_limit_waits_and_goes_by_itself() {
     assert_eq!(again.send_id, first.send_id);
 }
 
+/// The owner, who pins `what` with sealed sending on.
+fn pinning() -> (Read, u64, u64) {
+    let mut r = Read::owned();
+    r.e.outbox_mut().sealing.on = true;
+    let hour = tokens::period(r.e.now()) + 1;
+    at(&mut r, hour, 1800);
+    let (head, channel) = (r.log().head_sequence, r.channel);
+    let pins = Outgoing::Pins(pb::Content::default(), [5; 16]);
+    r.e.outbox_mut().queue_mut(channel).push_back(pins);
+    (r, hour, head)
+}
+
+#[test]
+fn pins_go_with_tokens_of_their_own_and_never_signed_in() {
+    let key = TokenKey::generate();
+    let (mut r, hour, head) = pinning();
+    let (ch, rights) = (r.channel, r.log().rights);
+    assert!(r.send_queued(head).is_none(), "they wait for tokens");
+    let asked = r.e.outbox().sealing.fetching.as_ref().expect("it asked");
+    let pins = |(of, class, _): &(Id, Class, Blinded)| (*of, *class) == (ch, Class::Pin);
+    assert!(asked.iter().any(pins));
+    answer(&mut r, &key, hour, rights);
+    assert!(r.send_queued(head).is_none(), "nothing goes signed in");
+    let posted = r.e.take_sealed().pop().expect("they go sealed").1;
+    let frame = pb::ClientFrame::decode(posted.as_slice()).unwrap();
+    let Some(Request::SendMessage(sent)) = frame.request else {
+        panic!("no pins");
+    };
+    assert!(sent.pins && sent.payment.is_some());
+    assert_eq!(sent.send_id, [5; 16]);
+
+    // The server doesn't take the tokens: it isn't told who pins.
+    let refusal = pb::Error {
+        code: ErrorCode::NotPermitted.into(),
+        ..Default::default()
+    };
+    let sends = |p: &Pending| matches!(p, Pending::Send { .. });
+    r.e.events_mut().clear();
+    r.answer(sends, Reply::Error(refusal));
+    r.e.send_next(ch).unwrap();
+    let (_, events) = r.e.take();
+    assert!(r.e.take_sealed().is_empty());
+    assert!(r.e.outbox().front(ch).is_none());
+    let told =
+        |e: &Event| matches!(e, Event::Failed { message, .. } if message == crate::NOT_PINNED);
+    assert!(events.iter().any(told), "{events:?}");
+}
+
 /// A headline costs more than its bytes, and the app asks for that many.
 #[test]
 fn a_headline_asks_for_the_tokens_it_needs() {
@@ -1184,4 +1232,24 @@ fn who_had_all_of_an_hour_waits_and_is_told_how_long() {
     let until = r.e.now_ms() + 1_800_000;
     assert_eq!(r.e.outbox().held_until(ch, r.e.now_ms()), Some(until));
     assert!(r.e.outbox().sealing.fetching.is_none(), "nor asks again");
+}
+
+/// Pins are asked for as texts are: a device that made one more than half of
+/// those it held asks again at the next look, and for no other reason.
+#[test]
+fn pins_used_up_are_asked_for_at_a_look() {
+    let key = TokenKey::generate();
+    let (mut r, hour, _) = pinning();
+    r.e.set_signed_in(true);
+    r.e.set_member(true);
+    let (ch, rights) = (r.channel, r.log().rights);
+    r.e.outbox_mut().queue_mut(ch).clear();
+    r.e.sealing_tick();
+    assert!(fetched(&r).contains(&(ch, Class::Pin, 2)));
+    answer(&mut r, &key, hour, rights);
+    // A report's is not: that it was asked for would tell of the report.
+    assert!(r.e.outbox_mut().pay(0, Class::Report, 1).is_some());
+    assert!(r.e.outbox_mut().pay(ch, Class::Pin, 2).is_some());
+    looks(&mut r);
+    assert_eq!(fetched(&r), [(ch, Class::Pin, more_of(Class::Pin))]);
 }

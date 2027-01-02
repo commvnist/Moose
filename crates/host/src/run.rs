@@ -5,6 +5,7 @@ use crate::{
     fault::{Done, Fault, Kind},
     machine::{Access, Answer, Ask, Form, Health, Machine, Part, Project, Secret, Up},
     pipe::Bucket,
+    sets,
     settings::{self, Settings},
     time::Moment,
 };
@@ -15,10 +16,13 @@ pub const SERVER: &str = "moosed";
 pub const CALLS: &str = "livekit";
 pub const WEB: &str = "caddy";
 pub const FRONT: &str = "front";
+/// Answers in the place of a server that moved to another address, and says
+/// where to.
+pub const CLOSED: &str = "closed";
 
 /// In the order in which they stop: the server first, so that one that is cut
 /// off before that stopped nothing, and the database last.
-const PARTS: [&str; 5] = [SERVER, WEB, FRONT, CALLS, DATABASE];
+const PARTS: [&str; 6] = [SERVER, CLOSED, WEB, FRONT, CALLS, DATABASE];
 
 /// How long all of it may take to get well. A database that puts itself right
 /// after lost power, or is brought up to a new version, takes its time.
@@ -116,6 +120,7 @@ pub fn forget_button(machine: &Machine, name: &str) -> Done {
 fn make(machine: &Machine, project: &Project, settings: &Settings, wait: bool) -> Done {
     folders(machine)?;
     let docker = &machine.docker;
+    no_longer_closed(machine)?;
     let parts = docker.parts()?;
     let shares = settings::shares(settings);
     // It has port 443, which Caddy takes back where it isn't shared any more.
@@ -155,6 +160,7 @@ pub fn up_and_go(machine: &Machine, project: &Project, settings: &Settings) -> D
 /// All that nobody outside reaches.
 pub fn up_inside(machine: &Machine, project: &Project) -> Done {
     folders(machine)?;
+    no_longer_closed(machine)?;
     let how = Up {
         services: &[DATABASE, CALLS, SERVER],
         wait: Some(PATIENCE),
@@ -175,6 +181,48 @@ pub fn up_database(machine: &Machine, project: &Project) -> Done {
         ..Up::default()
     };
     machine.docker.up(project, &how)
+}
+
+/// It has the server's own name among the containers, so it goes before one runs.
+fn no_longer_closed(machine: &Machine) -> Done {
+    let parts = machine.docker.parts()?;
+    part(&parts, CLOSED).map_or(Ok(()), |closed| machine.docker.remove(&[&closed.id]))
+}
+
+/// What a server that moved leaves here: all of it stands still but what says
+/// where it went, if its owner said so, and the web server before that.
+pub fn stand_closed(machine: &Machine, settings: &Settings) -> Done {
+    let parts = machine.docker.parts()?;
+    let says = says_where(machine)?;
+    let front = settings::shares(settings).then_some(FRONT);
+    let needed: Vec<&str> = [CLOSED, WEB].into_iter().chain(front).collect();
+    let needed = if says { needed } else { Vec::new() };
+    let is_up = |service: &&str| part(&parts, service).is_some_and(|part| part.running);
+    let others = parts
+        .iter()
+        .filter(|part| !needed.contains(&part.service.as_str()))
+        .any(|part| any_runs(std::slice::from_ref(part)));
+    if others {
+        stop(machine, true)?;
+    } else if needed.iter().all(is_up) {
+        return Ok(());
+    }
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let how = Up {
+        services: &needed,
+        alone: true,
+        ..Up::default()
+    };
+    let project = sets::project(machine, &machine.places.current())?;
+    machine.docker.up(&project, &how)
+}
+
+/// Whether the owner named another address before this server was closed.
+pub fn says_where(machine: &Machine) -> Done<bool> {
+    let look = machine.files.look(&machine.places.where_to())?;
+    Ok(look.is_some_and(|look| look.form == Form::File && look.bytes > 0))
 }
 
 /// A part that hasn't answered for minutes, and runs for long enough.

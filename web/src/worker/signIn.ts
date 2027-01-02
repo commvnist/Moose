@@ -5,6 +5,7 @@
 
 import { Problem } from "../problem";
 import { passwordProblem } from "../password";
+import { inheriting, type Carried } from "../shared/carried";
 import type { AccountInfo, Vault, Wraps } from "../shared/pieces";
 import type { HomeScreen } from "../shared/protocol";
 import type { CalledEntry } from "../shared/ownName";
@@ -14,7 +15,7 @@ import { socialDefaults, type ListEntry, type Saved } from "../shared/store";
 import { indexOf, lacksAll, listingOf, olderIn, type Listing, type VaultSeen } from "../shared/vault";
 import { ShutOut, fetch } from "../shared/ways";
 import { come_in_step, login_name, new_device, public_key_of, seal_to_device, secrets_number, unwrap_for_password, unwrap_for_recovery, way_order, way_public } from "../wasm/moose_wasm.js";
-import { atHome, deviceLabel, enter, heard, infoOf, isListed, keysOf, lastRenewalIn, lookAtHome, NOT_REACHED, offered, ownDevice, ownInfo, put, shownDevices, type Entered, type Made } from "./account";
+import { atHome, deviceLabel, enter, heard, IN_BROWSER, infoOf, isListed, keysOf, lastRenewalIn, lookAtHome, NOT_REACHED, offered, ownDevice, ownInfo, put, shownDevices, type Entered, type Made } from "./account";
 import { begun, limitOf } from "./friends";
 import { hub } from "./hub";
 import { NO_MATCH, ticketByPassword, type Ticket } from "./password";
@@ -373,7 +374,7 @@ async function putIn(p: Arrival, anyway: boolean): Promise<{ account: string; va
       ({ account, vaultKey } = await renewArriving({ token: at.ticket, read: p.read, deviceSeed: device.deviceSeed, label, approve: p.approve, password: p.password, remove: [], seen: null, anyway }));
       newCode = true;
     } else {
-      const details = JSON.stringify({ label, browser: true, startedFrom: listing.index?.n ?? 0 });
+      const details = JSON.stringify({ label, browser: IN_BROWSER, startedFrom: listing.index?.n ?? 0 });
       account = await comeIn(at.ticket, device, account, secrets, p.approve, details, { [device.deviceKey]: seal_to_device(vaultKey, secrets_number(secrets), device.deviceSeed, device.deviceKey) });
     }
   } else await hands.ready();
@@ -446,7 +447,10 @@ export async function signInNew(device: PendingDevice, of: { account: string; va
   const host = location.host;
   const list = held<ListEntry[]>("servers");
   const entries = (list ?? []).filter((e) => e.server);
-  const root = entries.find((e) => e.server === host)?.root;
+  // From before the server moved, where nobody is left online to hand them on.
+  const carried = held<Partial<Carried>>("carried");
+  // The list of who founded it may not say.
+  const root = entries.find((e) => e.server === host)?.root ?? carried?.places?.[""]?.root;
   const profileKey = held<{ key: string }>("profile")?.key;
   const last = lastRenewalIn(textOf("last-renewal"));
   const { inviteCode, seen, anyway, byPassword, newCode } = how;
@@ -470,9 +474,12 @@ export async function signInNew(device: PendingDevice, of: { account: string; va
         // this server's invite page, joining with that invite.
         intent: JSON.stringify(inviteCode ? hands.joinIntent(inviteCode) : root ? { root } : {}),
         inviteLink: null,
+        // An invite may lead to another community, which gets none of them.
+        ...(inviteCode ? {} : inheriting(carried, "", root)),
       },
     }),
     list: entries.filter((e) => e.server === host),
+    ...(carried?.places ? { carried } : {}),
     vaultKey,
     token: entered.token,
     ...socialDefaults(),
@@ -558,7 +565,7 @@ async function ticketByRecovery(name: string, recovery: string): Promise<Ticket>
 export function nameTyped(asTyped: string): string {
   const typed = asTyped.trim().toLowerCase();
   const at = typed.lastIndexOf("@");
-  if (at >= 0 && typed.slice(at + 1) !== location.hostname) throw new Problem(`That account is on ${typed.slice(at + 1)}. Sign in there.`);
+  if (at >= 0 && typed.slice(at + 1) !== location.hostname) throw new Problem(`That account is on ${typed.slice(at + 1)}. Sign in there, or if that server is at this address now, type only what stands before the @.`);
   const name = login_name(at < 0 ? typed : typed.slice(0, at));
   if (!name) throw new Problem("That isn't a sign-in name. It isn't the name others see, but the one you chose to sign in with.", NO_MATCH);
   return name;

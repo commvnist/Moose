@@ -27,6 +27,10 @@ pub(crate) mod asking;
 pub(crate) mod failed;
 pub(crate) mod unanswered;
 
+/// In place of a channel's id, for what is read by the pass of whichever
+/// channel: no channel has it.
+pub(crate) const ANY_CHANNEL: Id = 0;
+
 /// Where the ids of posted requests begin: past any that a connection reaches,
 /// and still a number that JavaScript holds.
 const FIRST_POSTED: u64 = 1 << 52;
@@ -221,8 +225,10 @@ impl Requests {
             if *at > now_ms || (uploading && in_parts(request)) {
                 continue;
             }
+            if by_pass(request).is_some_and(|channel| !may_read(channel)) {
+                continue;
+            }
             let first = match request {
-                _ if by_pass(request).is_some_and(|channel| !may_read(channel)) => continue,
                 Request::GetHistory(g) if wants_reads(g.channel) => &mut wanted,
                 Request::GetHistory(_) => &mut read,
                 _ => &mut other,
@@ -294,12 +300,12 @@ impl Requests {
         };
         let uploading = self.uploading();
         let mut waits = false;
-        let may_go = self.queue.iter().filter(|(_, _, request)| match request {
-            _ if by_pass(request).is_some_and(|channel| !may_read(channel)) => {
+        let may_go = self.queue.iter().filter(|(_, _, request)| {
+            if by_pass(request).is_some_and(|channel| !may_read(channel)) {
                 waits = true;
-                false
+                return false;
             }
-            request => !(uploading && in_parts(request)),
+            !(uploading && in_parts(request))
         });
         let at = may_go
             .map(|(not_before, _, _)| (*not_before).max(token_at))
@@ -309,12 +315,14 @@ impl Requests {
 }
 
 /// The channel whose pass `request` shows, where it shows one: whoever reads
-/// messages, or asks about a release set.
+/// messages, or asks about a release set. [`ANY_CHANNEL`] for who asks for
+/// profiles.
 pub(crate) fn by_pass(request: &Request) -> Option<Id> {
     match request {
         Request::GetHistory(g) => Some(g.channel),
         Request::GetSets(g) => Some(g.channel),
         Request::DropSet(d) => Some(d.channel),
+        Request::GetProfiles(_) => Some(ANY_CHANNEL),
         Request::CreateUpload(c) if !c.set.is_empty() => Some(c.channel),
         _ => None,
     }
@@ -326,6 +334,7 @@ pub(crate) fn pass_in(request: &mut Request) -> Option<&mut Option<pb::TokenPaym
         Request::GetHistory(g) => Some(&mut g.pass),
         Request::GetSets(g) => Some(&mut g.pass),
         Request::DropSet(d) => Some(&mut d.pass),
+        Request::GetProfiles(p) => Some(&mut p.pass),
         Request::CreateUpload(c) if !c.set.is_empty() => Some(&mut c.pass),
         _ => None,
     }

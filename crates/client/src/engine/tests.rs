@@ -603,23 +603,24 @@ fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
             device: device.public().to_vec(),
             padding: Vec::new(),
         };
-        let (_, seal_key) =
-            report::verify_report_key(&report::report_key(&built.newcomer.device)).unwrap();
+        let to = report::verify_report_key(&report::report_key(&built.newcomer.device)).unwrap();
+        let (body, copies) = report::seal(
+            &[to],
+            &pb::ReportBody {
+                channel,
+                message: 42,
+                sealed_message: sealed.encode_to_vec(),
+                reason: pb::ReportReason::Spam.into(),
+                comment: String::new(),
+            },
+        );
         pb::Report {
             id,
             channel,
             message: 42,
             created_at: 1,
-            sealed: report::seal(
-                &seal_key,
-                &pb::ReportBody {
-                    channel,
-                    message: 42,
-                    sealed_message: sealed.encode_to_vec(),
-                    reason: pb::ReportReason::Spam.into(),
-                    comment: String::new(),
-                },
-            ),
+            sealed: copies[0].sealed.clone(),
+            body,
             sender_device: device.public().to_vec(),
             epoch: 3,
             closed_at: 0,
@@ -638,12 +639,11 @@ fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
     };
     let shown: Vec<_> = reports
         .iter()
-        .map(|r| (r.reported.as_ref().map(|x| x.sender), r.problem.is_some()))
+        .map(|r| r.reported.as_ref().map(|x| (x.sender, x.misnamed)))
         .collect();
-    assert_eq!(
-        shown,
-        [(Some(author.id()), false), (None, true), (None, true)]
-    );
+    // Whoever it is said to be from, its signer is shown.
+    let by = |misnamed| Some((author.id(), misnamed));
+    assert_eq!(shown, [by(false), by(true), by(true)]);
 }
 
 #[test]
@@ -1538,7 +1538,7 @@ fn queued_texts_keep_their_send_ids_across_a_restore() {
         .iter()
         .map(|o| match o {
             Outgoing::Text(t) => (t.body().to_owned(), t.send_id),
-            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => {
+            Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => {
                 panic!("a control message was kept")
             }
         })
@@ -1988,7 +1988,7 @@ fn a_refused_control_message_is_dropped_and_the_texts_behind_it_still_go() {
         .map(|o| match o {
             Outgoing::Text(t) => t.body(),
             Outgoing::Control(_) | Outgoing::NamesKey => "control",
-            Outgoing::Pins(_) => "pins",
+            Outgoing::Pins(..) => "pins",
         })
         .collect();
     assert_eq!(left, ["text"]);
@@ -2373,7 +2373,9 @@ fn what_is_due_at_once_goes_out_in_one_order() {
     r.e.set_idle(true, r.e.now_ms());
     r.e.statuses_ready(true, false);
     r.e.seem_undecided();
-    // Draws the moment of the hour's token fetch.
+    // Draws the moment of the hour's token fetch, as an app does that was
+    // started in this hour before.
+    r.e.outbox.fetched_in(r.e.now());
     r.e.sealing_tick();
     r.e.set_time(r.e.now_ms() + 301_000);
     r.e.clear_queued_requests();
@@ -2414,6 +2416,7 @@ fn what_is_due_at_once_goes_out_in_one_order() {
                 Request::SetIdle(_) => "idle",
                 Request::GetStatuses(_) => "statuses",
                 Request::GetSendTokens(_) => "tokens",
+                Request::GetReportKeys(_) => "report keys",
                 Request::CreateUpload(_) => "upload",
                 other => panic!("{other:?}"),
             };
@@ -2426,9 +2429,10 @@ fn what_is_due_at_once_goes_out_in_one_order() {
         (3, "history"),
         (4, "idle"),
         (5, "statuses"),
-        (6, "tokens"),
+        (6, "report keys"),
         (7, "history"),
-        (8, "upload"),
+        (8, "tokens"),
+        (9, "upload"),
     ];
     assert_eq!(sent, expected);
 }

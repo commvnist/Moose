@@ -1898,6 +1898,24 @@ impl Session {
         Ok(())
     }
 
+    /// Where the server went, by what it answers once it is closed (`moved`), as
+    /// JSON `{address, sequence, asks}`; none where nothing shows that its owner
+    /// said so. `asks` is what the server there has to answer first, base64url
+    /// ([`inbox::is_there`]).
+    pub fn moved_to(&self, moved: &[u8]) -> Option<String> {
+        let moved = pb::Moved::decode(moved).ok()?;
+        let known = self.engine.community()?;
+        let there = known.moved_to(&moved).ok()?;
+        let asks = known.asks_there(moved.entry.as_ref()?).ok()?;
+        let asks: Vec<String> = asks.iter().map(|ask| b64(&ask.encode_to_vec())).collect();
+        let there = json!({
+            "address": there.address,
+            "sequence": there.sequence,
+            "asks": asks,
+        });
+        Some(there.to_string())
+    }
+
     /// Whether `action`, as [`Session::act`] takes it, gives power, so that it
     /// takes the person's password or recovery key.
     pub fn takes_approval(&self, action: &str) -> Result<bool, JsError> {
@@ -1934,6 +1952,19 @@ impl Session {
     /// a `reports` event follows.
     pub fn fetch_reports(&mut self) {
         self.changing().fetch_reports(true);
+    }
+
+    /// Asks for the sealed profiles of these members (hex identities), at most
+    /// 50, in a way that doesn't tell the server who asks: a `profiles` event
+    /// follows.
+    pub fn load_profiles(&mut self, ids: Vec<String>, now_ms: f64) -> Result<(), JsError> {
+        let ids = ids
+            .iter()
+            .map(|id| PublicKey::from_bytes(&manage::key_hex(id).ok()?).ok())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| JsError::new("Not an account's id."))?;
+        self.engine.load_profiles(ids, now_ms as u64);
+        Ok(())
     }
 
     /// Closes report `id` for every moderator.
@@ -2166,7 +2197,8 @@ impl Session {
     /// `unchecked` for a key kept from before keys recorded who vouched
     /// for them (both empty and false: confirmed):
     /// for [`Session::inherit_keys`] of the session a key change starts in
-    /// its place. Secret.
+    /// its place, and for the account's vault before its server goes to
+    /// another address. Secret.
     pub fn epoch_keys(&self) -> String {
         let keys: serde_json::Map<String, Value> = self
             .engine
@@ -2431,6 +2463,8 @@ impl Session {
                 "offeredTo": c.offered_to.as_ref().map(hex),
                 // Who may start over in the owner's place, hex.
                 "deputy": c.deputy.as_ref().map(hex),
+                // Where the owner said the server will be, or is.
+                "newAddress": c.new_address.as_ref().map(|at| &at.address),
                 "permissions": c.base_permissions(&me).0,
             })
         });
@@ -3215,6 +3249,7 @@ fn event_json(event: &Event) -> Value {
                 },
                 "comment": r.comment,
                 "sender": r.reported.as_ref().map(|m| hex(&m.sender)),
+                "misnamed": r.reported.as_ref().is_some_and(|m| m.misnamed),
                 "sentAt": r.reported.as_ref().map(|m| m.sent_at),
                 "title": r.reported.as_ref().map(|m| m.title.clone()),
                 "text": r.reported.as_ref().map(|m| m.text.clone()),
@@ -3224,6 +3259,15 @@ fn event_json(event: &Event) -> Value {
                 "closedAt": r.closed.as_ref().map(|c| c.0),
                 "closedBy": r.closed.as_ref().and_then(|c| c.1).map(|k| hex(&k)),
             })).collect::<Vec<_>>(),
+        }),
+        Event::ReportWaits { channel } => json!({"type": "reportWaits", "channel": channel}),
+        Event::Profiles { asked, came } => json!({
+            "type": "profiles",
+            "asked": asked.iter().map(hex).collect::<Vec<_>>(),
+            "came": came.as_ref().map(|came| {
+                let of = came.iter().map(|(id, sealed)| json!({"id": hex(id), "sealed": b64(sealed)}));
+                of.collect::<Vec<_>>()
+            }),
         }),
         Event::Reported {
             channel,
@@ -3633,6 +3677,7 @@ mod tests {
             comment: String::new(),
             reported: Some(moose_client::Reported {
                 sender: key,
+                misnamed: false,
                 device: key,
                 sent_at: 4,
                 title: "1.0".into(),

@@ -181,9 +181,14 @@ impl Here {
     /// Notes that the server was put back to a backup `days` ago, and lost
     /// nothing that its log would wait for.
     async fn was_put_back(&self, days: u64) {
+        self.was_put_back_to(days, None).await;
+    }
+
+    /// The same, to a backup made at `backup`.
+    async fn was_put_back_to(&self, days: u64, backup: Option<u64>) {
         let mark = json!({
             "at": now() - days * 24 * 60 * 60 - 60,
-            "backup": null,
+            "backup": backup,
             "went_back": true,
             "steps_moved": true,
         });

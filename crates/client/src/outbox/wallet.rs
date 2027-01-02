@@ -31,6 +31,11 @@ const FIXED_CONTROL_BATCH: usize = 1;
 const FIXED_RARE_BATCH: usize = 1;
 /// MENTION tokens fetched then.
 const FIXED_MENTION_BATCH: usize = 3;
+/// PIN tokens fetched then for each channel whose messages this person manages.
+const FIXED_PIN_BATCH: usize = 2;
+/// REPORT tokens fetched then. The server gives a member few in an hour, and an
+/// app starts anew often.
+const FIXED_REPORT_BATCH: usize = 1;
 /// UPLOAD tokens fetched then: one pays for a MiB.
 const FIXED_UPLOAD_BATCH: usize = 8;
 /// Channels whose tokens are asked for with those of the channel somebody
@@ -71,7 +76,7 @@ const MAX_OTHER_KEYS_TOLD: usize = 8;
 pub(super) fn more_of(class: Class) -> usize {
     match class {
         Class::Send => 16,
-        Class::SendFiles | Class::Control => 4,
+        Class::SendFiles | Class::Control | Class::Pin => 4,
         Class::Mention => FIXED_MENTION_BATCH,
         Class::Upload => FIXED_UPLOAD_BATCH,
         // Of those few hours see more than one.
@@ -170,6 +175,9 @@ pub(crate) struct Sealing {
     /// Channels and classes that tokens came for, under the rights and in the
     /// period of those held.
     pub(super) filled: BTreeSet<(Id, Class)>,
+    /// They are fetched whole then, whatever is held: something in them is
+    /// wanted that is never asked for by itself.
+    pub(super) whole: bool,
     /// The period whose fixed batches were fetched or scheduled.
     pub(super) hourly: Option<u64>,
     /// When a fetch was last scheduled for narrowed rights, Unix ms.
@@ -492,10 +500,60 @@ impl Outbox {
     pub(super) fn fixed_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
         let mut batches = self.pass_batches();
         batches.push((0, Class::Mention, FIXED_MENTION_BATCH));
+        batches.push((0, Class::Report, FIXED_REPORT_BATCH));
         batches.extend(self.text_batches(around));
         batches.extend(self.rare_batches(around));
+        batches.extend(self.pin_batches(around));
         batches.extend(self.publish_batches(around));
         batches
+    }
+
+    /// The fixed batches for pinning, also where texts go signed in.
+    fn pin_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
+        let pins = |&ch: &Id| {
+            self.seals_deletions(around, ch)
+                && around.seen.may_send(ch)
+                && around.community().is_some_and(|c| {
+                    c.channel_permissions(&around.seen.me, ch, around.clock.now)
+                        .contains(Permissions::MANAGE_MESSAGES)
+                })
+        };
+        let channels = around.seen.text_channel_ids().into_iter().filter(pins);
+        channels
+            .map(|ch| (ch, Class::Pin, FIXED_PIN_BATCH))
+            .collect()
+    }
+
+    /// Whether a REPORT token is held: `Some(true)` for one, `Some(false)`
+    /// where the server gives this member none for now. None are asked for by
+    /// themselves, which would tell who is about to report: where they are used
+    /// up, everything is fetched anew at a random moment, as by an app that
+    /// starts.
+    pub(super) fn holds_report_token(&mut self, around: &Around<'_>) -> Option<bool> {
+        if !self.wallet_current(around) {
+            self.sealing.clear_wallet();
+        }
+        // Tokens for entries this device has yet to read, as in `held_plan`.
+        if around
+            .community()
+            .is_none_or(|c| c.rights < self.sealing.rights)
+        {
+            return None;
+        }
+        let of = (0, Class::Report);
+        if self.sealing.wallet.get(&of).is_some_and(|t| !t.is_empty()) {
+            return Some(true);
+        }
+        let this_hour = self.sealing.period == tokens::period(around.clock.now);
+        if this_hour && self.sealing.unpaid.contains(&of) {
+            return Some(false);
+        }
+        if !self.sealing.whole && self.fetches_tokens(around) {
+            self.sealing.whole = true;
+            let at = around.clock.now_ms + random_below(WINDOW_MS);
+            self.sealing.fetch_at = Some(self.sealing.fetch_at.map_or(at, |f| f.min(at)));
+        }
+        None
     }
 
     /// The fixed batches for files, and for mentioning everyone.
@@ -631,13 +689,21 @@ impl Outbox {
             }
             self.look_at_scopes(around);
             let left = std::mem::take(&mut self.sealing.left);
+            if left.is_empty() {
+                // With each hour's tokens, so that asking says nothing of a
+                // report.
+                let keys = pb::GetReportKeys::default();
+                out.ask(Pending::ReportKeys, Request::GetReportKeys(keys));
+            }
+            let whole = self.sealing.whole;
             let batches: Vec<(Id, Class, usize)> = self
                 .fixed_batches(around)
                 .into_iter()
                 .filter(|b| left.is_empty() || left.contains(b))
                 .filter(|&(ch, class, _)| {
                     // What some came for says by its number how many are used.
-                    !self.sealing.filled.contains(&(ch, class))
+                    whole
+                        || !self.sealing.filled.contains(&(ch, class))
                         || !self.wallet_current(around)
                         || self.sealing.period != period
                 })
@@ -645,6 +711,7 @@ impl Outbox {
             // The rest follow as each answer comes.
             self.sealing.left = self.fetch_tokens(around, out, batches);
             self.sealing.fixed = self.sealing.fetching.is_some();
+            self.sealing.whole = whole && !self.sealing.left.is_empty();
             self.sealing.fetch_at = (!self.sealing.left.is_empty()).then_some(around.clock.now_ms);
         }
         if self.look(around, out) {
@@ -725,7 +792,8 @@ impl Outbox {
             if !current || class.is_pass() {
                 continue;
             }
-            if filled && held(&of) * 2 < n {
+            // That a report's is used up would tell of the report.
+            if class != Class::Report && filled && held(&of) * 2 < n {
                 wanted.insert(of, more_of(class));
             } else if !filled && s.fetch_at.is_none() {
                 wanted.insert(of, n);

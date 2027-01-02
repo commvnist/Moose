@@ -360,7 +360,7 @@ message CarriedChannel {
 message HeldKey {
   uint64 epoch = 1;
   bytes key = 2; // 32 bytes
-  // Identity keys of the members whose keyring offered it, while no
+  // Account ids of the members whose keyring offered it, while no
   // message signed by anyone else has opened with it; empty: confirmed,
   // unless unchecked.
   repeated bytes vouched_by = 3;

@@ -3,7 +3,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { WorkerError } from "./client";
-import { date, onDay, sentence, when } from "./shared/dates";
+import { date, dayOf, onDay, sentence, when } from "./shared/dates";
 import { ScanQrCodeIcon, TrashIcon } from "./icons/index";
 import { Setting } from "./ui/Setting";
 import { OpenElsewhere } from "./OpenElsewhere";
@@ -17,7 +17,7 @@ import { Notice, quietly } from "./ui/Notice";
 import { canScan, Scanner } from "./ui/Scanner";
 import { useListsHere } from "./ui/listsHere";
 import { useRun } from "./settingsState";
-import { deviceName, Renew } from "./renew";
+import { BROWSER, deviceName, Renew } from "./renew";
 import { SignOut } from "./SignIn";
 
 // -- Devices --------------------------------------------------------------------
@@ -54,6 +54,7 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
               <strong>{deviceName(d.label)}</strong>
               <small className="muted">
                 Added {date(d.addedAt)}
+                {d.browser && BROWSER}
                 {d.current ? " · This device" : lastUsed(d.device)}
               </small>
             </span>
@@ -77,6 +78,13 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
         ))}
       </ul>
       {error && <Notice kind="error">{error}</Notice>}
+      {home.browserAt !== undefined && (
+        <p className="muted">
+          A browser was last signed in or given your password on {dayOf(home.browserAt)}. The page in a browser comes from your
+          server each time, so whoever runs the server could read what you type there. They can't in the app. To be safe from
+          that, change your password in the app, and make a new recovery key there if the browser showed or was given yours.
+        </p>
+      )}
       {home.listsChangedAt !== null && (
         <p className="muted">{sentence(`Your saved lists last changed ${when(home.listsChangedAt / 1000)}`)}</p>
       )}

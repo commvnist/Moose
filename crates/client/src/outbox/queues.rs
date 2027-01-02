@@ -53,7 +53,7 @@ impl Outbox {
 
     /// Whether a text or a pin change waits in one of `channels`.
     pub(crate) fn any_written(&self, channels: &[Id]) -> bool {
-        let written = |o: &Outgoing| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_));
+        let written = |o: &Outgoing| matches!(o, Outgoing::Text(_) | Outgoing::Pins(..));
         let mut waiting = channels.iter().filter_map(|c| self.queues.get(c));
         waiting.any(|queue| queue.iter().any(written))
     }
@@ -80,7 +80,7 @@ impl Outbox {
     pub(crate) fn front_text_mut(&mut self, channel: Id) -> Option<&mut Queued> {
         match self.queues.get_mut(&channel)?.front_mut()? {
             Outgoing::Text(text) => Some(text),
-            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
+            Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => None,
         }
     }
 
@@ -125,12 +125,16 @@ impl Outbox {
             .any(|p| matches!(p, Pending::Send { channel: c, .. } if *c == channel))
     }
 
-    /// Whether the text sent as `send_id` is no longer the oldest queued in
+    /// Whether the text or pin list sent as `send_id` is no longer the oldest queued in
     /// `channel`: this answers a second try of it, and the text that is there
     /// now hasn't been sent.
     pub(crate) fn answered_before(&self, channel: Id, send_id: &[u8]) -> bool {
         let front = self.front(channel);
-        let same = matches!(front, Some(Outgoing::Text(t)) if t.send_id == send_id);
+        let same = match front {
+            Some(Outgoing::Text(t)) => t.send_id == send_id,
+            Some(Outgoing::Pins(_, id)) => id == send_id,
+            _ => false,
+        };
         !send_id.is_empty() && !same
     }
 
@@ -401,7 +405,7 @@ impl Outbox {
             .filter_map(|(channel, o)| match o {
                 Outgoing::Text(text) if self.deletion_waits(channel, text) => None,
                 Outgoing::Text(text) => text.as_edit(channel),
-                Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
+                Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => None,
             })
             .collect()
     }
@@ -497,7 +501,7 @@ impl Outbox {
     pub(crate) fn queues_disconnected(&mut self) {
         for queue in self.queues.values_mut() {
             // A pin change goes as made: the whole list, sent again.
-            queue.retain(|o| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_)));
+            queue.retain(|o| matches!(o, Outgoing::Text(_) | Outgoing::Pins(..)));
         }
     }
 
@@ -508,7 +512,7 @@ impl Outbox {
                 Outgoing::Text(text) => Some(text.saved()),
                 // A pin change still queued isn't kept across a restart: the
                 // moderator makes it again.
-                Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
+                Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => None,
             })
             .collect()
     }

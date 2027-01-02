@@ -460,6 +460,14 @@ fn describe(
             vec![say("made "), Member(c.member.clone()), say(" their deputy")],
         )
         .about(&c.member),
+        Change::NewAddress(c) if c.address.is_empty() => line(
+            "community",
+            vec![say("said that the server stays where it is")],
+        ),
+        Change::NewAddress(c) => line(
+            "community",
+            vec![say(&format!("said that the server moves to {}", c.address))],
+        ),
         Change::NewBeginning(c)
             if { c.owner_since.as_ref() }.is_some_and(|s| s.taken.is_none()) =>
         {

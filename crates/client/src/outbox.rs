@@ -150,6 +150,12 @@ impl Outbox {
             .collect()
     }
 
+    /// This device got the tokens of the hour of `now` already.
+    #[cfg(test)]
+    pub(crate) fn fetched_in(&mut self, now: u64) {
+        self.sealing.fetched_in = moose_core::tokens::period(now);
+    }
+
     /// What slow mode may still count at `now`, by the server's clock.
     pub(crate) fn save(&self, state: &mut pb::ClientState, now: u64) {
         state.last_sent = self

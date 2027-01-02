@@ -4,6 +4,10 @@ syntax = "proto3";
 // (the exact bytes signed plus the signature), as in signed.proto.
 package moose.v1;
 
+import "moose/v1/account.proto";
+import "moose/v1/community.proto";
+import "moose/v1/signed.proto";
+
 // GET https://{domain}/.well-known/moose/server answers a `Signed`
 // ServerCard, signed by its own `server_key`. The card's key is trusted
 // because it came from `domain` over HTTPS; the signature lets a later
@@ -18,4 +22,31 @@ message ServerCard {
   // server's database, so an account from before was never in that one.
   // 0: the server, up to 0.9.0, doesn't say.
   uint64 key_made_at = 6;
+}
+
+// All that a server answers that was closed as it went on elsewhere, to
+// whatever it is asked (GET /v1/moved with 200, all else with 503).
+message Moved {
+  Signed entry = 1; // the log's newest CommunityEntry with a NewAddress
+  // For apps that were away for long: how the community changed hands until
+  // then, oldest first, and the accounts of those who owned it.
+  repeated OwnerSince handed = 2;
+  repeated Account accounts = 3;
+}
+
+// What an app asks at a new address before it goes there (POST /v1/holds):
+// whether the server there has this entry of this log.
+message HoldsAsked {
+  bytes nonce = 1; // 32 random bytes
+  bytes root_hash = 2;
+  uint64 sequence = 3;
+  bytes hash = 4;
+}
+
+// The answer is a `Signed` Holds by the server's key. It names the server as the
+// server calls itself, so that nobody at another address can pass it on.
+message Holds {
+  HoldsAsked asked = 1;
+  string address = 2;
+  bool held = 3;
 }

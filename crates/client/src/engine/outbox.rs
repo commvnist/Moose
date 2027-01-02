@@ -6,9 +6,10 @@ use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
+use crate::messages::filing::{Next, Refused};
 use crate::out::{Clock, Out};
 use crate::outbox::passes::Reads;
-use crate::outbox::sealed::{NotServed, Paying};
+use crate::outbox::sealed::{NotServed, Paying, PinsPlan, ReportPass};
 use crate::outbox::wallet::{CarriesNone, Waiting};
 use crate::outbox::{Around, Outbox};
 use crate::requests::by_pass;
@@ -104,10 +105,11 @@ impl Engine {
     pub fn sealed_not_served(&mut self, id: u64, now_ms: u64) {
         let taken = self.out.requests.inflight_request(id);
         let only_so = |request: &Request| {
-            by_pass(request).is_some() || matches!(request, Request::OpenSet(_))
+            by_pass(request).is_some()
+                || matches!(request, Request::OpenSet(_) | Request::SubmitReport(_))
         };
         if taken.is_some_and(|(_, request)| only_so(request)) {
-            // There is no other way to ask: it may be there again later.
+            // There is no other way to ask or report: it may be there again later.
             return self.sealed_unposted(id, now_ms);
         }
         self.set_time(now_ms);
@@ -152,6 +154,79 @@ impl Engine {
         outbox.text_plan(&around, out, channel, text)
     }
 
+    /// How a pin list that takes `count` tokens goes out in `channel`.
+    pub(crate) fn pins_plan(&mut self, channel: Id, count: usize) -> PinsPlan {
+        let (outbox, around, out) = self.outbox_parts();
+        outbox.pins_plan(&around, out, channel, count)
+    }
+
+    /// Sends the oldest report that waits here, where there is what it takes.
+    pub(crate) fn file_reports(&mut self) {
+        while self.signed_in() && self.member() && self.file_report() {}
+    }
+
+    /// Whether the next report may be looked at.
+    fn file_report(&mut self) -> bool {
+        let channel = match self.messages.filings().next() {
+            Next::Nothing => return false,
+            Next::Again(request) => {
+                self.messages.filings().sent(None);
+                self.request(Pending::Report, Request::SubmitReport(*request));
+                return false;
+            }
+            Next::Make(channel) => channel,
+        };
+        let (outbox, around, out) = self.outbox_parts();
+        let pass = match outbox.report_pass(&around, out, channel) {
+            ReportPass::With(pass) => pass,
+            ReportPass::Later => {
+                self.report_waits();
+                return false;
+            }
+            ReportPass::Never(why) => {
+                self.messages.filings().give_up();
+                self.fail(Some(channel), why);
+                return true;
+            }
+        };
+        match self.make_report() {
+            None => {
+                self.report_waits();
+                false
+            }
+            Some(Err(why)) => {
+                self.messages.filings().give_up();
+                self.fail(Some(channel), why);
+                true
+            }
+            Some(Ok(mut made)) => {
+                made.request.payment = self.outbox.pay(0, Class::Report, 1);
+                made.request.pass = Some(*pass);
+                let request = made.request.clone();
+                self.messages.filings().sent(Some(made));
+                self.request(Pending::Report, Request::SubmitReport(request));
+                false
+            }
+        }
+    }
+
+    fn report_waits(&mut self) {
+        if let Some(channel) = self.messages.filings().tell_waits() {
+            self.out.tell(Event::ReportWaits { channel });
+        }
+    }
+
+    /// The server refused the oldest report.
+    pub(crate) fn report_refused(&mut self, e: pb::Error) {
+        // Which of the two isn't good any more it doesn't say.
+        if e.code() == ErrorCode::StaleToken {
+            self.outbox.report_stale();
+        }
+        if let Some(Refused::GivenUp(channel)) = self.messages.filings().refused(e.code()) {
+            self.fail(Some(channel), e.message);
+        }
+    }
+
     /// What a file of `channel` is asked for with now.
     pub fn read_pass(&mut self, channel: Id, now_ms: u64) -> ReadPass {
         self.set_time(now_ms);
@@ -191,12 +266,15 @@ impl Engine {
 
     /// When the queue is next looked at, and with it what waits for a pass.
     pub(super) fn queue_wakeup(&self) -> Option<u64> {
-        if !self.reads_by_pass() {
-            return self.out.requests.wakeup(|_| true).0;
-        }
         let around = self.outbox_around();
         let may_read = |channel| self.outbox.may_read_now(&around, channel);
-        let (at, waits) = self.out.requests.wakeup(may_read);
+        let (at, waits) = if self.reads_by_pass() {
+            self.out.requests.wakeup(may_read)
+        } else {
+            self.out.requests.wakeup(|_| true)
+        };
+        let report = self.messages.report_waits_in();
+        let waits = waits || report.is_some_and(|channel| !may_read(channel));
         let reads = waits.then(|| self.outbox.reads_wakeup(&around)).flatten();
         at.into_iter().chain(reads).min()
     }
@@ -404,8 +482,7 @@ impl Engine {
                 self.session
                     .server_clock_mut()
                     .heard(a.server_time, self.out.clock.now);
-                if sealed && let Some(Outgoing::Text(text)) = self.outbox.front(channel) {
-                    let send_id = text.send_id;
+                if sealed {
                     self.outbox.sealed_accepted(&send_id);
                 }
                 // Slow mode counts texts, not what takes one back.
@@ -447,7 +524,7 @@ impl Engine {
                 if !sealed && matches!(&sent, Some(Outgoing::Text(t)) if t.deletes.is_empty()) {
                     self.outbox.answered_who(channel);
                 }
-                if let Some(Outgoing::Pins(content)) = &sent
+                if let Some(Outgoing::Pins(content, _)) = &sent
                     && self.messages.see(channel, a.id)
                     && let Some(pb::content::Kind::Pins(list)) = &content.kind
                 {
@@ -667,7 +744,9 @@ impl Engine {
                     self.outbox.front(channel),
                     Some(Outgoing::Text(t)) if !t.deletes.is_empty()
                 );
+                let pins = matches!(self.outbox.front(channel), Some(Outgoing::Pins(..)));
                 let again = !paid.is_empty()
+                    && !(pins && code == ErrorCode::SendSignedIn)
                     && if deletion {
                         self.sealed_deletion_refused(channel, code)
                     } else {
@@ -745,7 +824,7 @@ impl Engine {
                                     }
                                 }
                             }
-                            Some(Outgoing::Pins(_)) => {
+                            Some(Outgoing::Pins(..)) => {
                                 self.outbox.pop(channel);
                                 self.fail(Some(channel), e.message);
                             }
