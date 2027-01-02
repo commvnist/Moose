@@ -158,8 +158,9 @@ pub fn engine() -> Seeds {
     };
     let more_entries = pb::Entries {
         entries: start(GROUP).entries[..1].to_vec(),
-        head: None, names: Vec::new(),
-};
+        head: None,
+        names: Vec::new(),
+    };
     let stored = pb::StoredMessage {
         id: 90,
         channel: ids().general,

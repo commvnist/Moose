@@ -271,6 +271,7 @@ impl Hub {
             {
                 refused(code)
             }
+            Request::GetNames(_) => Answer::Names(pb::Names::default()),
             Request::GetEntries(g) => {
                 let from = if g.from_start {
                     0
@@ -280,8 +281,9 @@ impl Hub {
                 let all = self.log.as_ref().map_or(&[][..], |log| &log.entries);
                 Answer::Entries(pb::Entries {
                     entries: all.get(from..).unwrap_or_default().to_vec(),
-                    head: self.head(), names: Vec::new(),
-})
+                    head: self.head(),
+                    names: Vec::new(),
+                })
             }
             Request::SubmitEntry(s) => {
                 if let Some(packages) = s.key_packages {
