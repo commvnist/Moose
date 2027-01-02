@@ -6,8 +6,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use moose_core::community::invite_code_hash;
-use moose_core::keys::{PublicKey, Signer, SigningKey};
+use moose_core::community::{Community, first_device, invite_code_hash};
+use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::permissions::Permissions;
 use moose_e2ee::encryption::{commit_frame, committer_order, group_id, parse_group_id};
 use moose_proto::Message as _;
@@ -19,7 +19,7 @@ use moose_proto::v1::{self as pb, ErrorCode};
 use crate::engine::tests::engine;
 use crate::names::names_keys::Read;
 use crate::random_below;
-use crate::signing::sign_entry;
+use crate::signing::{first_certificate, sign_entry};
 use crate::{Assignment, Engine, Event, GroupMode, Reply, Request};
 
 /// A frame's way to the server or back.
@@ -235,8 +235,9 @@ struct Server {
     following_full_at: BTreeMap<usize, u64>,
     /// The newest entry that changed the readers, and whose.
     entry: (u64, usize),
-    /// The log.
+    /// The log, and what it makes: the server takes only what its rules do.
     log: Vec<pb::Signed>,
+    community: Option<Community>,
     /// What each member wrote to it, entries and bytes, and when that was.
     written: BTreeMap<usize, ([f64; 2], u64)>,
     /// When each entry that no change follows yet was made, and whether it
@@ -387,6 +388,7 @@ impl World {
         let (channel, now) = (r.channel, r.e.now_ms());
         let mut server = Server {
             log: r.e.log().to_vec(),
+            community: r.e.community().cloned(),
             ..Server::default()
         };
         for e in others.iter().chain([&r.e]) {
@@ -1103,6 +1105,8 @@ impl World {
     }
 
     fn appended(&mut self, entry: pb::Signed) {
+        let community = self.server.community.as_mut().unwrap();
+        community.apply(&entry).expect("one that the log takes");
         self.server.log.push(entry.clone());
         self.tell_all(E::EntryAppended(entry));
     }
@@ -1322,9 +1326,10 @@ impl World {
         Ok(())
     }
 
-    /// The breaker `n` goes by another identity key from now on.
+    /// The breaker `n` goes by another identity key from now on, with another
+    /// device, as the new document takes off those before.
     fn rename(&mut self, n: usize) {
-        use moose_core::identity::{issue_device_certificate, rotate_identity};
+        use moose_core::identity::rotate_identity;
         let log = self.apps[0].community().unwrap();
         let (sequence, head) = (log.head_sequence + 1, log.head_hash);
         if self.server.entry.0 >= sequence {
@@ -1332,21 +1337,27 @@ impl World {
             return;
         }
         let (at, new) = (self.now / 1000, SigningKey::generate());
+        let (device, certificate) = (first_device(&new), first_certificate(&new));
         let keys = self.apps[n].keys_mut();
-        let certificate = issue_device_certificate(&new, keys.device.public(), "Laptop", at);
         let rotated = rotate_identity(&self.recovery[&n], &keys.document, &new, &certificate, at);
         let (statement, document) = rotated.unwrap();
         let change = Change::RotateIdentity(pb::RotateIdentity {
             statement: Some(statement),
             new_document: Some(document.clone()),
         });
-        let signer = Signer {
-            account: new.public(),
-            device: &keys.device,
-        };
-        let entry = moose_core::community::sign_entry(signer, sequence, Some(head), at, change);
+        let entry = sign_entry(&new, sequence, Some(head), at, change);
         let (old, renamed) = (keys.identity.public(), new.public());
-        (keys.identity, keys.document, keys.certificate) = (new, document, certificate);
+        (keys.identity, keys.document) = (new, document);
+        keys.certificate = certificate.clone();
+        let before = std::mem::replace(&mut keys.device, device).public();
+        let device = SigningKey::from_seed(&keys.device.to_seed());
+        let device = crate::Device::new(device, certificate).unwrap();
+        let some = (0..10).map(|_| device.key_package().unwrap()).collect();
+        let last = device.last_resort_key_package().unwrap();
+        let packages = &mut self.server.packages;
+        packages.remove(before.as_bytes().as_slice());
+        packages.insert(device.device_key().to_vec(), (some, last));
+        *self.apps[n].device_mut() = device;
         for commit in &mut self.server.commits {
             if commit.sent_by == old.to_vec() {
                 commit.sent_by = renamed.to_vec();
