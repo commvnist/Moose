@@ -31,7 +31,7 @@ Option 3.
 
 - **A conversation stays on the server it was started on.** No other server keeps a copy, none takes it over, and there are no networks of servers. A server knows no other servers and answers none about its conversations.
 - **The log takes no `HubMove`, `ReplicaSet` or `LostBranch`,** neither as a new entry nor when it is read back. Their names and numbers stay reserved. A log that holds one is refused.
-- **What outlives the machine is the backup:** each night, encrypted, and copied to another machine where the operator sets that up. After a restore the apps give back what the backup lacks of the log.
+- **What outlives the machine is the backup:** each night, encrypted, and copied to another machine where the operator sets that up. After a restore the apps give back what the backup lacks of the log. Where it went on before they could, the owner says how it goes on ([record 0026](0026-one-person-says-how-a-restored-log-goes-on.md)).
 - **A restore keeps its rules:** no message number is given twice, tokens from before don't count, and every limit begins anew.
 
 ### Consequences
