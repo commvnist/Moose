@@ -12,6 +12,7 @@ import type { ChatMessage } from "../src/shared/protocol";
 import { fold } from "../src/shared/rich";
 import { watchConsole } from "./console";
 import { CHROMIUM, passkeys } from "./engine";
+import { accountCode, signInCode } from "./settings";
 
 watchConsole();
 
@@ -538,11 +539,13 @@ test.describe.serial("a library's pages", () => {
     await cutOff(erin, "9.0");
 
     // Erin's other device, signed in by password, can only delete it.
+    const code = await accountCode(erin);
     const other = await browser.newContext();
     const laptop = await other.newPage();
     await laptop.goto(ORIGIN);
     await laptop.getByLabel("Your name here").fill("erin");
     await laptop.getByRole("textbox", { name: "Password" }).fill(PASSWORD);
+    await signInCode(laptop, code);
     await laptop.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(laptop.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     await openLibrary(laptop);

@@ -8,6 +8,7 @@ import { expect, test, type Browser, type BrowserContext, type Locator, type Pag
 import { PORT } from "../playwright.config";
 import { MOBILE, passkeys } from "./engine";
 import type { StrictChoice } from "../src/shared/strict";
+import { accountCode, signInCode } from "./settings";
 
 const PASSWORD = "purple kettle runs north";
 
@@ -562,10 +563,12 @@ test("nothing is said of an owner away for a day, of the server of a chat across
     await ada.keyboard.press("Escape");
 
     // A new device after an ordinary sign-in, a second one to the account.
+    const code = await accountCode(ada);
     const phone = await a.person(true);
     await phone.goto(a.origin);
     await phone.getByLabel(/^(User ?name|Address|Your name here)/i).fill("ada");
     await phone.getByLabel("Password", { exact: true }).fill(PASSWORD);
+    await signInCode(phone, code);
     await phone.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(phone.getByRole("button", { name: "Channels" }).or(box(phone)).first()).toBeVisible({ timeout: 60_000 });
     await expect(phone.getByRole("region", { name: "Your saved lists" })).toHaveCount(0);

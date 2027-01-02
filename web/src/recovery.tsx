@@ -16,7 +16,7 @@ export const keyHere = (screen: Screen) => screen.recoveryState === "plain" || s
 /// Beside a field that takes the recovery key, where this device can show it.
 export const KEY_HERE = "This device still has it: “Save…” under Settings › Privacy and security shows it.";
 
-const HELPS = "Nobody can make you another. Keep your password or passkey safe, and stay signed in on a second device.";
+const HELPS = "Nobody can make you another. Keep your passkey, or your password and account code, safe, and stay signed in on a second device.";
 
 /// Whether this device can still show a recovery key that nobody saved.
 export const isUnsaved = ({ recoveryState }: Screen) => recoveryState === "plain" || recoveryState === "copy";

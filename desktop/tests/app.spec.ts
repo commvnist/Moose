@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
 import { DOMAIN_B, PORT, PORT_B } from "../playwright.config";
+import { accountCode } from "./keyring";
 
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
@@ -233,6 +234,7 @@ test.describe.serial("the desktop app", () => {
   });
 
   test("someone with an account signs in on another device by their server's name", async () => {
+    const code = await accountCode(erin.page);
     const { app, page } = await launch(mkdtempSync(path.join(tmpdir(), "moose-second-")));
     try {
       await page.getByLabel("Server address or link").fill(ORIGIN_B);
@@ -244,6 +246,7 @@ test.describe.serial("the desktop app", () => {
       await page.getByRole("button", { name: "Continue" }).click();
       await page.getByLabel("Your name here").fill(erinsName);
       await page.getByLabel("Password", { exact: true }).fill("battery staple horse");
+      await page.getByLabel("Account code", { exact: true }).fill(code);
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(page.getByRole("button", { name: /^Book club/ })).toBeVisible({ timeout: 60_000 });
       expect(await entry(page)).toBe(PACKAGED_ENTRY);

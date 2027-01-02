@@ -60,7 +60,7 @@ export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onC
       onChanged?.();
       onClose();
       if (left) showLast({ key: left, after: "Your keys were changed" });
-      say("Your keys were changed. Every other device was signed out and deletes what it kept.");
+      say(`Your keys were changed. Every other device was signed out and deletes what it kept.${needs?.password ? " Your account code is new, too." : ""}`);
     } catch (e) {
       setStage("form");
       setLost(e instanceof WorkerError && e.code === "LISTS_OLDER");
