@@ -16,9 +16,9 @@ use std::collections::{BTreeMap, VecDeque};
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Stay};
 
-use crate::divergence::taken_over::UNNAMED;
 use crate::layout::Seen;
 use crate::out::Out;
+use crate::restoring::taken_over::UNNAMED;
 use crate::session::Session;
 use crate::{Event, Id, Queued, SENT_KEPT, SentText, ServerClock, keep_early};
 use channel::ChannelMessages;

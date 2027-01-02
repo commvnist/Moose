@@ -674,7 +674,7 @@ fn a_message_that_came_late_is_asked_for_though_a_failover_looks_at_its_number()
                 ..Default::default()
             })
         };
-        let ask = crate::divergence::taken_over::Ask::Block(100);
+        let ask = crate::restoring::taken_over::Ask::Block(100);
         let looks = Pending::Numbers { channel, ask };
         r.e.request(looks, ids(100, 150));
         if sent {

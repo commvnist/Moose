@@ -1932,7 +1932,7 @@ mod tests {
             is.is_none_or(|is| is.looking && !is.readable)
         };
         // Longer than the person is left without a word.
-        let later = r.e.now_ms() + crate::divergence::split::LOOKS_MS;
+        let later = r.e.now_ms() + crate::restoring::split::LOOKS_MS;
         r.e.tick(later);
         assert!(r.e.went_on().is_some() && looks(&r));
         assert!(!goes_on(&mut r));

@@ -13,8 +13,8 @@
 #[cfg(test)]
 mod breaks;
 mod call;
-mod divergence;
 mod engine;
+mod restoring;
 pub use engine::Engine;
 mod group_names;
 use group_names::RETRY_MAX_MS as NAMES_RETRY_MAX_MS;
@@ -49,10 +49,6 @@ pub use presence::{Source, Wish};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-pub use divergence::lacking::{Again, MissingChange, WentOn};
-pub use divergence::restored::Restored;
-use divergence::taken_over;
-pub use divergence::taken_over::{LeftOpen, StillThere, Takes, Taking, WayIn};
 pub use groups::opened::{HOLDS_OPENED, Opening};
 #[cfg(test)]
 use groups::place::OutAt;
@@ -64,6 +60,10 @@ pub use history::trust::{Away, InCharge};
 pub use messages::moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
 use requests::unanswered::Asked;
+pub use restoring::giving::Restored;
+pub use restoring::lacking::{Again, MissingChange, WentOn};
+use restoring::taken_over;
+pub use restoring::taken_over::{LeftOpen, StillThere, Takes, Taking, WayIn};
 
 use moose_core::community::{
     Community, Effect as LogEffect, EntryError, Id, entry_hash, sign_entry, sign_entry_with,

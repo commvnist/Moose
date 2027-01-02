@@ -4,8 +4,8 @@
 //! This is the engine's own, not divergence's, as no module outlives it. What
 //! is given back or settled afterwards is divergence's.
 
-use crate::divergence::lacking;
 use crate::groups::opened;
+use crate::restoring::lacking;
 use crate::*;
 
 impl Engine {

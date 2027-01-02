@@ -8,7 +8,6 @@ mod changes;
 mod clock;
 mod commits;
 mod frames;
-mod give_way;
 mod groups;
 #[cfg(test)]
 mod groups_tests;
@@ -17,6 +16,7 @@ mod joining;
 mod log;
 mod messages;
 mod names;
+mod new_line;
 mod outbox;
 mod posting;
 mod presence;
@@ -47,7 +47,7 @@ pub struct Engine {
     /// Sign-in, and the server and space followed.
     session: crate::session::Session,
     /// What to do when two records of the log disagree.
-    pub(crate) divergence: divergence::Divergence,
+    pub(crate) divergence: restoring::Divergence,
     /// Names keys and what members are called.
     names: crate::names::Names,
     /// Who is online, and their statuses.

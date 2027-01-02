@@ -28,20 +28,20 @@ use crate::{
     SentText, decode_entry,
 };
 
+use giving::Restored;
 use host::{DivergenceHost, DivergenceView};
 use lacking::WentOn;
-use restored::Restored;
 use taken_over::{Ask, LeftOpen, Move, StillThere};
 
+pub(crate) mod giving;
 pub(crate) mod host;
 pub(crate) mod lacking;
 mod replies;
-pub(crate) mod restored;
 pub(crate) mod split;
 pub(crate) mod taken_over;
 pub(crate) mod words;
 
-use restored::Restoring;
+use giving::Restoring;
 use taken_over::Unsettled;
 
 /// One engine's divergence state: what two records of the log disagree on,

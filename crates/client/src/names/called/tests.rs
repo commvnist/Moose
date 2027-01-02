@@ -4,12 +4,12 @@ use moose_core::keys::SigningKey;
 use moose_e2ee::encryption::{GroupMode, ReaderTracker};
 
 use super::*;
-use crate::divergence::words::GONE;
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::names::behind::tests::{binds, people, reads, says_as, shown};
 use crate::names::names_keys::Read;
 use crate::out::Clock;
+use crate::restoring::words::GONE;
 use crate::session::Session;
 
 /// Whoever `key` is, as they sign it: any name goes, also under a member key.

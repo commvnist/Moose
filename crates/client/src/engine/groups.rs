@@ -4,7 +4,6 @@
 use moose_core::community::Effect;
 use moose_e2ee::encryption::{EncryptionError, Group};
 
-use crate::divergence::Divergence;
 use crate::groups::apart::Now;
 use crate::groups::missing_keys::Ask;
 use crate::groups::opened::{Judged, Opening};
@@ -13,6 +12,7 @@ use crate::groups::{Around, Groups, Online};
 use crate::layout::Seen;
 use crate::out::{Clock, Out};
 use crate::presence::Presence;
+use crate::restoring::Divergence;
 use crate::session::Session;
 use crate::*;
 

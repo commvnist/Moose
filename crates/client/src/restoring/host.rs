@@ -7,7 +7,7 @@ use moose_e2ee::encryption::Group;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request, community_entry::Change};
 
 use super::Divergence;
-use crate::divergence::lacking::Chosen;
+use crate::restoring::lacking::Chosen;
 use crate::{Channel, Engine, Event, Keep, Outgoing, Pending, SentText};
 
 /// Engine's synchronous inputs and effects for the divergence state: what two
