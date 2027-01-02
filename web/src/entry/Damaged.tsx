@@ -59,8 +59,8 @@ export function Unread({ why, onErased }: { why: string; onErased: (r: Opened) =
       {asked ? (
         <>
           <p className="muted" ref={asks} tabIndex={-1}>
-            Delete what {APP} stored here, and sign in again? Your account, communities and friends come back once you sign in with your password,
-            passkey or recovery key. Messages that are only on this device don't.
+            Delete what {APP} stored here, and sign in again? Your account, communities and friends come back once you sign in with your password
+            and account code, or your recovery key. Messages that are only on this device don't.
           </p>
           <button type="button" className="danger" disabled={busy} onClick={() => void run(erase)}>
             {busy ? "Deleting…" : "Delete it and sign in again"}

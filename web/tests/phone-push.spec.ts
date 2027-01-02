@@ -79,7 +79,7 @@ async function open(page: Page, notify: NotifyState, phone: Partial<Phone> = {},
           self.asked.push(request);
           let value = null;
           if (request.op === "init") value = { account: ${account} };
-          if (request.op === "lockState") value = { pin: null, passkey: null, idle: 0, remote: false };
+          if (request.op === "lockState") value = { pin: null, idle: 0, remote: false };
           if (request.op === "pushKey") value = self.keyless ? null : "${KEY}";
           if (request.op === "notify") screen.notify = { ...screen.notify, ...(request.on === undefined ? {} : { on: request.on, push: null }) };
           if (request.op === "pushSubscription") screen.notify = { ...screen.notify, push: request.subscription ? { on: true } : { on: false, problem: request.problem } };

@@ -10,7 +10,6 @@ import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
 
 const updates = platform.updates;
-const phonePasskey = platform.passkey;
 const finger = platform.finger;
 
 /// Opens the app's own window about its updates, which alone can change
@@ -92,9 +91,6 @@ export function FingerprintLock({ client, state, onChanged }: { client: Client; 
         <span>Current PIN or password</span>
         <input type="password" inputMode={state.digits ? "numeric" : undefined} value={current} onChange={(e) => setCurrent(e.target.value)} autoComplete="off" autoFocus disabled={busy} />
       </label>
-      {phonePasskey && !state.finger && (
-        <p className="fine">If you keep a passkey for this account on this phone too, whoever knows the phone's own PIN may be able to sign in with it.</p>
-      )}
       {error && <Notice kind="error">{error}</Notice>}
       <FormEnd action={state.finger ? "Turn off" : "Turn on"} busy={busy && "Saving…"} disabled={!current} onCancel={close} />
     </form>

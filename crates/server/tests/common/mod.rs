@@ -832,7 +832,7 @@ pub async fn servers_each(
     for _ in domains {
         listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
-    let origins: Vec<(moose_core::address::Host, webauthn_rs::prelude::Url)> = domains
+    let origins: Vec<(moose_core::address::Host, url::Url)> = domains
         .iter()
         .zip(&listeners)
         .map(|(d, l)| {
@@ -1048,10 +1048,9 @@ pub async fn make_strangers_account(server: &TestServer, person: &Person, name: 
 }
 
 pub async fn make_home_account(server: &TestServer, person: &Person, name: &str) {
-    sqlx::query("INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO home_accounts (name, identity_key) VALUES ($1, $2)")
         .bind(name)
         .bind(person.id().as_bytes().as_slice())
-        .bind(name.as_bytes())
         .execute(&server.pool)
         .await
         .unwrap();

@@ -9,7 +9,7 @@ import { beforeOpening, isDiskFull, mayDelete, mayOpen, mayStore, saysFull, tore
 import type { QueuedText } from "../saver";
 import type { SignInKept } from "../signins";
 import type { StatusEntry } from "../status";
-import type { HelperEntry } from "../helpers";
+import type { KeyAskEntry } from "../keyAsk";
 import type { StrictEntry } from "../strict";
 import type { VaultSeen } from "../vault";
 import { begun, turnOn } from "../turns";
@@ -46,7 +46,6 @@ import { type Sealed, seal, unseal, openEither } from "./seal";
 import {
   type PinWay,
   type DeviceWay,
-  type PasskeyWay,
   type SystemPinWay,
   type Way,
   type Kind,
@@ -327,6 +326,8 @@ export interface Saved {
   /// The key that seals vault items, and a session token for the home
   /// server's account API; null for accounts made before the list synced.
   vaultKey: string | null;
+  /// The account code, as its home last gave it.
+  accountCode?: string;
   token: string | null;
   /// When that was given, and when the person last signed in here.
   signIn?: SignInKept;
@@ -348,17 +349,14 @@ export interface Saved {
   status?: StatusEntry[];
   /// What the person chose under "Make this stricter", absent until then.
   strict?: StrictEntry[];
-  /// Who can give the account back, and whom it helps (helpers.ts).
-  helpers?: HelperEntry[];
+  /// When the account last showed that it has its recovery key (keyAsk.ts).
+  keyasks?: KeyAskEntry[];
   /// This device was signed in to the account, and nothing has shown it yet
   /// that this is the one the recovery key was made for: until the key's own
   /// word does, or the person says that they compared safety numbers, the
   /// key doesn't say so from here. A device that made the account has no
   /// such mark. It is kept here alone, as a home could take it out of the vault.
   accountUnsure?: true;
-  /// The recovery key that friends gave back to this device, until the keys
-  /// of the account it came with, `identity`, are replaced.
-  cameBack?: { recovery: string; identity: string };
   /// The threads this account wrote in, and the library items it made, as `threadPlace`, newest last.
   inThreads?: string[];
   /// Key changes of friends and verified people, shown until
@@ -483,7 +481,7 @@ export interface Saved {
   /// has the answer. `at`: the notice's own time, as a home started over from
   /// a backup may give its number to another.
   answered?: { id: number; at: number }[];
-  /// This device asked for a PIN or a passkey at the home the account moved
+  /// This device asked for a PIN or a password at the home the account moved
   /// from, until the person locked it here or has read that it isn't.
   lockLeft?: true;
   /// The system's key store is to keep this device's key: the person proved
@@ -587,8 +585,6 @@ const ACCOUNT = ["account", "account@2"] as const;
 const QUEUED = { account: "account-queued", "account@2": "account@2-queued" } as const;
 const SIGNING_IN = ["signing-in", "signing-in@2"] as const;
 const DESK = ["desk", "desk@2"] as const;
-/// What this device asked an account's friends for (helpers.ts).
-const ASKING = ["asking", "asking@2"] as const;
 /// What is written and not sent.
 const DRAFTS = ["drafts", "drafts@2"] as const;
 /// The messages received, and those deleted, that were not in the kept
@@ -1014,7 +1010,6 @@ export class Store {
     if (this.lock.system) info.kept = true;
     for (const way of this.lock.ways) {
       if (way.kind === "pin") info.pin = { digits: way.digits };
-      if (way.kind === "passkey") info.passkey = { credentialId: way.credentialId, salt: way.salt };
       if (way.kind === "system-pin") info.pin = { digits: true };
       if (way.kind === "finger") info.finger = { sealed: way.sealed };
       if (way.kind === "system") info.system = true;
@@ -1056,11 +1051,6 @@ export class Store {
     return this.way("pin") ?? this.way("system-pin");
   }
 
-  /// The passkey way's credential and salt, for its PRF output.
-  passkeyWay(): PasskeyWay | null {
-    return this.way("passkey");
-  }
-
   /// What the system's key store sealed for this lock.
   system(): SystemSeal | null {
     return this.lock?.system ?? null;
@@ -1087,7 +1077,7 @@ export class Store {
     if (!opened) throw new Error("This device has no such way to open.");
     const unfinished = this.isUnfinished();
     // Open only once re-keying is done, or waits for room, so a failure
-    // there can be tried again with the PIN or passkey.
+    // there can be tried again with the PIN.
     await this.finish(opened.key, history, true);
     const rekeyed = unfinished && !this.isUnfinished();
     this.key = opened.key;
@@ -1121,17 +1111,15 @@ export class Store {
     const way = this.way(proof.kind);
     if (!way) return null;
     const wrong =
-      way.kind === "passkey"
-        ? "That passkey doesn't open this device's lock."
-        : way.kind === "account"
-          ? "That account doesn't open this device."
-          : way.kind === "system"
-            ? "The system's key store doesn't open this device."
-            : way.kind === "finger"
-              ? "Your finger or face doesn't open this device."
-              : way.kind === "system-pin" || way.digits
-                ? "That PIN isn't right."
-                : "That password isn't right.";
+      way.kind === "account"
+        ? "That account doesn't open this device."
+        : way.kind === "system"
+          ? "The system's key store doesn't open this device."
+          : way.kind === "finger"
+            ? "Your finger or face doesn't open this device."
+            : way.kind === "system-pin" || way.digits
+              ? "That PIN isn't right."
+              : "That password isn't right.";
     let share: Uint8Array<ArrayBuffer> | null = null;
     let failures = 0;
     if (this.lock?.server && way.kind !== "system" && way.shared) {
@@ -1258,7 +1246,7 @@ export class Store {
     await this.finish(this.key, history);
     const lock = this.lock!;
     if (!lock.ways.some((w) => w.kind === "device")) {
-      if (!current) throw new WrongUnlock("Enter your current PIN or use your passkey.");
+      if (!current) throw new WrongUnlock("Enter your current PIN or password.");
       await this.check(current, home);
     }
     const took = await this.room();
@@ -1340,10 +1328,10 @@ export class Store {
     if (!(await this.openWith(proof, false, remote))) throw new WrongUnlock("This device isn't locked that way.");
   }
 
-  /// Whether a PIN, a password or a passkey is asked for at each opening,
+  /// Whether a PIN or a password is asked for at each opening,
   /// so a change needs a proof.
   asksProof(): boolean {
-    return !this.way("system") && (this.typedWay() !== null || this.passkeyWay() !== null);
+    return !this.way("system") && this.typedWay() !== null;
   }
 
   /// Every way as it is, for a change of one.
@@ -1384,8 +1372,7 @@ export class Store {
     system?: SystemSeal | null,
   ): Promise<void> {
     if (!this.lock) {
-      const news = [next.passkey, next.pin].filter((n): n is NewWay => !!n && n !== "keep");
-      if (news.length > 0) await this.lockWith(news, history, remote);
+      if (next.pin && next.pin !== "keep") await this.lockWith([next.pin], history, remote);
       return;
     }
     // A first lock cut short is finished first: the record written below
@@ -1398,7 +1385,7 @@ export class Store {
     let oldShare: Uint8Array<ArrayBuffer> | null = null;
     const device = lock.ways.find((w): w is DeviceWay => w.kind === "device");
     if (!device) {
-      if (!current) throw new WrongUnlock("Enter your current PIN or use your passkey.");
+      if (!current) throw new WrongUnlock("Enter your current PIN or password.");
       const opened = await this.openWith(current, true, home);
       if (!opened) throw new WrongUnlock("This device isn't locked that way.");
       key = opened.key;
@@ -1414,7 +1401,7 @@ export class Store {
     const auths: NewAuths = {};
     if (current) auths[current.kind] = await authOf(current.secret);
     let ways: Way[] = [];
-    for (const kind of ["passkey", "finger", "system", "system-pin", "pin", "account"] as const) {
+    for (const kind of ["finger", "system", "system-pin", "pin", "account"] as const) {
       const set = changes[kind];
       if (set === "keep") {
         const way = this.way(kind);
@@ -1537,7 +1524,7 @@ export class Store {
   private async renew(key: CryptoKey, history: History | boolean, opening = false): Promise<void> {
     const lock = this.lock!;
     const old = lock.renewing!;
-    for (const [, name] of [ACCOUNT, SIGNING_IN, ASKING, DESK, DRAFTS]) await this.exclusive(() => this.sealAgain(name, key, old));
+    for (const [, name] of [ACCOUNT, SIGNING_IN, DESK, DRAFTS]) await this.exclusive(() => this.sealAgain(name, key, old));
     if (!(await this.adopted(key, old, history, opening))) return;
     this.lock = await this.changeLock(lock, (stored, s) => {
       s.put({ left: TRACES_WIPED, generation: stored.generation } satisfies Traces, TRACES);
@@ -1644,7 +1631,7 @@ export class Store {
     const unkept = await call<Unkept | undefined>(this.db, "readonly", (s) => s.get(UNKEPT[0]));
     const rest = unkept && (await unseal<Unwritten[]>(old, unkept).catch(() => null));
     const parts = await this.handedParts(UNKEPT[0], old);
-    for (const [before, after] of [ACCOUNT, SIGNING_IN, ASKING, DESK, DRAFTS]) {
+    for (const [before, after] of [ACCOUNT, SIGNING_IN, DESK, DRAFTS]) {
       const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
         const value = await unseal<unknown>(old, sealed).catch(async (error: unknown) => {
@@ -2032,7 +2019,7 @@ export class Store {
     const key = await newKey();
     const wiping = inKv(this.db, async (s) => {
       await this.checkOwn(s);
-      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...ASKING, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, RECOVERY_COPY, TRIAL, TRACES]) s.delete(name);
+      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, RECOVERY_COPY, TRIAL, TRACES]) s.delete(name);
       for (const name of UNKEPT) s.delete(since(name));
       s.delete(FILLER_OWN);
       s.delete(RESCUE);
@@ -2296,15 +2283,7 @@ export class Store {
     await this.put(SIGNING_IN, value);
   }
 
-  async loadAsking(): Promise<unknown> {
-    return this.read<unknown>(ASKING);
-  }
-
-  async saveAsking(value: unknown | null): Promise<void> {
-    await this.put(ASKING, value);
-  }
-
-  private async put(names: typeof SIGNING_IN | typeof ASKING, value: unknown | null): Promise<void> {
+  private async put(names: typeof SIGNING_IN, value: unknown | null): Promise<void> {
     const name = () => (this.lock ? names[1] : names[0]);
     if (value === null) {
       await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.delete(name())));

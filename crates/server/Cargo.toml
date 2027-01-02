@@ -33,13 +33,12 @@ getrandom.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 opaque-ke.workspace = true
-webauthn-rs.workspace = true
-webauthn-rs-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
 rand_core.workspace = true
 hmac = "0.12"
+url = "2"
 # Web Push (RFC 8291, 8292): the versions OpenMLS and opaque-ke already bring.
 p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
 hkdf.workspace = true
@@ -54,5 +53,5 @@ moose-core = { workspace = true, features = ["spoiling"] }
 moose-e2ee = { workspace = true, features = ["spoiling"] }
 moose-client.workspace = true
 moose-bot.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
-webauthn-authenticator-rs.workspace = true

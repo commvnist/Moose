@@ -123,7 +123,7 @@ has_met_a_stranger() { query "INSERT INTO spaces (id, creator, kind, moved_from,
 signs_in() { # signs_in <name> <its key, in hexadecimal>
     head -c 32 /dev/urandom > "$WORK/session"
     query "INSERT INTO identities (identity_key, document, version, recovery_key, address) VALUES ('\\x$2', '', 1, '\\x$2', '$1@$DOMAIN');
-        INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ('$1', '\\x$2', '$1');
+        INSERT INTO home_accounts (name, identity_key) VALUES ('$1', '\\x$2');
         INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ('\\x$(sha256sum "$WORK/session" | cut -d ' ' -f 1)', '$1', now() + interval '1 day')" >/dev/null
     printf 'header = "Authorization: Bearer %s"\n' "$(base64 -w0 "$WORK/session" | tr '+/' '-_' | tr -d =)" > "$WORK/$1"
 }

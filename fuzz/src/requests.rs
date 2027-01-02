@@ -3,10 +3,10 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_identity::address::Host;
-use moose_mls_wire::encryption::{key_package_owner, key_package_ref};
 use moose_crypto::keys::{PublicKey, Purpose};
 use moose_e2ee::status::SEALED_BYTES;
+use moose_identity::address::Host;
+use moose_mls_wire::encryption::{key_package_owner, key_package_ref};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 use moose_server::{delivery, failover, fuzzing, network};
@@ -83,12 +83,6 @@ pub fn requests(data: &[u8]) {
                     if let Some(written) = read(body) {
                         assert!(read(&written).is_some(), "{name} isn't read as written");
                         reached(name);
-                    }
-                    if name == "SetPut"
-                        && let Some((friends, needed)) = fuzzing::helper_set(body)
-                    {
-                        assert!((3..=5).contains(&friends) && 2 * needed > friends);
-                        reached("friends chosen");
                     }
                     if name == "Quiet"
                         && let Some(until) = fuzzing::quiet_ends(body)
@@ -325,7 +319,10 @@ fn told(bytes: &[u8]) {
         // By a failover or by hand.
         let named = pb::CommunityEntry::decode(&entry.unwrap_or_default().body[..]);
         let change = named.expect("it was read").change;
-        assert!(matches!(change, Some(pb::community_entry::Change::HubMove(_))));
+        assert!(matches!(
+            change,
+            Some(pb::community_entry::Change::HubMove(_))
+        ));
     }
     if let Ok(any) = Signed::decode(bytes) {
         failover::failover_move(&any);

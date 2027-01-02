@@ -226,6 +226,20 @@ final class Routes {
     }
 
     /**
+     * The page a page of the app may have opened at a server by its list: an
+     * invite there, or the server's front page, whose address holds nothing
+     * else. Null for anything else, a setup link too.
+     */
+    static String serverToOpen(String text) {
+        URI uri = parse(text);
+        if (uri == null || appOrigin(text) == null) return null;
+        URI page = parse(pageOf(uri.toString()));
+        if (page.getRawQuery() != null) return null;
+        if (pathOf(page).equals("/invite")) return linkToOpen(text);
+        return pathOf(page).equals("/") && fragmentOf(page).isEmpty() ? appOrigin(text) + "/" : null;
+    }
+
+    /**
      * The link of those a `moose://` link stands for, the scheme the
      * app is registered for: `moose://chat.example/invite#…` is
      * `https://chat.example/invite#…`. Null for anything else.

@@ -23,7 +23,7 @@ import { Part, Row } from "../ErrorBoundary";
 import { ask } from "../ui/ask";
 import { Dialog } from "../ui/Dialog";
 import { Notice, Told, orSay, quietly, say } from "../ui/Notice";
-import { SignedSending } from "./SignedSending";
+import { WhoSends } from "./WhoSends";
 import { NoticeWhileWriting } from "../NoticeBar";
 import { act } from "../community";
 import { ChevronLeftIcon, ForumIcon, HashIcon, LibraryIcon, EllipsisIcon, LockIcon, PinIcon, SearchIcon, ShieldCheckIcon, ThreadIcon, UsersIcon } from "../icons/index";
@@ -1130,7 +1130,7 @@ export function Conversation({
         <OwnerAwayNotice client={client} conversation={conversation} channel={channel} community={screen.view?.community ?? null} />
       )}
       {community && !conversation && (
-        <SignedSending client={client} channel={channel} view={screen.view} unopened={rootId === null ? screen.unopened?.[channel.id] : undefined} onKeep={(keys) => keys.forEach(actions.takeBack)} />
+        <WhoSends client={client} channel={channel} view={screen.view} unopened={rootId === null ? screen.unopened?.[channel.id] : undefined} onKeep={(keys) => keys.forEach(actions.takeBack)} />
       )}
       <Told notice={screen.notice} />
       {messages.length + pending.length > 0 && (ready ? screen.lacking.includes(channel.id) : channel.id in screen.awaits) && (
@@ -1277,6 +1277,7 @@ export function Conversation({
             : slowWait > 0
             ? `Slow mode: your next message goes in ${slowmodeText(slowWait)}.`
             : `Slow mode is on: one message every ${slowmodeText(channel.slowmode)}.`}
+          {!conversation && " While it is on, this server sees who writes here."}
         </p>
       )}
     </>

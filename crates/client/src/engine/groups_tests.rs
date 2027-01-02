@@ -733,14 +733,12 @@ fn a_message_whose_key_is_on_its_way_isnt_counted_and_one_nothing_opens_is() {
     assert_eq!(unopened(said(&mut r)), <[String; 0]>::default());
 
     let group = r.e.slots()[&slots[0]].group().as_ref().unwrap();
-    let device = them[0].device().device_key();
     let junk = pb::StoredMessage {
         id: 900,
         channel,
         server_time: r.e.now(),
         epoch: group.channel_epoch(channel).unwrap(),
         envelope: vec![1, 2, 3],
-        sender_device: device.to_vec(),
         ..Default::default()
     };
     r.e.arrived(junk.clone(), false);
@@ -748,7 +746,6 @@ fn a_message_whose_key_is_on_its_way_isnt_counted_and_one_nothing_opens_is() {
         channel,
         message: 900,
         server_time: junk.server_time,
-        device: Some(device),
     };
     assert_eq!(unopened(said(&mut r)), [format!("{told:?}")]);
     r.e.arrived(junk, false);

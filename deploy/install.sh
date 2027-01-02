@@ -2309,7 +2309,7 @@ take_backup() {
     # tokens were spent: nobody needs them back, and a backup stays for long.
     # After a restore every limit begins anew, and no token from before counts
     # (after-restore.sql).
-    set -- --exclude-table-data=allowances --exclude-table-data=sent_sums --exclude-table-data=free_tokens \
+    set -- --exclude-table-data=allowances --exclude-table-data=sent_sums --exclude-table-data=free_tokens --exclude-table-data=slow_turns \
         --exclude-table-data=spent_tokens --exclude-table-data=read_passes
     # What is read back is all of what is on the disk, so a copy cut short or
     # damaged is found now. A pipe says only how its last part ended: .whole

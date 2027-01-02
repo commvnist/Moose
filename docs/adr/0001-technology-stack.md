@@ -12,6 +12,8 @@ sent, which is in the database (record 0006). LiveKit runs alone. What this
 record says of Valkey, of several processes (choice 8) and of LiveKit's
 multi-node mode is how it was decided then.
 
+> **Passkeys removed since 0.19.0.** Passkeys were an added way to sign in on the website only, which each app had to be helped around, and they are gone. An account signs in with its name, password (OPAQUE) and account code, or with the recovery key. What follows on passkeys is how it was.
+
 ## Context and Problem Statement
 
 Moose is a self-hostable platform for voice calls, video calls and text messaging between user accounts, where calls and messages are end-to-end encrypted: an operator running the server, or anyone who takes it over, cannot read messages or hear and see calls.

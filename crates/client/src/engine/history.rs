@@ -242,12 +242,18 @@ impl Engine {
     /// answers as [`Engine::forget_queued`].
     pub fn take_back(&mut self, send_id: &[u8; 16]) -> Option<Vec<u8>> {
         let mut waiting = self.outbox.waiting_channels();
-        let held = waiting.any(|channel| self.held_for_signed(channel).contains(send_id));
+        let held = waiting.find(|channel| self.held_for_signed(*channel).contains(send_id));
         drop(waiting);
-        if !held && !self.history.may_take_back(&self.history_around(), send_id) {
+        if held.is_none() && !self.history.may_take_back(&self.history_around(), send_id) {
             return None;
         }
-        self.forget_queued(send_id)
+        let taken = self.forget_queued(send_id);
+        if let Some(channel) = held
+            && self.held_for_signed(channel).is_empty()
+        {
+            self.outbox.answered_who(channel);
+        }
+        taken
     }
 
     /// An attestation from the server, stored or just made.
@@ -404,6 +410,7 @@ impl Engine {
             }
             Pending::Entries => {
                 self.set_fetching_entries(false);
+                self.asks_who_waits();
                 self.fail(None, e.message);
                 self.entries_failed_for_catch_up();
                 self.giving_look_failed();

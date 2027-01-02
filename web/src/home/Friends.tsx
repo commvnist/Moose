@@ -6,13 +6,12 @@ import { client } from "../session";
 import { Avatar } from "../ui/Avatar";
 import { ask } from "../ui/ask";
 import { Notice, orSay } from "../ui/Notice";
-import { HelpThem } from "../HelpFromFriends";
-import { LockIcon, ShieldCheckIcon, TrashIcon } from "../icons/index";
+import { ShieldCheckIcon, TrashIcon } from "../icons/index";
 import { StatusLine, useLine } from "../Status";
 import { stateOf, type MemberStatus } from "../shared/status";
 import { YourFriendLink, openedLink, useBefriend } from "../KeyDoubts";
 import { VerifiedBadge, VerifyDialog } from "../Verify";
-import type { Contacts, Friend, HomeScreen } from "../shared/protocol";
+import type { Contacts, HomeScreen } from "../shared/protocol";
 import { BackButton } from "../ui/pane";
 
 /// The direct conversation with a friend, and their state, as known there.
@@ -62,7 +61,6 @@ export function Friends({
   contacts: Contacts;
 }) {
   const [verifying, setVerifying] = useState<{ identity: string; name: string } | null>(null);
-  const [helping, setHelping] = useState<Friend | null>(null);
   const [address, setAddress] = useState(openedLink.text ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -208,14 +206,6 @@ export function Friends({
                   >
                     <ShieldCheckIcon size={16} />
                   </button>
-                  <button
-                    className="icon-button small"
-                    aria-label={`Help ${f.name} get back in`}
-                    title="Help them get back in"
-                    onClick={() => setHelping(f)}
-                  >
-                    <LockIcon size={16} />
-                  </button>
                   <BlockButton person={{ identity: f.hex, name: f.name, address: f.address }} />
                   <button
                     className="icon-button small"
@@ -237,7 +227,6 @@ export function Friends({
             </ul>
           )}
         </section>
-        {helping && <HelpThem friend={helping} home={home} onClose={() => setHelping(null)} />}
         {verifying && (
           <VerifyDialog
             client={client}

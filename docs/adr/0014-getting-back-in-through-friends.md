@@ -1,10 +1,12 @@
 ---
-status: accepted
+status: superseded
 date: 2026-12-25
 decision-makers: project owner
 ---
 
 # Getting an account back through friends
+
+> **Removed since 0.19.0.** Getting an account back through friends was much delicate code for a rare case, and it is gone. An account comes back by another device that is signed in, the password or the recovery key, and the app asks now and then whether the key is still at hand. What follows is how it was.
 
 ## Context and Problem Statement
 

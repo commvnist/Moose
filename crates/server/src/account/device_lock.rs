@@ -32,8 +32,8 @@ const SECRET_BYTES: usize = 32;
 pub struct LockPut {
     pub id: String,
     pub share: String,
-    /// One per way the device unlocks (a passkey, a PIN, a finger or face,
-    /// or the account): 32 bytes each.
+    /// One per way the device unlocks (a PIN, a finger or face, or the
+    /// account): 32 bytes each.
     pub auths: Vec<String>,
     /// The device's current share's id, kept while a change is under way.
     #[serde(default)]

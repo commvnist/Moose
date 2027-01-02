@@ -1497,12 +1497,10 @@ async fn a_damaged_replica_is_deleted_once_its_hub_was_silent_for_90_days() {
         let mut bob = at_home(&b, &chat.bob, name).await;
         ids.push(until_kept(&mut bob, A, chat.space, &chat.root).await);
         // Each conversation is by an Alice of its own.
-        sqlx::query(
-            "UPDATE home_accounts SET name = name || 's', user_handle = user_handle || 's'",
-        )
-        .execute(&a.pool)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE home_accounts SET name = name || 's'")
+            .execute(&a.pool)
+            .await
+            .unwrap();
     }
     let [damaged, whole] = ids[..] else { panic!() };
     a.stop().await;

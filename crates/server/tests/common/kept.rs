@@ -349,7 +349,7 @@ pub async fn servers_linking_with(
     for _ in links {
         fronts.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
-    let origins: Vec<webauthn_rs::prelude::Url> = fronts
+    let origins: Vec<url::Url> = fronts
         .iter()
         .map(|f| {
             format!("http://{}", f.local_addr().unwrap())
@@ -443,11 +443,11 @@ fn meddled(body: Vec<u8>, meant: &Meant) -> axum::body::Body {
 /// door that came with it.
 #[derive(Clone)]
 pub struct Recorder {
-    pub origin: webauthn_rs::prelude::Url,
+    pub origin: url::Url,
     asked: Arc<Mutex<Vec<Asked>>>,
     /// Where requests go on to; without one, each is answered as by a proxy
     /// whose server is off.
-    behind: Arc<Mutex<Option<webauthn_rs::prelude::Url>>>,
+    behind: Arc<Mutex<Option<url::Url>>>,
     changing: Arc<Mutex<Option<Changing>>>,
     meddling: Arc<Mutex<Option<Meddling>>>,
     /// Each request's path and its `Range`.
@@ -483,11 +483,11 @@ impl Recorder {
 
     /// Lets nothing through until it is given back what this returns, with
     /// [`Self::opens`].
-    pub fn closes(&self) -> Option<webauthn_rs::prelude::Url> {
+    pub fn closes(&self) -> Option<url::Url> {
         self.behind.lock().unwrap().take()
     }
 
-    pub fn opens(&self, to: Option<webauthn_rs::prelude::Url>) {
+    pub fn opens(&self, to: Option<url::Url>) {
         *self.behind.lock().unwrap() = to;
     }
 

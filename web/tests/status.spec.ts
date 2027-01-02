@@ -394,7 +394,7 @@ async function open(page: Page, first: Screen) {
         self.show = (set) => postMessage({ type: "screen", change: { set } });
         onmessage = ({ data: { id, request } }) => {
           self.asked.push(request);
-          const value = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false } }[request.op] ?? null;
+          const value = { init: { account: true }, lockState: { pin: null, idle: 0, remote: false } }[request.op] ?? null;
           postMessage({ id, reply: { ok: true, value } });
           if (request.op === "init") self.show(${JSON.stringify(first)});
         };`,

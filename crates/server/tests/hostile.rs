@@ -644,3 +644,194 @@ async fn a_community_that_moved_takes_no_sealed_upload() {
         .unwrap_err();
     assert_eq!(code(&refused), ErrorCode::SpaceMoved, "{refused:?}");
 }
+
+// -- Slow mode --------------------------------------------------------------
+
+/// A channel with slow mode of `seconds`, its group's epoch, and somebody on
+/// two devices who may write there.
+async fn slow_scene(seconds: u32) -> (TestServer, u64, u64, Signed, [Person; 2]) {
+    let (server, owner, mut client) = founded().await;
+    change(&mut client, &owner, invite(b"welcome"))
+        .await
+        .unwrap();
+    let laptop = Person::new();
+    let phone = Person {
+        identity: SigningKey::from_seed(&laptop.identity.to_seed()),
+        ..Person::new()
+    };
+    let listed = |device: &Person, name| {
+        issue_device_certificate(&laptop.identity, device.device.public(), name, 1)
+    };
+    let content = DocumentContent {
+        recovery: laptop.recovery.public(),
+        address: moose_core::address::Address::parse("mallory@home.example").unwrap(),
+        display_name: "Mallory".into(),
+        devices: vec![listed(&laptop, "Laptop"), listed(&phone, "Phone")],
+        revoked: vec![],
+        version: 1,
+    };
+    let document = sign_document(&laptop.identity, &content);
+    let mut app = signed_in(&server, &laptop, &document).await;
+    let join = Change::Join(pb::Join {
+        invite_code: b"welcome".to_vec(),
+        identity_document: Some(document.clone()),
+        ..Default::default()
+    });
+    change(&mut app, &laptop, join).await.unwrap();
+    let create = Change::CreateChannel(pb::CreateChannel {
+        name: "general".into(),
+        slowmode_seconds: seconds,
+        ..Default::default()
+    });
+    let channel = change(&mut client, &owner, create).await.unwrap();
+    let epoch = start_group(&mut client, &owner, channel).await;
+    (server, channel, epoch, document, [laptop, phone])
+}
+
+async fn signed_in(server: &TestServer, person: &Person, document: &Signed) -> Client {
+    let (client, ready) = Client::login_with(server, person, document.clone()).await;
+    ready.unwrap();
+    client
+}
+
+/// The text `n`, which the secret of that number takes back.
+fn slow_text(channel: u64, epoch: u64, n: u8) -> pb::SendMessage {
+    pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![n; 64],
+        send_id: vec![n; 16],
+        delete_tag: moose_core::deletion::tag(&[n; 32]).to_vec(),
+        ..Default::default()
+    }
+}
+
+async fn taken(client: &mut Client, m: pb::SendMessage) -> Result<u64, pb::Error> {
+    match client.request(Request::SendMessage(m)).await? {
+        Reply::MessageAccepted(accepted) => Ok(accepted.id),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+fn is_slowed(e: &pb::Error) {
+    assert_eq!(code(e), ErrorCode::RateLimited, "{e:?}");
+    assert!((1..=3600).contains(&e.slow_mode_seconds), "{e:?}");
+}
+
+/// Many at once, from two devices, a server that started anew and a message
+/// deleted get nobody a second turn.
+#[tokio::test]
+async fn slow_mode_gives_one_turn_whatever_an_app_does() {
+    let (server, channel, epoch, document, devices) = slow_scene(3600).await;
+    let mut apps = vec![];
+    for n in 0..8 {
+        apps.push(signed_in(&server, &devices[n % 2], &document).await);
+    }
+    let at_once = apps.iter_mut().zip(1..).map(|(app, n)| async move {
+        let sent = taken(app, slow_text(channel, epoch, n)).await;
+        sent.map(|id| (id, n))
+    });
+    let (sent, refused): (Vec<_>, Vec<_>) = futures_util::future::join_all(at_once)
+        .await
+        .into_iter()
+        .partition(Result::is_ok);
+    assert_eq!((sent.len(), refused.len()), (1, 7));
+    for e in &refused {
+        is_slowed(e.as_ref().unwrap_err());
+    }
+    let (id, n) = *sent[0].as_ref().unwrap();
+
+    let server = server.restart().await;
+    for device in &devices {
+        let mut app = signed_in(&server, device, &document).await;
+        // The one that was stored is found, and no other goes.
+        assert_eq!(taken(&mut app, slow_text(channel, epoch, n)).await, Ok(id));
+        is_slowed(
+            &taken(&mut app, slow_text(channel, epoch, 20))
+                .await
+                .unwrap_err(),
+        );
+    }
+    let mut app = signed_in(&server, &devices[0], &document).await;
+    let deletion = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![0; 64],
+        deletes: vec![pb::Deletion {
+            id,
+            secret: vec![n; 32],
+        }],
+        ..Default::default()
+    };
+    taken(&mut app, deletion.clone()).await.unwrap();
+    is_slowed(
+        &taken(&mut app, slow_text(channel, epoch, 21))
+            .await
+            .unwrap_err(),
+    );
+    is_slowed(&taken(&mut app, deletion).await.unwrap_err());
+}
+
+/// Every row of the database as text, each with its table.
+async fn everything(pool: &PgPool) -> std::collections::BTreeSet<String> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_type = 'BASE TABLE'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut all = std::collections::BTreeSet::new();
+    for table in tables {
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT t::text FROM \"{table}\" t"
+        )))
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        all.extend(rows.into_iter().map(|row| format!("{table} {row}")));
+    }
+    all
+}
+
+#[tokio::test]
+async fn once_slow_mode_s_interval_is_over_nothing_stored_says_who_wrote() {
+    let (server, channel, epoch, document, [laptop, _]) = slow_scene(3600).await;
+    let mut app = signed_in(&server, &laptop, &document).await;
+    let before = everything(&server.pool).await;
+    let sent_at = now();
+    taken(&mut app, slow_text(channel, epoch, 1)).await.unwrap();
+    let forms = |bytes: &[u8]| -> [String; 2] {
+        let hex = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        [hex, URL_SAFE_NO_PAD.encode(bytes)]
+    };
+    let hers = [laptop.id(), laptop.device.public()].map(|key| forms(key.as_bytes()));
+    let names = |row: &String| hers.iter().flatten().any(|key| row.contains(key));
+    let new = |now: &std::collections::BTreeSet<String>| -> Vec<String> {
+        now.difference(&before).cloned().collect()
+    };
+
+    // While it holds her back, a mark says so, and doesn't name her.
+    let during = new(&everything(&server.pool).await);
+    let turns = |rows: &[String]| {
+        let turns = rows.iter().filter(|row| row.starts_with("slow_turns "));
+        turns.count()
+    };
+    assert_eq!(turns(&during), 1, "{during:#?}");
+    assert!(!during.iter().any(names), "{during:#?}");
+
+    let expire = moose_server::delivery::slow::expire;
+    expire(&server.pool, sent_at + 3599).await.unwrap();
+    assert_eq!(turns(&new(&everything(&server.pool).await)), 1);
+    expire(&server.pool, now() + 3600).await.unwrap();
+    let after = new(&everything(&server.pool).await);
+    assert_eq!(turns(&after), 0);
+    assert!(after.iter().any(|row| row.starts_with("messages ")));
+    assert!(!after.iter().any(names), "{after:#?}");
+    // What she used of a limit is counted under a mark of her own, which goes
+    // once the limit is whole again and is with nothing else.
+    let mark = &forms(&moose_server::counted_as(laptop.id().as_bytes()))[0];
+    for row in after.iter().filter(|row| row.contains(mark)) {
+        assert!(row.starts_with("allowances "), "{row}");
+    }
+}

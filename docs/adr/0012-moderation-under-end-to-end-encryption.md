@@ -30,7 +30,7 @@ For automod:
 
 For slow mode:
 
-1. **Server enforcement** by the sending device it already records, plus a composer countdown.
+1. **Server enforcement,** plus a composer countdown. It went by the sending device stored with each message at first; now by a note of whose turn hasn't come, kept for the interval alone ([record 0006](0006-reducing-what-servers-can-see.md)).
 2. **Receivers hide messages that came too fast.** Each device sees only what it has loaded, so two devices could hide different messages.
 
 For verification:

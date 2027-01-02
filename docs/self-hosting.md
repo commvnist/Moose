@@ -692,10 +692,11 @@ invite them again.
 
 **Tell people who made their account here after the backup to open the app and
 press "Make it again…", and not to clear its data before.** Their account is
-gone from the server, with its password and passkeys, and its keys are only on
+gone from the server, with its password, and its keys are only on
 their devices. They choose a new password, and their name, friends, servers
 and conversations come back from the device. On their other devices they then
-press "Sign in again…" and use that password. If someone took the name
+press "Sign in again…" and use that password, with the new account code, which
+the first device shows under Settings › Privacy and security. If someone took the name
 meanwhile, the account gets a number after it, and the app shows the new
 name. The same goes for the account of someone who changed their keys after
 the backup. In communities, their app hands in that change again by itself,
@@ -709,8 +710,6 @@ on, after the backup can't be unlocked any more: half of what opens it was on
 the server. Taking the restore back opens it again. Tell people not to erase
 such a device or clear its data before: it may hold the only copy of their
 account.
-
-Whoever was getting their account back through friends has to ask them again.
 
 **What can be refused:** the server takes the changes back in order. It
 refuses one that lists a device belonging to another member, and no later
@@ -822,10 +821,10 @@ can show it to someone who helps.
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
 | People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
 | Disappearing messages went too soon, or stay | The server's clock is wrong, or was when they were sent: one sent while it was days behind goes days early. After a jump ahead, and after more than an hour off, the server deletes none until it has run for an hour, nor messages past the community's limit, so that you can set the clock right; up-to-date apps still clear theirs. What else goes by its age (conversations that moved away, devices taken out) waits until it has run for three days, or until another server yours works with says the same time | `sudo timedatectl set-ntp true` |
-| Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Sign in with a passkey, or go on with a device that is already signed in. |
+| Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Go on with a device that is already signed in, which can also let a new one in: **Use a signed-in device** there. The recovery key signs in too. |
 | `doctor` says another server changed its key | It was set up anew, or someone else answers under its name | [Ask its owner](other-servers.md#when-another-servers-key-changes) |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
-| You lost the owner's password and every signed-in device | Only the recovery key, or friends the owner chose for this, bring that account back, and nothing on the machine does | On the sign-in page, choose **Forgot your password?**. Without either, the server runs on, but nobody can manage it as its owner. Now, while you can: save the recovery key, sign in on a second device, and give someone you trust a role with Administrator. After a week without the owner, and without two moderators, people are asked before what they write in a private channel is sent. An administrator can make people moderators. If two of your devices made the role at the same moment, delete the one nobody has: Community settings, Roles. |
+| You lost the owner's password and every signed-in device | Only the recovery key brings that account back, and nothing on the machine does | On the sign-in page, choose **Forgot your password?**. Without either, the server runs on, but nobody can manage it as its owner. Now, while you can: save the recovery key, sign in on a second device, and give someone you trust a role with Administrator. After a week without the owner, and without two moderators, people are asked before what they write in a private channel is sent. An administrator can make people moderators. If two of your devices made the role at the same moment, delete the one nobody has: Community settings, Roles. |
 
 **Logs.** `sudo moose logs` shows the server's; add `calls`, `database` or
 `https` for the other parts, and `-f` to go on reading as it writes. Lines
@@ -856,11 +855,11 @@ cd /opt/moose && sudo docker compose up -d --force-recreate
 | Names stay unreadable for many, or statuses don't show, again and again | A member with a changed app can hold them up for some minutes at a time, or for one hour more where nobody has the key any longer. It opens no messages to them | If the community's audit log shows one member making new keys for the names again and again, remove them. Not every such trick leaves a trace there |
 | "… let people into #…, a channel … can't see" | A server let someone do what the community's rules don't allow. What people write in that channel waits until they press **Send anyway**; in a call their voice doesn't go to whoever was let in, until they press **Let them hear you**. A bot's posts wait too, and its program says so. A device added to an account later doesn't hold what was opened before; the person's other devices do | Someone who may set who sees the channel presses **Who can see it…** and takes out who shouldn't be there. |
 | "… joined by an invite of …, who is banned", "… made while timed out" or "… was timed out, left and joined again" | The same, but they joined the community against its rules | Someone who may remove members presses **Remove …**, unless they belong there |
-| "This device can't show your recovery key any more" | The copy the app kept is gone or doesn't open, as after a change of password on another device | If they saved the key, nothing. If not, they keep the password or passkey safe and stay signed in on a second device: nobody can make them another key |
+| "This device can't show your recovery key any more" | The copy the app kept is gone or doesn't open, as after a change of password on another device | If they saved the key, nothing. If not, they keep the password and account code safe and stay signed in on a second device: nobody can make them another key |
 | "Codes can't be read here just now" in the Android app | The phone's reader of codes failed several times | Try again later, or link the device the way the app names |
 | The Android app doesn't start, or stays white | Its Android System WebView is too old. Moose says so where it can tell the age, but not for makes of their own, such as Huawei's | Update Android System WebView, or use a browser |
 | A phone shows as offline though its owner only left the app | Android 15 and newer cut an app off a few seconds after it is left | Nothing: messages still notify them |
-| What Moose stored on the device was deleted | The disk was full and the browser or Android made room, or somebody cleared it | Sign in again with the password, passkey or recovery key. Messages come back from the person's other devices or the people they talk with, as far as those still have them. If every device was lost, a channel's older messages come back only from somebody who can still read that channel: where nobody is left who can, they are gone, and those who could once and no longer may don't hand them on. Without another device, the recovery key, or friends they chose for this, are the only way back if the password is forgotten |
+| What Moose stored on the device was deleted | The disk was full and the browser or Android made room, or somebody cleared it | Sign in again with the password and account code, or the recovery key. Messages come back from the person's other devices or the people they talk with, as far as those still have them. If every device was lost, a channel's older messages come back only from somebody who can still read that channel: where nobody is left who can, they are gone, and those who could once and no longer may don't hand them on. Without another device, the recovery key, or friends they chose for this, are the only way back if the password or its account code is lost |
 | An invite to a private server opens in the browser, but their account is elsewhere, and the page says that it needs the whole link | They came by an invite before the server's last update, or typed its address | Open the invite once more from where it was sent. Or copy it and paste it in their own app, under "Add a server" |
 | A community they left is still in their list | The app was closed before the server had answered | Leave it again |
 | An empty place in a thread | A reply names a message that this device never had | Nothing |
@@ -907,8 +906,8 @@ like a stored write.
 Where something that was stored went that way, or may have, the app goes back to
 how things were before the damage, and says so until somebody has read it.
 Messages since then are fetched from the server again where they can be. If
-somebody was blocked or unblocked just then, or the PIN, password or passkey of
-this device was changed, that has to be done again. A device that is locked says
+somebody was blocked or unblocked just then, or the PIN or password of this
+device was changed, that has to be done again. A device that is locked says
 that it went back, as an earlier PIN or password may open it then. In one case
 the app may not notice: where an earlier part of the same file, once deleted,
 was still on the disk in the place of what was lost, it can look like a write
@@ -926,7 +925,8 @@ over the new account. An account that somebody signed out of here, or that was
 shut out from elsewhere, is never put back, and is deleted again where the
 damage itself brings it back. If the account's keys were changed since, this
 device deletes what it keeps, and the copy of it too, as any other device with the old
-keys does, and the new password or the recovery key opens the account.
+keys does, and the new password with its account code, or the recovery key,
+opens the account.
 
 Two things look the same to the app as what a full disk leaves, and are mended
 too, with the copy kept: a disk that copied part of such a file over a place
@@ -962,8 +962,8 @@ an account any more, or where the device is never unlocked, that is for good. To
 delete it by hand, quit Moose and delete the folder `Mended` in its data folder.
 In `Mending` beside it the app only notes what it still has to say or to delete.
 
-What is in the copy is sealed as the storage was when it was made: a PIN,
-password or passkey set on this device later doesn't protect it, and neither
+What is in the copy is sealed as the storage was when it was made: a PIN
+or password set on this device later doesn't protect it, and neither
 does turning remote wipe on. Where there is a copy, the settings of this
 device's lock say so and offer to delete it.
 
@@ -987,7 +987,7 @@ mends them again at its next start, so this helps after an update of Moose, or
 once somebody who knows LevelDB has looked at them.
 
 Who can open a copy depends on how the device was protected when it was made.
-Without a PIN, password or passkey, and without the system's key storage, anybody
+Without a PIN or password, and without the system's key storage, anybody
 who gets the folder can open it on any computer. With the system's key storage it
 opens only for the same user of the same system, and with a lock only with what
 opened the device then.
@@ -1229,12 +1229,14 @@ come and go, for its log, and for the apps of everybody who reads the channel.
 Moose names nobody to them, as that can point at the wrong person.
 
 Who wrote a community's message it normally doesn't know (README.md, "Who
-wrote a message"). It keeps the sender of a pin list, of a webhook's or bot's
-post, and of a text in a channel with slow mode. In a library it knows and
+wrote a message"). It keeps the sender of a pin list and of a webhook's or bot's
+post. In a library it knows and
 keeps who published every message and file, also after their account here is
 deleted, and which files form one release. Of any other text sent signed in,
-while a moderator requires signed sending or over the sending limit, say, it
-keeps the sender for 7 days and then forgets it. It also keeps which messages
+in slow mode or over the sending limit, say, it sees the sender as it arrives
+and doesn't keep it. In slow mode it notes until when a member can't write
+again in that channel, under a hash, and deletes that once the time is over.
+It also keeps which messages
 change how a post or item is listed, and, for each device with notifications
 for the closed app on, which channels and threads it chose. Backups
 hold what the server held when they were taken: up to 4 weeks of it here
@@ -1275,9 +1277,6 @@ works at once.
 Whoever may ban somebody from this server's community can suspend their
 account in the same step, which the app suggests. Unbanning them lets the
 account in again, unless you suspended it here yourself.
-
-What the person's friends were asked for, to get the account back, ends, and
-nothing new is taken while the account is suspended. The friends stay chosen.
 
 Changes to a community or conversation that the person signs while suspended
 aren't taken from other members' apps either. Those apps keep offering them,
@@ -1380,7 +1379,7 @@ Each member may also send 600 texts an hour in a community, and a new member
 200: one who joined less than 24 hours ago and has no role. A text counts as
 one for each 4 KiB begun, and one that changes how a post is listed as four
 more. One over the limit waits in the app and goes by itself, signed in, so the
-server keeps its sender for 7 days. Bots, webhooks,
+server sees its sender, and doesn't keep it. Bots, webhooks,
 deletions and conversations are not counted. This and the other hourly limits
 are counted in the database, so a restart gives nobody more. What is kept of
 each is only when it will be whole again, for an hour at most (a day for

@@ -3,7 +3,6 @@
 //! set-aside state that moving a conversation needs.
 
 pub mod aside;
-pub mod collecting;
 pub mod failover;
 pub mod moves;
 pub mod network;
