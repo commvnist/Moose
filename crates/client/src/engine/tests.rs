@@ -1971,7 +1971,7 @@ fn a_refused_control_message_is_dropped_and_the_texts_behind_it_still_go() {
 #[test]
 fn requests_stay_within_the_servers_allowance() {
     // The server allows each connection 20 requests a second, in
-    // bursts of 60 (gateway.rs); every request must still go out.
+    // bursts of 60 (gateway/signed.rs); every request must still go out.
     let mut e = engine();
     head_requests(&mut e, 200);
     let mut sent = Vec::new();

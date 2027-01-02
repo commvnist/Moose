@@ -17,7 +17,7 @@ pub async fn fetch_tokens(
 }
 
 /// The same, or why the server answers none.
-async fn asked_tokens(
+pub async fn asked_tokens(
     client: &mut Client,
     batches: &[(Class, u64, usize)],
 ) -> Result<(pb::SendTokens, Vec<Vec<Token>>), pb::Error> {
@@ -48,7 +48,11 @@ async fn asked_tokens(
                 return vec![];
             }
             let after = (answer.rights, answer.ended);
-            let info = moose_core::tokens::info(client.space, class, channel, after, answer.period);
+            let info = if class.by_line() {
+                moose_core::tokens::info_by_line(class, answer.ended, answer.period)
+            } else {
+                moose_core::tokens::info(client.space, class, channel, after, answer.period)
+            };
             b.finish(&key, &info, &issued.evaluated, &issued.proof)
                 .unwrap()
         })

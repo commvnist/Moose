@@ -59,6 +59,19 @@ pub enum Class {
     /// As [`Class::Read`], for all of a channel's messages and not for files:
     /// for who may read its history.
     ReadOlder,
+    /// A pass to open a line with. This one and those after it are an
+    /// account's, for no space ([`Class::by_line`]).
+    Line,
+    /// A text in a conversation.
+    Talk,
+    /// Starting a conversation.
+    Begin,
+    /// An item to somebody's inbox.
+    Inbox,
+    /// Having devices woken.
+    Wake,
+    /// A pass for files of conversations.
+    ReadTalk,
 }
 
 impl Class {
@@ -66,6 +79,7 @@ impl Class {
     /// one channel: it names channel 0.
     pub fn is_for_space(self, space: u64) -> bool {
         match self {
+            _ if self.by_line() => true,
             Class::Upload | Class::Mention => true,
             Class::Read => space != 0,
             _ => false,
@@ -75,7 +89,20 @@ impl Class {
     /// Whether a token of this class is a pass: shown with many requests, not
     /// spent on one.
     pub fn is_pass(self) -> bool {
-        matches!(self, Class::Read | Class::ReadOlder)
+        matches!(
+            self,
+            Class::Read | Class::ReadOlder | Class::Line | Class::ReadTalk
+        )
+    }
+
+    /// Whether a token of this class is an account's, for no space: it is given
+    /// out in space 0 and ends with the lines, whatever the log says
+    /// ([`info_by_line`]).
+    pub fn by_line(self) -> bool {
+        matches!(
+            self,
+            Class::Line | Class::Talk | Class::Begin | Class::Inbox | Class::Wake | Class::ReadTalk
+        )
     }
 
     pub fn to_u32(self) -> u32 {
@@ -88,6 +115,12 @@ impl Class {
             Class::MentionAll => 6,
             Class::Read => 7,
             Class::ReadOlder => 8,
+            Class::Line => 13,
+            Class::Talk => 14,
+            Class::Begin => 15,
+            Class::Inbox => 16,
+            Class::Wake => 17,
+            Class::ReadTalk => 18,
         }
     }
 
@@ -101,6 +134,12 @@ impl Class {
             6 => Class::MentionAll,
             7 => Class::Read,
             8 => Class::ReadOlder,
+            13 => Class::Line,
+            14 => Class::Talk,
+            15 => Class::Begin,
+            16 => Class::Inbox,
+            17 => Class::Wake,
+            18 => Class::ReadTalk,
             _ => return None,
         })
     }
@@ -125,6 +164,12 @@ pub fn info(
     info.extend_from_slice(&ended.to_be_bytes());
     info.extend_from_slice(&period.to_be_bytes());
     info
+}
+
+/// As [`info`], of a class that is an account's ([`Class::by_line`]): `line` is
+/// the number by which the server ended those of before.
+pub fn info_by_line(class: Class, line: u64, period: u64) -> Vec<u8> {
+    info(0, class, 0, (0, line), period)
 }
 
 /// The input of the READ token that every member of the conversation `space`

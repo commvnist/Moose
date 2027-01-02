@@ -37,6 +37,7 @@ pub enum Purpose {
     VaultRenewed,
     MaskConsent,
     ConversationProof,
+    LineSpace,
 }
 
 impl Purpose {
@@ -68,6 +69,7 @@ impl Purpose {
             Purpose::VaultRenewed => b"moose.v1 vault-renewed",
             Purpose::MaskConsent => b"moose.v1 mask-consent",
             Purpose::ConversationProof => b"moose.v1 conversation-proof",
+            Purpose::LineSpace => b"moose.v1 line-space",
         }
     }
 
