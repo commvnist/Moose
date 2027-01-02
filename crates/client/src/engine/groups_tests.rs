@@ -16,7 +16,7 @@ use crate::signing::{me_of, steps_for};
 use crate::*;
 
 /// What was asked of the server and then told to the app since the last call.
-fn said(r: &mut Read) -> Vec<String> {
+pub(super) fn said(r: &mut Read) -> Vec<String> {
     r.e.pump();
     let (frames, events) = r.e.take();
     let asked = frames.iter().filter_map(|f| {
@@ -69,7 +69,7 @@ fn short(request: Request) -> String {
 }
 
 /// Lets `ms` pass, with nothing done about it.
-fn pass(r: &mut Read, ms: u64) {
+pub(super) fn pass(r: &mut Read, ms: u64) {
     r.e.set_time(r.e.now_ms() + ms);
 }
 
@@ -97,7 +97,7 @@ fn crowd(r: &mut Read, n: usize) {
 
 /// Puts `r` and `them` into a new group at `slot` that carries `channels`,
 /// and gives the side of the second of them.
-fn grouped(r: &mut Read, slot: Id, channels: &[Id], them: &[Engine; 3]) -> Group {
+pub(super) fn grouped(r: &mut Read, slot: Id, channels: &[Id], them: &[Engine; 3]) -> Group {
     let readers = r.e.current_readers(channels[0]).unwrap();
     let device = r.e.device();
     let mut group = if r.e.shared() {

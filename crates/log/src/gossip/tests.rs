@@ -601,6 +601,12 @@ fn a_message_gossips_the_newest_entry_that_leaves_it_room() {
     assert_eq!(to_gossip(&log.entries), Some(invites));
     assert_eq!(to_gossip(std::slice::from_ref(joins)), None);
     assert_eq!(to_gossip(&[]), None);
+    // Who names the last but one may hold the long one after it.
+    let newest = log.state.head_sequence;
+    assert!(!message_lacks(&log.entries, newest - 1, newest));
+    assert!(message_lacks(&log.entries, newest - 2, newest));
+    assert!(!message_lacks(&log.entries, newest, newest));
+    assert!(!message_lacks(&log.entries, u64::MAX, u64::MAX));
 }
 
 #[test]

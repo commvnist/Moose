@@ -91,6 +91,11 @@ or before isn't carried over by it: install anew.
 - `moose-bot post` sends one message, a line or a file's text, as a bot and
   ends: for scripts and monitoring tools.
 - Each release has the bot program for Linux on x86-64 ready to download.
+- **The app says when your server keeps a removal from somebody:** if a
+  member's app goes on without knowing that a person, a device or a right was
+  taken away, others' apps send it that. Where it still doesn't know some minutes
+  later, you read "Your server keeps changes from some members", with their
+  names, until it does.
 - **A ban can suspend the account too,** on the server whose own community it
   is. The box is ticked when you ban somebody. Unbanning lets them in again.
 - **Ban who they brought:** when you ban somebody, the app offers to ban

@@ -12,6 +12,7 @@ impl Engine {
         waiting
             .into_iter()
             .chain(self.history.catch_up_wakeup())
+            .chain(self.kept_back_wakeup())
             .chain(self.restoring_wakeup())
             .chain(self.missing_keys_wakeup())
             .chain(self.told_keys_wakeup())
@@ -42,6 +43,7 @@ impl Engine {
             self.out.tell(Event::CommunityChanged);
         }
         self.catch_up_tick();
+        self.kept_back_tick();
         self.restoring_tick();
         self.missing_keys_tick();
         self.told_keys_tick();

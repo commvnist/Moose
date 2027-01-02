@@ -136,6 +136,15 @@ pub(crate) struct Gossip {
     silent: BTreeSet<PublicKey>,
 }
 
+impl Gossip {
+    /// Whether `device` was asked for entries, and its answer is waited for.
+    pub(super) fn awaits(&self, device: &PublicKey) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|c| matches!(c.stage, Stage::Member { .. }) && c.head.device == *device)
+    }
+}
+
 impl History {
     /// The message `at`, a channel and its number there, from another device
     /// opened, gossiping `entry` as its sender's head.

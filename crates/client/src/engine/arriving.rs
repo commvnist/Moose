@@ -1,5 +1,6 @@
 //! What arrives by itself: events, messages and the keys they carry.
 
+use crate::engine::history::Naming;
 use crate::groups::keyring::Keyring;
 use crate::messages::pins;
 use crate::messages::polls;
@@ -105,6 +106,7 @@ impl Engine {
                     (PublicKey::from_bytes(&a.signer), a.attestation)
                 {
                     self.heard_attestation(signer, &signed);
+                    self.attestation_named(signer, &signed, false);
                 }
             }
             _ => {}
@@ -267,8 +269,9 @@ impl Engine {
                 // A control message may come from a reader who may not
                 // send, so it carries keys only, never text; keyring
                 // contents travel only as control messages.
-                if let Some(gossip) = opened.gossip.clone() {
-                    self.heard(channel, m.id, opened.device, gossip, m.server_time);
+                if let Some(naming) = Naming::of(&opened) {
+                    self.message_named(channel, &naming, self.server_now());
+                    self.heard(channel, m.id, naming.device, naming.entry, m.server_time);
                 }
                 if m.control {
                     self.control_content(channel, m.id, m.server_time, opened, newest);
@@ -334,7 +337,9 @@ impl Engine {
             Some(pb::content::Kind::EntriesRequest(r)) => {
                 self.entries_requested(channel, opened.device, &r);
             }
-            Some(pb::content::Kind::EntriesDelivery(d)) => self.entries_delivered(opened.device, d),
+            Some(pb::content::Kind::EntriesDelivery(d)) => {
+                self.entries_came(channel, (id, server_time), opened.device, d);
+            }
             Some(kind @ (pb::content::Kind::KeysTold(_) | pb::content::Kind::KeysWanted(_))) => {
                 let by = (opened.device, opened.identity, opened.epoch);
                 self.keys_said(channel, (id, server_time), by, &kind);
