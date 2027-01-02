@@ -68,7 +68,7 @@ impl<'a> Around<'a> {
 /// sending, and slow mode.
 #[derive(Default)]
 pub(crate) struct Outbox {
-    /// Texts and keyring messages waiting to be sealed and sent, oldest
+    /// Texts and messages of keys waiting to be sealed and sent, oldest
     /// first, by channel.
     queues: BTreeMap<Id, VecDeque<Outgoing>>,
     /// The texts queued, and those done with, since

@@ -97,13 +97,15 @@ pub const fn of(request: &Request) -> Rule {
             MEMBERS.on_line()
         }
         Request::GetGroups(_) => MEMBERS.on_line(),
-        Request::ClaimKeyringRequest(_) => MEMBERS.on_line(),
+        // By who may read the channel's history.
+        Request::PutKeyLinks(_) => MEMBERS.on_line(),
 
         // By who reads and who writes in the channel.
         Request::SendMessage(_) => MEMBERS.on_line(),
         // In a conversation alone: the community is read by a pass
-        // (`sealed::pass`), signed in by nobody.
-        Request::GetHistory(_) => MEMBERS.on_line(),
+        // (`sealed::pass`), signed in by nobody. Links are looked at so there
+        // too.
+        Request::GetHistory(_) | Request::GetKeyLinks(_) => MEMBERS.on_line(),
         // Members, but for those that are an account's, which the handler tells
         // apart.
         Request::GetSendTokens(_) => ANYBODY,

@@ -832,6 +832,7 @@ impl Outbox {
             Request::CreateUpload(c) => c.payment.is_some() || !c.set.is_empty(),
             Request::RemoveUpload(r) => !r.attach_secret.is_empty(),
             Request::GetHistory(h) => h.pass.is_some(),
+            Request::GetKeyLinks(l) => l.pass.is_some(),
             Request::WakeTags(w) => w.payment.is_some(),
             Request::SubmitReport(_) | Request::GetProfiles(_) => true,
             Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => true,

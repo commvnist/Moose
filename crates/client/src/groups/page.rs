@@ -98,6 +98,7 @@ impl Groups {
         let group = s.group.as_mut().expect("checked above");
         if sent == ordered {
             group.merge_own_commit(device)?;
+            s.begun_here |= unordered;
             return Ok(Some(Sent::Merged { started: unordered }));
         }
         group.discard_own_commit(device)?;
@@ -179,6 +180,7 @@ impl Groups {
         let s = self.slots.get_mut(&slot).expect("present");
         s.beyond = None;
         s.refusals = 0;
+        s.begun_here = false;
         let group = s.group.take_if(|g| !g.is_active())?;
         s.out_at = Some(OutAt::of(commit));
         Some(group)

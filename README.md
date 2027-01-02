@@ -212,8 +212,8 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **Some older messages may not open** where Read Message History is off:
   those written while your device was away, if meanwhile people joined or a
   channel's access was changed, or if the app was closed before it had used
-  the keys it was sent. Turning Read Message History on lets other members'
-  devices give those keys back. What was written while devices were apart in the
+  the keys it was sent. Once Read Message History is on, the app gets
+  those keys by itself. What was written while devices were apart in the
   encryption comes back by itself for those who were there, once
   somebody who has the key opens the app.
 - **Link previews** are made only in the desktop app, once you turn them on.

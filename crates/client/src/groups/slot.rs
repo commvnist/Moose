@@ -34,6 +34,8 @@ pub(crate) struct Slot {
     /// The group was created here and its first commit isn't ordered yet;
     /// losing that race drops it.
     pub(super) unordered: bool,
+    /// This device began the group that stands, and made each step since.
+    pub(crate) begun_here: bool,
     /// A step (fetching commits, claiming packages, committing, sending)
     /// is in flight; another sync waits for it.
     pub(super) busy: bool,

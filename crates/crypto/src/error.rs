@@ -24,8 +24,6 @@ pub enum EncryptionError {
     BadMessage,
     #[error("the message seals to more than 64 KiB")]
     TooLarge,
-    #[error("this device holds no epoch key the keyring request asks for")]
-    NothingToShare,
     #[error("this device's part of the welcome lacks keys that the group's tree gives it")]
     KeysWithheld,
     #[error("the welcome is for no key package this device holds")]

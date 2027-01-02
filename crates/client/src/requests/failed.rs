@@ -59,7 +59,9 @@ pub(crate) fn goes_again(
         | Pending::Commits { .. }
         | Pending::Welcome { .. }
         | Pending::Claim { .. }
-        | Pending::KeyringClaim { .. }
+        | Pending::LinksWalked { .. }
+        | Pending::LinksLookedAt { .. }
+        | Pending::LinksPut { .. }
         | Pending::Claims { .. }
         | Pending::Lease { .. }
         | Pending::ControlRows { .. }
@@ -201,38 +203,6 @@ pub(crate) mod tests {
             failure(ErrorCode::NotPermitted),
         );
         assert_eq!(waits(&r), 0);
-    }
-
-    #[test]
-    fn who_answers_a_request_for_keys_says_so_again_where_the_server_failed() {
-        let mut r = Read::owned();
-        r.requests();
-        let claims = |r: &mut Read| {
-            let asked = r.requests().into_iter();
-            let claims = asked.filter(|(_, q)| matches!(q, Request::ClaimKeyringRequest(_)));
-            claims.count()
-        };
-        let claim = pb::ClaimKeyringRequest {
-            channel: r.channel,
-            message_id: 5,
-        };
-        let pending = Pending::KeyringClaim {
-            channel: r.channel,
-            message: 5,
-            asker: r.e.identity(),
-            answer: Box::default(),
-            unclaimed: false,
-        };
-        r.e.request(pending, Request::ClaimKeyringRequest(claim));
-        r.e.pump();
-        assert_eq!(claims(&mut r), 1);
-        r.answer(
-            |p| matches!(p, Pending::KeyringClaim { .. }),
-            failure(ErrorCode::Unavailable),
-        );
-        let now = r.e.now_ms();
-        r.e.tick(now + 1_500);
-        assert_eq!(claims(&mut r), 1);
     }
 
     #[test]

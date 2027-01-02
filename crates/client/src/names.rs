@@ -131,6 +131,8 @@ pub(crate) struct Names {
     /// The newest of them, where this device lacks it, and when it asks
     /// another for it.
     names_ask: Option<lost::NamesAsk>,
+    /// Where others asked for it and this device answers, and when (ms).
+    names_answers: BTreeMap<Id, u64>,
     /// The changes on their way that may name a key though others may hold
     /// one.
     anew: Vec<Change>,
@@ -170,6 +172,7 @@ impl Default for Names {
             names_away: Some(0),
             names_lacked_since: None,
             names_ask: None,
+            names_answers: BTreeMap::new(),
             anew: Vec::new(),
             names_key_row_at: None,
             names_key_looked: false,
@@ -576,7 +579,10 @@ impl Names {
     }
 
     pub(crate) fn names_ask_wakeup(&self) -> Option<u64> {
-        self.names_ask.as_ref().and_then(lost::NamesAsk::wakeup)
+        let asks = self.names_ask.as_ref().and_then(lost::NamesAsk::wakeup);
+        asks.into_iter()
+            .chain(self.names_answers.values().copied())
+            .min()
     }
 
     /// Notes in `state` the keys held and waiting, by the log `c`, and what
@@ -626,6 +632,7 @@ impl Names {
         self.names_key_looked = false;
         self.own_name_written = false;
         self.names_ask = None;
+        self.names_answers.clear();
         self.beside = Default::default();
     }
 }

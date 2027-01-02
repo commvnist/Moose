@@ -154,7 +154,7 @@ struct Double {
     fail_entries: bool,
     /// Control messages the device sent.
     sent_control: usize,
-    /// Control messages (keyring and entries traffic) never reach it.
+    /// Control messages (of keys and entries) never reach it.
     drop_control: bool,
     /// Those it sends are lost, though it hears they were stored.
     lose_control: bool,
@@ -264,9 +264,6 @@ struct Double {
     /// sent.
     swallow_entries: bool,
     swallowed_entries: Vec<Signed>,
-    /// This many claims of keyring requests are answered as claimed by
-    /// another device, without reaching the server.
-    refuse_keyring_claims: usize,
     swallowed: Vec<pb::SendMessage>,
     /// Sends and history requests lose their thread, pin-list and id
     /// fields on the way, as a server from before them ignores them.
@@ -663,16 +660,6 @@ impl Peer {
                         decoded.request = None;
                         frame = decoded.encode_to_vec();
                     }
-                }
-                Some(Request::ClaimKeyringRequest(_)) if self.double.refuse_keyring_claims > 0 => {
-                    self.double.refuse_keyring_claims -= 1;
-                    self.engine
-                        .receive(
-                            &refuse(ErrorCode::AlreadyDone).encode_to_vec(),
-                            self.clock(),
-                        )
-                        .unwrap();
-                    continue;
                 }
                 Some(Request::ClaimCommit(_)) => {
                     self.double.leases_asked += 1;
@@ -1361,8 +1348,8 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
         unreachable!()
     };
     assert_eq!(seen.sender, alice.id());
-    // Sent before she joined, "first" opens with the owner's keyring,
-    // which her device asked for, and shows as history.
+    // Sent before she joined, "first" opens with a key that the links lead
+    // to, and shows as history.
     let first = alongside(&mut owner_peer, alice_peer.text(general, "first")).await;
     assert!(first.history);
     assert_eq!(first.sender, owner.id());
@@ -1436,43 +1423,45 @@ async fn a_community_reopened_right_after_its_founding_still_gets_its_channels_a
     );
 }
 
+/// Whoever let a newcomer in is gone by the time they read what was there
+/// before: nobody is asked for a key, and nothing at the server says who read.
 #[tokio::test]
-async fn history_reaches_a_later_member_through_a_member_who_got_it_by_keyring() {
+async fn new_device_reads_all_alone() {
     let (server, owner, mut owner_peer, general) = set_up().await;
     owner_peer.send(general, "before anyone").await;
 
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
-    let got = alongside(&mut owner_peer, bob_peer.text(general, "before anyone")).await;
-    assert!(got.history);
-
-    // The owner leaves; only Bob, who holds the old keys by keyring, can
-    // add Carol and answer her request.
     drop(owner_peer);
-    let carol = Person::new();
-    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
-    alongside(&mut bob_peer, carol_peer.ready(general)).await;
-    let got = alongside(&mut bob_peer, carol_peer.text(general, "before anyone")).await;
+    let got = bob_peer.text(general, "before anyone").await;
     assert!(got.history);
     assert_eq!(got.sender, owner.id());
 
-    // Nothing the server stored says who asked or who answered.
-    let (asked, named): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE sender_device <> '') FROM messages WHERE control",
-    )
-    .fetch_one(&server.pool)
-    .await
-    .unwrap();
-    assert!(asked >= 4, "two requests and their answers: {asked}");
-    assert_eq!(named, 0);
-    let claims: Vec<Vec<u8>> = sqlx::query_scalar("SELECT device_key FROM keyring_answers")
-        .fetch_all(&server.pool)
-        .await
-        .unwrap();
-    assert!(!claims.is_empty());
+    // Bob's device made the step after, and its link, by what links gave it.
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut bob_peer, carol_peer.ready(general)).await;
+    drop(bob_peer);
+    let got = carol_peer.text(general, "before anyone").await;
+    assert!(got.history);
+    assert_eq!(carol_peer.double.sent_control, 0);
+
+    let links: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT to_epoch, giver FROM key_links WHERE channel = $1")
+            .bind(general as i64)
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    assert!(links.len() >= 2, "{links:?}");
     for who in [&owner, &bob, &carol] {
-        assert!(!claims.contains(&who.device.public().to_vec()));
+        for key in [who.id(), who.device.public()] {
+            assert!(
+                links
+                    .iter()
+                    .all(|(_, giver)| key.as_bytes()[..16] != giver[..])
+            );
+        }
     }
 }
 
@@ -2746,53 +2735,6 @@ async fn a_member_who_may_read_but_not_send_still_gets_the_history() {
     assert!(got.history);
 }
 
-#[tokio::test]
-async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_connects() {
-    let (server, _owner, mut owner_peer, general) = set_up().await;
-    owner_peer.send(general, "old").await;
-    let carol = Person::new();
-    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
-    alongside(&mut owner_peer, carol_peer.ready(general)).await;
-
-    // Carol asks for the keyring while the owner's device isn't reading;
-    // then it closes without having seen the request.
-    carol_peer.run_for(Duration::from_secs(2)).await;
-    assert!(
-        !carol_peer
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::Message(m) if m.text == "old"))
-    );
-    let state = owner_peer.engine.snapshot();
-    owner_peer.socket.close(None).await.unwrap();
-    drop(owner_peer);
-
-    // Back later, the owner's device finds the request in the channel's
-    // history and answers it while Carol is still waiting.
-    let engine = Engine::restore(&state, DOMAIN).unwrap();
-    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
-        .await
-        .unwrap();
-    let mut owner_peer = Peer {
-        rings: Default::default(),
-        engine: Box::new(engine),
-        socket,
-        events: Vec::new(),
-        claims: 0,
-        double: Double::default(),
-        clock_ahead_ms: 0,
-        spaces: Vec::new(),
-        space_events: Vec::new(),
-        asked: Keep::Nothing,
-        disk: None,
-        deleted_keys: false,
-        unanswered: Default::default(),
-        addr: server.addr,
-    };
-    let got = alongside(&mut owner_peer, carol_peer.text(general, "old")).await;
-    assert!(got.history);
-}
-
 /// The server is shown the same pass for each channel of a group, asked for
 /// by the group's first, and never one by a name or on the connection.
 #[tokio::test]
@@ -2831,7 +2773,7 @@ async fn a_text_sent_as_a_control_message_is_not_shown() {
     owner_peer.send(general, "said once").await;
     alongside(&mut owner_peer, carol_peer.text(general, "said once")).await;
 
-    // The same sealed text again, marked as keyring traffic, which the
+    // The same sealed text again, marked as what is said of keys, which the
     // server takes from readers who may not send.
     let (mut raw, _) = Client::login(&server, &owner).await;
     let Reply::Messages(page) = raw
@@ -4429,6 +4371,7 @@ async fn wedge_group(server: &TestServer, owner: &Person, channel: u64, group: u
     let reply = client
         .request(Request::SubmitCommit(pb::SubmitCommit {
             unreadable_at: None,
+            links: Vec::new(),
             group,
             channel,
             epoch,
@@ -4465,7 +4408,7 @@ async fn a_channel_wedged_by_a_commit_no_device_accepts_goes_on_in_a_new_group()
         assert!(failed.is_empty(), "{failed:?}");
     }
     // Restarted, each still reads what was said before, under the old
-    // group's keys (no keyring reaches them): the device that replaced the
+    // group's keys (nobody tells them those): the device that replaced the
     // group and the one that joined the new one.
     let keyless = || Double {
         drop_control: true,
@@ -4517,6 +4460,7 @@ async fn a_replacing_group_that_admits_no_one_is_replaced_in_turn() {
     let reply = client
         .request(Request::SubmitCommit(pb::SubmitCommit {
             unreadable_at: None,
+            links: Vec::new(),
             group: 0,
             channel: general,
             epoch,
@@ -5219,103 +5163,24 @@ impl Meddler {
         self.submit(submit).await;
     }
 
-    /// Answers each request for keys stored in the channel (whose group is
-    /// its own) and not in `answered` with a key made up for `step`, or if
-    /// not `opens` with something that can't be opened.
-    async fn mislead(
-        &mut self,
-        channel: u64,
-        step: u64,
-        opens: bool,
-        answered: &mut std::collections::BTreeSet<u64>,
-    ) {
+    /// Puts a link to a key made up where each of `steps` begins, in the
+    /// channel whose group is its own.
+    async fn mislead(&mut self, channel: u64, steps: std::ops::RangeInclusive<u64>) {
         self.follow(channel).await;
-        let entries = self.raw.entries().await.unwrap();
-        let readers = readers_at(&entries, channel, entries.len() as u64 - 1);
-        let ask = pb::GetHistory {
-            channel,
-            limit: 100,
-            ..Default::default()
-        };
-        let Ok(Reply::Messages(page)) = self.raw.request(Request::GetHistory(ask)).await else {
-            panic!("no history");
-        };
-        for m in page.messages.iter().filter(|m| m.control) {
-            let group = self.group.as_mut().unwrap();
-            let start = group.start();
-            group.uncarry(channel);
-            let key = moose_core::keys::random_bytes();
-            let made_up = moose_e2ee::encryption::HeldKey::confirmed(step, key);
-            group.carry(channel, start, start, vec![made_up]);
-            let Ok(mut request) = group.open(&m.envelope) else {
-                continue;
-            };
-            let Some(pb::content::Kind::KeyringRequest(asked)) = &mut request.content.kind else {
-                continue;
-            };
-            if !answered.insert(m.id) {
-                continue;
-            }
-            // It answers with what wasn't asked for.
-            asked.epochs = vec![step];
-            // Named as one whose keys aren't wanted, it stays silent.
-            let Ok(mut answer) = self.device.answer_keyring(group, &request, &readers, 0) else {
-                continue;
-            };
-            if let Some(pb::content::Kind::KeyringDelivery(d)) = &mut answer.kind
-                && !opens
-            {
-                d.sealed_keyring = vec![7; 100];
-            }
-            let envelope = self
-                .device
-                .seal(group, answer, None, now_ms() / 1000)
-                .unwrap();
-            let send = pb::SendMessage {
+        let links = steps.map(|to| {
+            let step = moose_e2ee::links::Step {
+                space: 0,
                 channel,
-                epoch: group.epoch(),
-                envelope,
-                control: true,
-                ..Default::default()
+                from: to - 1,
+                to,
             };
-            self.raw.request(Request::SendMessage(send)).await.unwrap();
-        }
-    }
-
-    /// The requests and answers for keys stored in the channel, whose
-    /// group is its own.
-    async fn about_keys(
-        &mut self,
-        channel: u64,
-    ) -> Vec<(pb::StoredMessage, moose_e2ee::encryption::Opened)> {
-        self.follow(channel).await;
-        let ask = pb::GetHistory {
-            channel,
-            limit: 100,
-            ..Default::default()
+            let key = || moose_core::keys::random_bytes();
+            moose_e2ee::links::seal(step, &key(), &key())
+        });
+        let put = pb::PutKeyLinks {
+            links: links.collect(),
         };
-        let Ok(Reply::Messages(page)) = self.raw.request(Request::GetHistory(ask)).await else {
-            panic!("no history");
-        };
-        let group = self.group.as_mut().unwrap();
-        let start = group.start();
-        group.uncarry(channel);
-        group.carry(channel, start, start, vec![]);
-        let controls = page.messages.into_iter().filter(|m| m.control);
-        controls
-            .filter_map(|m| group.open(&m.envelope).ok().map(|o| (m, o)))
-            .collect()
-    }
-
-    async fn store(&mut self, channel: u64, envelope: Vec<u8>) {
-        let send = pb::SendMessage {
-            channel,
-            epoch: self.group.as_ref().unwrap().epoch(),
-            envelope,
-            control: true,
-            ..Default::default()
-        };
-        self.raw.request(Request::SendMessage(send)).await.unwrap();
+        self.raw.request(Request::PutKeyLinks(put)).await.unwrap();
     }
 
     /// Claims the group as if to start it again.
@@ -6441,14 +6306,6 @@ async fn a_member_replacing_the_group_by_nothing_silences_it_for_seconds_each_ti
     assert!(starts >= 8, "{starts} starts");
 }
 
-/// `members` join with 16 devices each, about as many as an account has room
-/// for, none of which connects again.
-async fn absent_members(server: &TestServer, members: usize) {
-    for _ in 0..members {
-        absent_member(server, 16).await;
-    }
-}
-
 /// Somebody joins with so many devices.
 async fn absent_member(server: &TestServer, devices: usize) {
     let mut member = Person::new();
@@ -6618,175 +6475,32 @@ async fn texts_and_replies_missed_in_gaps_all_day_are_read() {
     }
 }
 
-/// A member answers each request first, with a key they made up for a step
-/// in the gap at which nothing was said; the others find every request
-/// taken.
+/// A member takes the owner's device out of the group and lets it in again,
+/// with no links at the steps, and then false ones. What was said meanwhile is
+/// read all the same.
 #[tokio::test]
-async fn made_up_keys_for_other_steps_do_not_keep_a_missed_text_from_being_read() {
-    // With devices closed, those to answer at once are Bob's one time in 25.
-    for (absent, opens) in [(0, true), (3, true), (3, false)] {
-        println!("{absent} members whose devices are closed, answers that open: {opens}");
-        misled_about_a_missed_text(absent, opens).await;
-    }
-}
-
-async fn misled_about_a_missed_text(absent: usize, opens: bool) {
+async fn false_links_do_not_keep_a_missed_text_from_being_read() {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
     let device = owner_peer.engine.device_key();
-    absent_members(&server, absent).await;
     let mut packages = vec![];
     for _ in 0..3 {
         packages.push(meddler.claim(device).await);
     }
-    bob_peer.double.refuse_keyring_claims = usize::MAX;
     meddler.renew(general, device, &packages[0], false).await;
     let silent = meddler.group.as_ref().unwrap().epoch();
     meddler.renew(general, device, &packages[1], false).await;
     pass(&mut owner_peer, &mut bob_peer, 0).await;
     bob_peer.send(general, "while out").await;
     meddler.renew(general, device, &packages[2], true).await;
-    let mut misled = std::collections::BTreeSet::new();
-    for _ in 0..6 {
-        pass(&mut owner_peer, &mut bob_peer, 0).await;
-        meddler.mislead(general, silent, opens, &mut misled).await;
-    }
-    if absent > 0 {
-        // The devices to answer at once are closed: Bob's does later.
-        pass(&mut owner_peer, &mut bob_peer, 61).await;
-        pass(&mut owner_peer, &mut bob_peer, 0).await;
-    }
-    assert!(!misled.is_empty(), "nothing was asked");
-    assert!(owner_peer.heard("while out"), "{:?}", owner_peer.events);
-    assert_eq!(told_of_missing_keys(&owner_peer), 0);
-}
-
-/// A member takes each request, and stores one of their own with the key
-/// of it: the others answer that one, as they should.
-#[tokio::test]
-async fn a_request_with_anothers_key_does_not_get_those_who_answer_it_named() {
-    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
-    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
-    let device = owner_peer.engine.device_key();
-    let bob = bob_peer.engine.identity().to_vec();
-    let mut packages = vec![];
-    for _ in 0..3 {
-        packages.push(meddler.claim(device).await);
-    }
-    bob_peer.double.refuse_keyring_claims = usize::MAX;
-    meddler.renew(general, device, &packages[0], false).await;
-    meddler.renew(general, device, &packages[1], false).await;
-    pass(&mut owner_peer, &mut bob_peer, 0).await;
-    bob_peer.send(general, "while out").await;
-    meddler.renew(general, device, &packages[2], true).await;
-    let mut copied = std::collections::BTreeSet::new();
-    for _ in 0..15 {
+    meddler.mislead(general, silent..=silent + 2).await;
+    for _ in 0..20 {
         pass(&mut owner_peer, &mut bob_peer, 60).await;
-        for (m, o) in meddler.about_keys(general).await {
-            let Some(pb::content::Kind::KeyringRequest(mut asked)) = o.content.kind else {
-                continue;
-            };
-            if o.identity == meddler.id || !copied.insert(m.id) {
-                continue;
-            }
-            assert!(!asked.not_from.contains(&bob), "Bob named");
-            asked.not_from = vec![meddler.id.to_vec()];
-            let copy = pb::Content {
-                kind: Some(pb::content::Kind::KeyringRequest(asked)),
-            };
-            let group = meddler.group.as_mut().unwrap();
-            let sealed = meddler.device.seal(group, copy, None, now_ms() / 1000);
-            meddler.store(general, sealed.unwrap()).await;
-        }
         if owner_peer.heard("while out") {
             break;
         }
     }
-    assert!(!copied.is_empty(), "nothing was asked");
     assert!(owner_peer.heard("while out"), "{:?}", owner_peer.events);
-}
-
-#[tokio::test]
-async fn copies_of_a_request_are_answered_once_by_an_app_that_connects_later() {
-    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
-    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
-    let device = owner_peer.engine.device_key();
-    let bob = bob_peer.engine.identity();
-    let mut packages = vec![];
-    for _ in 0..3 {
-        packages.push(meddler.claim(device).await);
-    }
-    meddler.renew(general, device, &packages[0], false).await;
-    meddler.renew(general, device, &packages[1], false).await;
-    pass(&mut owner_peer, &mut bob_peer, 0).await;
-    bob_peer.send(general, "while out").await;
-    meddler.renew(general, device, &packages[2], true).await;
-    owner_peer.run_for(Duration::from_millis(1500)).await;
-    let asked = meddler.about_keys(general).await;
-    let of_owner = |(_, o): &&(pb::StoredMessage, moose_e2ee::encryption::Opened)| {
-        o.device == device && matches!(o.content.kind, Some(pb::content::Kind::KeyringRequest(_)))
-    };
-    let (request, _) = asked.iter().find(of_owner).expect("asked");
-    for _ in 0..3 {
-        meddler.store(general, request.envelope.clone()).await;
-    }
-    let mut bob_peer = reconnect(&server, bob_peer, 0, Double::default()).await;
-    pass(&mut owner_peer, &mut bob_peer, 0).await;
-    pass(&mut owner_peer, &mut bob_peer, 0).await;
-    let stored = meddler.about_keys(general).await;
-    let answers = stored.iter().filter(|(_, o)| {
-        o.identity == bob && matches!(o.content.kind, Some(pb::content::Kind::KeyringDelivery(_)))
-    });
-    assert_eq!(answers.count(), 1);
-    assert!(owner_peer.heard("while out"), "{:?}", owner_peer.events);
-}
-
-/// How often `peer` was told that nobody has the keys to what it missed.
-fn told_of_missing_keys(peer: &Peer) -> usize {
-    let told = |e: &&Event| matches!(e, Event::Failed { message, .. } if message.contains("can't be read yet"));
-    peer.events.iter().filter(told).count()
-}
-
-/// Nobody answers for hours, nor tells the key; then one does, but only
-/// another device's claim, which goes unused, reaches the server.
-#[tokio::test]
-async fn an_unanswered_request_for_keys_is_made_again_now_and_then() {
-    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
-    for peer in [&mut owner_peer, &mut bob_peer] {
-        peer.double.hours = Hours::of(&server).await;
-    }
-    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
-    let device = owner_peer.engine.device_key();
-    let package = meddler.claim(device).await;
-    bob_peer.double.drop_control = true;
-    bob_peer.double.lose_control = true;
-    meddler.renew(general, device, &package, false).await;
-    pass(&mut owner_peer, &mut bob_peer, 1).await;
-    bob_peer.send(general, "while out").await;
-    pass(&mut owner_peer, &mut bob_peer, 6).await;
-    pass(&mut owner_peer, &mut bob_peer, 1).await;
-    // It asks again after 10 s, and tells its own keys within 20.
-    pass(&mut owner_peer, &mut bob_peer, 30).await;
-    pass(&mut owner_peer, &mut bob_peer, 0).await;
-    let asked = owner_peer.double.sent_control;
-    let mut made = vec![];
-    for _ in 0..24 {
-        pass(&mut owner_peer, &mut bob_peer, 310).await;
-        made.push(owner_peer.double.sent_control - asked);
-    }
-    // After 5 minutes, then an hour after that.
-    assert_eq!((made[0], made[11]), (1, 1), "{made:?}");
-    assert_eq!((made[12], made[23]), (2, 2), "{made:?}");
-    assert!(!owner_peer.heard("while out"));
-    assert_eq!(told_of_missing_keys(&owner_peer), 1);
-
-    bob_peer.double.drop_control = false;
-    bob_peer.double.lose_control = false;
-    bob_peer.double.refuse_keyring_claims = usize::MAX;
-    pass(&mut owner_peer, &mut bob_peer, 7200).await;
-    let heard = alongside(&mut bob_peer, owner_peer.text(general, "while out"));
-    let heard = tokio::time::timeout(Duration::from_secs(10), heard).await;
-    assert!(heard.expect("not answered").history);
 }
 
 /// The owner's app takes Bob's running phone out and adds it again each
@@ -6910,6 +6624,7 @@ async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
     let reply = client
         .request(Request::SubmitCommit(pb::SubmitCommit {
             unreadable_at: None,
+            links: Vec::new(),
             group: 0,
             channel: general,
             epoch,
@@ -7814,7 +7529,7 @@ async fn a_member_back_on_a_new_device_reads_what_follows_and_the_old_one_nothin
     let off = |e: &Event| matches!(e, Event::TakenOff { .. });
     assert!(!owner_peer.events.iter().any(off));
 
-    // The new device reads what follows, and history by keyring.
+    // The new device reads what follows, and what was before.
     owner_peer
         .engine
         .send_text(general, "after the change", now_ms());
@@ -7864,7 +7579,7 @@ async fn an_only_member_back_on_a_new_device_goes_on_in_a_group_of_its_own_with_
     moved.send(general, "after the change").await;
 
     // Its group is the channel's: a newcomer is added to it, and reads both
-    // through its keyring.
+    // back from there.
     let mut bob = Peer::of(&server, &Person::new(), joining()).await;
     alongside(&mut moved, bob.ready(general)).await;
     alongside(&mut moved, bob.text(general, "after the change")).await;
@@ -12293,8 +12008,8 @@ async fn stored_texts(
 async fn an_unreadable_text_asks_for_no_keys_unless_stored_in_its_epoch_without_a_confirmed_key() {
     let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     owner_peer.send(general, "old").await;
-    // Bob reads "old" by the owner's keyring: a key only the owner, who
-    // sealed it, vouches for.
+    // Bob reads "old" by a link: with a key that only the owner, who sealed
+    // it, vouches for.
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
@@ -12313,11 +12028,11 @@ async fn an_unreadable_text_asks_for_no_keys_unless_stored_in_its_epoch_without_
     let carol_in = alongside(&mut owner_peer, bob_peer.text(general, "carol in")).await;
     let texts = stored_texts(&server, &owner, general).await;
     let epoch_of = |id: u64| texts.iter().find(|m| m.id == id).unwrap().epoch;
-    let (keyring_epoch, derived_epoch, now) =
+    let (linked_epoch, derived_epoch, now) =
         (epoch_of(old.id), epoch_of(bob_in.id), epoch_of(carol_in.id));
-    assert!(keyring_epoch < derived_epoch && derived_epoch < now);
+    assert!(linked_epoch < derived_epoch && derived_epoch < now);
 
-    // Texts no key opens: one naming the keyring's epoch but stored now,
+    // Texts no key opens: one naming that epoch but stored now,
     // as a member can send any time; one stored at the epoch Bob derived.
     let unreadable = |id: u64, named: u64, stored: u64| pb::StoredMessage {
         id,
@@ -12337,7 +12052,7 @@ async fn an_unreadable_text_asks_for_no_keys_unless_stored_in_its_epoch_without_
     };
     let double = Double {
         page_extra: vec![
-            unreadable(1 << 40, keyring_epoch, now),
+            unreadable(1 << 40, linked_epoch, now),
             unreadable((1 << 40) + 1, derived_epoch, derived_epoch),
         ],
         ..Double::default()
@@ -12351,7 +12066,7 @@ async fn an_unreadable_text_asks_for_no_keys_unless_stored_in_its_epoch_without_
         bob_peer.run_for(Duration::from_secs(2)).await;
     })
     .await;
-    // The keyring's key outlasted the reload, and no keys were asked for.
+    // The link's key outlasted the reload, and no keys were asked for.
     assert!(
         bob_peer
             .events
@@ -12377,22 +12092,32 @@ async fn reader_holding(
     peer
 }
 
+/// Carol's device holds a wrong key for the epoch of "old", and takes the links
+/// to it for false ones.
 #[tokio::test]
-async fn a_reader_that_claims_a_request_and_sends_a_wrong_key_does_not_keep_out_the_right_one() {
+async fn a_reader_with_a_wrong_key_does_not_keep_out_the_right_one() {
     let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     owner_peer.send(general, "old").await;
     let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
-    // Carol's device holds a wrong key for the epoch of "old", and passes
-    // it on as any reader passes on the keys it holds.
     let wrong = vec![moose_e2ee::encryption::HeldKey::confirmed(
         old_epoch, [7; 32],
     )];
     let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
+    let put = pb::PutKeyLinks {
+        links: vec![moose_e2ee::links::seal(
+            moose_e2ee::links::Step {
+                space: 0,
+                channel: general,
+                from: old_epoch,
+                to: old_epoch + 1,
+            },
+            &[7; 32],
+            &carol_peer.engine.epoch_keys()[&general].last().unwrap().key,
+        )],
+    };
+    let (mut raw, _) = Client::login(&server, &owner).await;
+    raw.request(Request::PutKeyLinks(put)).await.unwrap();
 
-    // Bob joins. Carol claims his request first and answers it with her
-    // key; the owner's device finds the request claimed. Bob asks again,
-    // naming Carol, and the owner answers.
-    owner_peer.double.refuse_keyring_claims = 1;
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(
@@ -12403,88 +12128,6 @@ async fn a_reader_that_claims_a_request_and_sends_a_wrong_key_does_not_keep_out_
         }),
     )
     .await;
-}
-
-#[tokio::test]
-async fn a_reader_that_claims_every_request_first_does_not_keep_out_the_right_key() {
-    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
-    owner_peer.send(general, "old").await;
-    let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
-    let wrong = vec![moose_e2ee::encryption::HeldKey::confirmed(
-        old_epoch, [7; 32],
-    )];
-    let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
-
-    // Carol's client claims every request first, also those that name
-    // her, which only she can tell: the owner's device finds each one
-    // claimed, and answers the one asked again anyway.
-    owner_peer.double.refuse_keyring_claims = usize::MAX;
-    let bob = Person::new();
-    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
-    alongside(
-        &mut owner_peer,
-        alongside(&mut carol_peer, async {
-            bob_peer.ready(general).await;
-            bob_peer.text(general, "old").await;
-        }),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn a_request_asked_again_after_keys_fail_is_answered_by_two_other_readers_at_most() {
-    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
-    owner_peer.send(general, "old").await;
-    let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
-    let wrong = vec![moose_e2ee::encryption::HeldKey::confirmed(
-        old_epoch, [7; 32],
-    )];
-    let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
-    let right = owner_peer.engine.epoch_keys().remove(&general).unwrap();
-    let mut dave_peer = reader_holding(&server, &mut owner_peer, general, right.clone()).await;
-    let mut eve_peer = reader_holding(&server, &mut owner_peer, general, right).await;
-    // Carol sees that hers isn't the key of "old", and asks for that twice.
-    carol_peer.double.lose_control = true;
-    for secs in [10, 65] {
-        carol_peer.clock_ahead_ms += secs * 1_000;
-        alongside(&mut owner_peer, carol_peer.run_for(Duration::from_secs(1))).await;
-    }
-    carol_peer.double.lose_control = false;
-
-    // Carol claims Bob's request and sends her key; Bob asks again, naming
-    // her. Every other claim is refused, as when a member it names claims
-    // it first: of the owner, Dave and Eve, who all hold the right key, two
-    // answer it anyway, not all three.
-    for peer in [&mut owner_peer, &mut dave_peer, &mut eve_peer] {
-        peer.double.refuse_keyring_claims = usize::MAX;
-    }
-    let sent = |peers: [&Peer; 4]| peers.map(|p| p.double.sent_control);
-    let before = sent([&owner_peer, &carol_peer, &dave_peer, &eve_peer]);
-    let bob = Person::new();
-    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
-    alongside(
-        &mut owner_peer,
-        alongside(
-            &mut carol_peer,
-            alongside(
-                &mut dave_peer,
-                alongside(&mut eve_peer, async {
-                    bob_peer.ready(general).await;
-                    bob_peer.text(general, "old").await;
-                    bob_peer.run_for(Duration::from_secs(3)).await;
-                }),
-            ),
-        ),
-    )
-    .await;
-    let after = sent([&owner_peer, &carol_peer, &dave_peer, &eve_peer]);
-    let answers: Vec<usize> = (0..4).map(|i| after[i] - before[i]).collect();
-    assert_eq!(answers[1], 1, "Carol answers only the first request");
-    assert_eq!(
-        answers[0] + answers[2] + answers[3],
-        2,
-        "two readers answer the request asked again"
-    );
 }
 
 #[tokio::test]
@@ -13121,6 +12764,87 @@ async fn members_talk_again_once_the_server_went_back_to_before_one_joined() {
         let made = group_step(&server).await - before;
         assert!((1..=3).contains(&made), "{made} new steps");
     }
+}
+
+/// Also where somebody then begins the group anew so that nobody can follow, and
+/// the others do it again.
+#[tokio::test]
+async fn new_device_reads_past_a_restore() {
+    tokio::join!(
+        reads_past_a_restore(true, false),
+        reads_past_a_restore(false, false),
+        reads_past_a_restore(true, true),
+    );
+}
+
+/// After a restore the steps of the group go on from far above. A new device
+/// reads what was said before by the links alone, and nobody can put any where
+/// no step was.
+async fn reads_past_a_restore(shared: bool, begun_by_nobody: bool) {
+    let (server, owner, mut a, mut b, general) = match shared {
+        true => with_bob().await,
+        false => with_bob_per_channel().await,
+    };
+    a.send(general, "before").await;
+    alongside(&mut a, b.text(general, "before")).await;
+    back_up(&server).await;
+    let server = put_back(server, true).await;
+    let (mut a, mut b) = (back(&server, a).await, back(&server, b).await);
+    together(&mut [&mut a, &mut b], 12).await;
+    let start: i64 = sqlx::query_scalar("SELECT max(channel_start) FROM group_segments")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(start > 1 << 20, "{start}");
+    let below = (start as u64 - 65..start as u64 - 1).map(|to| pb::KeyLink {
+        channel: general,
+        from_epoch: to - 1,
+        to_epoch: to,
+        sealed: vec![1; 72],
+    });
+    let (mut raw, _) = Client::login(&server, &owner).await;
+    let put = pb::PutKeyLinks {
+        links: below.collect(),
+    };
+    let Ok(Reply::KeyLinksPut(put)) = raw.request(Request::PutKeyLinks(put)).await else {
+        panic!("no answer");
+    };
+    assert_eq!(put.misled.len(), 64);
+
+    if begun_by_nobody {
+        let entries = raw.entries().await.unwrap();
+        let community = Community::replay(&entries).unwrap();
+        let readers = moose_e2ee::encryption::Readers::of_channel(&community, general, &|_| None);
+        let epoch = group_epoch(&mut raw, general).await;
+        let alone = device(&owner);
+        let mut begun = alone.create_group(general, epoch, readers.head).unwrap();
+        let commit = alone.reconcile(&mut begun, &readers, &|_| None, true);
+        let submit = pb::SubmitCommit {
+            channel: general,
+            epoch,
+            commit: commit.unwrap().unwrap().commit,
+            head_sequence: readers.head.sequence,
+            ..Default::default()
+        };
+        let begun = raw.request(Request::SubmitCommit(submit)).await;
+        assert!(matches!(begun, Ok(Reply::CommitAccepted(_))), "{begun:?}");
+    }
+    alongside(&mut b, a.send(general, "after")).await;
+    alongside(&mut a, b.text(general, "after")).await;
+    together(&mut [&mut a, &mut b], 2).await;
+    let carol = Person::new();
+    let engine = Engine::new(keys_for(&carol, &carol.device), DOMAIN, joining()).unwrap();
+    // Nobody is asked for keys.
+    let keyless = Double {
+        drop_control: true,
+        ..Double::default()
+    };
+    let mut c = Peer::connect_engine(&server, engine, keyless).await;
+    let reads = async {
+        c.ready(general).await;
+        c.text(general, "before").await;
+    };
+    alongside(&mut a, alongside(&mut b, reads)).await;
 }
 
 /// A restore puts every device out at once. One holds the claim to start

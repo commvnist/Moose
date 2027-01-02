@@ -436,6 +436,16 @@ impl Hub {
                     deleted: gone,
                 })
             }
+            Request::GetKeyLinks(g) => {
+                let commits = self.groups.values().flat_map(|held| &held.commits);
+                let links = commits.flat_map(|(commit, _)| &commit.links);
+                let steps = g.above + 1..=g.through;
+                let asked = links.filter(|l| l.channel == g.channel && steps.contains(&l.to_epoch));
+                Answer::KeyLinks(pb::KeyLinks {
+                    links: asked.cloned().collect(),
+                    more: false,
+                })
+            }
             Request::GetHistory(g) => {
                 let left_out = |control: bool| match g.control() {
                     pb::ControlRows::With => false,
@@ -660,6 +670,7 @@ impl Hub {
             head_sequence: c.head_sequence,
             has_welcome,
             group,
+            links: c.links,
             ..Default::default()
         };
         let welcome = pb::Welcome {

@@ -23,8 +23,9 @@ use crate::media::sets;
 /// tokens and secrets.
 pub const MAX_BODY_BYTES: usize = crate::delivery::MAX_ENVELOPE_BYTES + 16 * 1024;
 /// `POST /v1/sealed`: one encoded `ClientFrame` in the community (`SendMessage`,
-/// `CreateUpload`, `RemoveUpload`, `GetHistory`, `OpenSet`, `GetSets`,
-/// `DropSet`, `SubmitReport`, `GetProfiles` or `WakeTags`) paid with tokens or a pass,
+/// `CreateUpload`, `RemoveUpload`, `GetHistory`, `GetKeyLinks`, `OpenSet`,
+/// `GetSets`, `DropSet`, `SubmitReport`, `GetProfiles` or `WakeTags`) paid with
+/// tokens or a pass,
 /// answered with an encoded `ServerFrame` holding its `Response`, from the app
 /// at any origin. Of its headers only the network it came from is looked at,
 /// for the limits: no cookie and no session, should an app send one.
@@ -42,6 +43,7 @@ pub async fn post(
     let reads = frame.as_ref().is_ok_and(|f| match &f.request {
         Some(
             Request::GetHistory(_)
+            | Request::GetKeyLinks(_)
             | Request::GetSets(_)
             | Request::DropSet(_)
             | Request::GetProfiles(_),
@@ -150,6 +152,10 @@ pub async fn post(
                 Err(f) => to.failure(id, f),
             }
         }
+        Some(Request::GetKeyLinks(g)) => match super::pass::links(&app, community, &g, now).await {
+            Ok(links) => to.reply(id, Reply::KeyLinks(links)),
+            Err(f) => to.failure(id, f),
+        },
         Some(Request::WakeTags(w)) => {
             let asker = crate::tags::Asker::Sealed(&app.tokens);
             match crate::tags::wake(&app, community, asker, &w, now).await {

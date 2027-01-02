@@ -8,7 +8,7 @@ mls_in 4096 50
 log_entry 16384 30
 log_raw 16384 30
 message_open 8192 20
-keyring 8192 20
+key_link 2048 20
 chain 16384 20
 mask_entry 16384 20
 sealed 20480 15

@@ -59,7 +59,7 @@ pub use groups::opened::{HOLDS_OPENED, Opening};
 use groups::place::OutAt;
 use groups::place::Seek;
 pub use groups::place::{Awaits, Place};
-use groups::{apart, missing_keys, saved_keys, told_keys};
+use groups::{apart, saved_keys, told_keys};
 use history::catch_up;
 pub use history::trust::{Away, InCharge};
 pub use messages::moderation::{Report, Reported};
@@ -255,11 +255,10 @@ const MAX_EARLY: usize = 500;
 /// Channels the log doesn't have of which messages are kept: their entries
 /// are on their way, or never come.
 const MAX_UNKNOWN_CHANNELS: usize = 16;
-/// A keyring request found in history is answered if the server ordered it
-/// at most this long ago (seconds). A requester keeps the secret that opens
-/// the answer only for its connection and asks again on its next one, so
-/// older requests are left.
-const KEYRING_REQUEST_FRESH: u64 = 3_600;
+/// A request for the newest names key that is found in the history is answered
+/// if the server stored it at most this long ago (seconds): whoever still lacks
+/// it asks again on each connection.
+const NAMES_KEY_WANTED_FRESH: u64 = 3_600;
 /// Why an edit wasn't saved whose message was then deleted, but stayed.
 const EDIT_HELD: &str = "You deleted the message before it was sent, and the message wasn't deleted. To delete it after all, cancel this first.";
 /// What a person is told when a server's community isn't the one their
@@ -1150,17 +1149,20 @@ enum Pending {
         channel: Id,
         page: u8,
     },
-    /// Claiming a keyring request this device can answer with `answer`;
-    /// `unclaimed`: answered at once even if another device holds the claim
-    /// ([`Device::answers_claimed_request`]); one kept in
-    /// [`Channel::late_answers`] is later, unless somebody else's answer
-    /// came.
-    KeyringClaim {
+    /// The links of a channel that lead from its steps after `above` up to
+    /// `through`, to older keys.
+    LinksWalked {
         channel: Id,
-        message: u64,
-        asker: PublicKey,
-        answer: Box<pb::Content>,
-        unclaimed: bool,
+        through: u64,
+        above: u64,
+    },
+    /// Those of its steps up to `through`, to see whether they are good.
+    LinksLookedAt {
+        channel: Id,
+        through: u64,
+    },
+    LinksPut {
+        channel: Id,
     },
     Call(call::PendingCall),
     Upload {
@@ -1275,7 +1277,7 @@ struct PageRead {
 enum Outgoing {
     /// A person's text, shown once the server accepts it.
     Text(Queued),
-    /// A keyring request or answer, never shown.
+    /// What is said of keys or entries, never shown.
     Control(pb::Content),
     /// A pin list (`Content.pins`), sent marked as one, and the id that makes
     /// every try of it one message.
@@ -1594,7 +1596,8 @@ fn kept_for(request: &Request) -> Keep {
         | Request::ClaimKeyPackages(_)
         | Request::ClaimCommit(_)
         | Request::AddAnew(_)
-        | Request::ClaimKeyringRequest(_)
+        | Request::GetKeyLinks(_)
+        | Request::PutKeyLinks(_)
         | Request::SendCallKeys(_)
         | Request::SetTags(_)
         | Request::WakeTags(_)
@@ -1646,8 +1649,6 @@ const MAX_UNFINISHED_SETS: usize = 3;
 
 pub(crate) use groups::slot::Slot;
 
-/// One channel's group state.
-pub(crate) type ChannelKeys = groups::ChannelKeys;
 pub(crate) use messages::FirstOpening;
 
 /// Whether asking again for what the server refused with `code` is in vain.

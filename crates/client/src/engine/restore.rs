@@ -19,9 +19,11 @@ impl Engine {
             .filter_map(|channel| {
                 let kept = self.groups.kept(channel);
                 let waited = self.waited_ms(channel) / 1000;
+                let links = self.groups.links_saved(channel);
                 if self.outbox.in_channel(channel).next().is_none()
                     && kept.keys.is_empty()
                     && waited == 0
+                    && links.is_empty()
                 {
                     return None;
                 }
@@ -32,11 +34,14 @@ impl Engine {
                     epoch_keys,
                     more_keys,
                     keys_checked: true,
-                    // Keyring messages aren't kept: a restored device asks again.
+                    // Messages of keys aren't kept: a restored device asks again.
                     queued,
                     inherited: kept.inherited,
                     left_out: kept.left_out,
                     waited_seconds: waited,
+                    links_due: links.due,
+                    links_withheld: links.withheld,
+                    links_taken: links.taken,
                     ..Default::default()
                 })
             })

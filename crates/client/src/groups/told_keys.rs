@@ -547,12 +547,18 @@ enum Reach {
 impl Reach {
     /// Those of the readers `now` that may read the history, or could read the
     /// channel under the log entry of the key's step, whose readers were `then`
-    /// (none known: only the former). None if that is nobody but `me`, or nobody
-    /// to whom anything can be sealed.
-    fn of(now: &Readers, then: Option<&Readers>, me: &PublicKey) -> Option<Self> {
+    /// (none known: only the former), but for the `let_in`, who get none
+    /// ([`Groups::get_no_keys`]). None if that is nobody but `me`, or nobody to
+    /// whom anything can be sealed.
+    fn of(
+        now: &Readers,
+        then: Option<&Readers>,
+        let_in: &BTreeSet<PublicKey>,
+        me: &PublicKey,
+    ) -> Option<Self> {
         let may = |device: &PublicKey, identity: &PublicKey| {
-            now.history.contains(identity)
-                || then.is_some_and(|r| r.devices.get(device) == Some(identity))
+            let was_there = || then.is_some_and(|r| r.devices.get(device) == Some(identity));
+            !let_in.contains(identity) && (now.history.contains(identity) || was_there())
         };
         let others = now.devices.iter().filter(|(d, _)| *d != me);
         let all = others.clone().count();
@@ -829,6 +835,7 @@ impl Groups {
         }
         let now = around.seen.current_readers(channel)?;
         let me = around.device.device_key();
+        let let_in = self.get_no_keys(around, channel);
         let stays = &self.channels.get(&channel)?.groups.stays;
         let mut at = BTreeMap::new();
         let mut of = |key: &Step| {
@@ -836,7 +843,7 @@ impl Groups {
             let entry = under.map(|head| (head.sequence, head.hash));
             let reach = at.entry(entry).or_insert_with(|| {
                 let then = under.and_then(|head| self.readers_under(around, channel, head));
-                Reach::of(&now, then.as_ref(), &me)
+                Reach::of(&now, then.as_ref(), &let_in, &me)
             });
             (*key, reach.clone())
         };
@@ -1340,6 +1347,61 @@ mod tests {
         );
     }
 
+    /// Whoever was let in against the rules may read the history as the log has
+    /// it, and with one key from before and the links they would.
+    #[test]
+    fn who_was_let_in_against_the_rules_asks_and_is_told_nothing() {
+        use crate::groups::opened::tests::{private, sight};
+        use pb::set_overwrite::Subject::Member;
+        for (let_in, anyway) in [(false, false), (true, false), (true, true)] {
+            let (mut r, by, mallory) = private();
+            let (channel, ivan) = (r.channel, moose_core::testing::Person::new());
+            r.admit(&ivan);
+            r.write(&by, sight(channel, Member(ivan.id().to_vec()), true), None);
+            let theirs = Member(mallory.id().to_vec());
+            r.write(&mallory, sight(channel, theirs, true), None);
+            if anyway {
+                let mark = r.e.opening(channel).unwrap().mark();
+                r.e.send_anyway(channel, mark, r.e.now_ms());
+                assert_eq!(r.e.opening(channel), None);
+            }
+            let head = r.e.current_readers(channel).unwrap().head;
+            let mut group = r.e.device().create_group(channel, 5, head).unwrap();
+            let (epoch, key) = (4, [2; 32]);
+            let held = moose_e2ee::encryption::HeldKey::confirmed(epoch, key);
+            group.adopt_channel_keys(channel, vec![held]);
+            r.e.slots_mut().entry(channel).or_default().group = Some(group);
+            let text = pb::MarkedText {
+                epoch,
+                nonce: vec![1; 24],
+                key_mark: moose_e2ee::encryption::key_mark(&key, &[1; 24])[..told::MARK].to_vec(),
+            };
+            let wanted = pb::content::Kind::KeysWanted(pb::KeysWanted { texts: vec![text] });
+            let who = if let_in { &mallory } else { &ivan };
+            let (by, at) = ((who.device.public(), who.id(), 5), r.e.now());
+            r.e.keys_said(channel, (1, at), by, &wanted);
+            r.e.set_time(r.e.now_ms() + 10 * 60 * 1000);
+            let now = r.e.now_ms();
+            let keys = r.e.groups_mut().channels.get_mut(&channel).unwrap();
+            assert!(keys.groups.telling.begin(now));
+            let (groups, around, _) = r.e.groups_parts();
+            let told = groups.tells_next(&around, channel);
+            if let_in {
+                assert_eq!(told, None);
+                continue;
+            }
+            // Nor can they read what is told to somebody else.
+            let Some(pb::content::Kind::KeysTold(told)) = told.unwrap().kind else {
+                panic!("no keys were told");
+            };
+            assert!(told.keys.is_empty() && !told.sealed.is_empty());
+            let reach = groups
+                .reach(&around, channel, [(epoch, key)].iter())
+                .unwrap();
+            assert_eq!(reach[&(epoch, key)], only(&[ivan.device.public()]));
+        }
+    }
+
     /// However long ago, and whatever this device's own clock says.
     #[test]
     fn a_request_is_answered_whenever_it_is_read() {
@@ -1379,7 +1441,8 @@ mod tests {
         };
         let some = |of: &[PublicKey]| Some(Reach::Some(of.iter().copied().collect()));
         let then = readers(&[me, there, gone], &[]);
-        let of = |now: &Readers, then: Option<&Readers>| Reach::of(now, then, &me);
+        let nobody = BTreeSet::new();
+        let of = |now: &Readers, then: Option<&Readers>| Reach::of(now, then, &nobody, &me);
         // Not for who came later, nor for who is gone.
         let now = readers(&[me, there, later], &[]);
         assert_eq!(of(&now, Some(&then)), some(&[there]));

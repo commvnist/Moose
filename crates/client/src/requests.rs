@@ -229,8 +229,14 @@ impl Requests {
                 continue;
             }
             let first = match request {
-                Request::GetHistory(g) if wants_reads(g.channel) => &mut wanted,
-                Request::GetHistory(_) => &mut read,
+                Request::GetHistory(pb::GetHistory { channel, .. })
+                | Request::GetKeyLinks(pb::GetKeyLinks { channel, .. }) => {
+                    if wants_reads(*channel) {
+                        &mut wanted
+                    } else {
+                        &mut read
+                    }
+                }
                 _ => &mut other,
             };
             first.get_or_insert(i);
@@ -238,11 +244,11 @@ impl Requests {
                 break;
             }
         }
-        let reads = wanted.or(read);
+        let read = wanted.or(read);
         if self.since_read + 1 >= READS_ONE_IN {
-            reads.or(other)
+            read.or(other)
         } else {
-            other.or(reads)
+            other.or(read)
         }
     }
 
@@ -263,7 +269,7 @@ impl Requests {
         let (_, pending, request) = self.queue.remove(i).expect("found above");
         self.tokens -= 1.0;
         self.since_read = match request {
-            Request::GetHistory(_) => 0,
+            Request::GetHistory(_) | Request::GetKeyLinks(_) => 0,
             _ => self.since_read.saturating_add(1),
         };
         Some((pending, request))
@@ -315,11 +321,14 @@ impl Requests {
 }
 
 /// The channel whose pass `request` shows, where it shows one: whoever reads
-/// messages, or asks about a release set. [`ANY_CHANNEL`] for who asks for
-/// profiles.
+/// messages or what opens them, or asks about a release set. [`ANY_CHANNEL`]
+/// for who asks for profiles.
 pub(crate) fn by_pass(request: &Request) -> Option<Id> {
     match request {
         Request::GetHistory(g) => Some(g.channel),
+        // Not to look at them: it would be seen whose pass that is, as what is
+        // put right is put signed in.
+        Request::GetKeyLinks(g) if !g.look => Some(g.channel),
         Request::GetSets(g) => Some(g.channel),
         Request::DropSet(d) => Some(d.channel),
         Request::GetProfiles(_) => Some(ANY_CHANNEL),
@@ -332,6 +341,7 @@ pub(crate) fn by_pass(request: &Request) -> Option<Id> {
 pub(crate) fn pass_in(request: &mut Request) -> Option<&mut Option<pb::TokenPayment>> {
     match request {
         Request::GetHistory(g) => Some(&mut g.pass),
+        Request::GetKeyLinks(g) if !g.look => Some(&mut g.pass),
         Request::GetSets(g) => Some(&mut g.pass),
         Request::DropSet(d) => Some(&mut d.pass),
         Request::GetProfiles(p) => Some(&mut p.pass),
@@ -374,6 +384,7 @@ impl Requests {
                     | Pending::Reports
                     | Pending::ReportMessage(_)
                     | Pending::Deletions { .. }
+                    | Pending::LinksWalked { .. }
             )
         })
     }

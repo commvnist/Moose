@@ -1,7 +1,6 @@
 //! What arrives by itself: events, messages and the keys they carry.
 
 use crate::engine::history::Naming;
-use crate::groups::keyring::Keyring;
 use crate::messages::pins;
 use crate::messages::polls;
 use crate::*;
@@ -184,7 +183,7 @@ impl Engine {
             Err(EncryptionError::BehindLog) => Err(true),
             Err(EncryptionError::NoEpochKey(e)) if e > now_epoch => Err(true),
             // Sealed while the group went on without this device: shown with
-            // history once another member's keyring brings the key. A control
+            // history once a link leads to the key. A control
             // message is shown to nobody, so nothing is missed.
             Err(EncryptionError::NoEpochKey(e))
                 if (may_read_history || m.control) && e < now_epoch =>
@@ -198,22 +197,21 @@ impl Engine {
                     self.groups.notes(channel).stays_unopened(m.id, text, true);
                     self.open_with_told(channel);
                 }
-                return self.ask_keyring(channel, false, None, BTreeSet::new());
+                return self.walk_back(channel, BTreeSet::new());
             }
-            // A key from a keyring may be a wrong one.
+            // A key from a link may be a wrong one.
             Err(EncryptionError::BadMessage)
                 if may_read_history
                     && !m.control
                     && m.epoch < now_epoch
                     && may_lack_key(group, channel, &m) =>
             {
-                let from = group.vouchers(channel, m.epoch);
                 self.groups.notes(channel).missing_note(m.id, m.epoch, true);
                 if let Some(text) = unopened {
                     self.groups.notes(channel).stays_unopened(m.id, text, true);
                     self.open_with_told(channel);
                 }
-                return self.ask_keyring(channel, false, Some(m.epoch), from);
+                return self.walk_back(channel, BTreeSet::new());
             }
             // The server accepted it at the group's epoch then; a commit
             // ordered after it has since moved this device on.
@@ -257,7 +255,7 @@ impl Engine {
                 if !ch.first_opening(opened.body_id, FirstOpening::of(&opened, m.id)) {
                     return;
                 }
-                self.offer_carried_names_keys(channel, &CarriedNamesKeys::of(&opened));
+                self.heard_names_keys(channel, &CarriedNamesKeys::of(&opened));
                 if opened.identity == self.identity() {
                     let of = (&opened.identity, &opened.nonce);
                     let reference = moose_e2ee::encryption::message_ref(of.0, of.1);
@@ -272,14 +270,13 @@ impl Engine {
                     }
                 }
                 // A control message may come from a reader who may not
-                // send, so it carries keys only, never text; keyring
-                // contents travel only as control messages.
+                // send, so it carries keys only, never text.
                 if let Some(naming) = Naming::of(&opened) {
                     self.message_named(channel, &naming, self.server_now());
                     self.heard(channel, m.id, naming.device, naming.entry, m.server_time);
                 }
                 if m.control {
-                    self.control_content(channel, m.id, m.server_time, opened, newest);
+                    self.control_content(channel, m.id, m.server_time, &opened);
                 } else if self.is_gone(&m, &opened) {
                     self.delete_gone(&m, &opened);
                 } else if let Some(mut message) = self.opened_content(&m, &opened, false) {
@@ -329,15 +326,8 @@ impl Engine {
     }
 
     /// A control message as it arrives: a request for entries, or their
-    /// delivery (head gossip), or a keyring request or answer.
-    fn control_content(
-        &mut self,
-        channel: Id,
-        id: u64,
-        server_time: u64,
-        opened: Opened,
-        newest: u64,
-    ) {
+    /// delivery (head gossip), or what is said of keys.
+    fn control_content(&mut self, channel: Id, id: u64, server_time: u64, opened: &Opened) {
         match opened.content.kind.clone() {
             Some(pb::content::Kind::EntriesRequest(r)) => {
                 self.entries_requested(channel, opened.device, &r);
@@ -349,66 +339,16 @@ impl Engine {
                 let by = (opened.device, opened.identity, opened.epoch);
                 self.keys_said(channel, (id, server_time), by, &kind);
             }
-            _ => self.keyring_content(channel, id, &opened, newest, true),
+            Some(pb::content::Kind::NamesKeyWanted(_))
+                if opened.device != self.keys.device.public() =>
+            {
+                self.names_key_wanted(channel, &CarriedNamesKeys::of(opened), true);
+            }
+            _ => {}
         }
     }
 
-    /// A keyring request from another device, which this device answers
-    /// if it may, claiming it first so one reader answers (a request asked
-    /// again, also a few more: [`Device::answers_claimed_request`]), or the
-    /// answer to one of this device's own requests. It came `just_now`, or
-    /// was read with the messages before.
-    pub(super) fn keyring_content(
-        &mut self,
-        channel: Id,
-        id: u64,
-        opened: &Opened,
-        newest: u64,
-        just_now: bool,
-    ) {
-        let readers = self.current_readers(channel);
-        let mine = self.keys.device.public();
-        let let_in = self.gets_no_keys(channel, &opened.identity);
-        let asks_names = match &opened.content.kind {
-            Some(pb::content::Kind::KeyringRequest(r)) => r.for_names && opened.device != mine,
-            _ => false,
-        };
-        let answerable = |r: &Readers| r.history.contains(&opened.identity);
-        if asks_names
-            && readers.as_ref().is_some_and(answerable)
-            && self.leaves_names_ask(&CarriedNamesKeys::of(opened), just_now)
-        {
-            return;
-        }
-        let (groups, around, _) = self.groups_parts();
-        let next = groups.keyring_content(&around, channel, id, opened, let_in, readers, newest);
-        match next {
-            Some(Keyring::Claim {
-                asker,
-                answer,
-                unclaimed,
-            }) => self.request(
-                Pending::KeyringClaim {
-                    channel,
-                    message: id,
-                    asker,
-                    answer,
-                    unclaimed,
-                },
-                Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
-                    channel,
-                    message_id: id,
-                }),
-            ),
-            Some(Keyring::AskAgain) => self.ask_keyring(channel, false, None, BTreeSet::new()),
-            Some(Keyring::Came) => self.keys_came(channel),
-            None => {}
-        }
-    }
-
-    /// Older messages of `channel` may open now, by keys its group took in; a
-    /// later page of keys, if any is still missing or wrong, is asked for
-    /// from there.
+    /// Older messages of `channel` may open now, by keys its group took in.
     pub(super) fn keys_came(&mut self, channel: Id) {
         let group = self
             .slot_of(channel)

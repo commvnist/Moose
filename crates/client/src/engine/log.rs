@@ -48,7 +48,6 @@ impl Engine {
         };
         let unnamed = c.names_key_id.is_none() && c.acts_as_owner(&me);
         let is_member = c.is_member(&me);
-        let head = c.head_sequence;
         let was = self.member();
         self.set_member(is_member);
         if self.member() && !was {
@@ -62,7 +61,8 @@ impl Engine {
             return self.all_outside_ended();
         }
         self.session.set_removed(false);
-        self.groups.start_openings(head);
+        self.groups
+            .start_openings(self.replay.community.as_ref(), &me);
         if !self.fetching_entries() {
             self.delete_again();
         }

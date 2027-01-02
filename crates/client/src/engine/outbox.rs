@@ -2,7 +2,7 @@
 //! do together with other modules, what the app asks of it, and what the
 //! server answers to the requests of sending, with its refusals.
 
-use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
+use moose_proto::v1::{self as pb, ErrorCode};
 
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
@@ -840,8 +840,8 @@ impl Engine {
                                 self.outbox.pop(channel);
                                 self.fail(Some(channel), e.message);
                             }
-                            // A refused keyring message is dropped, as
-                            // before: the texts behind it still go.
+                            // A refused message of keys is dropped: the texts
+                            // behind it still go.
                             Some(Outgoing::Control(content)) => {
                                 let content = content.clone();
                                 self.outbox.pop(channel);

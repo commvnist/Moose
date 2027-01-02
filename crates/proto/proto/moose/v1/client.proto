@@ -77,7 +77,7 @@ message ClientState {
   repeated bytes names_key_told = 63;
   // The log sequence from which this device judges by the rules for new
   // entries what an entry opens: the first that broke them, or else the next
-  // one; 0: not set yet.
+  // one.
   uint64 judges_from = 64;
   // Where the person chose to send although a channel is open against those
   // rules.
@@ -98,9 +98,13 @@ message ClientState {
   repeated UnansweredChange unanswered = 72;
   // Since when this device has held no key of the names here, Unix ms.
   uint64 names_lacked_since_ms = 73;
-  // The first `judges_from` this device ever had: the log of a server that was
-  // put back to an older state is judged from there.
+  // From where the log of a server that was put back to an older state is
+  // judged; 0: this device hasn't had the whole log yet, and tells the person of
+  // nothing that it opened.
   uint64 judged_first = 74;
+  // The channels that somebody saw who was let in against those rules, since
+  // this device last took a change of the channel's group from then.
+  repeated SeenOpen seen_open = 75;
   // Where this device's own entries landed while changes waited (their
   // sequences).
   repeated uint64 changes_landed = 80;
@@ -218,6 +222,14 @@ message NamesKeyTelling {
   // For members who see their first channel since: not even whoever named it
   // reached them.
   bool newcomers = 3;
+}
+
+// From which log entry on, and up to which (exclusive; 0: still) a channel was
+// seen by somebody let in against the rules.
+message SeenOpen {
+  uint64 channel = 1;
+  uint64 from = 2;
+  uint64 to = 3;
 }
 
 // Whom the person sends to in a channel though they were let in against the
@@ -352,22 +364,22 @@ message CarriedChannel {
   repeated HeldKey more_keys = 91;
   // An epoch_keys key that more_keys doesn't list is confirmed. Unset in
   // a state saved before keys recorded who vouched for them, whose
-  // epoch_keys may hold a key a member's keyring offered: those are read
-  // as unchecked.
+  // epoch_keys may hold a key a member gave: those are read as unchecked.
   bool keys_checked = 92;
 }
 
 message HeldKey {
   uint64 epoch = 1;
   bytes key = 2; // 32 bytes
-  // Account ids of the members whose keyring offered it, while no
-  // message signed by anyone else has opened with it; empty: confirmed,
-  // unless unchecked.
+  // Account ids of the members who told it, while no message signed by
+  // anyone else has opened with it; empty: confirmed, unless unchecked.
   repeated bytes vouched_by = 3;
-  // Kept from a state saved before keys recorded who vouched for them, or
-  // in doubt since the group went on where it shouldn't have: the member
-  // whose message first opens with it vouches for it, no keyring did.
+  // Opened from a link (gateway KeyLink), which anybody may have made, or in
+  // doubt since the group went on where it shouldn't have: the member whose
+  // message first opens with it vouches for it.
   bool unchecked = 4;
+  // The epoch of the link that led to it; 0: none did.
+  uint64 by_link = 5;
 }
 
 message StoreEntry {
@@ -416,6 +428,15 @@ message ChannelGroup {
   repeated HeldKey more_keys = 91;
   // As CarriedChannel.keys_checked.
   bool keys_checked = 92;
+  // The channel's epochs whose links (gateway KeyLink) this device is still to
+  // look at, and to put right where none that stands is good.
+  repeated uint64 links_due = 93;
+  // Those whose links are left as they are: taken while somebody saw the
+  // channel who was let in against the rules.
+  repeated uint64 links_withheld = 94;
+  // Those this device was there for, and so knows whether they are to be: the
+  // first and the last of each run, in turn.
+  repeated uint64 links_taken = 95;
 }
 
 // A text queued since the state was last saved, or one that left the queue

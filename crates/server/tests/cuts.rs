@@ -186,7 +186,8 @@ fn kind_of(request: &Request) -> &'static str {
         Request::GetSendTokens(_) => "GetSendTokens",
         Request::AddAnew(_) => "AddAnew",
         Request::ClaimKeyPackages(_) => "ClaimKeyPackages",
-        Request::ClaimKeyringRequest(_) => "ClaimKeyringRequest",
+        Request::GetKeyLinks(_) => "GetKeyLinks",
+        Request::PutKeyLinks(_) => "PutKeyLinks",
         _ => "other",
     }
 }
@@ -681,13 +682,6 @@ impl World {
             .await
             .unwrap();
         }
-        sqlx::query(
-            "UPDATE keyring_answers SET claimed_at = claimed_at - make_interval(secs => $1)",
-        )
-        .bind(ms as f64 / 1000.0)
-        .execute(&self.server.pool)
-        .await
-        .unwrap();
         for app in 0..self.apps.len() {
             if self.apps[app].socket.is_some() {
                 self.tick(app);

@@ -2,8 +2,8 @@ syntax = "proto3";
 
 // End-to-end encrypted messages. The server stores and relays envelopes;
 // everything inside them is visible only to holders of the channel's key
-// for the epoch, which members derive from the group's MLS epoch key and
-// hand to new readers as keyrings.
+// for the epoch, which members derive from the group's MLS epoch key. Each
+// key opens the one before it (gateway KeyLink), so new readers reach the past.
 package moose.v1;
 
 import "moose/v1/signed.proto";
@@ -93,12 +93,10 @@ message SealedBody {
 }
 
 message Content {
-  reserved 6;
-  reserved "measurements";
+  reserved 2, 3, 6;
+  reserved "keyring_request", "keyring_delivery", "measurements";
   oneof kind {
     Text text = 1;
-    KeyringRequest keyring_request = 2;
-    KeyringDelivery keyring_delivery = 3;
     EntriesRequest entries_request = 4;
     EntriesDelivery entries_delivery = 5;
     // A person's reaction to, or new text for, an earlier message. Apps
@@ -110,6 +108,7 @@ message Content {
     KeysWanted keys_wanted = 22;
     PostState post_state = 23;
     PollVote poll_vote = 24;
+    NamesKeyWanted names_key_wanted = 25;
   }
 }
 
@@ -410,43 +409,9 @@ message Attachment {
   uint32 height = 9;
 }
 
-// Sent by a device new to a group: asks a member to hand over the epoch
-// keys it holds. Answered only for readers entitled to history.
-message KeyringRequest {
-  bytes seal_key = 1; // X25519 public key, 32 bytes, used once
-  // Only epochs below this one; unset for the newest. A keyring holds at
-  // most MAX_KEYRING_KEYS keys, newest first, so a requester pages back by
-  // asking again below the oldest epoch it received, and stops once a page
-  // is empty or reaches epoch 0.
-  optional uint64 before_epoch = 2;
-  // Asked again after a keyring's keys failed to open history: the
-  // accounts of the members whose keyrings offered the keys that
-  // failed. Their devices neither claim nor answer it, so another reader
-  // claims and answers it, as any request. The server can't see these
-  // names, so a named member's modified client may claim it first: a
-  // reader whose claim is refused answers it anyway if it ranks among the
-  // first two reader devices not named, by SHA-256(seal_key || device
-  // key).
-  repeated bytes not_from = 91;
-  // Asked for the newest names key, which the answer carries as every
-  // message does: a device that lacks it leaves this to others.
-  bool for_names = 92;
-  // The epochs whose keys are asked for, at most 64: the answer has those, and
-  // others only if `before_epoch` is set as well.
-  repeated uint64 epochs = 93;
-}
-
-// A keyring sealed to one request's key, so only the requesting device
-// can open it even though the whole group sees the delivery.
-message KeyringDelivery {
-  bytes device_key = 1; // the requesting device
-  bytes request_seal_key = 2;
-  bytes sealed_keyring = 3; // an encoded Keyring, sealed to request_seal_key
-}
-
-message Keyring {
-  repeated EpochKey keys = 1;
-}
+// Asks whoever holds the newest names key for a message, as each carries it:
+// the sender lacks it.
+message NamesKeyWanted {}
 
 message EpochKey {
   uint64 epoch = 1;

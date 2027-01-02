@@ -35,18 +35,41 @@ impl Reader {
     pub(crate) fn in_conversation(
         community: &CommunityService,
         session: &Session,
-        h: &pb::GetHistory,
+        channel: u64,
+        pass: Option<&pb::TokenPayment>,
     ) -> Result<Self, ApiError> {
-        if !community.is_conversation() || h.pass.is_some() {
+        if !community.is_conversation() || pass.is_some() {
             return Err(ApiError::malformed());
         }
-        if !community.is_reader(h.channel, &session.device) {
+        if !community.is_reader(channel, &session.device) {
             return Err(ApiError::not_permitted());
         }
         Ok(Self {
-            channel: h.channel,
-            older: true,
+            channel,
+            older: community.reads_older(channel, &session.device),
         })
+    }
+
+    /// Somebody on their connection who asks for links: in a conversation, or in
+    /// the community to `look` whether they are good, as every app there does.
+    /// Who goes back along them shows a pass.
+    pub(crate) fn of_links(
+        community: &CommunityService,
+        session: &Session,
+        g: &pb::GetKeyLinks,
+    ) -> Result<Self, ApiError> {
+        if g.pass.is_some() || !(g.look || community.is_conversation()) {
+            return Err(ApiError::malformed());
+        }
+        Ok(Self {
+            channel: g.channel,
+            older: community.reads_older(g.channel, &session.device),
+        })
+    }
+
+    /// Whether they may read all of `channel`'s past.
+    pub(super) fn reads_all_of(&self, channel: u64) -> bool {
+        self.older && self.channel == channel
     }
 }
 

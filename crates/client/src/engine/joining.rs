@@ -74,6 +74,8 @@ impl Engine {
                 self.groups.takes_kept_keys(&mut group);
                 let told = group.take_names_keys();
                 self.groups.joined(slot, group, &candidate);
+                // One that was here before may be who holds the key before.
+                self.check_links(slot, Some(&[]));
                 self.outside_ended(slot);
                 for channel in self.groups.slot_carries(slot) {
                     self.stands_in_another(slot, channel);
@@ -178,6 +180,7 @@ impl Engine {
     pub(super) fn place(&mut self, slot: Id, segments: &[pb::Segment]) {
         let (groups, around, _) = self.groups_parts();
         let taken = groups.place(&around, slot, segments);
+        groups.link_first_steps(&around, slot, &taken);
         for channel in &taken {
             self.stands_in_another(slot, *channel);
         }

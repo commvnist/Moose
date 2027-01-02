@@ -834,6 +834,7 @@ fn a_commit_too_large_for_a_frame_goes_in_parts_one_at_a_time() {
     let mut e = engine();
     let commit = pb::SubmitCommit {
         unreadable_at: None,
+        links: vec![],
         group: 0,
         channel: 7,
         epoch: 3,
@@ -927,6 +928,7 @@ fn a_second_commit_in_parts_waits_until_the_first_has_sent_its_last_part() {
     let mut e = engine();
     let large = |channel| pb::SubmitCommit {
         unreadable_at: None,
+        links: vec![],
         group: 0,
         channel,
         epoch: 3,
@@ -989,6 +991,7 @@ fn an_upload_in_parts_waits_longer_each_time_no_place_is_free() {
         Pending::Commit { slot: 7 },
         Request::SubmitCommit(pb::SubmitCommit {
             unreadable_at: None,
+            links: vec![],
             group: 0,
             channel: 7,
             epoch: 3,
@@ -1488,6 +1491,7 @@ fn a_key_one_member_vouched_for_stays_where_an_earlier_version_reads_it() {
         key: [7; 32],
         vouched_by: vec![SigningKey::generate().public()],
         unchecked: false,
+        by_link: 0,
     };
     e.inherit_keys(BTreeMap::from([(
         3,
@@ -1515,6 +1519,7 @@ fn inherited_keys_of_a_channel_with_no_group_survive_a_restore_as_vouched_for() 
             key: [8; 32],
             vouched_by: vec![SigningKey::generate().public()],
             unchecked: false,
+            by_link: 0,
         },
         HeldKey::unchecked(6, [9; 32]),
     ];
@@ -2186,6 +2191,7 @@ fn a_text_that_cannot_be_opened_yet_is_not_given_up() {
         key: [1; 32],
         vouched_by: vec![SigningKey::generate().public()],
         unchecked: false,
+        by_link: 0,
     };
     group.carry(channel, 5, 50, vec![offered]);
     *e.slots_mut().entry(channel).or_default().group_mut() = Some(group);

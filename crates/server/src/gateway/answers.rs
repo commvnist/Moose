@@ -421,26 +421,29 @@ pub(super) async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::GetHistory(h) => match Reader::in_conversation(community, session, &h) {
-            Err(e) => to.error(id, &e, "history on a connection"),
-            Ok(reader) => {
-                let read = app.delivery.history(community, &reader, &h, now_seconds());
-                match read.await {
-                    Ok(messages) => to.reply(id, Reply::Messages(messages)),
-                    Err(f) => to.failure(id, f),
+        Request::GetHistory(h) => {
+            match Reader::in_conversation(community, session, h.channel, h.pass.as_ref()) {
+                Err(e) => to.error(id, &e, "history on a connection"),
+                Ok(reader) => {
+                    let read = app.delivery.history(community, &reader, &h, now_seconds());
+                    match read.await {
+                        Ok(messages) => to.reply(id, Reply::Messages(messages)),
+                        Err(f) => to.failure(id, f),
+                    }
                 }
             }
-        },
-        Request::ClaimKeyringRequest(k) => {
-            match app
-                .delivery
-                .claim_keyring_request(community, session, &k)
-                .await
-            {
-                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
-                Err(f) => to.failure(id, f),
-            }
         }
+        Request::GetKeyLinks(g) => match Reader::of_links(community, session, &g) {
+            Err(e) => to.error(id, &e, "key links on a connection"),
+            Ok(reader) => match app.delivery.links(community, &reader, &g).await {
+                Ok(links) => to.reply(id, Reply::KeyLinks(links)),
+                Err(f) => to.failure(id, f),
+            },
+        },
+        Request::PutKeyLinks(p) => match app.delivery.put_links(community, session, &p).await {
+            Ok(put) => to.reply(id, Reply::KeyLinksPut(put)),
+            Err(f) => to.failure(id, f),
+        },
         Request::GetAttestations(_) => match community.attestations().await {
             Ok(a) => to.reply(id, Reply::Attestations(a)),
             Err(f) => to.failure(id, f),

@@ -169,7 +169,7 @@ impl Engine {
 
     /// Takes in the page of deletions after message `after`, and asks for
     /// the next after a full one that went further. From one that can't be
-    /// opened yet (`stuck`), they are asked for again once a keyring comes,
+    /// opened yet (`stuck`), they are asked for again once its key comes,
     /// or on the next connection.
     pub(crate) fn deletions(
         &mut self,
@@ -264,7 +264,7 @@ impl Engine {
             log: community,
             accounts: &self.accounts,
         };
-        let own = self.keys.id();
+        let (own, device) = (self.keys.id(), self.keys.device.public());
         let clock = self.session.server_clock().at(self.out.clock.now);
         let now_epoch = group.channel_epoch(channel);
         let reads = community.is_some_and(|c| {
@@ -277,21 +277,8 @@ impl Engine {
         let mut shown = 0;
         // Opened texts and pin lists, shown once the page is read.
         let mut pages = Vec::new();
-        // Some text was sealed before this device's oldest key, so only
-        // another member's keyring opens it.
-        let mut missing_older = false;
-        // The newest past epoch whose keys, held or offered, none
-        // confirmed, failed to open a text stored at that epoch: a keyring
-        // may have carried a wrong key, so the keys up to it are asked for
-        // again.
-        let mut wrong_key: Option<u64> = None;
-        // The members whose keyrings offered the keys that failed.
-        let mut failed_from = BTreeSet::new();
-        // Keyring requests in this page, and the requests already answered
-        // in it (by the seal key and the device each answer names), and by
-        // whom.
-        let mut requests = Vec::new();
-        let mut answered = Vec::new();
+        // The steps of pin lists that lack their key.
+        let mut pins_lack = BTreeSet::new();
         // Heads the texts gossiped, checked once the page is shown.
         let mut heads = Vec::new();
         let mut carried_keys = Vec::new();
@@ -324,34 +311,23 @@ impl Engine {
                 continue;
             }
             if m.control {
-                // A request made while no reader was online waits here
-                // for one to come.
                 if let Ok(o) = group.open(&m.envelope)
                     && o.channel == channel
                     && whose.wrote(&o, m.server_time)
                 {
-                    carried_keys.push(CarriedNamesKeys::of(&o));
-                    match &o.content.kind {
-                        Some(pb::content::Kind::KeyringRequest(_)) => {
-                            // Copies others store count against whoever
-                            // made it.
-                            if clock.saturating_sub(m.server_time) <= KEYRING_REQUEST_FRESH
-                                && ch.first_opening(o.body_id, FirstOpening::of(&o, m.id))
-                            {
-                                requests.push((m.id, o));
-                            }
-                        }
-                        Some(pb::content::Kind::KeyringDelivery(d)) => {
-                            answered.push((d.clone(), o.identity));
-                        }
-                        Some(
-                            kind @ (pb::content::Kind::KeysTold(_)
-                            | pb::content::Kind::KeysWanted(_)),
-                        ) => {
-                            let by = (o.device, o.identity, o.epoch);
-                            keys_said.push(((m.id, m.server_time), by, kind.clone()));
-                        }
-                        _ => {}
+                    // One asked for while nobody was online waits here for
+                    // somebody to come.
+                    let fresh = clock.saturating_sub(m.server_time) <= NAMES_KEY_WANTED_FRESH;
+                    let wanted = o.device != device
+                        && fresh
+                        && matches!(o.content.kind, Some(pb::content::Kind::NamesKeyWanted(_)));
+                    carried_keys.push((m.id, CarriedNamesKeys::of(&o), wanted));
+                    if let Some(
+                        kind @ (pb::content::Kind::KeysTold(_) | pb::content::Kind::KeysWanted(_)),
+                    ) = &o.content.kind
+                    {
+                        let by = (o.device, o.identity, o.epoch);
+                        keys_said.push(((m.id, m.server_time), by, kind.clone()));
                     }
                 }
                 continue;
@@ -398,14 +374,12 @@ impl Engine {
                 }
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
-                    if group
-                        .keys_unbroken_since(channel)
-                        .is_none_or(|oldest| epoch < oldest)
-                    {
-                        missing_older = true;
-                    }
-                    if !m.pins && now_epoch.is_some_and(|now| epoch < now) {
-                        notes.missing_note(m.id, epoch, false);
+                    if now_epoch.is_some_and(|now| epoch < now) {
+                        if m.pins {
+                            pins_lack.insert(epoch);
+                        } else {
+                            notes.missing_note(m.id, epoch, false);
+                        }
                     }
                     unopened = true;
                     shown += 1;
@@ -415,13 +389,13 @@ impl Engine {
                     if now_epoch.is_some_and(|now| m.epoch < now)
                         && may_lack_key(group, channel, &m)
                     {
-                        wrong_key = wrong_key.max(Some(m.epoch));
-                        failed_from.extend(group.vouchers(channel, m.epoch));
-                        if !m.pins {
+                        if m.pins {
+                            pins_lack.insert(m.epoch);
+                        } else {
                             notes.missing_note(m.id, m.epoch, true);
                         }
                     } else {
-                        // No key a keyring brings opens it.
+                        // No key that is yet to come opens it.
                         notes.missing_done_with(m.id);
                         if counts {
                             self.out.tell(told_unopened(channel, &m));
@@ -441,18 +415,18 @@ impl Engine {
                 }
             };
             ch.see(m.id);
-            notes.missing_opened(m.id, self.out.clock.now_ms);
+            notes.missing_done_with(m.id);
             let opening = FirstOpening::of(&o, m.id);
             if !ch.first_opening(o.body_id, opening) {
                 continue;
             }
-            carried_keys.push(CarriedNamesKeys::of(&o));
+            carried_keys.push((m.id, CarriedNamesKeys::of(&o), false));
             if let Some(naming) = Naming::of(&o) {
                 heads.push((m.id, naming, m.server_time));
             }
             pages.push((m, o));
         }
-        if group.took_offered() {
+        if group.took_told() {
             // A reload would have to ask for these keys again, and nobody
             // may be there, or allowed, to give them.
             self.keep(Keep::Now);
@@ -477,28 +451,23 @@ impl Engine {
                 self.out.tell(Event::Message(Box::new(message)));
             }
         }
-        for keys in carried_keys {
-            self.offer_carried_names_keys(channel, &keys);
+        // In the order they were sent: a later one may answer an earlier.
+        carried_keys.sort_by_key(|(id, ..)| *id);
+        for (_, keys, wanted) in carried_keys {
+            self.heard_names_keys(channel, &keys);
+            if wanted {
+                self.names_key_wanted(channel, &keys, false);
+            }
         }
         for (id, naming, server_time) in heads {
             self.message_named(channel, &naming, server_time.min(self.server_now()));
             self.heard(channel, id, naming.device, naming.entry, server_time);
         }
-        let newest = slot.map_or(0, |s| self.slot_newest(s));
-        for (id, request) in requests {
-            let answers =
-                |(d, by): &(pb::KeyringDelivery, PublicKey)| missing_keys::answers(&request, d, by);
-            if !answered.iter().any(answers) {
-                self.keyring_content(channel, id, &request, newest, false);
-            }
-        }
         keys_said.sort_by_key(|((id, _), ..)| *id);
         for (id, by, kind) in keys_said {
             self.keys_said(channel, id, by, &kind);
         }
-        let now = self.now_in(channel);
-        self.groups.ask_soon(channel, now);
-        self.ask_keyring(channel, missing_older, wrong_key, failed_from);
+        self.walk_back(channel, pins_lack);
         PageRead {
             pins_counted,
             unopened,

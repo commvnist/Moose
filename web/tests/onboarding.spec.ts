@@ -4823,14 +4823,15 @@ test("messages disappear where someone who may turns it on, all there see it, an
     await expect(rita.getByRole("dialog").getByText("Only the group's owner can change this.")).toBeVisible();
   } catch (error) {
     // Once in many runs the keys of a group's first messages came late: the
-    // rows tell whether they were asked for, taken on and answered.
+    // rows tell which there are, and which steps have links.
     console.log(`The pages said:\n${said.join("\n")}`);
     console.log(`The server said:\n${readFileSync(says, "utf8")}`);
     console.log(
-      `Messages (space|id|channel|epoch|control|at|bytes|taken on at), now ${new Date().toISOString()}:\n` +
+      `Messages (space|id|channel|epoch|control|at|bytes|links to it), now ${new Date().toISOString()}:\n` +
         sql(
-          `SELECT m.space, m.id, m.channel, m.epoch, m.control, to_timestamp(m.server_time), length(m.envelope), k.claimed_at
-           FROM messages m LEFT JOIN keyring_answers k ON k.message_id = m.id AND k.space = m.space ORDER BY m.space, m.id`,
+          `SELECT m.space, m.id, m.channel, m.epoch, m.control, to_timestamp(m.server_time), length(m.envelope),
+             (SELECT count(*) FROM key_links k WHERE k.space = m.space AND k.channel = m.channel AND k.to_epoch = m.epoch)
+           FROM messages m ORDER BY m.space, m.id`,
         ),
     );
     throw error;

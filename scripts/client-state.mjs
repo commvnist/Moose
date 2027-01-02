@@ -52,6 +52,9 @@ const PINNED = {
     [13, "singular uint64 waited_seconds"],
     [91, "repeated HeldKey more_keys"],
     [92, "singular bool keys_checked"],
+    [93, "repeated uint64 links_due"],
+    [94, "repeated uint64 links_withheld"],
+    [95, "repeated uint64 links_taken"],
   ],
   "ChannelStay": [
     [1, "singular uint64 channel"],
@@ -86,6 +89,7 @@ const PINNED = {
     [72, "repeated UnansweredChange unanswered"],
     [73, "singular uint64 names_lacked_since_ms"],
     [74, "singular uint64 judged_first"],
+    [75, "repeated SeenOpen seen_open"],
     [80, "repeated uint64 changes_landed"],
     [81, "repeated bytes names_keys_from"],
     [90, "repeated OpenedBody opened"],
@@ -155,6 +159,7 @@ const PINNED = {
     [2, "singular bytes key"],
     [3, "repeated bytes vouched_by"],
     [4, "singular bool unchecked"],
+    [5, "singular uint64 by_link"],
   ],
   "LastSent": [
     [1, "singular uint64 channel"],
@@ -230,6 +235,11 @@ const PINNED = {
     [3, "singular bytes tip"],
     [4, "repeated fixed64 leave"],
     [5, "repeated fixed64 undo"],
+  ],
+  "SeenOpen": [
+    [1, "singular uint64 channel"],
+    [2, "singular uint64 from"],
+    [3, "singular uint64 to"],
   ],
   "StatusSeen": [
     [1, "singular bytes member"],
@@ -343,8 +353,6 @@ const PINNED_IMPORTED = {
   ],
   "Content": [
     [1, "singular Text text"],
-    [2, "singular KeyringRequest keyring_request"],
-    [3, "singular KeyringDelivery keyring_delivery"],
     [4, "singular EntriesRequest entries_request"],
     [5, "singular EntriesDelivery entries_delivery"],
     [7, "singular Reaction reaction"],
@@ -354,6 +362,7 @@ const PINNED_IMPORTED = {
     [22, "singular KeysWanted keys_wanted"],
     [23, "singular PostState post_state"],
     [24, "singular PollVote poll_vote"],
+    [25, "singular NamesKeyWanted names_key_wanted"],
   ],
   "CreateCategory": [[1, "singular string name"], [2, "singular int64 position"], [40, "singular bytes name_hash"]],
   "CreateChannel": [
@@ -467,14 +476,6 @@ const PINNED_IMPORTED = {
     [40, "singular bytes root"],
     [41, "repeated MaskDevice devices"],
   ],
-  "KeyringDelivery": [[1, "singular bytes device_key"], [2, "singular bytes request_seal_key"], [3, "singular bytes sealed_keyring"]],
-  "KeyringRequest": [
-    [1, "singular bytes seal_key"],
-    [2, "optional uint64 before_epoch"],
-    [91, "repeated bytes not_from"],
-    [92, "singular bool for_names"],
-    [93, "repeated uint64 epochs"],
-  ],
   "KeysTold": [[1, "repeated EpochKey keys"], [2, "repeated SealedKeys sealed"]],
   "KeysWanted": [[1, "repeated MarkedText texts"]],
   "Keywords": [[1, "repeated string terms"], [2, "repeated string allow"]],
@@ -513,6 +514,7 @@ const PINNED_IMPORTED = {
     [2, "singular bytes server_key"],
   ],
   "NamesKeyStep": [[1, "singular bytes key_id"], [2, "repeated OlderKey older"]],
+  "NamesKeyWanted": [],
   "NewBeginning": [
     [1, "singular uint64 replaces_sequence"],
     [2, "singular bytes replaces_hash"],

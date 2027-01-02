@@ -909,6 +909,59 @@ mod tests {
         assert_eq!(all(2).1, asked);
     }
 
+    /// Who goes back along links isn't named either: they go by the pass for
+    /// older messages, and wait for it.
+    #[test]
+    fn links_are_asked_for_by_the_pass_for_older_messages() {
+        let key = TokenKey::generate();
+        let mut r = reads(0);
+        let channel = r.channel;
+        let walk = pb::GetKeyLinks {
+            channel,
+            through: 9,
+            ..Default::default()
+        };
+        let pending = Pending::LinksWalked {
+            channel,
+            through: 9,
+            above: 0,
+        };
+        r.e.request(pending, Request::GetKeyLinks(walk.clone()));
+        r.e.pump();
+        assert!(r.e.take_sealed().is_empty());
+        given(&mut r, &key, true);
+        r.e.pump();
+        let [(id, frame)] = &r.e.take_sealed()[..] else {
+            panic!("they were asked for once");
+        };
+        let frame = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+        let Some(Request::GetKeyLinks(asked)) = frame.request else {
+            panic!("posted {:?}", frame.request);
+        };
+        let pass = asked.pass.unwrap();
+        assert!(pass.older && pass.channel == channel);
+        answered(&mut r, *id, Reply::KeyLinks(pb::KeyLinks::default()));
+        r.e.pump();
+        assert!(r.e.take_sealed().is_empty());
+
+        // Who looks whether they are good is signed in, as with what they put
+        // then, which would show whose pass it was.
+        r.e.take();
+        let look = pb::GetKeyLinks { look: true, ..walk };
+        let pending = Pending::LinksLookedAt {
+            channel,
+            through: 9,
+        };
+        r.e.request(pending, Request::GetKeyLinks(look.clone()));
+        r.e.pump();
+        assert!(r.e.take_sealed().is_empty());
+        let frames = r.e.take().0.into_iter();
+        let asked = frames.map(|f| pb::ClientFrame::decode(f.as_slice()).unwrap().request);
+        let links = |r: &Option<Request>| matches!(r, Some(Request::GetKeyLinks(_)));
+        let asked: Vec<_> = asked.filter(links).collect();
+        assert_eq!(asked, [Some(Request::GetKeyLinks(look))]);
+    }
+
     /// What is posted now but pages, with the engine's ids.
     fn sent(r: &mut Read) -> Vec<(u64, Request)> {
         r.e.pump();

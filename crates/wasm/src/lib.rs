@@ -75,8 +75,8 @@ fn key32(text: &str) -> Result<[u8; 32], JsError> {
 }
 
 /// One channel's keys as [`Session::epoch_keys`] writes them, or as an
-/// earlier version wrote them (`{epoch: key}`), which may hold a key a
-/// member's keyring offered: unchecked.
+/// earlier version wrote them (`{epoch: key}`), which may hold a key that
+/// nobody vouched for: unchecked.
 fn inherited_keys(keys: &Value) -> Result<Vec<HeldKey>, JsError> {
     let missing = |what: &str| JsError::new(&format!("an inherited key without {what}"));
     match keys {
@@ -95,6 +95,7 @@ fn inherited_keys(keys: &Value) -> Result<Vec<HeldKey>, JsError> {
                     unchecked: k["unchecked"]
                         .as_bool()
                         .ok_or_else(|| missing("unchecked"))?,
+                    by_link: k["by_link"].as_u64().unwrap_or(0),
                 })
             })
             .collect(),
@@ -2224,7 +2225,7 @@ impl Session {
 
     /// Every epoch key this session holds, as JSON `{channel: [{epoch,
     /// key, vouched_by, unchecked}]}`, keys base64url, `vouched_by` the
-    /// identities whose keyring offered a key not yet confirmed, and
+    /// identities who told a key not yet confirmed, and
     /// `unchecked` for a key kept from before keys recorded who vouched
     /// for them (both empty and false: confirmed):
     /// for [`Session::inherit_keys`] of the session a key change starts in
@@ -2246,6 +2247,7 @@ impl Session {
                             "key": b64(&k.key),
                             "vouched_by": vouched_by,
                             "unchecked": k.unchecked,
+                            "by_link": k.by_link,
                         })
                     })
                     .collect();
@@ -3886,6 +3888,7 @@ mod tests {
                     key: [8; 32],
                     vouched_by: vec![voucher],
                     unchecked: false,
+                    by_link: 0,
                 },
                 HeldKey::unchecked(6, [9; 32]),
             ]

@@ -52,7 +52,8 @@ fn question(pending: &Pending, request: &Request) -> Option<(Vec<u8>, u64)> {
         | Request::GetStatuses(_)
         | Request::ClaimKeyPackage(_)
         | Request::ClaimKeyPackages(_)
-        | Request::ClaimKeyringRequest(_)
+        | Request::GetKeyLinks(_)
+        | Request::PutKeyLinks(_)
         | Request::ClaimCommit(_)
         | Request::AddAnew(_) => {
             let frame = pb::ClientFrame {

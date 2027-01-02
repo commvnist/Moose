@@ -57,6 +57,7 @@ pub(crate) struct CommitWith<'a> {
     /// newest entry of the slot, where it is off.
     pub(crate) wrong_clock: Option<(Option<i64>, u64)>,
     pub(crate) server_now: u64,
+    pub(crate) space: u64,
 }
 
 /// What came of making a commit ([`Groups::make_commit`]).
@@ -294,6 +295,9 @@ impl Groups {
         match made {
             Some(commit) => {
                 s.sent_commit = Some(commit.commit.clone());
+                let head = with.readers.head.sequence;
+                let withheld = |channel| self.openings.was_open(channel, head);
+                let links = group.links_ahead(device, with.space, withheld);
                 let unreadable_at = s.unreadable_at.filter(|_| s.unordered);
                 let had = |d: &PublicKey| {
                     claims
@@ -312,8 +316,9 @@ impl Groups {
                         commit: commit.commit,
                         welcome: commit.welcome.unwrap_or_default(),
                         tree: commit.tree.unwrap_or_default(),
-                        head_sequence: with.readers.head.sequence,
+                        head_sequence: head,
                         unreadable_at,
+                        links,
                     }),
                 );
                 Ok(Made::Done)
@@ -363,6 +368,7 @@ impl Groups {
             previous.delete(device)?;
         }
         s.sent_commit = None;
+        s.begun_here |= s.unordered;
         Ok(std::mem::take(&mut s.unordered))
     }
 

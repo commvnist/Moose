@@ -175,7 +175,6 @@ that. And a list comes from a network address, as all else does.
 | `messages` | `send_id`, `delete_tag`, `deletes`, `deleted_hash`, `expires_at` | Random numbers and hashes by which a message sent twice is stored once and its sender can delete it. Whether it deletes others, though not which, a hash of what a deleted one held, and when it disappears. | With the message. |
 | `messages` | `control`, `pins`, `headline`, `release`, `adds_files` | What kind it is: one that apps send each other about keys, a list of pinned messages, one that changes how a post or item is listed, or a release of files, and whether it adds files to one. | With the message. |
 | `deleted_sends` | `space`, `mark`, `message`, `server_time`, `deleted_at` | That a message was deleted, when it was sent and when it was deleted. Not who sent or deleted it. | 180 days, or with the space. |
-| `keyring_answers` | `space`, `message_id`, `device_key`, `claimed_at` | That a device is answering a request for keys to older messages. The device is a mark that only the server's memory can tie to it. | 5 minutes. |
 
 To send without your name an app first needs tokens, and it asks for those with
 your name. So that this doesn't tell who is about to write, or where, every app
@@ -211,9 +210,17 @@ it happens:
   channels, when it next needs one, and a bot always does it so. Somebody who then sees reading begin from the
   same network address can guess whose it is.
 - **New messages** go to every device that may read them, over the connection it
-  is signed in on, whether or not the channel is open. An app that
-  has just been let into a channel asks signed in for what opens its older
-  messages, as `keyring_answers` shows for who answers.
+  is signed in on, whether or not the channel is open.
+- **What opens older messages** lies on the server too, sealed (`key_links`), and
+  an app asks for it as it asks for messages: in the community with a pass. No
+  other member's app is asked, so none of them notices. Only where the server
+  has nothing that leads on does the app ask the members, signed in and some time
+  later. Somebody who controls the server can bring that about, by giving nothing
+  to whoever reads with a pass, and may then guess from the time whose it was.
+- **Each app looks now and then whether that is as it should be,** and puts right
+  what isn't. It does both signed in and never with a pass. Every app does it that
+  has the keys, in each channel whose older messages it may read, so it says
+  nothing of what anybody reads.
 - **In conversations** messages are asked for signed in, so the server sees which
   member reads which part.
 
@@ -301,13 +308,40 @@ messages by them.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `groups` | `space`, `channel`, `epoch`, `head_sequence`, `start_epoch` | How often each group changed, and which log entry it has followed. | With the space. |
-| `group_segments` | `space`, `channel`, `channel_start`, `group_name`, `group_start`, `ended_at_head` | Which channels shared a group, and so had the same readers. | With the channel or the space. |
+| `group_segments` | `space`, `channel`, `channel_start`, `group_name`, `group_start`, `ended_at_head`, `last_epoch` | Which channels shared a group, and so had the same readers. | With the channel or the space. |
 | `group_commits` | `space`, `channel`, `epoch`, `commit`, `welcome`, `tree`, `head_sequence`, `created_at` | Each change, when it came, and which devices are in the group after it. The new keys in it are sealed to them. | 30 days, or with the space. |
+| `key_links` | `space`, `channel`, `from_epoch`, `to_epoch`, `sealed` | For each change of a group, the key its channel had before, sealed under the key it had after. See [below](#what-one-key-opens). | With the channel or the space. |
+| `key_links` | `giver`, `kept_place` | A mark of the person whose device gave it, so that one person can't take all places, and whether it has one of the two that are kept for whoever may manage the channel. The mark is different for each change, and only a key in the server's memory, a new one every week, ties it to them. | With the link. |
 | `commit_senders` | `space`, `group_name`, `epoch`, `identity`, `sent_at`, `complained_of`, `start_by` | Whose device made each change and when, whether others couldn't read it, and who was asked to start the group anew for that. | 7 days. |
 | `commit_leases` | `space`, `group_name`, `head_sequence`, `device_key`, `expires_at`, `counted`, `complains` | Which device is making a change now. | It is done, or within about an hour. |
 | `commit_pace` | `space`, `group_name`, `identity`, `full_at`, `following_full_at`, `counted_at`, `started`, `started_at`, `faults_full_at`, `complaints_full_at` | That a person's device made changes lately, and when they may again make as many as the limit allows. | The limits are whole again. |
 | `key_packages` | `id`, `space`, `device_key`, `package`, `last_resort`, `call` | Public keys that each device leaves here, so that it can be added while it is away. | It is used or replaced, or the member leaves. |
 | `claimed_key_packages` | `space`, `device_key`, `reference`, `claimed_at`, `call` | On which day a device was added to a group with such a key. | 31 days. |
+
+### What one key opens
+
+Somebody who comes to a channel whose older messages they may read can read all
+of them at once, though nobody else is online. That has a price. Whoever has
+**one present key of a channel and a copy of `key_links`** can open every key the
+channel had before, and with the stored messages its whole past. So:
+
+- **A member who may not read the message history** has the channel's present
+  key. The server gives their app no links. But if they work together with
+  somebody who controls the server, or has one of its backups and its key, they
+  can read everything stored from before they came. Read Message History turned
+  off holds against members, not against members together with whoever runs the
+  server.
+- **A device that is stolen** with its keys opens, together with the server's
+  database, the past of its channels, not only what it kept itself.
+- **Nobody is asked and nobody notices.** An app used to ask other members' apps
+  for older keys.
+
+Somebody without any key of a channel, the server itself among them, can open
+none of it. Who is removed can't read what is written after. Messages that were
+deleted or that disappeared are gone from the server, and no key brings them
+back from there. A backup from before still has them, and one present key opens
+them too. Apps put no links for the time in which somebody was let into a channel
+against its rules, and tell them no older keys.
 
 ## Calls
 
@@ -427,7 +461,7 @@ gone when it restarts:
 - the network address of each connection, and counts for each network that keep
   anyone from asking too often;
 - the key to the marks that stand for a device or a person in
-  `keyring_answers` and in `blobs`.
+  `key_links` and in `blobs`.
 
 ### Backups
 

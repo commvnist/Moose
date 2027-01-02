@@ -172,9 +172,8 @@ impl Groups {
         }
     }
 
-    /// The same of each channel: keyring requests and answers belong to the
-    /// connection's view; history is asked for again on the next one, which
-    /// brings what was sent while this device was away.
+    /// The same of each channel: history is asked for again on the next
+    /// connection, which brings what was sent while this device was away.
     pub(crate) fn channels_disconnected(&mut self) {
         for channel in self.channels.values_mut() {
             channel.groups.disconnected();

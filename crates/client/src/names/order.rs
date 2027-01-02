@@ -170,7 +170,7 @@ fn a_lost_key_is_asked_for_once_it_is_time() {
             let Outgoing::Control(content) = o else {
                 return false;
             };
-            matches!(&content.kind, Some(pb::content::Kind::KeyringRequest(k)) if k.for_names)
+            matches!(&content.kind, Some(pb::content::Kind::NamesKeyWanted(_)))
         });
         queued.count()
     };

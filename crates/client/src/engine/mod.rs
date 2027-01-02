@@ -22,6 +22,8 @@ mod kept_back_tests;
 mod line;
 #[cfg(test)]
 mod line_tests;
+#[cfg(test)]
+mod links_tests;
 mod log;
 mod messages;
 mod names;

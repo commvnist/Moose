@@ -351,7 +351,9 @@ impl Engine {
             | Pending::RestartLease { .. }
             | Pending::Groups
             | Pending::AddAnew
-            | Pending::KeyringClaim { .. } => self.groups_answered(pending, reply),
+            | Pending::LinksWalked { .. }
+            | Pending::LinksLookedAt { .. }
+            | Pending::LinksPut { .. } => self.groups_answered(pending, reply),
             Pending::ReportKey
             | Pending::Reports
             | Pending::CloseReport
@@ -376,7 +378,9 @@ impl Engine {
             | Pending::AddAnew
             | Pending::Commits { .. }
             | Pending::Welcome { .. }
-            | Pending::KeyringClaim { .. }
+            | Pending::LinksWalked { .. }
+            | Pending::LinksLookedAt { .. }
+            | Pending::LinksPut { .. }
             | Pending::Claim { .. }
             | Pending::Claims { .. }
             | Pending::Commit { .. }

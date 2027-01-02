@@ -47,9 +47,11 @@ fn name(pending: &Pending) -> &'static str {
         Pending::HostState { .. } => "HostState",
         Pending::Idle { .. } => "Idle",
         Pending::KeepOpen { .. } => "KeepOpen",
-        Pending::KeyringClaim { .. } => "KeyringClaim",
         Pending::Lease { .. } => "Lease",
         Pending::LeftSegments { .. } => "LeftSegments",
+        Pending::LinksLookedAt { .. } => "LinksLookedAt",
+        Pending::LinksPut { .. } => "LinksPut",
+        Pending::LinksWalked { .. } => "LinksWalked",
         Pending::LogAhead { .. } => "LogAhead",
         Pending::LostJoin { .. } => "LostJoin",
         Pending::OpenSet { .. } => "OpenSet",
@@ -410,14 +412,25 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::KeyringClaim {
+            || Pending::LinksWalked {
                 channel: 1,
-                message: 1,
-                asker: some_device(),
-                answer: Box::default(),
-                unclaimed: false,
+                through: 9,
+                above: 0,
             },
-            Some(Reply::Ok(Default::default())),
+            Some(Reply::KeyLinks(Default::default())),
+            false,
+        ),
+        (
+            || Pending::LinksLookedAt {
+                channel: 1,
+                through: 9,
+            },
+            Some(Reply::KeyLinks(Default::default())),
+            false,
+        ),
+        (
+            || Pending::LinksPut { channel: 1 },
+            Some(Reply::KeyLinksPut(Default::default())),
             false,
         ),
         (
@@ -568,5 +581,5 @@ fn every_request_has_its_answer_and_refusal_taken() {
             assert!(taken.is_ok(), "{of} refused: {taken:?}");
         }
     }
-    assert_eq!(seen.len(), 68, "a variant has no case: {seen:?}");
+    assert_eq!(seen.len(), 70, "a variant has no case: {seen:?}");
 }

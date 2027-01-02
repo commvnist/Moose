@@ -1264,6 +1264,7 @@ pub async fn start_group(client: &mut Client, owner: &Person, channel: u64) -> u
         .expect("the group needs a commit");
     let submit = pb::SubmitCommit {
         unreadable_at: None,
+        links: Vec::new(),
         group: 0,
         channel,
         epoch: group.epoch(),
