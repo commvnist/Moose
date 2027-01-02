@@ -51,6 +51,7 @@ impl Engine {
         self.calls.voice_disconnected();
         self.messages.reports_disconnected();
         self.outbox.sealing_disconnected();
+        self.line.disconnected();
         self.out.requests.set_submitting(false);
         self.set_retried(false);
         // Heads are heard again from the next messages.
@@ -165,7 +166,7 @@ impl Engine {
                             // and what costs nothing goes on meanwhile.
                             && !self.outbox.over_allowance(&pending, &e)
                             // Any answer to it will do.
-                            && !matches!(pending, Pending::TokensOverdue(_))
+                            && !matches!(pending, Pending::TokensOverdue(_) | Pending::LineTokens)
                             // Made anew: there may be a newer one by then.
                             && !matches!(request, Request::SetStatus(_))
                             // Also the answer to a fourth unfinished set,
@@ -207,6 +208,9 @@ impl Engine {
                 self.event(e.event);
                 Ok(())
             }
+            // A line says these, and whoever holds it reads them
+            // ([`Engine::line_said`]).
+            Some(Frame::LineOld(_) | Frame::SpaceClosed(_)) => Ok(()),
             None => Err(ClientError::Malformed),
         }
     }
@@ -321,6 +325,7 @@ impl Engine {
             | Pending::OpenSet { .. }
             | Pending::Sets { .. }
             | Pending::DropSet => self.outbox_answered(pending, reply),
+            Pending::LineTokens => self.line_answered(reply),
             Pending::Entries
             | Pending::Submit(..)
             | Pending::Relay(..)
@@ -404,6 +409,10 @@ impl Engine {
             | Pending::DropSet
             | Pending::Tokens
             | Pending::Send { .. } => self.outbox_refused(pending, e),
+            Pending::LineTokens => {
+                self.line_refused();
+                Ok(())
+            }
             Pending::ReportKey
             | Pending::Reports
             | Pending::CloseReport

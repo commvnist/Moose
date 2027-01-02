@@ -270,6 +270,7 @@ fn opened(who: &Person, kind: pb::content::Kind) -> Opened {
         newest_names_key: None,
         token_key: None,
         tokens_ended: None,
+        lines_ended: None,
         secret: 0,
         disappears_after: 0,
     }
