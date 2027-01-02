@@ -506,10 +506,10 @@ pub async fn limited(underway: Arc<Underway>, request: Request, next: Next) -> R
         answered.await
     };
     if late.load(Ordering::Acquire) {
-        return instead(response, &place, too_slow());
+        return instead(&place, too_slow());
     }
     if place.gave_way() && !response.status().is_success() {
-        return instead(response, &place, busy());
+        return instead(&place, busy());
     }
     place.stage(ANSWERED);
     if stream && response.status().is_success() {
@@ -544,14 +544,9 @@ async fn to_the_end(
 }
 
 /// `refusal` in place of what the handler said of a body that didn't
-/// arrive, with the headers that let an app at another origin read it.
-fn instead(answer: Response, place: &Arc<Place>, refusal: Failure) -> Response {
+/// arrive.
+fn instead(place: &Arc<Place>, refusal: Failure) -> Response {
     let mut refusal = refusal.into_response();
-    for (name, value) in answer.headers() {
-        if name.as_str().starts_with("access-control-") {
-            refusal.headers_mut().insert(name, value.clone());
-        }
-    }
     place.stage(ANSWERED);
     let body = std::mem::take(refusal.body_mut());
     *refusal.body_mut() = Leaving::body(body, place.clone());

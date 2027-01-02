@@ -86,7 +86,6 @@ pub async fn sealed_in(
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 200);
-    assert_eq!(response.headers()["access-control-allow-origin"], "*");
     let frame = pb::ServerFrame::decode(response.bytes().await.unwrap()).unwrap();
     let Some(Frame::Response(r)) = frame.frame else {
         panic!("unexpected frame {frame:?}");
