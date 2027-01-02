@@ -296,7 +296,7 @@ async fn an_item_of_a_device_its_account_took_off_is_refused() {
         device: &phone,
     };
     let item = |id: u8, signer, document: &Signed| {
-        let kind = Kind::FriendRequest { dms_at_home: false };
+        let kind = Kind::FriendRequest;
         sign_item(signer, document.clone(), [id; 16], bob.id(), now(), kind)
     };
     let (_client, ready) = Client::login_with(&server, &alice, before.clone()).await;

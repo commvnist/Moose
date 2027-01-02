@@ -3,6 +3,7 @@ use crate::address::Address;
 use crate::identity::{
     DocumentContent, RecoveryKey, issue_device_certificate, says_it_lists, sign_document,
 };
+use moose_crypto::keys::SigningKey;
 
 struct Sender {
     key: SigningKey,

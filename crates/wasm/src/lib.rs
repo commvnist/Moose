@@ -4173,6 +4173,7 @@ pub fn bot_card(code: &str) -> Result<String, JsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moose_core::identity::issue_device_certificate;
 
     /// Leaving a post's tags and taking them all off are two things.
     #[test]
