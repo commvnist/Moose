@@ -27,6 +27,22 @@ export const COPY = new Map(Object.entries({
   "disk-full": "its disk is full",
   busy: "something else was at work on your server for an hour",
 }));
+/// What of a server can be ill, and what that means.
+const ILL = new Map(Object.entries({
+  database: "its database isn't well",
+  calls: "calls don't work on it; messages do",
+  server: "a part of it isn't well",
+  https: "it doesn't answer at its own address",
+  docker: "Docker, in which it runs, doesn't answer",
+}));
+/// What can be half done to one.
+const CHANGES = new Map(Object.entries({
+  install: "Its installation",
+  update: "An update of it",
+  rollback: "Its way back to an earlier version",
+  settings: "A change of its settings",
+  restore: "Putting back a backup",
+}));
 const REASONS = new Set([...BACKUP.keys(), ...COPY.keys()]);
 
 const VERSION = /^\d{1,5}(\.\d{1,5}){0,3}$/;
@@ -50,6 +66,11 @@ export function heardState(said: { [K in keyof HostState]?: unknown }): HostStat
     const { at, reason } = parts(v);
     return time(at) ? { at: time(at), reason: REASONS.has(reason as string) ? (reason as string) : "other" } : null;
   };
+  const lasting = (v: unknown, words: Map<string, string>) => {
+    const { since, what } = parts(v);
+    return time(since) && words.has(what as string) ? { since: time(since), what: what as string } : null;
+  };
+  const clock = (v: unknown) => (typeof v === "string" && TIME_OF_DAY.test(v) ? v : "");
   const known = (v: unknown) => (typeof v === "boolean" ? v : null);
   const failed = parts(said.updateFailed);
   const gap = parts(said.gap);
@@ -79,7 +100,7 @@ export function heardState(said: { [K in keyof HostState]?: unknown }): HostStat
     away: said.away === true,
     nightly: known(said.nightly),
     encrypted: known(said.encrypted),
-    backupAt: typeof said.backupAt === "string" && TIME_OF_DAY.test(said.backupAt) ? said.backupAt : "",
+    backupAt: clock(said.backupAt),
     backupWeeks: whole(said.backupWeeks, 104),
     calls: (["ok", "down", "off"] as const).find((c) => c === said.calls) ?? "",
     held: said.held === true,
@@ -94,6 +115,16 @@ export function heardState(said: { [K in keyof HostState]?: unknown }): HostStat
     updateAsked: said.updateAsked === true,
     askedNothing: time(said.askedNothing),
     certificateEnds: time(said.certificateEnds),
+    backupEvery: whole(said.backupEvery, 24),
+    backupRests: whole(said.backupRests, 9_999),
+    copyEvery: whole(said.copyEvery, 168),
+    updateAt: clock(said.updateAt),
+    moved: said.moved === true,
+    changing: lasting(said.changing, CHANGES),
+    ill: lasting(said.ill, ILL),
+    quietSince: time(said.quietSince),
+    releaseHides: version(said.releaseHides),
+    releaseMissing: version(said.releaseMissing),
   };
 }
 
@@ -111,10 +142,23 @@ export const certificate = (h: HostState) =>
     ? `Your server's certificate wasn't renewed and ends on ${dayOf(h.certificateEnds)}. After that, nobody who reaches the server directly can use it, nor anyone through a proxy that checks it.`
     : `Your server's certificate wasn't renewed and ended on ${dayOf(h.certificateEnds)}. Nobody who reaches the server directly can use it now, nor anyone through a proxy that checks it.`;
 
+/// How it runs where that isn't as it should be: what is known of it, each as
+/// one sentence or two.
+export const quiet = (h: HostState) => `Since ${dayOf(h.quietSince)} nothing looks after your server's machine, so it makes no backups and installs no new versions.`;
+export const changing = ({ since, what }: NonNullable<HostState["changing"]>) => `${CHANGES.get(what)} began on ${dayOf(since)} and is half done. It goes on by itself.`;
+export const ill = ({ since, what }: NonNullable<HostState["ill"]>) => `Since ${dayOf(since)} your server isn't well: ${ILL.get(what)}.`;
+export const hides = (version: string) => `Moose ${version}, which your server was offered, hides another release from it. Install nothing until you know why.`;
+export const missing = (version: string) => `Moose ${version}, which your server runs, isn't on the public list of releases. It may have been made for your server alone.`;
+
 /// All there is to tell, the most pressing first.
 export function troubles(h: HostState): Trouble[] {
   const out: Trouble[] = [];
   const tell = (id: string | number, text: string) => out.push({ id: `${id}`, text });
+  if (h.releaseHides) tell(`hides:${h.releaseHides}`, `${hides(h.releaseHides)} To see what was found, type on the server: \`sudo moose releases\``);
+  if (h.releaseMissing) tell(`missing:${h.releaseMissing}`, `${missing(h.releaseMissing)} To see what was found, type on the server: \`sudo moose releases\``);
+  if (h.quietSince) tell(`quiet:${h.quietSince}`, `${quiet(h)} To see why, type on the server: \`sudo moose doctor\``);
+  if (h.changing) tell(`changing:${h.changing.since}`, `${changing(h.changing)} To see how the server is now, type there: \`sudo moose doctor\``);
+  if (h.ill) tell(`ill:${h.ill.what}:${h.ill.since}`, `${ill(h.ill)} To see what helps, type on the server: \`sudo moose doctor\``);
   if (h.backupFailed) {
     tell(
       `backup:${h.backupFailed.reason}:${h.backup}`,
@@ -154,7 +198,7 @@ export function troubles(h: HostState): Trouble[] {
   if (h.copyFailed) {
     tell(
       `copy:${h.copyFailed.reason}`,
-      `Your server's last backup wasn't copied to your other machine${because(COPY, h.copyFailed.reason)}. To see what helps, type on the server: \`sudo moose doctor\``,
+      `${h.copyEvery ? "Your server's backups don't get to your other machine" : "Your server's last backup wasn't copied to your other machine"}${because(COPY, h.copyFailed.reason)}. To see what helps, type on the server: \`sudo moose doctor\``,
     );
   }
   // One that comes by itself at night the server names only once it is late.

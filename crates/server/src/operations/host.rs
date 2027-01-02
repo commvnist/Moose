@@ -1,12 +1,17 @@
 //! What the machine this server runs on notes for its owner: backups,
-//! updates, its disk. The installer writes it into a file
-//! (`MOOSE_HOST_STATE`) that this process may read and nothing more: `name:
+//! updates, its disk. The installer, or `moose-host` in its place, writes it
+//! into a file (`MOOSE_HOST_STATE`) that this process may read and nothing more: `name:
 //! value` lines, times in UTC. No file is no news, as with an installer
 //! that writes none; a file that can't be read as one is the same, so it
 //! never keeps the server from running.
+//!
+//! The two write different formats: 1 once a night, and 2 each minute
+//! (`crates/host/src/told.rs`, with an example both are tested with).
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use moose_proto::v1 as pb;
 
@@ -18,6 +23,15 @@ const MAX_BYTES: u64 = 4096;
 /// A machine that made no backup, or noted nothing, for this long is
 /// trouble of its own: its nightly job doesn't run.
 const STALE_SECONDS: u64 = 48 * 3600;
+/// The same for a machine that looks after its server each minute, and tells
+/// itself when a backup is late.
+const QUIET_SECONDS: u64 = 3600;
+/// What lasts no longer than this is no news: a change may be at work, or a part
+/// of the server starting.
+const SOON_OVER: u64 = 600;
+/// What a change can be, and what can be ill. Any other word counts as not there.
+const CHANGES: [&str; 5] = ["install", "update", "rollback", "settings", "restore"];
+const PARTS: [&str; 5] = ["database", "calls", "server", "https", "docker"];
 /// Why a backup or its copy failed. Any other word is told as `other`, so
 /// nothing the file might hold beside them reaches an app.
 const REASONS: [&str; 8] = [
@@ -57,6 +71,11 @@ pub(crate) async fn machine(app: &App) -> pb::HostState {
         None => pb::HostState::default(),
     };
     state.now = now;
+    // After a start of the machine its first look is still to come.
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    if BEGAN.get_or_init(Instant::now).elapsed().as_secs() < SOON_OVER {
+        state.quiet_since = 0;
+    }
     state.calls = match (app.calls.available(), app.calls.outage.is_on()) {
         (false, _) => "off",
         (true, true) => "down",
@@ -116,11 +135,35 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         _ => None,
     };
     let version = |name: &str| value(name).and_then(version).unwrap_or_default();
-    if value("format") != Some("1") {
-        return pb::HostState::default();
-    }
+    let each_minute = match value("format") {
+        Some("1") => false,
+        Some("2") => true,
+        _ => return pb::HostState::default(),
+    };
     let (written, backup) = (time("written"), time("backup"));
-    let old = |at: u64| at != 0 && now.saturating_sub(at) > STALE_SECONDS;
+    let limit = if each_minute {
+        QUIET_SECONDS
+    } else {
+        STALE_SECONDS
+    };
+    let old = |at: u64| at != 0 && now.saturating_sub(at) > limit;
+    let fresh = written != 0 && !old(written);
+    // What has been so for a while: when it began, and a word of `known`.
+    let lasts = |name: &str, known: &[&'static str]| {
+        let words = words(name).filter(|_| fresh)?;
+        let [at, said] = words[..] else { return None };
+        let since = seconds(at).filter(|at| now.saturating_sub(*at) >= SOON_OVER)?;
+        let word = known.iter().find(|word| **word == said)?;
+        Some((since, (*word).to_owned()))
+    };
+    let (changing_since, changing) = lasts("change", &CHANGES).unwrap_or_default();
+    let no_https = time("no-https");
+    let (ill_since, ill) = lasts("ill", &PARTS)
+        .or_else(|| {
+            let lasts = fresh && no_https != 0 && now.saturating_sub(no_https) >= SOON_OVER;
+            lasts.then(|| (no_https, "https".to_owned()))
+        })
+        .unwrap_or_default();
     let (update_failed_at, update_failed) = match words("update-failed").as_deref() {
         Some([at, v]) => seconds(at).zip(self::version(v)).unwrap_or_default(),
         _ => Default::default(),
@@ -140,15 +183,27 @@ fn parse(text: &str, now: u64) -> pb::HostState {
     // one until it could have been for a week.
     let newer =
         value("newer") == Some("yes") && (!updates_at_night || yes("overdue") == Some(true));
+    let hours = |name: &str, most: u32| {
+        number(name)
+            .filter(|hours| (1..=most).contains(hours))
+            .unwrap_or_default()
+    };
+    let backup_every = hours("backup-every", 24);
     pb::HostState {
         now,
         written,
         backup,
-        stale: old(written) || old(backup),
+        stale: if each_minute {
+            yes("backup-late") == Some(true)
+        } else {
+            old(written) || old(backup)
+        },
         backup_failed: failure("backup-failed"),
         copy_failed: failure("copy-failed"),
         runs: version("runs"),
-        newer: if newer {
+        newer: if each_minute {
+            version("newer")
+        } else if newer {
             version("newest")
         } else {
             String::new()
@@ -162,7 +217,7 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         gap_until,
         disk_used_percent: value("disk-used-percent")
             .and_then(|v| v.parse().ok())
-            .filter(|percent| *percent <= 100 && written != 0 && !old(written))
+            .filter(|percent| *percent <= 100 && fresh)
             .unwrap_or_default(),
         // Turned off since, there is no next night to mend it.
         update_stuck: if updates_at_night {
@@ -172,8 +227,17 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         },
         copied: time("copied"),
         away: yes("away") == Some(true),
-        nightly: yes("nightly"),
-        encrypted: yes("encrypted"),
+        nightly: if each_minute {
+            value("backup-every").map(|said| said != "off")
+        } else {
+            yes("nightly")
+        },
+        // It makes no other.
+        encrypted: if each_minute {
+            Some(true)
+        } else {
+            yes("encrypted")
+        },
         backup_at: value("backup-at")
             .filter(|at| is_time_of_day(at))
             .unwrap_or_default()
@@ -191,13 +255,32 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         update_days: number("update-days").unwrap_or_default(),
         call_nights: number("call-nights").unwrap_or_default(),
         // A machine that no longer notes anything no longer looks either.
-        hears: value("buttons") == Some("on") && written != 0 && !old(written),
+        hears: fresh && (each_minute || value("buttons") == Some("on")),
         backup_asked: false,
         update_asked: false,
         asked_nothing: time("asked-nothing"),
         certificate_ends: time("certificate-ends"),
         library_used: 0,
         library_most: 0,
+        backup_every,
+        backup_rests: number("backup-rests").unwrap_or_default(),
+        copy_every: hours("copy-every", 168),
+        update_at: value("update-at")
+            .filter(|at| is_time_of_day(at))
+            .unwrap_or_default()
+            .into(),
+        moved: value("wanted") == Some("moved"),
+        changing_since,
+        changing,
+        ill_since,
+        ill,
+        quiet_since: if each_minute && old(written) {
+            written
+        } else {
+            0
+        },
+        release_hides: version("release-hides"),
+        release_missing: version("release-missing"),
     }
 }
 
@@ -339,6 +422,86 @@ mod tests {
         assert_eq!(told, expected);
     }
 
+    /// What `moose-host` writes, and what the owner's app makes of it: both
+    /// have the same two files in their tests.
+    #[test]
+    fn what_moose_host_writes_is_read_as_it_is_meant() {
+        // 2027-01-02T12:00:30Z.
+        let now = 1_798_891_230;
+        let told = parse(include_str!("../../../host/src/told_example.txt"), now);
+        let app: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../web/tests/data/host-told.json"))
+                .unwrap();
+        let failure = |f: Option<pb::HostFailure>| {
+            f.map(|f| serde_json::json!({"at": f.at, "reason": f.reason}))
+        };
+        let mut read = serde_json::json!({
+            "now": told.now, "written": told.written, "backup": told.backup,
+            "stale": told.stale, "backupFailed": failure(told.backup_failed),
+            "copyFailed": failure(told.copy_failed), "runs": told.runs,
+            "newer": told.newer, "updatesAtNight": told.updates_at_night,
+            "updateFailed": {"at": told.update_failed_at, "version": told.update_failed},
+            "updateStuck": told.update_stuck, "undone": told.undone,
+            "goesOnAt": [], "gap": null, "diskUsed": told.disk_used_percent,
+            "libraryUsed": told.library_used, "libraryMost": told.library_most,
+            "copied": told.copied, "away": told.away, "nightly": told.nightly,
+            "encrypted": told.encrypted, "backupAt": told.backup_at,
+            "backupWeeks": told.backup_weeks, "calls": told.calls, "held": told.held,
+            "notice": told.notice, "blindSince": told.blind_since, "offer": told.offer,
+            "offerDue": told.offer_due, "updateDays": told.update_days,
+            "callNights": told.call_nights, "hears": told.hears,
+            "backupAsked": told.backup_asked, "updateAsked": told.update_asked,
+            "askedNothing": told.asked_nothing, "certificateEnds": told.certificate_ends,
+        });
+        let each_minute = serde_json::json!({
+            "backupEvery": told.backup_every, "backupRests": told.backup_rests,
+            "copyEvery": told.copy_every, "updateAt": told.update_at, "moved": told.moved,
+            "changing": null, "ill": {"since": told.ill_since, "what": told.ill},
+            "quietSince": told.quiet_since, "releaseHides": told.release_hides,
+            "releaseMissing": told.release_missing,
+        });
+        let more = each_minute.as_object().unwrap().clone();
+        read.as_object_mut().unwrap().extend(more);
+        assert_eq!(read, app);
+    }
+
+    #[test]
+    fn what_was_noted_each_minute_is_old_after_an_hour_and_news_after_minutes() {
+        let at = |rest: &str| parse(&format!("format: 2\n{rest}"), NOW);
+        let (fresh, old) = ("2026-12-23T03:59:00Z", "2026-12-23T02:59:59Z");
+        let quiet = at(&format!(
+            "written: {old}\nill: {old} https\ndisk-used-percent: 99"
+        ));
+        assert_eq!(quiet.quiet_since, NOW - 3601);
+        assert!(!quiet.hears && !quiet.stale && quiet.ill.is_empty());
+        assert_eq!(quiet.disk_used_percent, 0);
+
+        let told = |rest: &str| at(&format!("written: {fresh}\n{rest}"));
+        assert!(told("").hears && told("").quiet_since == 0);
+        let change = |since: &str| told(&format!("change: {since} restore")).changing;
+        assert_eq!(change("2026-12-23T03:50:00Z"), "restore");
+        assert_eq!(change("2026-12-23T03:50:01Z"), "", "it may be at work");
+        assert_eq!(told("no-https: 2026-12-23T03:00:00Z").ill, "https");
+        for odd in [
+            "ill: 2026-12-23T03:00:00Z <b>",
+            "change: 2026-12-23T03:00:00Z rm",
+            "ill: https",
+            "backup-every: 25",
+            "copy-every: 0",
+            "update-at: 24:00",
+            "newer: yes",
+            "release-hides: you",
+        ] {
+            let plain = pb::HostState {
+                nightly: told(odd).nightly,
+                ..told("")
+            };
+            assert_eq!(told(odd), plain, "{odd}");
+        }
+        assert_eq!(told("backup-every: off").nightly, Some(false));
+        assert!(told("wanted: moved").moved);
+    }
+
     #[test]
     fn a_machine_that_went_quiet_is_trouble_itself() {
         let stale = |written: &str, backup: &str| {
@@ -406,7 +569,7 @@ mod tests {
         for text in [
             "",
             "\0\0\0",
-            "format: 2\nnewer: yes\nnewest: 9.0.0",
+            "format: 3\nnewer: yes\nnewest: 9.0.0",
             "backup: x",
         ] {
             assert_eq!(parse(text, NOW), empty, "{text:?}");
