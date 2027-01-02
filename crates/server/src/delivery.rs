@@ -42,7 +42,7 @@ use crate::Outgoing;
 use crate::allowances::{Allowance, Wait, What};
 use crate::community::{CommunityService, Failure, MayMention};
 use crate::error::{ApiError, ServerError};
-use crate::bus::Events;
+use crate::events::Events;
 use crate::identity::Session;
 use crate::limits::{Episodes, Limiter};
 use crate::told::{self, Stamp};
@@ -4263,7 +4263,7 @@ async fn slow_mode(
 }
 
 /// Devices the sweep has connect again before it pauses: below the returns
-/// a connection may fall behind on (`REVOKED_QUEUE` in bus.rs).
+/// a connection may fall behind on (`REVOKED_QUEUE` in events.rs).
 const SWEPT_AT_ONCE: usize = 100;
 
 /// Deletes what delivery stored for `space`, in the caller's transaction.

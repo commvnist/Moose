@@ -31,7 +31,7 @@ use crate::collecting::{self, Collecting, Waits};
 use crate::db;
 use crate::delivery::{self, check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
-use crate::bus::Events;
+use crate::events::Events;
 use crate::gateway::now_seconds;
 use crate::log_allowance::{LogAllowance, Over, Whose};
 use crate::presence;

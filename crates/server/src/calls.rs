@@ -1261,7 +1261,7 @@ async fn commit(
 
 async fn tell_kept(
     pool: &sqlx::PgPool,
-    events: &crate::bus::Events,
+    events: &crate::events::Events,
     community: &CommunityService,
     channel: Id,
 ) -> Result<(), sqlx::Error> {
@@ -1280,7 +1280,7 @@ async fn tell_kept(
 }
 
 fn tell(
-    events: &crate::bus::Events,
+    events: &crate::events::Events,
     community: &CommunityService,
     channel: Id,
     participants: Vec<pb::VoiceParticipant>,

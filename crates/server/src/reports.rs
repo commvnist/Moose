@@ -19,7 +19,7 @@ use sqlx::{PgPool, Row};
 use crate::Outgoing;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
-use crate::bus::Events;
+use crate::events::Events;
 use crate::identity::Session;
 use crate::limits::Limiter;
 use crate::told;

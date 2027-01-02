@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
-use crate::bus::Events;
+use crate::events::Events;
 use moose_log::community::Hub;
 
 /// Pulls back the space times a clock that was ahead set to times which are

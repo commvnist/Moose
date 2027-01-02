@@ -15,7 +15,7 @@ use sqlx::PgPool;
 
 use crate::community::CommunityService;
 use crate::error::{ApiError, ServerError};
-use crate::bus::Events;
+use crate::events::Events;
 use crate::limits::{Episodes, Limiter};
 use crate::told;
 

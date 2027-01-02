@@ -405,18 +405,18 @@ impl Drop for AssemblySlot {
 /// The spaces a connection opened (the community from the start), each
 /// counted as connected for its device while the connection lasts.
 pub(crate) struct Opened {
-    events: Arc<crate::bus::Events>,
+    events: Arc<crate::events::Events>,
     device: PublicKey,
     spaces: std::collections::HashSet<u64>,
 }
 
 impl Opened {
-    fn new(events: Arc<crate::bus::Events>, device: PublicKey) -> Self {
+    fn new(events: Arc<crate::events::Events>, device: PublicKey) -> Self {
         Self::only(events, device, 0)
     }
 
     /// `space` alone open, for `device`: a relay's (relay.rs).
-    pub(crate) fn only(events: Arc<crate::bus::Events>, device: PublicKey, space: u64) -> Self {
+    pub(crate) fn only(events: Arc<crate::events::Events>, device: PublicKey, space: u64) -> Self {
         let mut opened = Opened {
             events,
             device,

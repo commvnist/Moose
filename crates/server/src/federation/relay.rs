@@ -777,8 +777,8 @@ impl Stream {
         mut self,
         first: Bytes,
         mut events: Hearing,
-        mut returns: tokio::sync::broadcast::Receiver<Arc<crate::bus::Rejoined>>,
-        mut revocations: tokio::sync::broadcast::Receiver<Arc<crate::bus::Revoked>>,
+        mut returns: tokio::sync::broadcast::Receiver<Arc<crate::events::Rejoined>>,
+        mut revocations: tokio::sync::broadcast::Receiver<Arc<crate::events::Revoked>>,
         tx: mpsc::Sender<Bytes>,
     ) {
         let send = |bytes: Bytes| {

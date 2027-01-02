@@ -9,7 +9,7 @@ pub mod account;
 pub use account::{came_back, device_lock, doors, helpers, link, operator, places};
 pub mod android;
 pub mod calls;
-pub mod bus;
+pub mod events;
 pub use calls::tickets;
 pub mod community;
 pub use community::{log_allowance, spaces, takeovers};
@@ -104,7 +104,7 @@ pub enum Audience {
     Devices(Keys),
 }
 
-/// Shared by the events that go to the same ones ([`bus::Events::send`]).
+/// Shared by the events that go to the same ones ([`events::Events::send`]).
 pub type Keys = Arc<std::collections::BTreeSet<moose_crypto::keys::PublicKey>>;
 
 impl Audience {
@@ -257,7 +257,7 @@ pub struct App {
     /// Moves whose new server is being asked whether its copy is ready, by
     /// that server: it may take half a minute to answer.
     pub move_checks: Arc<Places<moose_identity::address::Host>>,
-    pub events: Arc<bus::Events>,
+    pub events: Arc<events::Events>,
     /// Signed-in connections to this process per identity, for presence.
     pub presence:
         std::sync::Mutex<std::collections::HashMap<moose_crypto::keys::PublicKey, presence::Here>>,
@@ -367,7 +367,7 @@ fn claim_link(config: &Config, token: &str) -> String {
 pub async fn new_claim_link(config: &Config) -> Result<Option<String>, ServerError> {
     let pool = db::open(config).await?;
     let community =
-        CommunityService::load(pool, bus::Events::new(1), config.domain.clone()).await?;
+        CommunityService::load(pool, events::Events::new(1), config.domain.clone()).await?;
     let token = community.new_claim_token().await?;
     Ok(token.map(|token| claim_link(config, &token)))
 }
@@ -381,7 +381,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     db::keep_domain(&pool, &config.domain).await?;
     db::after_restore(&pool).await?;
     came_back::settle(&pool).await?;
-    let events = bus::Events::new(EVENTS);
+    let events = events::Events::new(EVENTS);
     events.set_group_mode(config.group_mode);
     if !config.network_bans {
         CommunityService::forget_networks(&pool).await?;

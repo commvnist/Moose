@@ -1119,7 +1119,7 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     let domain = config.domain.to_string();
     let load = |space| {
         let (pool, here) = (pool.clone(), Some(config.domain.clone()));
-        CommunityService::load_space(pool, crate::bus::Events::new(1), space, None, here, None)
+        CommunityService::load_space(pool, crate::events::Events::new(1), space, None, here, None)
     };
     let community = load(0).await?;
     let barred = barred(&pool, &community).await?;
