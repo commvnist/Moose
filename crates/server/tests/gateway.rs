@@ -634,7 +634,6 @@ async fn a_page_of_entries_holds_at_most_500() {
         after: 0,
         from_start: true,
         limit: 1000,
-        reads_take_over: true,
     });
     let Ok(Reply::Entries(page)) = client.request(request).await else {
         panic!("expected entries")
@@ -1034,7 +1033,6 @@ async fn an_app_that_cannot_read_a_handover_gets_the_log_up_to_it_and_is_told_to
             after: after as u64,
             from_start,
             limit: 500,
-            reads_take_over: false,
         })
     };
     let Ok(Reply::Entries(page)) = client.request(request(0, true)).await else {

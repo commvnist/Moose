@@ -9,52 +9,35 @@ use crate::groups::opened;
 use crate::*;
 
 impl Engine {
-    /// Gives way to `side`, the side of a split of this conversation's log
-    /// that its server says won against the copy this engine follows, by
-    /// the rule a failover settles splits by (the server stored it, and
-    /// refuses writes), once the same rule picks it against this log too:
-    /// this engine is rebuilt on the log up to the entry the side split
-    /// at followed by the side's entries, then follows the hub that log
-    /// names, raising [`Event::Superseded`]. Its own texts that copy took
-    /// after the side's `messages_after` are sent again; where the side
-    /// starts with a failover, the entries this log took after the split
-    /// are carried over once caught up ([`Engine::carry_lost_branch`]).
-    /// A log that doesn't reach the split yet settles it once caught up.
-    /// False, changing nothing, where the side doesn't follow on from
-    /// this log, this log holds it already, or the rule keeps this log's
-    /// side.
-    ///
-    /// A side the old hub won by refusing a failover (`side.refused`) is
-    /// given way to whatever the rule picks, but only where this log holds
-    /// that failover right after the split and the failover named this
-    /// engine's hub: so only the failover's own server, which could refuse
-    /// this log's writes anyway, undoes it, and only back to the hub the
-    /// log named before it.
-    pub(crate) fn give_way(&mut self, side: pb::Superseded) -> bool {
+    /// Gives way to `side`, the server's entries after a split of this log,
+    /// where the rule that settles splits picks it: this engine is rebuilt on
+    /// the log up to the entry the side split at followed by the side's
+    /// entries, raising [`Event::Superseded`]. A log that doesn't reach the
+    /// split yet settles it once caught up. False, changing nothing, where the
+    /// side doesn't follow on from this log, this log holds it already, or the
+    /// rule keeps this log's side.
+    pub(crate) fn give_way(&mut self, side: Vec<Signed>) -> bool {
         self.goes_over_to(side, None)
     }
 
-    /// The person goes on with the hub's own log, `side` from where it parts
+    /// The person goes on with the server's own log, `side` from where it parts
     /// from this one, though no rule says that it counts.
-    pub(crate) fn go_on_with(&mut self, side: pb::Superseded, chosen: lacking::Chosen) -> bool {
+    pub(crate) fn go_on_with(&mut self, side: Vec<Signed>, chosen: lacking::Chosen) -> bool {
         self.goes_over_to(side, Some(chosen))
     }
 
     pub(crate) fn goes_over_to(
         &mut self,
-        side: pb::Superseded,
+        side: Vec<Signed>,
         chosen: Option<lacking::Chosen>,
     ) -> bool {
-        let Some(from) = side.refused.as_ref().or(side.entries.first()) else {
-            return false;
-        };
-        let Some((base, reaches, previous_hash)) = decode_entry(from).and_then(|e| {
-            let (base, reaches) = split_at::<usize>(e.sequence, side.refused.is_some())?;
-            Some((base, reaches, e.previous_hash))
+        let Some((base, previous_hash)) = side.first().and_then(decode_entry).and_then(|e| {
+            let base = usize::try_from(e.sequence.checked_sub(1)?).ok()?;
+            Some((base, e.previous_hash))
         }) else {
             return false;
         };
-        if self.replay.log.len() <= reaches {
+        if self.replay.log.len() <= base {
             // Settled once the log reaches the split.
             self.divergence.waits_for_split(side);
             return false;
@@ -63,7 +46,7 @@ impl Engine {
             return false;
         }
         let lost: Vec<Signed> = self.replay.log.iter().skip(base + 1).cloned().collect();
-        if let Some(first) = side.entries.first()
+        if let Some(first) = side.first()
             && lost.first().map(entry_hash) == Some(entry_hash(first))
         {
             return false;
@@ -71,41 +54,18 @@ impl Engine {
         let Ok(at_fork) = Community::replay(&self.replay.log[..=base]) else {
             return false;
         };
-        match &side.refused {
-            Some(refused) => {
-                if lost.first().map(entry_hash) != Some(entry_hash(refused))
-                    || !self.failover_to_hub(refused)
-                {
-                    return false;
-                }
-            }
-            None => {
-                if !lost.is_empty()
-                    && chosen.is_none()
-                    && moose_core::community::winning_side(&at_fork, &lost, &side.entries)
-                        != Some(moose_core::community::Side::Theirs)
-                {
-                    return false;
-                }
-            }
-        }
-        let mut rebuilt = at_fork;
-        if side.entries.iter().any(|e| rebuilt.apply(e).is_err()) {
+        if !lost.is_empty()
+            && chosen.is_none()
+            && moose_core::community::winning_side(&at_fork, &lost, &side)
+                != Some(moose_core::community::Side::Theirs)
+        {
             return false;
         }
-        // The hub the rebuilt log names; one that names none is on the
-        // server it was founded on, which no entry names: the server the
-        // lost failover left (its signer's own report names it), else the
-        // one this engine treats as its hub.
-        let (to_domain, to_space) = match rebuilt.hub {
-            Some(hub) => (hub.domain.to_string(), hub.space),
-            None if chosen.is_some() => (self.hub_name().to_owned(), self.hub_space()),
-            None => match lost.first().and_then(left_by_failover) {
-                Some(domain) => (domain, side.space),
-                None if lost.is_empty() => (self.hub_name().to_owned(), self.hub_space()),
-                None => return false,
-            },
-        };
+        let mut rebuilt = at_fork;
+        if side.iter().any(|e| rebuilt.apply(e).is_err()) {
+            return false;
+        }
+        let (domain, space) = (self.server_name().to_owned(), self.space());
         let Ok(mut state) = pb::ClientState::decode(self.snapshot().as_slice()) else {
             return false;
         };
@@ -113,7 +73,7 @@ impl Engine {
         state.changes_landed.retain(|&at| at <= base as u64);
         // What the winning side holds is new here.
         opened::on_another_side(&mut state, base as u64);
-        state.log.extend(side.entries.iter().cloned());
+        state.log.extend(side.iter().cloned());
         if !lost.is_empty() {
             state.replay_from = state.replay_from.min(base as u64);
             if state.names_at > base as u64 {
@@ -123,12 +83,11 @@ impl Engine {
         }
         // Nor do the losing side's commits say anything of the hub's groups.
         state.groups_left.clear();
-        state.space = to_space;
-        let Ok(mut next) = Self::restore(&state.encode_to_vec(), &to_domain) else {
+        let Ok(mut next) = Self::restore(&state.encode_to_vec(), &domain) else {
             return false;
         };
         next.set_time(self.clock_ms());
-        let failover = side.refused.is_none() && side.entries.first().is_some_and(is_failover);
+        let failover = side.first().is_some_and(is_failover);
         next.divergence
             .lost_a_side(&lost, failover, chosen.is_some());
         // A group that went on on the losing side can't follow the winner's.
@@ -139,10 +98,7 @@ impl Engine {
         next.keep_what_the_app_set(self);
         next.gave_way(&self.here(), &self.moves(), base as u64 + 1, &lost);
         next.out.tell_after(&mut self.out);
-        next.out.tell(Event::Superseded {
-            domain: to_domain,
-            space: to_space,
-        });
+        next.out.tell(Event::Superseded { domain, space });
         let chosen = chosen.unwrap_or_default();
         for again in chosen.again {
             let mut again = next.made_now(again);

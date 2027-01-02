@@ -109,10 +109,6 @@ fn gained(knew: &Knew, log: &[Signed], now: &Community) -> BTreeSet<(Gain, Publi
     }
     let ours = &knew.community;
     let mut c = Community::replay(&log[..both]).unwrap();
-    // Taken over by a failover, it is another matter.
-    if c.hub != now.hub {
-        return BTreeSet::new();
-    }
     let less = |c: &Community, who: &PublicKey| match ours.key_here(who, c) {
         None => true,
         Some(key) => {

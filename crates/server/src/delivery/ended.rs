@@ -19,7 +19,6 @@ use sqlx::{PgConnection, PgPool};
 
 use crate::App;
 use crate::allowances::{Allowance, What};
-use crate::community::CommunityService;
 
 /// How often it rises in an hour at most.
 const HOURLY: i32 = 6;
@@ -153,20 +152,15 @@ pub async fn raise_owed(pool: &PgPool) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
-/// Tells the members connected here, in each community that lives here.
+/// Tells the community's members connected here.
 async fn tell(app: &App, number: u64) {
-    tell_in(app, &app.community, number).await;
-    for hosted in app.spaces.communities().await {
-        tell_in(app, &hosted, number).await;
-    }
-}
-
-async fn tell_in(app: &App, community: &CommunityService, number: u64) {
-    let members = community.inspect(|c| c.members.keys().copied().collect());
+    let members = app
+        .community
+        .inspect(|c| c.members.keys().copied().collect());
     let members = members.await.unwrap_or_default();
     let event = pb::event::Event::TokensEnded(pb::TokensEnded { number });
     app.events
-        .send(crate::Outgoing::to_these(community.space(), members, event));
+        .send(crate::Outgoing::to_these(0, members, event));
 }
 
 /// Tells apps of each rise, and makes those that waited, for as long as the

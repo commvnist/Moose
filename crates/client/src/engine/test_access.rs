@@ -51,10 +51,6 @@ impl Engine {
             .insert_inflight_request(id, pending, request);
     }
 
-    pub(crate) fn clear_pending_requests(&mut self) {
-        self.out.requests.clear_pending_requests();
-    }
-
     pub(crate) fn clear_changes(&mut self) {
         self.out.requests.clear_changes();
     }
@@ -91,10 +87,6 @@ impl Engine {
         self.presence.statuses.hidden_said()
     }
 
-    pub(crate) fn server_name(&self) -> &str {
-        self.session.server_name()
-    }
-
     pub(crate) fn published(&self) -> bool {
         self.session.published()
     }
@@ -113,11 +105,6 @@ impl Engine {
 
     pub(crate) fn set_space(&mut self, space: u64) {
         self.session.set_space(space);
-    }
-
-    pub(crate) fn set_reading(&mut self, reading: Option<(String, u64)>) {
-        self.session.seem_reading(reading);
-        self.out.requests.set_reads_only(self.session.is_reading());
     }
 
     pub(crate) fn set_published(&mut self, published: bool) {
@@ -200,10 +187,6 @@ impl Engine {
         self.history.set_hiding(hiding);
     }
 
-    pub(crate) fn strict_away(&self) -> bool {
-        self.history.strict_away()
-    }
-
     pub(crate) fn attestations_loaded(&self) -> bool {
         self.history.attestations_loaded()
     }
@@ -273,10 +256,6 @@ impl Engine {
         self.calls.calls_wakeup(self.out.clock.now_ms)
     }
 
-    pub(crate) fn is_call_channel(&mut self, channel: Id) -> bool {
-        self.calls_parts().1.is_call_channel(channel)
-    }
-
     pub(crate) fn call_readers_with_me(&mut self, channel: Id) -> Option<Readers> {
         self.calls_parts().1.call_readers_with_me(channel)
     }
@@ -326,10 +305,6 @@ impl Engine {
         self.names.first_names_key(community)
     }
 
-    pub(crate) fn own_profile(&self) -> &Vec<u8> {
-        self.names.own_profile()
-    }
-
     pub(crate) fn set_names_key_telling(&mut self, telling: Option<names::telling::Telling>) {
         self.names.set_names_key_telling(telling);
     }
@@ -376,18 +351,6 @@ impl Engine {
 
     pub(crate) fn set_names_keys_waiting(&mut self, waiting: Vec<(NamesKey, Option<PublicKey>)>) {
         self.names.set_names_keys_waiting(waiting);
-    }
-
-    pub(crate) fn profile_key(&self) -> &Vec<u8> {
-        self.session.profile_key()
-    }
-
-    pub(crate) fn set_own_profile(&mut self, profile: Vec<u8>) {
-        self.names.set_own_profile(profile);
-    }
-
-    pub(crate) fn open_channel(&self) -> Option<Id> {
-        self.open_channel
     }
 
     pub(crate) fn unlisted_at(&self) -> Option<u64> {
@@ -466,10 +429,6 @@ impl Engine {
 
     pub(crate) fn clear_queued_requests(&mut self) {
         self.out.requests.clear_queued_requests();
-    }
-
-    pub(crate) fn clear_changes_and_submitted(&mut self) {
-        self.out.requests.clear_changes_and_submitted();
     }
 
     pub(crate) fn spend_tokens(&mut self) {

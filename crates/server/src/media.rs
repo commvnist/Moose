@@ -10,8 +10,7 @@
 //!
 //! Anyone with an account here may start a conversation, so files outside
 //! the community leave a part of the cap to it (`COMMUNITY_PART`), and what
-//! one person, or the copies from one other server, may hold of the rest is
-//! a multiple of what is still free there: while there is plenty nobody
+//! one person may hold of the rest is a multiple of what is still free there: while there is plenty nobody
 //! meets it, and nobody can take the last of it.
 
 pub mod library;
@@ -22,14 +21,12 @@ pub mod sets;
 pub mod shares;
 pub mod uploaders;
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path as UrlPath, Query, Request, State};
+use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
@@ -49,8 +46,7 @@ use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::now_seconds;
 use crate::identity::Session;
-use crate::limits::Limiter;
-use crate::shares::{Holder, NoRoom, Shares, Taken};
+use crate::shares::{Holder, NoRoom, Shares};
 use crate::uploaders::{MARK_BYTES, Marks, uploaded_by};
 use library::Libraries;
 use pieces::PieceRange;
@@ -115,69 +111,12 @@ pub struct Media {
     allowance: Allowance,
     /// What one holds at most, refilled each hour.
     per_hour: f64,
-    /// This server's alone, the same in each of its processes
-    /// ([`Media::beside`]).
-    secret: [u8; 32],
     /// What files outside the community may take of the cap.
     pub shares: Arc<Shares>,
     /// Whether the owner was told that the cap is nearly full.
     nearly_full: AtomicBool,
 }
 
-/// Where a file asked for is.
-enum Readable {
-    /// Kept under this id.
-    At(Vec<u8>),
-    Nowhere,
-    /// Not looked for: the network asked for too many that aren't here, and
-    /// may ask again in this many seconds.
-    Later(u64),
-}
-
-/// What [`Media::note_missing`] did with a file.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Noted {
-    /// Noted: its bytes are still to be fetched.
-    Missing,
-    /// The copy holds it already, or has it noted.
-    Known,
-    /// Nowhere to note it until files left here are deleted: tried again.
-    Busy,
-}
-
-/// What [`Media::store_copy`] did with a file's bytes.
-#[must_use]
-#[derive(Debug, PartialEq, Eq)]
-pub enum CopiedFile {
-    Stored,
-    /// The copy lacks it no more: stored meanwhile, or its message went.
-    NotMissing,
-    NoRoom,
-}
-
-/// A blob a copy lacks: a message it stored carries the file, and its bytes
-/// are still to be fetched. No upload is both, as none is attached once
-/// removed. `removed` keeps it out of `media_usage`, and has a version that
-/// doesn't know it delete the row.
-macro_rules! lacked {
-    () => {
-        "removed AND message > 0 AND NOT doomed"
-    };
-}
-pub(crate) use lacked;
-
-/// Blob `$1` left behind by an earlier copy, its message gone and its space
-/// `$2` or no longer here.
-macro_rules! left_behind {
-    () => {
-        "id = $1 AND message IS NULL AND attached_at IS NOT NULL AND NOT doomed
-           AND (space = $2 OR (space <> 0 AND NOT EXISTS (SELECT 1 FROM spaces WHERE id = blobs.space)))"
-    };
-}
-
-/// How the `token_hash` of a file a copy brought from its hub ends, after
-/// the id the file has there: no upload's token hashes to it.
-pub(crate) const BROUGHT: &[u8; 16] = b"copied from hub.";
 /// A blob id from its hex form in a path.
 pub(crate) fn blob_id(hex: &str) -> Option<[u8; 16]> {
     unhex(hex)
@@ -247,7 +186,6 @@ impl Media {
         max_file_mb: u64,
         max_library_file_mb: u64,
         cap_gb: u64,
-        secret: [u8; 32],
     ) -> Result<Self, ServerError> {
         let (max_sealed, cap) = limits(max_file_mb, cap_gb)?;
         // A name of its own, so servers starting together on one folder
@@ -280,7 +218,6 @@ impl Media {
             max_library_sealed,
             library_allowance: Allowance::everywhere(What::LibraryUploads, library_per_hour),
             cap,
-            secret,
             allowance: Allowance::everywhere(What::Uploads, per_hour),
             per_hour,
             shares,
@@ -290,13 +227,6 @@ impl Media {
 
     fn path(&self, id: &[u8]) -> PathBuf {
         self.dir.join(hex(id))
-    }
-
-    /// The id of the row and the file `space` keeps file `id` under where
-    /// another space here holds that id. No one else can tell it, or a hub
-    /// could list it too and leave the file no place.
-    fn beside(&self, space: i64, id: &[u8]) -> Vec<u8> {
-        sha256(&[&self.secret[..], &space.to_be_bytes(), id].concat())[..16].to_vec()
     }
 
     fn part(&self, id: &[u8]) -> PathBuf {
@@ -313,12 +243,6 @@ impl Media {
         Ok(())
     }
 
-    /// Where `space`'s copier writes a file before it is its copy's: a name
-    /// of its own, so copiers given the same id never write over another's.
-    pub fn copy_part(&self, id: &[u8], space: i64) -> PathBuf {
-        self.dir.join(format!("{}.{space:x}.part", hex(id)))
-    }
-
     /// Charges `bytes` of sealed uploads to `member`'s upload allowance, if
     /// it holds them: as many as signed in ([`Media::costs`]).
     pub(crate) async fn charge(
@@ -332,30 +256,6 @@ impl Media {
             .await?;
         let amount = self.costs(bytes, used as u64);
         Ok(self.allowance.take(tx, member, amount).await?.is_ok())
-    }
-
-    /// Whether `size` more bytes of copies from `from` fit within the share
-    /// they may hold; `account` is the member of the community the copy is
-    /// charged to, if one is.
-    pub async fn takes_copies(
-        &self,
-        from: &str,
-        account: Option<&PublicKey>,
-        size: u64,
-    ) -> Result<bool, ServerError> {
-        let from = Holder::Server(from, account);
-        self.shares.fit(&from, size, now_seconds()).await
-    }
-
-    /// As [`Media::takes_copies`], and counts them as held there, if they do.
-    pub async fn take_copy(
-        &self,
-        from: &str,
-        account: Option<&PublicKey>,
-        size: u64,
-    ) -> Result<Option<Taken>, ServerError> {
-        let from = Holder::Server(from, account);
-        Ok(self.shares.take(&from, size, now_seconds()).await?.ok())
     }
 
     /// Tells the owner, once, that `used` bytes nearly fill the cap.
@@ -392,8 +292,7 @@ impl Media {
         if c.read_hash.len() != 32 || c.size == 0 {
             return Err(ApiError::malformed().into());
         }
-        // Held until it is stored, as every write is: also a sealed one's
-        // community may have moved.
+        // Held until it is stored, as every write is.
         let _gate = community.write_gate().await?;
         let library = community.is_library(c.channel).await;
         let max_sealed = if library {
@@ -460,7 +359,10 @@ impl Media {
         if let Uploader::Signed(session) = who
             && community.space() != 0
         {
-            let holder = Holder::Person(&session.identity, member);
+            let holder = Holder {
+                who: &session.identity,
+                member,
+            };
             share = match self.shares.take(&holder, c.size, now).await? {
                 Ok(taken) => Some(taken),
                 Err(no) => {
@@ -477,7 +379,7 @@ impl Media {
             Uploader::Sealed(_) => None,
         };
         let libraries = match library {
-            true => Some(library::places(app).await?),
+            true => Some(library::channels(app).await),
             false => None,
         };
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
@@ -534,11 +436,8 @@ impl Media {
                 )
             }
         };
-        if let Some(libraries) = &libraries {
-            let mut held = 0;
-            for (space, channels) in libraries {
-                held += Libraries::used(&mut tx, *space, channels).await?;
-            }
+        if let Some(channels) = &libraries {
+            let held = Libraries::used(&mut tx, channels).await?;
             // Never past three quarters of the cap, so that chat goes on.
             if held.saturating_add(c.size) > Libraries::most(self.cap)
                 || (used as u64).saturating_add(c.size) > self.cap / 4 * 3
@@ -928,91 +827,24 @@ impl Media {
         Ok(true)
     }
 
-    /// The id under which the file `id` the holder of `secret` may read is
-    /// kept, while a stored message names it. Where several spaces here
-    /// hold one of that id ([`Media::note_missing`]), a space hosted here
-    /// comes before a replica, and then the one that had the id first;
-    /// before all of them, `space`, where the app names the conversation it
-    /// reads. A file found nowhere is spent from `misses` for network
-    /// `from`, and the search not begun where nothing is left.
-    async fn readable(
-        &self,
-        id: &[u8],
-        secret: &[u8],
-        space: Option<i64>,
-        misses: &Limiter<String>,
-        from: &String,
-    ) -> Result<Readable, sqlx::Error> {
-        let read_hash = moose_log::attachment::read_hash(secret);
-        if let Some(space) = space {
-            let named: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT id FROM blobs WHERE id IN ($1, $3) AND space = $4 AND read_hash = $2
-                   AND complete AND NOT doomed AND message > 0",
-            )
-            .bind(id)
-            .bind(read_hash.as_slice())
-            .bind(self.beside(space, id))
-            .bind(space)
-            .fetch_optional(&self.pool)
-            .await?;
-            if let Some(id) = named {
-                return Ok(Readable::At(id));
-            }
-        }
-        let first: Option<bool> = sqlx::query_scalar(
-            "SELECT b.space = 0 OR coalesce(s.landed, false)
-             FROM blobs b LEFT JOIN spaces s ON s.id = b.space
-             WHERE b.id = $1 AND b.read_hash = $2
-               AND b.complete AND NOT b.doomed AND b.message > 0",
+    /// Whether the holder of `secret` may read the file `id`: while a stored
+    /// message names it.
+    async fn readable(&self, id: &[u8], secret: &[u8]) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM blobs WHERE id = $1 AND read_hash = $2
+               AND complete AND NOT doomed AND message > 0)",
         )
         .bind(id)
-        .bind(read_hash.as_slice())
-        .fetch_optional(&self.pool)
-        .await?;
-        if first == Some(true) {
-            return Ok(Readable::At(id.to_vec()));
-        }
-        let charge = match misses.charge(from, Instant::now()) {
-            Ok(charge) => charge,
-            Err(wait) => return Ok(Readable::Later(wait)),
-        };
-        // OFFSET 0 keeps it one indexed read a copied space, where a join
-        // would be planned as a scan of every file.
-        let own: Option<(Vec<u8>, bool)> = sqlx::query_as(
-            "SELECT b.id, s.landed FROM spaces s, LATERAL (
-                 SELECT id FROM blobs
-                 WHERE id = substr(sha256($3 || int8send(s.id) || $1), 1, 16) AND read_hash = $2
-                   AND complete AND NOT doomed AND message > 0 OFFSET 0) b
-             WHERE s.moved_from IS NOT NULL ORDER BY s.landed DESC LIMIT 1",
-        )
-        .bind(id)
-        .bind(read_hash.as_slice())
-        .bind(self.secret.as_slice())
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(match own {
-            Some((own, hosted)) if hosted || first.is_none() => Readable::At(own),
-            _ if first.is_some() => Readable::At(id.to_vec()),
-            _ => {
-                charge.keep();
-                Readable::Nowhere
-            }
-        })
+        .bind(moose_log::attachment::read_hash(secret).as_slice())
+        .fetch_one(&self.pool)
+        .await
     }
 
     /// Serves a blob's sealed bytes to the holder of its read secret, while
     /// a stored message names it; 404 otherwise, whatever the reason. One of
     /// this server's community is given for a pass ([`passes`]) alone; 401
     /// says to come back with a new one.
-    async fn get(
-        &self,
-        app: &App,
-        id: [u8; 16],
-        space: Option<i64>,
-        misses: &Limiter<String>,
-        from: &String,
-        request: Request,
-    ) -> Response {
+    async fn get(&self, app: &App, id: [u8; 16], request: Request) -> Response {
         let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
         let Some(secret) = bearer(request.headers()) else {
             return not_found();
@@ -1020,15 +852,11 @@ impl Media {
         let Ok(secret) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(secret) else {
             return not_found();
         };
-        let found = self.readable(&id, &secret, space, misses, from).await;
-        let id = match found {
-            Ok(Readable::At(id)) => id,
-            Ok(Readable::Nowhere) => return not_found(),
-            Ok(Readable::Later(wait)) => {
-                return crate::account::Failure::limited(wait).into_response();
-            }
+        match self.readable(&id, &secret).await {
+            Ok(true) => {}
+            Ok(false) => return not_found(),
             Err(e) => return internal(e),
-        };
+        }
         let pass = match self.of_the_community(&id).await {
             Ok(false) => None,
             Ok(true) => match passes::shown(app, request.headers()).await {
@@ -1092,354 +920,11 @@ impl Media {
             .await
     }
 
-    /// Serves a blob's sealed bytes to a server copying space `space`: only
-    /// a complete blob a stored message of that space names. Whole, or from
-    /// where `asked`'s `Range` says, for a copy cut off to go on.
-    pub async fn serve_copy(&self, space: u64, id: [u8; 16], asked: &HeaderMap) -> Response {
-        let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
-        let kept: Result<Option<(Vec<u8>, bool)>, _> = sqlx::query_as(
-            "SELECT id, complete FROM blobs WHERE id IN ($1, $3) AND space = $2
-               AND (complete OR removed) AND NOT doomed AND message > 0",
-        )
-        .bind(id.as_slice())
-        .bind(i(space))
-        .bind(self.beside(i(space), &id))
-        .fetch_optional(&self.pool)
-        .await;
-        let id = match kept {
-            Ok(Some((id, true))) => id,
-            // Not for good: the asker keeps it noted as missing too.
-            Ok(Some((_, false))) => {
-                return status(
-                    StatusCode::INSUFFICIENT_STORAGE,
-                    "This server's copy of the conversation doesn't have that file yet. Try again later.",
-                );
-            }
-            Ok(None) => return not_found(),
-            Err(e) => return internal(e),
-        };
-        let mut request = Request::new(Body::empty());
-        if let Some(range) = asked.get(header::RANGE) {
-            request.headers_mut().insert(header::RANGE, range.clone());
-        }
-        let served = tower_http::services::ServeFile::new(self.path(&id))
-            .try_call(request)
-            .await;
-        match served {
-            Ok(response)
-                if [
-                    StatusCode::OK,
-                    StatusCode::PARTIAL_CONTENT,
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                ]
-                .contains(&response.status()) =>
-            {
-                let mut response = response.map(Body::new);
-                let h = response.headers_mut();
-                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                h.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/octet-stream"),
-                );
-                h.remove(header::LAST_MODIFIED);
-                response
-            }
-            Ok(_) => not_found(),
-            Err(e) => internal(e),
-        }
-    }
-
-    /// The largest sealed file this server takes.
-    pub fn max_sealed(&self) -> u64 {
-        self.max_sealed
-    }
-
-    /// The largest sealed file a copy takes: a chat's or a library's.
-    pub fn max_copied(&self) -> u64 {
-        self.max_sealed.max(self.max_library_sealed)
-    }
-
-    /// Notes, in the transaction that stores the message of a copy's space
-    /// `space` carrying it, that the copy lacks file `blob`, until
-    /// [`Media::store_copy`] has its bytes. A file another space here holds
-    /// stays that space's, and `space` gets a place of its own beside it
-    /// ([`Media::beside`]): which of two hubs listing one id tells the
-    /// truth can't be told here.
-    pub async fn note_missing(
-        &self,
-        tx: &mut sqlx::PgConnection,
-        space: u64,
-        blob: &pb::PeerBlob,
-    ) -> Result<Noted, sqlx::Error> {
-        let places = [blob.id.clone(), self.beside(i(space), &blob.id)];
-        let known: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM blobs
-             WHERE id = ANY($1) AND space = $2 AND message IS NOT NULL)",
-        )
-        .bind(places.as_slice())
-        .bind(i(space))
-        .fetch_one(&mut *tx)
-        .await?;
-        if known {
-            return Ok(Noted::Known);
-        }
-        for id in places {
-            // One left behind gives up its place. The total's row is locked
-            // first, as everywhere, and only then.
-            let left_behind: bool = sqlx::query_scalar(concat!(
-                "SELECT EXISTS (SELECT 1 FROM blobs WHERE ",
-                left_behind!(),
-                ")"
-            ))
-            .bind(&id)
-            .bind(i(space))
-            .fetch_one(&mut *tx)
-            .await?;
-            if left_behind {
-                sqlx::query("SELECT bytes FROM media_usage FOR UPDATE")
-                    .execute(&mut *tx)
-                    .await?;
-                let left: Option<(i64, bool)> = sqlx::query_as(concat!(
-                    "DELETE FROM blobs WHERE ",
-                    left_behind!(),
-                    " RETURNING size, removed"
-                ))
-                .bind(&id)
-                .bind(i(space))
-                .fetch_optional(&mut *tx)
-                .await?;
-                if let Some((size, false)) = left {
-                    sqlx::query("UPDATE media_usage SET bytes = bytes - $1")
-                        .bind(size)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-            }
-            // No upload token: a copy's file is never uploaded to.
-            let noted = sqlx::query(
-                "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
-                   read_hash, complete, removed, message, attached_at, created_at, release, is_list)
-                 VALUES ($1, $2, $3, $4, $5, $6, 0, $7, false, true, $8, $9, $10, $11, $12)
-                 ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(&id)
-            .bind(i(space))
-            .bind(i(blob.channel))
-            .bind(&blob.uploader)
-            .bind(i(blob.size))
-            .bind([&blob.id, BROUGHT.as_slice()].concat())
-            .bind(&blob.read_hash)
-            .bind(i(blob.message))
-            .bind(i(blob.attached_at))
-            .bind(i(blob.created_at))
-            .bind((!blob.release.is_empty()).then_some(&blob.release))
-            .bind(blob.list)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if noted > 0 {
-                return Ok(Noted::Missing);
-            }
-        }
-        Ok(Noted::Busy)
-    }
-
-    /// How many files `space`'s copy lacks, their bytes in all, and the
-    /// largest one's; a release whose files aren't all listed yet counts as
-    /// one more, of unknown size.
-    pub async fn lacking(&self, space: u64) -> Result<(u64, u64, u64), sqlx::Error> {
-        let (files, bytes, largest): (i64, i64, i64) = sqlx::query_as(concat!(
-            "SELECT count(*) + (SELECT count(*) FROM messages
-                 WHERE space = $1 AND id > 0 AND unlisted IS NOT NULL AND deleted_hash IS NULL),
-               coalesce(sum(size), 0)::bigint, coalesce(max(size), 0) FROM blobs
-             WHERE space = $1 AND ",
-            lacked!()
-        ))
-        .bind(i(space))
-        .fetch_one(&self.pool)
-        .await?;
-        Ok((files as u64, bytes as u64, largest as u64))
-    }
-
-    /// The files `space`'s copy lacks of messages after `after` through
-    /// `through`, as its hub listed them, oldest message first: about 1,000
-    /// at a time, all of the last one's message.
-    pub async fn missing(
-        &self,
-        space: u64,
-        after: u64,
-        through: u64,
-    ) -> Result<Vec<pb::PeerBlob>, sqlx::Error> {
-        type Row = (Vec<u8>, i64, Vec<u8>, i64, Vec<u8>, i64, i64, i64);
-        let rows: Vec<Row> = sqlx::query_as(concat!(
-            "SELECT substr(token_hash, 1, 16), channel, uploader, size, read_hash, message,
-               attached_at, created_at FROM blobs
-             WHERE space = $1 AND message > $2 AND message <= $3 AND ",
-            lacked!(),
-            " ORDER BY message FETCH FIRST 1000 ROWS WITH TIES"
-        ))
-        .bind(i(space))
-        .bind(i(after))
-        .bind(i(through))
-        .fetch_all(&self.pool)
-        .await?;
-        let u = |v: i64| u64::try_from(v).unwrap_or(0);
-        Ok(rows
-            .into_iter()
-            .map(
-                |(id, channel, uploader, size, read_hash, message, attached_at, created_at)| {
-                    pb::PeerBlob {
-                        id,
-                        channel: u(channel),
-                        uploader,
-                        size: u(size),
-                        read_hash,
-                        message: u(message),
-                        attached_at: u(attached_at),
-                        created_at: u(created_at),
-                        release: Vec::new(),
-                        list: false,
-                    }
-                },
-            )
-            .collect())
-    }
-
-    /// The spaces hosted here that still lack files their old hub had.
-    pub async fn hosted_lacking(&self) -> Result<Vec<i64>, sqlx::Error> {
-        sqlx::query_scalar(concat!(
-            "SELECT id FROM spaces WHERE landed AND id IN (SELECT space FROM messages
-                 WHERE id > 0 AND unlisted IS NOT NULL AND deleted_hash IS NULL
-               UNION SELECT space FROM blobs WHERE ",
-            lacked!(),
-            ")"
-        ))
-        .fetch_all(&self.pool)
-        .await
-    }
-
-    /// Forgets that `space` lacks file `id` of its hub's: the hub has it no
-    /// more.
-    pub async fn not_missing(&self, space: u64, id: &[u8]) -> Result<(), sqlx::Error> {
-        sqlx::query(concat!(
-            "UPDATE blobs SET doomed = true WHERE id IN ($1, $2) AND space = $3 AND ",
-            lacked!()
-        ))
-        .bind(id)
-        .bind(self.beside(i(space), id))
-        .bind(i(space))
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-    }
-
-    /// Whether the cap has room for a file of `size` now;
-    /// [`Media::store_copy`] decides.
-    pub async fn has_room(&self, size: u64) -> Result<bool, sqlx::Error> {
-        let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok((used as u64).saturating_add(size) <= self.cap)
-    }
-
-    /// Keeps the bytes of a file `space`'s copy lacks, which `part` holds as
-    /// its hub sent them,
-    /// counted against the media cap. Where `given_way`, the space of the
-    /// same conversation that gave way to that hub
-    /// ([`crate::moves::given_way_to`]), holds the file, it passes to
-    /// `space` as it is.
-    pub async fn store_copy(
-        &self,
-        space: u64,
-        blob: &pb::PeerBlob,
-        part: &Path,
-        given_way: Option<u64>,
-    ) -> Result<CopiedFile, ServerError> {
-        // On the disk before the database says that it is here: after a
-        // power cut it would be empty, and never asked for again.
-        let file = tokio::fs::OpenOptions::new().write(true).open(part).await?;
-        file.sync_all().await?;
-        if file.metadata().await?.len() != blob.size {
-            discard(part).await;
-            return Err(ServerError::Corrupt(
-                "a copied file isn't the size listed".into(),
-            ));
-        }
-        let stored = async {
-            let mut tx = self.pool.begin().await?;
-            let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
-                .fetch_one(&mut *tx)
-                .await?;
-            let place: Option<Vec<u8>> = sqlx::query_scalar(concat!(
-                "SELECT id FROM blobs WHERE id IN ($1, $2) AND space = $3 AND ",
-                lacked!(),
-                " FOR UPDATE"
-            ))
-            .bind(&blob.id)
-            .bind(self.beside(i(space), &blob.id))
-            .bind(i(space))
-            .fetch_optional(&mut *tx)
-            .await?;
-            let Some(place) = place else {
-                return Ok(CopiedFile::NotMissing);
-            };
-            // Its founding entry is the one this copy was asked for.
-            let passed = sqlx::query(
-                "UPDATE blobs b SET space = n.space, channel = n.channel, message = n.message,
-                   attached_at = n.attached_at, release = n.release, is_list = n.is_list
-                 FROM blobs n, spaces s, governance_log g
-                 WHERE b.id = $1 AND b.space = $3 AND b.complete AND NOT b.removed AND NOT b.doomed
-                   AND n.id = $2 AND n.size = b.size AND n.read_hash = b.read_hash
-                   AND s.id = n.space AND g.space = b.space AND g.sequence = 0
-                   AND g.hash = s.moved_root",
-            )
-            .bind(&blob.id)
-            .bind(&place)
-            .bind(given_way.map(i))
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if passed > 0 {
-                sqlx::query("UPDATE blobs SET doomed = true WHERE id = $1")
-                    .bind(&place)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                return Ok(CopiedFile::Stored);
-            }
-            if (used as u64).saturating_add(blob.size) > self.cap {
-                return Ok(CopiedFile::NoRoom);
-            }
-            sqlx::query("UPDATE blobs SET complete = true, removed = false WHERE id = $1")
-                .bind(&place)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("UPDATE media_usage SET bytes = bytes + $1")
-                .bind(i(blob.size))
-                .execute(&mut *tx)
-                .await?;
-            self.settle(part, &self.path(&place)).await?;
-            tx.commit().await?;
-            self.note_filled(used as u64 + blob.size);
-            Ok::<_, ServerError>(CopiedFile::Stored)
-        }
-        .await;
-        // After a failure of this server's it is kept, and needn't be fetched
-        // again.
-        if stored.is_ok() && tokio::fs::try_exists(part).await.unwrap_or(true) {
-            discard(part).await;
-        }
-        stored
-    }
-
     /// Forgets the release sets left alone, then marks for deletion, in one
     /// transaction, the blobs whose message is gone, the removed ones, those
     /// of no set never attached within 24 hours, those of a set that is gone
     /// and those whose token lapsed with no completed upload, taking them off
-    /// the total (files a copy lacks, [`Media::note_missing`], are in none
-    /// of these while their message is here); then deletes each marked blob's
-    /// files and row, and the part files of copies nobody went on with for 24
-    /// hours.
+    /// the total; then deletes each marked blob's files and row.
     pub async fn sweep(&self, now: u64) -> Result<u64, ServerError> {
         // By itself: a set's row is never taken while the total's is held.
         sqlx::query("DELETE FROM file_sets WHERE touched_at <= $1 OR opened_at <= $2")
@@ -1456,7 +941,7 @@ impl Media {
                  UPDATE blobs SET doomed = true
                  WHERE NOT doomed AND (
                      (attached_at IS NOT NULL AND message IS NULL)
-                     OR (removed AND message IS NULL)
+                     OR removed
                      OR (attached_at IS NULL AND file_set IS NULL AND created_at <= $1)
                      OR (file_set IS NOT NULL
                          AND NOT EXISTS (SELECT 1 FROM file_sets f WHERE f.id = blobs.file_set))
@@ -1475,14 +960,13 @@ impl Media {
                 .await?;
         }
         tx.commit().await?;
-        let doomed: Vec<(Vec<u8>, i64)> =
-            sqlx::query_as("SELECT id, space FROM blobs WHERE doomed")
-                .fetch_all(&self.pool)
-                .await?;
+        let doomed: Vec<Vec<u8>> = sqlx::query_scalar("SELECT id FROM blobs WHERE doomed")
+            .fetch_all(&self.pool)
+            .await?;
         let mut deleted = 0;
-        for (id, space) in doomed {
+        for id in doomed {
             let mut gone = true;
-            for path in [self.path(&id), self.part(&id), self.copy_part(&id, space)] {
+            for path in [self.path(&id), self.part(&id)] {
                 match tokio::fs::remove_file(&path).await {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1500,35 +984,7 @@ impl Media {
                 deleted += 1;
             }
         }
-        self.sweep_copy_parts(now).await;
         Ok(deleted)
-    }
-
-    /// Deletes the part files of copied files that nothing was written to for
-    /// 24 hours ([`Media::copy_part`]). An upload's part goes with its row.
-    async fn sweep_copy_parts(&self, now: u64) {
-        let Ok(mut files) = tokio::fs::read_dir(&self.dir).await else {
-            return;
-        };
-        let before = std::time::UNIX_EPOCH
-            + std::time::Duration::from_secs(now.saturating_sub(UNATTACHED_SECONDS));
-        while let Ok(Some(file)) = files.next_entry().await {
-            let name = file.file_name();
-            let copied = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".part"))
-                .and_then(|name| name.split_once('.'))
-                .is_some_and(|(id, space)| {
-                    blob_id(id).is_some() && u64::from_str_radix(space, 16).is_ok()
-                });
-            if !copied {
-                continue;
-            }
-            let written = file.metadata().await.and_then(|m| m.modified());
-            if written.is_ok_and(|written| written <= before) {
-                discard(&file.path()).await;
-            }
-        }
     }
 }
 
@@ -1616,27 +1072,13 @@ pub async fn put(
     }
 }
 
-#[derive(serde::Deserialize)]
-pub struct ReadFrom {
-    /// The conversation's space here; older apps don't say.
-    space: Option<u64>,
-}
-
 pub async fn get(
     State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     UrlPath(blob): UrlPath<String>,
-    Query(q): Query<ReadFrom>,
     request: Request,
 ) -> Response {
-    let ip = crate::gateway::client_ip(app.config.behind_proxy, peer, request.headers());
-    let from = crate::community::prefix(ip);
-    let space = q.space.and_then(|s| i64::try_from(s).ok());
     match blob_id(&blob) {
-        Some(id) => {
-            let misses = &app.missing_files;
-            app.media.get(&app, id, space, misses, &from, request).await
-        }
+        Some(id) => app.media.get(&app, id, request).await,
         None => status(StatusCode::NOT_FOUND, "That file isn't available."),
     }
 }

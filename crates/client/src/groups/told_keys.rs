@@ -638,7 +638,7 @@ impl Groups {
         around: &Around<'_>,
         ready: impl Fn(Id) -> bool,
     ) -> Option<u64> {
-        if around.session.is_reading() || !around.session.signed_in() {
+        if !around.session.signed_in() {
             return None;
         }
         let ready = self
@@ -1318,11 +1318,7 @@ mod tests {
                 .take()
                 .unwrap();
         old.delete(r.e.device()).unwrap();
-        let side = pb::Superseded {
-            entries,
-            ..Default::default()
-        };
-        assert!(r.e.go_on_with(side, Default::default()));
+        assert!(r.e.go_on_with(entries, Default::default()));
         let now = r.e.current_readers(r.channel).unwrap();
         let is_in = |e: &Engine| now.devices.contains_key(&e.device().device_key());
         assert!(is_in(&there) && is_in(&new));

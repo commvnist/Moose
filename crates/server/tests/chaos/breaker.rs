@@ -114,7 +114,6 @@ impl Breaker {
                 after: all.len().saturating_sub(1) as u64,
                 from_start: all.is_empty(),
                 limit: 500,
-                reads_take_over: true,
             };
             let Reply::Entries(page) = self.ask(Request::GetEntries(page)).await? else {
                 return None;

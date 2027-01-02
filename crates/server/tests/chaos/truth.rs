@@ -88,7 +88,7 @@ fn faces(
     lost: &BTreeSet<(usize, u64, u64)>,
 ) -> BTreeMap<u64, (Reference, PublicKey, Option<Face>)> {
     // What a server that was put back lost, only some still show.
-    let is_lost = |id| seat.place.is_some_and(|p| lost.contains(&(p, channel, id)));
+    let is_lost = |id| lost.contains(&(seat.place, channel, id));
     let here = || {
         let rows = seat.rows.iter().filter(move |((c, _), _)| *c == channel);
         rows.filter(move |(_, row)| !is_lost(row.id))
@@ -141,18 +141,11 @@ impl World {
     /// Ends every fault, and lets everyone come back and catch up.
     pub async fn calm(&mut self) {
         self.tell("-- all is well again --");
-        for host in &mut self.hosts {
-            host.database.set(true);
-            for (_, way) in &host.ways {
-                way.set(true);
-            }
-            host.start().await;
-        }
+        self.host.database.set(true);
+        self.host.start().await;
         for d in 0..self.devices.len() {
-            for line in &mut self.devices[d].lines {
-                line.cut = None;
-                line.slow_until = 0;
-            }
+            let line = &mut self.devices[d].line;
+            (line.cut, line.slow_until) = (None, 0);
             if self.devices[d].away {
                 self.come_back(d);
             }
@@ -166,15 +159,12 @@ impl World {
             self.run(60_000).await;
             self.go_on_with(&places, true).await;
             // Who was let back in just now is minutes from trying again.
-            let coming = |s: &Seat| s.place.is_some() && s.is_on_its_way();
             let waits = self.devices.iter().any(|d| {
                 d.seats
                     .iter()
-                    .any(|s| self.counts(s) && (s.waits().is_some() || coming(s)))
+                    .any(|s| self.counts(s) && (s.waits().is_some() || s.is_on_its_way()))
             });
-            // Nor does anyone follow a takeover before the server it was
-            // taken from is told.
-            if !waits && !self.takeovers_untold().await {
+            if !waits {
                 break;
             }
         }
@@ -197,7 +187,7 @@ impl World {
         self.wrong.extend(lacking);
         // Some answers are held back for seconds.
         for _ in 0..30 {
-            let asked = |d: &Device| d.lines.iter().any(|l| !l.unanswered.is_empty());
+            let asked = |d: &Device| !d.line.unanswered.is_empty();
             if !self.devices.iter().any(asked) {
                 break;
             }
@@ -207,7 +197,7 @@ impl World {
 
     /// Whether anything is promised for what `seat` is of.
     fn counts(&self, seat: &Seat) -> bool {
-        seat.place.is_none_or(|p| !self.places[p].gone)
+        !self.places[seat.place].gone
     }
 
     /// Which devices lack a name of something they see, or keys of older
@@ -217,9 +207,10 @@ impl World {
         let mut out = Vec::new();
         for d in &self.devices {
             for s in &d.seats {
-                let Some(place) = s.place.filter(|_| self.counts(s) && s.is_member()) else {
+                if !self.counts(s) || !s.is_member() {
                     continue;
-                };
+                }
+                let place = s.place;
                 // Where somebody lost all their devices and nobody else who
                 // may read a channel holds them, they are gone, and it is
                 // said.
@@ -275,21 +266,6 @@ impl World {
         out
     }
 
-    /// Where each conversation is, by the longest log anyone has of it.
-    pub fn find_places(&mut self) {
-        for place in 0..self.places.len() {
-            let seats = self
-                .devices
-                .iter()
-                .flat_map(|d| &d.seats)
-                .filter(|s| s.place == Some(place) && s.is_member());
-            if let Some(seat) = seats.max_by_key(|s| s.engine.log().len()) {
-                let (host, space) = seat.hub();
-                self.places[place].is_at(host, space);
-            }
-        }
-    }
-
     /// `None`: nothing is promised for it.
     fn sight(&self, place: usize) -> Option<Sight> {
         if self.places[place].gone {
@@ -299,7 +275,7 @@ impl World {
             .devices
             .iter()
             .flat_map(|d| &d.seats)
-            .filter(|s| s.place == Some(place));
+            .filter(|s| s.place == place);
         let longest = seats.map(|s| s.engine.log()).max_by_key(|log| log.len())?;
         let (mut now, _) = Community::found(longest.first()?).ok()?;
         let view = |c: &Community| {
@@ -320,19 +296,16 @@ impl World {
 
     /// Everything that doesn't hold.
     pub async fn check(&mut self) -> Vec<String> {
-        self.find_places();
         let mut wrong = std::mem::take(&mut self.wrong);
         for d in &self.devices {
-            for (host, line) in d.lines.iter().enumerate() {
-                if d.base(host).is_some() && !line.signed_in {
-                    wrong.push(format!("{} isn't signed in at {host}", d.name));
-                }
-                if !line.unanswered.is_empty() {
-                    wrong.push(format!(
-                        "{} was never answered: {:?}",
-                        d.name, line.unanswered
-                    ));
-                }
+            if d.base().is_some() && !d.line.signed_in {
+                wrong.push(format!("{} isn't signed in", d.name));
+            }
+            if !d.line.unanswered.is_empty() {
+                wrong.push(format!(
+                    "{} was never answered: {:?}",
+                    d.name, d.line.unanswered
+                ));
             }
             for s in d.seats.iter().filter(|s| self.counts(s)) {
                 if let Some(waits) = s.waits() {
@@ -460,14 +433,14 @@ impl World {
             .map(|(d, _, s)| (*d, faces(s, channel, &sight.now, &self.lost)))
             .collect();
         let mut all: BTreeMap<u64, (usize, Reference, Option<Face>)> = BTreeMap::new();
-        let (host, space) = (self.places[place].host, self.places[place].space);
+        let space = self.places[place].space;
         let kept: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM messages WHERE space = $1 AND channel = $2 AND NOT control ORDER BY id DESC LIMIT $3",
         )
         .bind(space as i64)
         .bind(channel as i64)
         .bind(NEWEST as i64)
-        .fetch_all(&self.hosts[host].pool)
+        .fetch_all(&self.host.pool)
         .await
         .unwrap();
         let from = kept.last().copied().unwrap_or(0) as u64;
@@ -481,8 +454,6 @@ impl World {
                 let what = self.words(place, reference);
                 match faces.get(id) {
                     None if face.is_none() => {}
-                    // Only who saw it at the server that failed shows it.
-                    None if !kept.contains(&(*id as i64)) && self.slept_through(place, reference) => {}
                     None => wrong.push(format!("{} doesn't show {id} ({what}) in {place} {channel}, which {} does", self.devices[*d].name, self.devices[*by].name)),
                     Some((other, _, theirs)) if other != reference || theirs != face => wrong.push(format!(
                         "{} shows {id} ({what}) in {place} {channel} as {theirs:?}, {} as {face:?}",
@@ -523,23 +494,18 @@ impl World {
         let mut roots: BTreeSet<(usize, u64, u64)> = BTreeSet::new();
         for s in self.devices.iter().flat_map(|d| &d.seats) {
             for ((channel, _), row) in &s.rows {
-                if let (Some(place), Some(thread)) = (s.place, row.thread) {
-                    roots.insert((place, *channel, thread.id));
+                if let Some(thread) = row.thread {
+                    roots.insert((s.place, *channel, thread.id));
                 }
             }
         }
         for s in self.devices.iter_mut().flat_map(|d| &mut d.seats) {
             for (place, channel, root) in &roots {
-                if s.place == Some(*place) && s.engine.has_newest(*channel) {
+                if s.place == *place && s.engine.has_newest(*channel) {
                     s.engine.load_thread(*channel, *root, 0);
                 }
             }
         }
-    }
-
-    fn slept_through(&self, place: usize, reference: &Reference) -> bool {
-        let mut sent = self.sent.iter();
-        sent.any(|s| s.place == place && s.reference == *reference && s.slept_through)
     }
 
     fn words(&self, place: usize, reference: &Reference) -> String {
@@ -691,10 +657,11 @@ impl World {
             for s in d.seats.iter().filter(|s| s.is_member() && self.counts(s)) {
                 for channel in &s.calls {
                     let ring = s.keys.get(channel).cloned().unwrap_or_default();
-                    calls
-                        .entry((s.place.unwrap(), *channel))
-                        .or_default()
-                        .push((d.name.clone(), s.engine.device_key(), ring));
+                    calls.entry((s.place, *channel)).or_default().push((
+                        d.name.clone(),
+                        s.engine.device_key(),
+                        ring,
+                    ));
                 }
             }
         }

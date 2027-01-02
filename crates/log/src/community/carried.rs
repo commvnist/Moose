@@ -85,39 +85,6 @@ impl Carried {
         self.ends.last().map(|end| &*end.state)
     }
 
-    #[cfg(test)]
-    pub(super) fn states(&self) -> impl Iterator<Item = &Community> {
-        self.ends.iter().map(|end| &*end.state)
-    }
-
-    /// What of it counts on after another failover, for what its losing side
-    /// carried of this split.
-    pub(super) fn at_next_split(&self) -> Self {
-        Self {
-            ends: Vec::new(),
-            ..self.clone()
-        }
-    }
-
-    /// What counts on after a planned move: nothing of the sides is
-    /// left to carry, but the roles kept are still to be taken. None where there
-    /// are none.
-    pub(super) fn at_planned_move(&self) -> Option<Self> {
-        if self.taken.kept.is_empty() {
-            return None;
-        }
-        let mut carried = Self::default();
-        carried.taken.kept = self.taken.kept.clone();
-        Some(carried)
-    }
-
-    /// Without the states of splits before this one, which would else pile up.
-    pub(super) fn forget_splits(&mut self) {
-        for end in &mut self.ends {
-            Arc::make_mut(&mut end.state).forget_split();
-        }
-    }
-
     /// `of` is passed over, or some of it.
     fn passes(&mut self, of: &Counted) {
         if matches!(
@@ -791,14 +758,7 @@ impl Community {
             if let PbChange::LostBranch(part) = &change {
                 // Of the split before: by who made each of them.
                 let mut there = before.clone();
-                if !there.forgot_split {
-                    there.carry_each(
-                        &part.entries,
-                        entry.created_at,
-                        &author,
-                        Some(&mut nested),
-                    )?;
-                }
+                there.carry_each(&part.entries, entry.created_at, &author, Some(&mut nested))?;
                 // Which goes on from what was carried before this split.
                 nested.retain(|step: &Counted| !carried.counted.contains(&step.hash));
                 steps = nested;
@@ -1595,14 +1555,6 @@ impl Community {
             knows.members.insert(*key, lacking);
         }
         Cow::Owned(knows)
-    }
-
-    /// Drops the state of the split before, for one of a split that is itself
-    /// behind another: nothing tells any more what came of what a side there
-    /// carried, so entries that don't fit in after that are left out alone.
-    pub(super) fn forget_split(&mut self) {
-        self.forgot_split |= self.failover_base.take().is_some();
-        self.carried = None;
     }
 
     /// Leaves the entry of `signed` out: only the head moves on.

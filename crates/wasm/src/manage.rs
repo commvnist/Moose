@@ -588,7 +588,6 @@ pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
                 "expiresAt": i.expires_at,
                 "maxUses": i.max_uses,
                 "state": state,
-                "revealing": i.reveals(),
                 "invitee": i.invitee.as_ref().map(hex),
                 "joined": joined.remove(hash).unwrap_or_default(),
             })
@@ -729,12 +728,10 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::ChangeRecovery(_) => ("changed their recovery key", None),
                 Change::UpdateIdentity(_) => ("updated their devices", None),
                 Change::BindIdentity(_) => ("got their key here tied to an account", None),
-                Change::HubMove(_) => ("moved the conversation to another server", None),
-                Change::ReplicaSet(c) if c.homes == pb::ReplicaHomes::Off as i32 => {
-                    ("stopped copies on members' servers", None)
+                // No log takes one.
+                Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => {
+                    ("changed the community's server", None)
                 }
-                Change::ReplicaSet(_) => ("turned on copies on members' servers", None),
-                Change::LostBranch(_) => ("carried over what changed during a split", None),
                 Change::TakeOver(c) => ("took over the community from", Some(c.from.clone())),
             };
             let mut v = json!({

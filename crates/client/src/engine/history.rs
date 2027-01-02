@@ -373,9 +373,6 @@ impl Engine {
                     .take()
                     .map(|asked| asked.change);
                 self.out.requests.change_landed(&entry);
-                if self.took_over_a_shorter_log(&entry) {
-                    return Ok(());
-                }
                 let changed = self.take_entry(&entry);
                 self.named_names_key(&entry, plain.as_ref());
                 self.after_entry(changed);
@@ -415,29 +412,6 @@ impl Engine {
                 self.entries_failed_for_catch_up();
                 self.giving_look_failed();
                 self.history.attestations_failed(self.out.clock.now_ms);
-            }
-            Pending::Submit(entry) if matches!(open_change(&entry), Some(Change::HubMove(_))) => {
-                self.out.requests.set_submitting(false);
-                self.set_retried(false);
-                self.fail_over_again(&entry);
-                self.out.tell(Event::MoveRefused {
-                    message: e.message,
-                    again: code == ErrorCode::SpaceMoving || code == ErrorCode::StaleHead,
-                });
-                self.submit_next();
-            }
-            // A community moved before this device joined it: joined at
-            // its hub instead, with the same invite.
-            Pending::Submit(_)
-                if code == ErrorCode::SpaceMoved
-                    && !self.member()
-                    && !e.moved_domain.is_empty() =>
-            {
-                self.out.requests.set_submitting(false);
-                self.out.tell(Event::JoinMoved {
-                    domain: e.moved_domain,
-                    space: e.moved_space,
-                });
             }
             Pending::Submit(entry) => {
                 self.out.requests.set_submitting(false);
@@ -501,7 +475,7 @@ impl Engine {
                     let mut lost_at = lost.entries.iter().filter_map(decode_entry);
                     let ahead = lost_at.any(|e| e.created_at > self.out.clock.now);
                     if code == ErrorCode::RateLimited || ahead && code == ErrorCode::NotPermitted {
-                        self.carries_later(lost, ahead.then_some(e.message));
+                        self.carries_later(ahead.then_some(e.message));
                         return Ok(());
                     }
                     if code == ErrorCode::NotPermitted {

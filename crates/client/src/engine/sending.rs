@@ -546,8 +546,6 @@ impl Engine {
             Some("Messages can't be sent here.".to_owned())
         } else if self.history.hiding() {
             Some(HIDING.into())
-        } else if self.is_reading() {
-            Some(READING.into())
         } else if !text.deletes.is_empty() {
             // A deletion takes words away: what holds back a text (automod,
             // slow mode) doesn't hold it.

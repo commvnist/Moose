@@ -720,7 +720,6 @@ impl Names {
         around.session.signed_in()
             && around.session.member()
             && around.community().is_some()
-            && !around.session.is_reading()
             && !log_differs
             && (offline == Some(false) || self.just_wrote(around, offline))
             && !self.own_commitment(around).is_empty()

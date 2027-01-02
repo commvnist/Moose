@@ -121,19 +121,11 @@ pub(crate) struct Lost {
     things: Vec<Option<Vec<Thing>>>,
     named: Vec<(&'static str, usize)>,
     why: Vec<String>,
-    /// A move among them, which has an event of its own.
-    moves: bool,
 }
 
 impl Lost {
     /// One notice for all of it.
     pub(crate) fn tell(&self, out: &mut Out) {
-        if self.moves {
-            out.tell(Event::MoveRefused {
-                message: "The move didn't begin. Try again.".into(),
-                again: true,
-            });
-        }
         if let Some(message) = self.message() {
             out.tell(Event::ChangeLost { message });
         }
@@ -144,10 +136,6 @@ impl Lost {
 
     fn add(&mut self, change: &Change, things: Option<Vec<Thing>>, why: impl Into<String>) {
         self.things.push(things);
-        if let Change::HubMove(_) = change {
-            self.moves = true;
-            return;
-        }
         let what = named(change);
         match self.named.iter_mut().find(|(name, _)| *name == what) {
             Some((_, times)) => *times += 1,

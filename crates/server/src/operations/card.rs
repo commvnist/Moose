@@ -49,16 +49,6 @@ impl ServerIdentity {
             domain: config.domain.to_string(),
             server_key: key.public().to_vec(),
             version: 1,
-            networks: crate::network::id_of(config, &key.public())
-                .into_iter()
-                .collect(),
-            accepts: Some(pb::ServerAccepts {
-                hosting: true,
-                replicas: config.replicas,
-                members: config.hub_moves && config.host_for_members,
-                community_copies: config.replicas,
-                friends_doors: true,
-            }),
             key_made_at: made_at.try_into().unwrap_or(0),
         };
         let card = key
@@ -76,11 +66,6 @@ impl ServerIdentity {
     /// for the use `label` names.
     pub(crate) fn secret(&self, label: &[u8]) -> [u8; 32] {
         Sha256::digest([label, &self.key.to_seed()].concat()).into()
-    }
-
-    /// `body` signed with the server key for `purpose`.
-    pub fn sign(&self, purpose: Purpose, body: Vec<u8>) -> pb::Signed {
-        self.key.sign(purpose, body)
     }
 }
 

@@ -3,7 +3,8 @@
 //! (`Community` log entries with a `Relay`), each on top of the one before.
 //! A new change taken first would have the place of a lost one, and none of
 //! those could come back any more: so new ones wait until the record is
-//! whole. Messages don't, nor does what is given back, with one exception.
+//! whole. Messages don't, nor does what is given back, but for the last case
+//! below.
 //!
 //! An app says where its record ends by the first entries it asks for on a
 //! connection (`GetEntries`), as every version does when it connects.
@@ -21,8 +22,6 @@
 //! ends the wait only if no other app says otherwise within
 //! [`OTHERS_FOLLOW`], and without the wait any member could have made that
 //! change at once.
-//!
-//! A move to another server waits as a new change does, also given back.
 //!
 //! A new change can be sent as given back, and no date in it helps: its
 //! author writes that, and the restore's own time may be wrong or older than
@@ -183,24 +182,16 @@ fn name(space: i64) -> String {
 
 impl Collecting {
     /// The wait of `space`, if its record may lack anything: it was here at
-    /// the restore, didn't come from another server since (`moved` is the
-    /// entry that last named its hub), and its wait isn't over.
-    pub async fn load(
-        pool: &PgPool,
-        space: i64,
-        moved: Option<u64>,
-    ) -> Result<Option<Self>, sqlx::Error> {
+    /// the restore, and its wait isn't over.
+    pub async fn load(pool: &PgPool, space: i64) -> Result<Option<Self>, sqlx::Error> {
         let restored: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT at FROM (SELECT ({went_back}) AS at) AS back
-             WHERE to_timestamp(at) > now() - make_interval(secs => $3)
+             WHERE to_timestamp(at) > now() - make_interval(secs => $2)
                AND EXISTS (SELECT 1 FROM governance_log WHERE space = $1 AND sequence = 0
-                           AND appended_at < to_timestamp(at + 1))
-               AND NOT EXISTS (SELECT 1 FROM governance_log WHERE space = $1 AND sequence = $2
-                               AND appended_at >= to_timestamp(at + 1))",
+                           AND appended_at < to_timestamp(at + 1))",
             went_back = db::WENT_BACK,
         )))
         .bind(space)
-        .bind(moved.map(|m| m as i64))
         .bind(NOBODY_CAME as f64)
         .fetch_optional(pool)
         .await?;

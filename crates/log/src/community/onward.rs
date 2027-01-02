@@ -64,10 +64,6 @@ pub enum Undue {
     Automod,
     Retention,
     Timer,
-    Copy(Host),
-    CopyEnded(Host),
-    CopiesOnHomes,
-    Hub,
     /// Messages that this member deleted.
     Messages(PublicKey),
     /// Whatever else this member did that doesn't count here.
@@ -545,11 +541,7 @@ impl Onward {
                     false => Step::nothing(),
                 }
             }
-            PbChange::HubMove(mut c) => {
-                c.base_sequence = self.id(c.base_sequence + 1).saturating_sub(1);
-                Step::change(PbChange::HubMove(c), [Undue::Hub])
-            }
-            PbChange::ReplicaSet(c) => self.copies(c),
+            PbChange::HubMove(_) | PbChange::ReplicaSet(_) => Step::nothing(),
         }
     }
 
@@ -805,38 +797,6 @@ impl Onward {
         }
     }
 
-    fn copies(&self, c: pb::ReplicaSet) -> Step {
-        let on = c.homes == pb::ReplicaHomes::On as i32;
-        let homes = match on == self.there.replicas_on_homes {
-            true => self.here.replicas_on_homes,
-            false => on,
-        };
-        let has = |host: &Host| self.here.replica_servers.contains(host);
-        let named = |all: &[String], is: bool| -> Vec<Host> {
-            let all = all.iter().filter_map(|host| Host::parse(host).ok());
-            all.filter(|host| has(host) == is).collect()
-        };
-        let (add, remove) = (named(&c.add, false), named(&c.remove, true));
-        if add.is_empty() && remove.is_empty() && homes == self.here.replicas_on_homes {
-            return Step::nothing();
-        }
-        let does = { add.iter().cloned().map(Undue::Copy) }
-            .chain(remove.iter().cloned().map(Undue::CopyEnded))
-            .chain([Undue::CopiesOnHomes]);
-        let does: Vec<Undue> = does.collect();
-        let said = |all: Vec<Host>| all.iter().map(ToString::to_string).collect();
-        let homes = match homes {
-            true => pb::ReplicaHomes::On,
-            false => pb::ReplicaHomes::Off,
-        } as i32;
-        let change = pb::ReplicaSet {
-            add: said(add),
-            remove: said(remove),
-            homes,
-        };
-        Step::change(PbChange::ReplicaSet(change), does)
-    }
-
     /// What is so there at `now` and doesn't count here, but for what `lacks`
     /// names.
     pub fn stands(&self, lacks: &[Lack], now: u64) -> Vec<Stands> {
@@ -979,14 +939,6 @@ impl Onward {
             Undue::Automod => self.rules(&there.automod) != here.automod,
             Undue::Retention => there.retention_days != here.retention_days,
             Undue::Timer => there.message_timer != here.message_timer,
-            Undue::Copy(host) => {
-                there.replica_servers.contains(host) && !here.replica_servers.contains(host)
-            }
-            Undue::CopyEnded(host) => {
-                !there.replica_servers.contains(host) && here.replica_servers.contains(host)
-            }
-            Undue::CopiesOnHomes => there.replicas_on_homes != here.replicas_on_homes,
-            Undue::Hub => there.hub != here.hub,
             // Those that aren't here any more either don't matter.
             Undue::Messages(_) | Undue::Else(_) => true,
         }
@@ -1076,10 +1028,6 @@ impl Onward {
         all.extend(there.channels.keys().map(|id| Undue::ChannelMade(*id)));
         all.push(Undue::Owner);
         all.extend(there.offered_to.map(Undue::Offered));
-        all.extend(there.replica_servers.iter().cloned().map(Undue::Copy));
-        if there.replicas_on_homes {
-            all.push(Undue::CopiesOnHomes);
-        }
         all.retain(|what| self.is_so(what, u64::MAX, now));
         all
     }
@@ -1090,16 +1038,6 @@ impl Onward {
         let there = &self.there;
         let here = &self.here;
         let set = |c| Some(PbChange::SetCommunity(c));
-        let copies = |remove: Option<&Host>, homes: bool| {
-            PbChange::ReplicaSet(pb::ReplicaSet {
-                remove: remove.into_iter().map(ToString::to_string).collect(),
-                homes: match homes {
-                    true => pb::ReplicaHomes::On,
-                    false => pb::ReplicaHomes::Off,
-                } as i32,
-                ..Default::default()
-            })
-        };
         Some(match what {
             Undue::Member(who) if there.is_bot(who) => {
                 PbChange::RemoveBot(pb::RemoveBot { bot: who.to_vec() })
@@ -1198,8 +1136,6 @@ impl Onward {
                     ..Default::default()
                 });
             }
-            Undue::Copy(host) => copies(Some(host), next.replicas_on_homes),
-            Undue::CopiesOnHomes => copies(None, here.replicas_on_homes),
             // A person has to say what should be.
             Undue::Gone(_)
             | Undue::Unbanned(_)
@@ -1213,8 +1149,6 @@ impl Onward {
             | Undue::ChannelDeleted(_)
             | Undue::CategoryDeleted(_)
             | Undue::Automod
-            | Undue::CopyEnded(_)
-            | Undue::Hub
             | Undue::Messages(_)
             | Undue::Else(_) => return None,
         })
@@ -1323,8 +1257,6 @@ fn taken(what: &Undue, lacks: &[Lack], there: &Community) -> bool {
         }
         Undue::Invite(hash) => is(Lacked::Invite(*hash)),
         Undue::ChannelMade(id) => is(Lacked::Channel(*id)),
-        Undue::Copy(host) => is(Lacked::Copy(host.clone())),
-        Undue::CopiesOnHomes => is(Lacked::CopiesOnHomes),
         _ => false,
     }
 }

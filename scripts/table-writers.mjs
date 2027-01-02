@@ -34,8 +34,6 @@ const MIGRATIONS = fileURLToPath(new URL("../crates/server/migrations/", import.
 /// Tables written through a `{table}` SQL placeholder, by file. Keep in step
 /// with the table arrays beside each format! call.
 const DYNAMIC_TABLES = {
-  // federation/failover.rs: contact_table() returns founding_contact for space 0, else peer_contact.
-  "federation/failover.rs": ["peer_contact", "founding_contact"],
   // account/operator.rs: account deletion/suspension loops over these tables.
   "account/operator.rs": ["removed_devices", "announced_moves"],
   // account.rs: an account returning here clears lapses on these tables.
@@ -72,11 +70,8 @@ const OWNERS = {
   commit_senders: "delivery",
   deleted_sends: "delivery",
   device_locks: "account",
-  doors: "account",
+  failover_notices: "migrations",
   file_sets: "media",
-  failover_notices: "federation",
-  founding_contact: "federation",
-  founding_superseded: "federation",
   governance_log: "community",
   group_commits: "delivery",
   group_segments: "delivery",
@@ -97,34 +92,27 @@ const OWNERS = {
   member_presence: "community",
   member_statuses: "presence",
   messages: "delivery",
-  move_refusals: "federation",
   moves_allowed: "account",
-  network_lists: "federation",
   password_requests: "account",
-  peer_contact: "federation",
-  peers: "federation",
   profiles: "directory",
   push_subscriptions: "notify",
   push_tokens: "notify",
   push_vapid: "notify",
   push_waiting: "notify",
   push_wakes: "notify",
-  reach_reports: "federation",
   removed_devices: "account",
   report_copies: "reports",
   report_keys: "reports",
   reports: "reports",
   senders_forgotten: "delivery",
   server_alive: "account",
-  server_key: "federation",
+  server_key: "operations",
   server_settings: "db",
   sign_in_places: "account",
   signed_out_devices: "account",
-  space_replicas: "community",
   spaces: "community",
   spent_tokens: "delivery",
   tokens_ended: "delivery",
-  takeovers: "community",
   token_key: "delivery",
   vault_items: "account",
 };
@@ -136,14 +124,12 @@ const SHARED = {
     owner: "community",
     others: {
       account: "operator deletion clears keys",
-      federation: "copies and failover moves carry logs",
     },
   },
   blobs: {
     owner: "media",
     others: {
       delivery: "message deletion releases files",
-      federation: "copies set old messages' files aside and moves carry them",
     },
   },
   claimed_key_packages: {
@@ -167,35 +153,9 @@ const SHARED = {
       community: "space and member removal cascades",
     },
   },
-  deleted_sends: {
-    owner: "delivery",
-    others: {
-      federation: "copies remember lost deletions and move markers with the space",
-    },
-  },
-  failover_notices: {
-    owner: "federation",
-    others: { community: "a failover entry opens its notice" },
-  },
   file_sets: {
     owner: "media",
     others: { delivery: "a deleted space or channel takes its unfinished sets" },
-  },
-  governance_log: {
-    owner: "community",
-    others: { federation: "copies and failover move the log" },
-  },
-  group_commits: {
-    owner: "delivery",
-    others: { federation: "copies and failover move commits" },
-  },
-  group_segments: {
-    owner: "delivery",
-    others: { federation: "copies and failover move segments" },
-  },
-  groups: {
-    owner: "delivery",
-    others: { federation: "copies and failover move groups" },
   },
   key_packages: {
     owner: "delivery",
@@ -204,10 +164,6 @@ const SHARED = {
       community: "join and removal drop stale key packages",
       db: "startup drops old call packages",
     },
-  },
-  keyring_answers: {
-    owner: "delivery",
-    others: { federation: "copies clean answers for set-aside messages" },
   },
   member_presence: {
     owner: "community",
@@ -218,13 +174,6 @@ const SHARED = {
     others: {
       account: "operator deletion clears statuses",
       community: "space deletion and member removal cascade",
-      federation: "copies and deletes statuses with the space",
-    },
-  },
-  messages: {
-    owner: "delivery",
-    others: {
-      federation: "copies set old messages aside and move messages",
     },
   },
   push_wakes: {
@@ -233,21 +182,12 @@ const SHARED = {
   },
   reports: {
     owner: "reports",
-    others: {
-      federation: "copies set reported messages aside and move reports",
-    },
+    others: { delivery: "a deleted message takes its reports" },
   },
   server_settings: {
     owner: "db",
     others: {
       community: "writes its own community setting",
-    },
-  },
-  spaces: {
-    owner: "community",
-    others: {
-      db: "startup upgrade seeds and repairs space rows",
-      federation: "copies, failover, moves and replicas record their state on the space",
     },
   },
 };
@@ -265,10 +205,13 @@ const HISTORICAL_SQL = new Set([
   "inbox_items",
   "key_packages",
   "media_usage",
-  // Lets go of the senders that were kept for a while only.
+  // Lets go of the senders that were kept for a while only, and of copies
+  // of other servers' conversations.
   "messages",
   "senders_forgotten",
+  "server_settings",
   "sign_in_places",
+  "spaces",
   "tokens_ended",
 ]);
 

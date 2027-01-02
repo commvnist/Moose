@@ -37,8 +37,6 @@ pub(crate) fn goes_again(
 ) -> bool {
     match ErrorCode::try_from(e.code) {
         Ok(ErrorCode::Internal | ErrorCode::Unavailable) => {}
-        // It has a wait of its own.
-        Ok(ErrorCode::SpaceMoving) if !matches!(pending, Pending::Auth) => {}
         // A group started without that device would leave it out.
         Ok(ErrorCode::RateLimited) if matches!(pending, Pending::Claim { .. }) => {}
         _ => return false,
@@ -108,7 +106,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::names::names_keys::Read;
     use crate::{
-        Change, Event, KEYS_TRIES, MOVING_RETRY_MS, Outgoing, Pending, Queued, Reply, Request,
+        Change, Event, KEYS_RETRY_MS, KEYS_TRIES, Outgoing, Pending, Queued, Reply, Request,
     };
 
     pub(crate) fn failure(code: ErrorCode) -> Reply {
@@ -183,7 +181,7 @@ pub(crate) mod tests {
                 r.answer(|p| matches!(p, Pending::Send { .. }), failure(code));
                 assert_eq!(waits(&r), 1);
                 let at = r.e.slots()[&channel].turn_at();
-                assert_eq!(at, Some(r.e.now_ms() + MOVING_RETRY_MS));
+                assert_eq!(at, Some(r.e.now_ms() + KEYS_RETRY_MS));
             }
             assert!(r.send_queued(head).is_some());
             r.answer(|p| matches!(p, Pending::Send { .. }), failure(code));
@@ -254,64 +252,6 @@ pub(crate) mod tests {
         r.e.caught_up();
         r.e.pump();
         assert_eq!(publishes(&mut r), 1);
-    }
-
-    /// Without them every group others start leaves this device out.
-    #[test]
-    fn key_packages_go_again_once_the_conversation_has_moved_here() {
-        let mut r = Read::owned();
-        r.requests();
-        r.e.set_published(false);
-        r.e.publish_once_listed();
-        r.e.pump();
-        r.requests();
-        r.e.events_mut().clear();
-        r.answer(
-            |p| matches!(p, Pending::Publish),
-            failure(ErrorCode::SpaceMoving),
-        );
-        assert!(told(&mut r).is_empty());
-        let now = r.e.now_ms();
-        r.e.tick(now + 1_500);
-        let mut asked = r.requests().into_iter();
-        assert!(asked.any(|(_, q)| matches!(q, Request::PublishKeyPackages(_))));
-    }
-
-    /// It is tried on without end, as the server may take long.
-    #[test]
-    fn a_server_that_never_ends_taking_over_is_told_of_once() {
-        let mut r = Read::owned();
-        r.requests();
-        r.e.events_mut().clear();
-        let open = Request::OpenSpace(pb::OpenSpace {});
-        r.e.request(Pending::Auth, open);
-        r.e.pump();
-        let mut said = 0;
-        for _ in 0..40 {
-            let asked = r.requests().into_iter();
-            let opens = asked.filter(|(_, q)| matches!(q, Request::OpenSpace(_)));
-            assert_eq!(opens.count(), 1);
-            let moving = failure(ErrorCode::SpaceMoving);
-            r.answer(|p| matches!(p, Pending::Auth), moving);
-            let now = r.e.now_ms();
-            said += told(&mut r).len();
-            r.e.tick(now + 1_500);
-        }
-        assert_eq!(said, 1);
-
-        let mut r = Read::owned();
-        let (channel, head) = (r.channel, r.log().head_sequence);
-        r.e.queue_text(channel, crate::Queued::text("hello"));
-        r.e.events_mut().clear();
-        let mut said = 0;
-        for _ in 0..40 {
-            r.send_queued(head).expect("it is offered again");
-            let moving = failure(ErrorCode::SpaceMoving);
-            r.answer(|p| matches!(p, Pending::Send { .. }), moving);
-            said += told(&mut r).len();
-            r.e.set_time(r.e.now_ms() + 1_500);
-        }
-        assert_eq!(said, 1);
     }
 
     /// A text that slow mode refuses is given back at once, with the time the

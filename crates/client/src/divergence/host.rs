@@ -116,16 +116,12 @@ impl<'a> DivergenceHost<'a> {
         self.0.shown_community()
     }
 
-    pub(super) fn hub_name(&self) -> &str {
-        self.0.hub_name()
+    pub(super) fn server_name(&self) -> &str {
+        self.0.server_name()
     }
 
-    pub(super) fn hub_space(&self) -> u64 {
-        self.0.hub_space()
-    }
-
-    pub(super) fn moved_away(&self) -> bool {
-        self.0.moved_away().is_some()
+    pub(super) fn space(&self) -> u64 {
+        self.0.space()
     }
 
     pub(super) fn signed_in(&self) -> bool {
@@ -138,10 +134,6 @@ impl<'a> DivergenceHost<'a> {
 
     pub(super) fn removed(&self) -> bool {
         self.0.removed()
-    }
-
-    pub(super) fn is_reading(&self) -> bool {
-        self.0.is_reading()
     }
 
     pub(super) fn fetching_entries(&self) -> bool {
@@ -217,14 +209,14 @@ impl<'a> DivergenceHost<'a> {
         self.with_state(state, |engine| engine.names_in_lost(entries.iter()));
     }
 
-    pub(super) fn give_way(&mut self, state: &mut Divergence, side: pb::Superseded) -> bool {
+    pub(super) fn give_way(&mut self, state: &mut Divergence, side: Vec<Signed>) -> bool {
         self.with_state(state, |engine| engine.give_way(side))
     }
 
     pub(super) fn go_on_with(
         &mut self,
         state: &mut Divergence,
-        side: pb::Superseded,
+        side: Vec<Signed>,
         chosen: Chosen,
     ) -> bool {
         self.with_state(state, |engine| engine.go_on_with(side, chosen))
@@ -404,24 +396,20 @@ impl<'a> DivergenceView<'a> {
         self.0.hosts_sent()
     }
 
+    pub(super) fn server_name(&self) -> &str {
+        self.0.server_name()
+    }
+
+    pub(super) fn space(&self) -> u64 {
+        self.0.space()
+    }
+
     pub(super) fn names_keys(&self) -> &NamesKeys {
         self.0.names_keys()
     }
 
     pub(super) fn shown_community(&self) -> Option<Community> {
         self.0.shown_community()
-    }
-
-    pub(super) fn hub_name(&self) -> &str {
-        self.0.hub_name()
-    }
-
-    pub(super) fn hub_space(&self) -> u64 {
-        self.0.hub_space()
-    }
-
-    pub(super) fn is_reading(&self) -> bool {
-        self.0.is_reading()
     }
 
     pub(super) fn reads_texts(&self, channel: Id) -> bool {

@@ -141,10 +141,8 @@ pub fn open_inbox_item(identity: &str, item: &str) -> Result<String, JsError> {
 }
 
 /// A server card as `/.well-known/moose/server` serves it, signed by the
-/// key it gives, as JSON `{domain, key, keyMadeAt, communityCopies, doors}`:
-/// the server's name, its key and when it was made (Unix seconds; 0 where it
-/// doesn't say), whether it keeps and serves copies of communities, and
-/// whether apps there take the doors friends give.
+/// key it gives, as JSON `{domain, key, keyMadeAt}`: the server's name, its key and
+/// when it was made (Unix seconds; 0 where it doesn't say).
 #[wasm_bindgen]
 pub fn server_card(card: &[u8]) -> Result<String, JsError> {
     use moose_core::keys::Purpose;
@@ -156,8 +154,6 @@ pub fn server_card(card: &[u8]) -> Result<String, JsError> {
         "domain": body.domain,
         "key": b64(&body.server_key),
         "keyMadeAt": body.key_made_at,
-        "communityCopies": body.accepts.is_some_and(|a| a.community_copies),
-        "doors": body.accepts.is_some_and(|a| a.friends_doors),
     })
     .to_string())
 }

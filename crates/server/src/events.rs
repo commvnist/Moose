@@ -48,13 +48,6 @@ pub struct Events {
     /// Identities connected that members aren't told of yet
     /// (presence.rs).
     withheld: std::sync::RwLock<std::collections::HashSet<PublicKey>>,
-    /// Whether conversations here are about to be told how far message numbers
-    /// have gone (`moves::note_soon`).
-    pub(crate) noting: std::sync::atomic::AtomicBool,
-    /// Counts the entries taken in here that may change who is in a space,
-    /// where they are at home, or which servers keep it, and the spaces that
-    /// came to be served here or no longer are.
-    memberships: std::sync::atomic::AtomicU64,
     /// Devices removed from their identities, whose connections close.
     revoked: broadcast::Sender<Arc<Revoked>>,
     /// Devices whose connections close so that they publish key packages.
@@ -119,22 +112,9 @@ impl Events {
             group_mode: std::sync::OnceLock::new(),
             connected: std::sync::Mutex::new(std::collections::HashMap::new()),
             withheld: std::sync::RwLock::default(),
-            noting: Default::default(),
-            memberships: std::sync::atomic::AtomicU64::new(0),
             revoked,
             rejoined,
         })
-    }
-
-    /// A space's state here took in an entry that may change who is in it, or
-    /// the space came or went.
-    pub(crate) fn membership_changed(&self) {
-        self.memberships
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub(crate) fn memberships(&self) -> u64 {
-        self.memberships.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Sets how spaces loaded from now on give text channels groups; once,

@@ -342,7 +342,7 @@ fn what_a_moderator_is_shown_of_the_open_reports() {
 fn note(r: &mut Read, id: u64, content: pb::Content, unread: bool) -> [u8; 16] {
     let text = Queued::new(content);
     let send_id = text.send_id;
-    let (hub, space) = (r.e.hub_name().to_owned(), r.e.hub_space());
+    let (hub, space) = (r.e.server_name().to_owned(), r.e.space());
     let channel = r.channel;
     r.e.sent_mut().push_back(SentText {
         hub,

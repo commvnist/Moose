@@ -198,9 +198,7 @@ fn weight_of(lacked: &Lacked) -> u8 {
         | Lacked::Role(_)
         | Lacked::RoleOrder
         | Lacked::InChannel(..)
-        | Lacked::InCategory(..)
-        | Lacked::Copy(_)
-        | Lacked::CopiesOnHomes => 4,
+        | Lacked::InCategory(..) => 4,
         Lacked::Automod | Lacked::Retention | Lacked::Timer | Lacked::Channel(_) => LIGHT,
     }
 }
@@ -228,17 +226,13 @@ fn weight_of_undue(undue: &Undue) -> u8 {
         | Undue::InChannel(..)
         | Undue::InCategory(..)
         | Undue::Placed(_)
-        | Undue::Grants(_)
-        | Undue::Copy(_)
-        | Undue::CopiesOnHomes
-        | Undue::Hub => 4,
+        | Undue::Grants(_) => 4,
         Undue::ChannelMade(_)
         | Undue::ChannelDeleted(_)
         | Undue::CategoryDeleted(_)
         | Undue::Automod
         | Undue::Retention
         | Undue::Timer
-        | Undue::CopyEnded(_)
         | Undue::Messages(_)
         | Undue::Else(_) => LIGHT,
     }
@@ -514,11 +508,6 @@ impl Divergence {
         let lacks = &parted.lacking.all;
         let agrees = agreed.as_ref().is_some_and(|agreed| agreed.covers(lacks));
         if known && (lacks.is_empty() || agrees) {
-            let side = pb::Superseded {
-                entries,
-                space: host.hub_space(),
-                ..Default::default()
-            };
             let chosen = Chosen {
                 again: parted.lacking.again.clone(),
                 left: match &agreed {
@@ -526,7 +515,7 @@ impl Divergence {
                     None => Vec::new(),
                 },
             };
-            if host.go_on_with(self, side, chosen) {
+            if host.go_on_with(self, entries, chosen) {
                 return;
             }
         }
@@ -941,11 +930,6 @@ impl Divergence {
             Lacked::Retention => said("set how long messages are kept", String::new()),
             Lacked::Timer => said("set after how long messages disappear", String::new()),
             Lacked::Channel(id) => said("deleted ", channel(id)),
-            Lacked::Copy(host) => said("ended the copy on ", host.to_string()),
-            Lacked::CopiesOnHomes => said(
-                "ended the copies on the members' own servers",
-                String::new(),
-            ),
         }
     }
 
@@ -1036,7 +1020,7 @@ impl Divergence {
             Some(change) => {
                 self.who_does(view, both, change, !by_hand, about, next, &mut found.again)
             }
-            None if matches!(what, Undue::Owner | Undue::Hub) => Again::Nobody,
+            None if matches!(what, Undue::Owner) => Again::Nobody,
             None => Again::You,
         }
     }
@@ -1202,16 +1186,6 @@ impl Divergence {
             Undue::Automod => said("changed the automatic moderation", String::new()),
             Undue::Retention => said("changed how long messages are kept", String::new()),
             Undue::Timer => said("changed after how long messages disappear", String::new()),
-            Undue::Copy(host) => Said::new(format!("{by} let "), host.to_string(), " keep a copy"),
-            Undue::CopyEnded(host) => said("ended the copy on ", host.to_string()),
-            Undue::CopiesOnHomes => said(
-                "changed whether the members' own servers keep copies",
-                String::new(),
-            ),
-            Undue::Hub => match &both.theirs.hub {
-                Some(hub) => said("moved the conversation to ", hub.domain.to_string()),
-                None => said("moved the conversation", String::new()),
-            },
             Undue::Messages(_) => match stands.by.map_or(1, |by| by.bits) {
                 1 => said("deleted ", "a message".to_owned()),
                 n => said("deleted ", format!("{n} messages")),
@@ -1343,10 +1317,6 @@ impl Both<'_> {
             (Lacked::Retention, _) => set(&|s| s.retention_days.is_some()),
             (Lacked::Timer, _) => set(&|s| s.message_timer_seconds.is_some()),
             (Lacked::Channel(id), Change::DeleteChannel(d)) => d.channel == *id,
-            (Lacked::Copy(host), Change::ReplicaSet(r)) => r.remove.contains(&host.to_string()),
-            (Lacked::CopiesOnHomes, Change::ReplicaSet(r)) => {
-                r.homes == pb::ReplicaHomes::Off as i32
-            }
             _ => false,
         }
     }
@@ -1508,14 +1478,8 @@ impl Both<'_> {
                     None => theirs.been_members.contains(key),
                 })
             }
-            Change::HubMove(_) => {
-                let at = |c: &Community| c.hub.as_ref().map(|h| (h.domain.clone(), h.space));
-                at(ours) == at(theirs)
-            }
-            Change::ReplicaSet(_) => {
-                ours.replica_servers.is_subset(&theirs.replica_servers)
-                    && (theirs.replicas_on_homes || !ours.replicas_on_homes)
-            }
+            // No log takes one.
+            Change::HubMove(_) | Change::ReplicaSet(_) => true,
             Change::LostBranch(_) => {
                 let end = |c: &Community| {
                     let carried = c.carried.as_ref()?;
@@ -1812,7 +1776,6 @@ mod tests {
             ("a role given", true),
             ("somebody joined", true),
             ("somebody unbanned", true),
-            ("a copy", true),
             ("a removal", true),
             ("a deletion", true),
             ("a deletion by its author", true),
@@ -1880,14 +1843,6 @@ mod tests {
                     &eve,
                     Change::Unban(pb::Unban {
                         member: dave.public().to_vec(),
-                    }),
-                ),
-                "a copy" => (
-                    &by,
-                    Change::ReplicaSet(pb::ReplicaSet {
-                        add: vec!["b.example".into()],
-                        homes: pb::ReplicaHomes::Off as i32,
-                        ..Default::default()
                     }),
                 ),
                 "a removal" => (&by, kick(eve.public())),

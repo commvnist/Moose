@@ -59,7 +59,6 @@ impl Engine {
     }
 
     pub(crate) fn server_ready(&mut self, mut ready: pb::Ready) {
-        self.session.answered();
         self.history.asking_begins(self.out.clock.now_ms);
         let statuses = std::mem::take(&mut ready.statuses);
         self.statuses_ready(statuses, ready.hidden);
@@ -67,16 +66,6 @@ impl Engine {
             self.out.tell(Event::SignedIn { member: false });
             return;
         }
-        if let Some(side) = ready.superseded.take()
-            && self.give_way(side)
-        {
-            return;
-        }
-        if let Some(side) = ready.lost_branch.take() {
-            // Carried once caught up.
-            self.offered_lost_branch(side);
-        }
-        self.hub_says_unsettled(&ready.takeovers);
         self.settle_before_switch(ready);
     }
 
@@ -114,7 +103,6 @@ impl Engine {
                         after,
                         from_start: false,
                         limit: ENTRIES_PAGE,
-                        reads_take_over: true,
                     }),
                 );
             }

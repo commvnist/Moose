@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use moose_core::community::{Community, Given, Id, sign_entry};
+use moose_core::community::{Given, Id, sign_entry};
 use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Opened;
 use moose_proto::Message as _;
@@ -66,10 +66,6 @@ pub(crate) struct Divergence {
     /// carried over as `LostBranch` parts once the log is caught up; kept
     /// until the log shows that they were.
     lost_branch: Vec<Signed>,
-    /// The losing side as the hub offers it. It may be anything until the log
-    /// takes it, so nothing else goes by it, and no state keeps it: the hub
-    /// offers it again.
-    offered_branch: Vec<Signed>,
     /// Those lost to a failover before the latest, or that can't be carried:
     /// the removals in them are made again.
     lost_before: Vec<Signed>,
@@ -81,7 +77,7 @@ pub(crate) struct Divergence {
     given_before: Option<Vec<(Signed, Given)>>,
     /// A side of a split the server said won, starting past this log's
     /// head: settled once the log is caught up ([`Engine::give_way`]).
-    pending_side: Option<pb::Superseded>,
+    pending_side: Option<Vec<Signed>>,
     /// When a lost side the server doesn't take yet is offered to it again, and
     /// whether the person knows.
     carries_at: Option<u64>,
@@ -105,7 +101,7 @@ impl Divergence {
 
     /// `side` parts from the log past its head: it is settled once the log
     /// reaches the split.
-    pub(super) fn waits_for_split(&mut self, side: pb::Superseded) {
+    pub(super) fn waits_for_split(&mut self, side: Vec<Signed>) {
         self.pending_side = Some(side);
     }
 
@@ -167,10 +163,6 @@ impl Engine {
         self.divergence.lost_branch.is_empty()
     }
 
-    pub(crate) fn offered_branch_empty(&self) -> bool {
-        self.divergence.offered_branch.is_empty()
-    }
-
     #[cfg(test)]
     pub(crate) fn lost_branch(&self) -> &[Signed] {
         &self.divergence.lost_branch
@@ -187,7 +179,7 @@ impl Engine {
         self.divergence.seem_giving();
     }
 
-    pub(crate) fn take_pending_side(&mut self) -> Option<pb::Superseded> {
+    pub(crate) fn take_pending_side(&mut self) -> Option<Vec<Signed>> {
         self.divergence.pending_side.take()
     }
 
@@ -199,24 +191,8 @@ impl Engine {
         &mut self.divergence.unsettled
     }
 
-    pub(crate) fn hub_says_unsettled(&mut self, takeovers: &[pb::Takeover]) {
-        self.divergence.unsettled.hub_says(takeovers);
-    }
-
     pub(crate) fn set_restoring_replaced(&mut self, replaced: bool) {
         self.divergence.restoring.replaced = replaced;
-    }
-
-    /// Whether `entry` is a failover that moved this conversation to the
-    /// hub this engine follows.
-    pub(crate) fn failover_to_hub(&self, entry: &Signed) -> bool {
-        let Some(Change::HubMove(m)) = decode_entry(entry).and_then(|e| e.change) else {
-            return false;
-        };
-        m.reason == pb::MoveReason::Failover as i32
-            && m.space == self.hub_space()
-            && moose_core::address::Host::parse(&m.to_domain)
-                .is_ok_and(|to| to.to_string() == self.hub_name())
     }
 
     /// Carries the entries of the side this log lost to a failover over as
@@ -225,11 +201,11 @@ impl Engine {
     /// Carried only as far as the log as it is takes them: another member
     /// may have carried them, or their start, already.
     pub(crate) fn carry_lost_branch(&mut self) {
-        if self.is_reading() || self.divergence.carries_at.is_some() {
+        if self.divergence.carries_at.is_some() {
             return;
         }
         if self.divergence.lost_branch.is_empty() {
-            return self.carry_offered_branch();
+            return;
         }
         let Some(c) = &self.replay.community else {
             return;
@@ -280,7 +256,6 @@ impl Engine {
         self.set_retried(false);
         self.changes_mut()
             .retain(|a| !matches!(a.change, Change::LostBranch(_)));
-        self.divergence.offered_branch.clear();
         if !self.divergence.lost_branch.is_empty() {
             self.fail(None, why);
             self.divergence
@@ -292,28 +267,10 @@ impl Engine {
         self.submit_next();
     }
 
-    /// The same for what the hub offers.
-    pub(crate) fn carry_offered_branch(&mut self) {
-        let offered = std::mem::take(&mut self.divergence.offered_branch);
-        let Some(c) = self
-            .replay
-            .community
-            .as_ref()
-            .filter(|_| !offered.is_empty())
-        else {
-            return;
-        };
-        if self.carries_already() {
-            return;
-        }
-        let rest = c.left_to_carry(&offered).to_vec();
-        self.carry(&rest);
-    }
-
-    /// The server takes `lost` only later, as it is dated ahead where it says
+    /// The server takes what was lost only later, as it is dated ahead where it says
     /// `why`: that is told once where it is this device's own, and offered
     /// again then. Other changes go on meanwhile.
-    pub(crate) fn carries_later(&mut self, lost: pb::LostBranch, why: Option<String>) {
+    pub(crate) fn carries_later(&mut self, why: Option<String>) {
         self.set_retried(false);
         let wait = match why {
             Some(_) => CARRIES_AGAIN_MS,
@@ -327,9 +284,6 @@ impl Engine {
         // Its later parts follow on from it.
         self.changes_mut()
             .retain(|a| !matches!(a.change, Change::LostBranch(_)));
-        if self.divergence.lost_branch.is_empty() {
-            self.divergence.offered_branch = lost.entries;
-        }
         self.divergence.carries_at = Some(self.out.clock.now_ms + wait);
         self.submit_next();
     }
@@ -379,14 +333,6 @@ impl Engine {
         }
         carries
     }
-
-    /// Takes the losing side of this conversation's latest failover's
-    /// split, as the hub offers it while some of it is yet to be carried
-    /// ([`Engine::carry_lost_branch`] carries it as far as the log takes
-    /// it), after a side of its own that this device holds.
-    pub(crate) fn offered_lost_branch(&mut self, side: pb::LostBranch) {
-        self.divergence.offered_branch = side.entries;
-    }
 }
 
 impl Engine {
@@ -416,24 +362,6 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn cannot_read_split(&mut self) {
         self.with_divergence(|divergence, host| divergence.cannot_read_split(host));
-    }
-
-    pub(crate) fn as_copied(&self, head: Option<&pb::Head>) -> Result<Community, &'static str> {
-        let view = DivergenceView::new(self);
-        self.divergence.as_copied(&view, head)
-    }
-
-    pub(crate) fn failover_wins(
-        &self,
-        copied: &Community,
-        entry: &Signed,
-    ) -> Result<(), &'static str> {
-        let view = DivergenceView::new(self);
-        self.divergence.failover_wins(&view, copied, entry)
-    }
-
-    pub(crate) fn took_over_a_shorter_log(&mut self, entry: &Signed) -> bool {
-        self.with_divergence(|divergence, host| divergence.took_over_a_shorter_log(host, entry))
     }
 }
 
@@ -569,24 +497,13 @@ impl Engine {
         self.divergence.moves(&view)
     }
 
-    #[cfg(test)]
-    pub(crate) fn failovers(&self) -> Vec<u64> {
-        let view = DivergenceView::new(self);
-        self.divergence.failovers(&view)
-    }
-
     pub(crate) fn log_stay(&self) -> Stay {
-        let view = DivergenceView::new(self);
-        self.divergence.log_stay(&view)
+        self.divergence.log_stay()
     }
 
     pub(crate) fn here(&self) -> Stay {
         let view = DivergenceView::new(self);
         self.divergence.here(&view)
-    }
-
-    pub(crate) fn moved_from(&mut self, from: &Stay) {
-        self.with_divergence(|divergence, host| divergence.moved_from(host, from))
     }
 
     pub(crate) fn gave_way(&mut self, from: &Stay, before: &[Move], split: u64, lost: &[Signed]) {
@@ -623,11 +540,6 @@ impl Engine {
         self.with_divergence(|divergence, host| divergence.copied_through_kept(host, channel))
     }
 
-    pub(crate) fn group_forked(&self, slot: Id, page: &pb::Commits) -> bool {
-        let view = DivergenceView::new(self);
-        self.divergence.group_forked(&view, slot, page)
-    }
-
     pub(crate) fn doubt_group(&mut self, slot: Id) {
         self.with_divergence(|divergence, host| divergence.doubt_group(host, slot))
     }
@@ -635,11 +547,6 @@ impl Engine {
     pub(crate) fn stood_before_a_failover(&self, slot: Id) -> bool {
         let view = DivergenceView::new(self);
         self.divergence.stood_before_a_failover(&view, slot)
-    }
-
-    pub(crate) fn moved_between(&self, from: u64, to: u64) -> bool {
-        let view = DivergenceView::new(self);
-        self.divergence.moved_between(&view, from, to)
     }
 
     pub(crate) fn is_gone(&self, m: &pb::StoredMessage, o: &Opened) -> bool {
@@ -749,11 +656,6 @@ impl Engine {
         self.with_divergence(|divergence, host| divergence.change_was_lost(host, channel, text))
     }
 
-    pub(crate) fn deleted_unanswered(&self, channel: Id, text: &Queued) -> bool {
-        let view = DivergenceView::new(self);
-        self.divergence.deleted_unanswered(&view, channel, text)
-    }
-
     pub(crate) fn sent_long_before(&mut self, t: &SentText) {
         self.with_divergence(|divergence, host| divergence.sent_long_before(host, t))
     }
@@ -766,23 +668,6 @@ impl Engine {
     pub(crate) fn who(&self, member: &PublicKey) -> String {
         let view = DivergenceView::new(self);
         self.divergence.who(&view, member)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn was_lost(
-        &self,
-        change: &Change,
-        author: &PublicKey,
-        then: &str,
-    ) -> Option<String> {
-        let view = DivergenceView::new(self);
-        self.divergence.was_lost(&view, change, author, then)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn in_words_of_what_happened(&self, said: String) -> String {
-        let view = DivergenceView::new(self);
-        self.divergence.in_words_of_what_happened(&view, said)
     }
 }
 
@@ -811,7 +696,7 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn stays_out(
         &self,
-        c: &Community,
+        c: &moose_core::community::Community,
         change: &Change,
         author: &PublicKey,
     ) -> Option<String> {

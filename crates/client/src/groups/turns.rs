@@ -41,9 +41,8 @@ impl Groups {
         own: bool,
         sending: bool,
     ) -> Turn {
-        // A replica takes no commit, whatever is queued for the hub, and a
-        // hub with another log none built on this one.
-        if sending && !around.session.is_reading() && !around.log_differs {
+        // A server with another log takes no commit built on this one.
+        if sending && !around.log_differs {
             return Turn::Now;
         }
         // A reader who may send in none of the group's channels never

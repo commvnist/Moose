@@ -1112,7 +1112,7 @@ async fn a_repeat_of_a_deleted_message_is_answered_beside_the_sweep_until_its_ma
     assert_eq!(marks().await, 0);
 }
 
-/// After a failover the hub may lack a text its sender still has, whose
+/// A server put back to a backup may lack a text its sender still has, whose
 /// send id every reader knows.
 #[tokio::test]
 async fn a_text_is_stored_though_another_member_deleted_one_under_its_send_id() {

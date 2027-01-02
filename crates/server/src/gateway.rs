@@ -24,7 +24,6 @@ use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::presence::{Connected, InUse};
 use crate::random_bytes;
 use crate::requests_table::{self, Who};
-use crate::spaces::Lookup;
 use moose_crypto::keys::PublicKey;
 use moose_log::community::{adds_bots, entry_hash, open_entry};
 use moose_log::wait;
@@ -734,62 +733,8 @@ impl To {
 
 const COMMUNITY: To = To(0);
 
-/// Whether `response` to request `id` says that a copy waits for a place
-/// to start in.
-fn waits_for_place(id: u64, response: &WsMessage) -> bool {
-    let moving = pb::MoveState {
-        state: pb::move_state::State::Copying as i32,
-        space: 0,
-    };
-    let kept = pb::ReplicaState {
-        state: pb::replica_state::State::Copying as i32,
-        space: 0,
-    };
-    [Reply::MoveState(moving), Reply::ReplicaState(kept)]
-        .into_iter()
-        .any(|reply| To(0).reply(id, reply) == *response)
-}
-
-/// Answers that a copy waits, held back: apps ask again 2 seconds after
-/// each, for every conversation, so a person with hundreds would be asking
-/// all the time. Each waits `HELD_FOR`, and they go out `HELD_APART`.
-#[derive(Default)]
-struct HeldAnswers(std::collections::VecDeque<(tokio::time::Instant, WsMessage)>);
-
-const HELD_FOR: Duration = Duration::from_secs(4);
-const HELD_APART: Duration = Duration::from_millis(100);
-/// As many conversations as an account may have kept.
-const MAX_HELD: usize = 500;
-
-impl HeldAnswers {
-    /// Holds `answer` back, or returns it if too many are held.
-    fn hold(&mut self, answer: WsMessage) -> Option<WsMessage> {
-        if self.0.len() >= MAX_HELD {
-            return Some(answer);
-        }
-        let soonest = tokio::time::Instant::now() + HELD_FOR;
-        let due = self
-            .0
-            .back()
-            .map_or(soonest, |(last, _)| soonest.max(*last + HELD_APART));
-        self.0.push_back((due, answer));
-        None
-    }
-
-    /// The next answer, once it is due.
-    async fn due(&mut self) -> WsMessage {
-        let Some((due, _)) = self.0.front() else {
-            return std::future::pending().await;
-        };
-        tokio::time::sleep_until(*due).await;
-        self.0.pop_front().expect("just seen").1
-    }
-}
-
 /// The `Ready` answering `session`'s opening of the conversation
-/// `community`. A failover's split (the side that superseded this copy, or
-/// the losing side to carry) holds member keys, names and roles, so only a
-/// member is told of it.
+/// `community`.
 async fn opened_ready(
     app: &App,
     community: &CommunityService,
@@ -797,18 +742,14 @@ async fn opened_ready(
     id: Vec<u8>,
 ) -> pb::Ready {
     let member = community.is_member(&session.identity).await;
-    crate::doors::opened(app, community, &session.identity).await;
     let (last_resort_held, key_packages_held) =
         crate::delivery::key_packages_held(&app.pool, community.space(), &session.device).await;
     pb::Ready {
         session: id,
         member,
-        takeovers: takeovers(app, community, member).await,
         head: community.head().await,
         needs_founding: !community.is_founded().await,
         shared_groups: app.events.group_mode() == moose_log::encryption::GroupMode::Shared,
-        superseded: community.superseded().filter(|_| member),
-        lost_branch: community.lost_side_to_carry().filter(|_| member),
         last_resort_held,
         key_packages_held,
         message_timer: true,
@@ -818,45 +759,21 @@ async fn opened_ready(
         hidden: crate::status::opened(app, community, &session.identity).await,
         max_file: app.media.max_file(),
         keys_replaced: !member && community.is_replaced(&session.identity).await,
-        max_library_file: match community.is_conversation() {
-            true => 0,
-            false => app.media.max_library_file(),
-        },
-        max_release_files: match community.is_conversation() {
-            true => 0,
-            false => app.config.max_release_files,
-        },
-        tokens_ended: tokens_ended(app, community).await,
+        // Those of the community alone.
+        max_library_file: 0,
+        max_release_files: 0,
+        tokens_ended: 0,
     }
 }
 
-/// The number that ends tokens of before, where there are tokens; 0 where
-/// there are none, or it can't be read: then the next fetch says it.
-async fn tokens_ended(app: &App, community: &CommunityService) -> u64 {
-    if community.is_conversation() {
-        return 0;
-    }
+/// The number that ends tokens of before; 0 where it can't be read: then the
+/// next fetch says it.
+async fn tokens_ended(app: &App) -> u64 {
     match crate::delivery::ended::current(&app.pool).await {
         Ok(ended) => ended.number,
         Err(e) => {
             tracing::warn!(error = %e, "reading which tokens ended failed");
             0
-        }
-    }
-}
-
-/// The failovers of a conversation, for a member. None that can't be read
-/// now: an app then takes its numbers for unknown and reads it anew.
-async fn takeovers(app: &App, community: &CommunityService, member: bool) -> Vec<pb::Takeover> {
-    let moved = community.inspect(|c| c.hub_moved_at.is_some()).await;
-    if !member || moved != Some(true) {
-        return Vec::new();
-    }
-    match crate::takeovers::known(&app.pool, community.space()).await {
-        Ok(known) => known,
-        Err(e) => {
-            tracing::warn!(error = %e, space = community.space(), "a conversation's failovers couldn't be read; its members' apps read it anew");
-            Vec::new()
         }
     }
 }
@@ -899,7 +816,7 @@ fn not_open() -> ApiError {
 fn not_known() -> ApiError {
     ApiError::new(
         ErrorCode::NotFound,
-        "This server doesn't know this conversation: it was deleted, or the server was put back to a backup from before it began. What this device has of it stays here. If others go on with it on another server, ask one of them for a new invite.",
+        "This server doesn't know this conversation: it was deleted, or the server was put back to a backup from before it began. What this device has of it stays here.",
     )
 }
 
@@ -1104,15 +1021,9 @@ async fn run(
         let ready = pb::Ready {
             session: session_id.to_vec(),
             member,
-            // It has a number wherever a failover brings it.
-            takeovers: Vec::new(),
             head: app.community.head().await,
             needs_founding: !app.community.is_founded().await,
             shared_groups: app.events.group_mode() == moose_log::encryption::GroupMode::Shared,
-            // A failover of this server's own community that won against it,
-            // told only to members, as for a conversation (`opened_ready`).
-            superseded: app.community.superseded().filter(|_| member),
-            lost_branch: None,
             last_resort_held,
             key_packages_held,
             message_timer: true,
@@ -1124,7 +1035,7 @@ async fn run(
             keys_replaced: !member && app.community.is_replaced(&session.identity).await,
             max_library_file: app.media.max_library_file(),
             max_release_files: app.config.max_release_files,
-            tokens_ended: tokens_ended(&app, &app.community).await,
+            tokens_ended: tokens_ended(&app).await,
         };
         if through_door
             && member
@@ -1151,7 +1062,6 @@ async fn run(
     // each conversation opened since.
     let mut opened = Opened::new(app.events.clone(), session.device);
     let mut assembly: Option<Assembly> = None;
-    let mut held = HeldAnswers::default();
     loop {
         let due = assembly.as_ref().map(|a| a.due);
         tokio::select! {
@@ -1225,18 +1135,9 @@ async fn run(
                 let space = if request.space == 0 {
                     None
                 } else if opening || opened.contains(&request.space) {
-                    match events.during(app.spaces.lookup(request.space)).await {
-                        Ok(Lookup::Served(space)) => Some(space),
-                        // One being moved here is served once its move lands.
-                        Ok(Lookup::Landing) => {
-                            if let Err(e) = crate::moves::resume(&app, request.space).await {
-                                tracing::warn!(error = %e, space = request.space, "resuming a conversation's copy failed");
-                            }
-                            let e = ApiError::landing();
-                            tx.send(to.error(request.request_id, &e, "space landing")).await?;
-                            continue;
-                        }
-                        Ok(Lookup::Missing) => {
+                    match events.during(app.spaces.get(request.space)).await {
+                        Ok(Some(space)) => Some(space),
+                        Ok(None) => {
                             tx.send(to.error(request.request_id, &not_known(), "no such space")).await?;
                             continue;
                         }
@@ -1256,12 +1157,10 @@ async fn run(
                 let community: &CommunityService = space.as_deref().unwrap_or(&app.community);
                 // A community ban shuts its identity out of the community
                 // alone: the server's conversations depend on no community.
-                // Starting one is the account's, not the community's, and
-                // once the community moved away its hub keeps its bans.
+                // Starting one is the account's, not the community's.
                 if !opening
                     && !matches!(request.request, Some(Request::CreateSpace(_)))
                     && community.is_banned(&session.identity).await
-                    && community.community_moved().await.is_none()
                 {
                     tx.send(to.error(request.request_id, &ApiError::banned(), "banned")).await?;
                     continue;
@@ -1301,12 +1200,6 @@ async fn run(
                         to.error(request.request_id, &e, "account ended")
                     } else {
                         opened.open(request.space);
-                        if app.config.network_bans
-                            && !community.is_conversation()
-                            && let Err(e) = community.seen(&session.identity, ip).await
-                        {
-                            tracing::warn!(error = %e, "could not record presence");
-                        }
                         if through_door
                             && community.is_member(&session.identity).await
                             && let Err(e) = crate::doors::let_in(&app, &session.identity).await
@@ -1346,11 +1239,6 @@ async fn run(
                     }
                     _ => None,
                 };
-                let asks_for_copy = matches!(
-                    request.request,
-                    Some(Request::MoveSpace(_) | Request::KeepReplica(_))
-                );
-                let request_id = request.request_id;
                 let joins = request.space == 0 && matches!(request.request, Some(Request::SubmitEntry(_)));
                 let response = events.during(respond(&app, community, &session, ip, request)).await;
                 // A join this connection made is stored: others behind its
@@ -1358,14 +1246,6 @@ async fn run(
                 if joins && app.community.is_member(&session.identity).await {
                     let _ = socket.recount(&app.sockets, ip, true);
                 }
-                let response = if asks_for_copy && waits_for_place(request_id, &response) {
-                    match held.hold(response) {
-                        Some(response) => response,
-                        None => continue,
-                    }
-                } else {
-                    response
-                };
                 tx.send(response).await?;
                 drop(large);
             }
@@ -1417,9 +1297,6 @@ async fn run(
                     let _ = tx.send(WsMessage::Close(None)).await;
                     return Err("its key packages here were dropped");
                 }
-            }
-            response = held.due() => {
-                tx.send(response).await?;
             }
             () = async {
                 match &in_use {
@@ -1568,25 +1445,6 @@ async fn handle(
     if rule.of_account && to.0 != 0 {
         return to.error(id, &ApiError::malformed(), "for space 0 alone");
     }
-    // A space that moved to another server is read here, never written:
-    // its members follow it to the hub its log names. A failover is the
-    // one write a replica takes, once its hub is out of reach. Space 0
-    // also carries the requests of a signed-in account, which go on once
-    // its community moved, as on a server whose community one isn't in.
-    let failover = matches!(&request, Request::SubmitEntry(s)
-        if s.entry.as_ref().is_some_and(|e| crate::failover::failover_move(e).is_some()));
-    let account = to.0 == 0
-        && matches!(
-            request,
-            Request::PreviewInvite(_) | Request::PublishIdentity(_)
-        );
-    if !failover
-        && !account
-        && !rule.once_moved
-        && let Some(refusal) = community.moved_refusal().await
-    {
-        return to.error(id, &refusal, "moved away");
-    }
     if rule.who == Who::Members && !community.is_member(&session.identity).await {
         return to.error(id, &ApiError::not_a_member(), "asked by a non-member");
     }
@@ -1669,31 +1527,6 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::MoveSpace(m) => match crate::moves::ask(app, session, &m).await {
-            Ok(state) => to.reply(id, Reply::MoveState(state)),
-            Err(f) => to.failure(id, f),
-        },
-        Request::LeaveReport(l) => {
-            let Some(report) = l.report else {
-                return to.error(id, &ApiError::malformed(), "no report");
-            };
-            match crate::failover::leave_report(app, community, &session.identity, &report).await {
-                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
-                Err(f) => to.failure(id, f),
-            }
-        }
-        Request::GatherReports(_) => {
-            match crate::failover::gather(app, community, &session.identity).await {
-                Ok(reports) => {
-                    to.reply(id, Reply::GatheredReports(pb::GatheredReports { reports }))
-                }
-                Err(f) => to.failure(id, f),
-            }
-        }
-        Request::KeepReplica(k) => match crate::replicas::ask(app, session, &k).await {
-            Ok(state) => to.reply(id, Reply::ReplicaState(state)),
-            Err(f) => to.failure(id, f),
-        },
         Request::CreateSpace(c) => {
             let Ok(kind) = pb::SpaceKind::try_from(c.kind) else {
                 return to.error(id, &ApiError::malformed(), "unknown space kind");
@@ -1719,7 +1552,7 @@ async fn handle(
             let now = now_seconds();
             let preview = if to.0 == 0 {
                 let asker = Some(&session.identity);
-                crate::account::preview_admitting(app, &p.code_hash, asker, now).await
+                crate::account::preview_invite(app, &p.code_hash, asker, now).await
             } else {
                 Ok(community.preview_invite(&p.code_hash, false, now).await)
             };
@@ -1766,20 +1599,8 @@ async fn handle(
                     Err(e) => return to.failure(id, ServerError::from(e).into()),
                 }
             }
-            if community.space() != 0 && crate::failover::failover_move(&entry).is_some() {
-                // Taken at a replica of a conversation whose hub is out
-                // of reach, not at its hub.
-                return match crate::failover::take(app, community, &session.identity, &entry).await
-                {
-                    Ok(accepted) => to.reply(id, Reply::EntryAccepted(accepted)),
-                    Err(f) => refuse(f).await,
-                };
-            }
             if !app.config.bots && open_entry(&entry).is_ok_and(|(e, _)| adds_bots(&e)) {
                 return refuse(bots_off().into()).await;
-            }
-            if let Err(f) = crate::moves::check_ready(app, community, &entry).await {
-                return refuse(f).await;
             }
             let was_member = community.is_member(&session.identity).await;
             let result = community

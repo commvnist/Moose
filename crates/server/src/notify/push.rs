@@ -940,7 +940,11 @@ pub async fn set_wake(
     let device = session.device.as_bytes().as_slice();
     match keep {
         true => {
-            let Some(home) = community.home_of(&session.identity).await else {
+            let home = community.inspect(|c| {
+                let member = c.members.get(&session.identity)?;
+                Some(member.identity.document().address.host().to_string())
+            });
+            let Some(home) = home.await.flatten() else {
                 return Err(ApiError::not_permitted().into());
             };
             sqlx::query(
@@ -951,7 +955,7 @@ pub async fn set_wake(
             )
             .bind(space)
             .bind(device)
-            .bind(home.to_string())
+            .bind(home)
             .bind(&w.token)
             .bind(level)
             .bind(Places::kept(w))
@@ -1151,7 +1155,6 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
         tracing::warn!("a stored wake names no valid home; skipped");
         return;
     };
-    let path = "/v1/push/wake";
     let body = Wakes {
         wakes: batch
             .iter()
@@ -1161,9 +1164,15 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
             })
             .collect(),
     };
-    let request =
-        |client: &reqwest::Client, url| client.post(url).timeout(WAKE_TIMEOUT).json(&body);
-    let answer = app.peers.ask(&host, path, request).await;
+    let scheme = match app.push.any_endpoint {
+        true => "http",
+        false => "https",
+    };
+    let request = app
+        .push
+        .client
+        .post(format!("{scheme}://{host}/v1/push/wake"));
+    let answer = request.timeout(WAKE_TIMEOUT).json(&body).send().await;
     let answer = match body_within(answer, WAKES_ANSWER_BYTES).await {
         Ok(a) if a.status.is_success() => a.body,
         Ok(a) => {
@@ -1189,11 +1198,7 @@ const REFUSAL_BYTES: usize = 4096;
 /// What another server answered.
 pub struct Answer {
     pub status: reqwest::StatusCode,
-    /// `Retry-After`, in seconds, if it named one.
-    pub retry_after: Option<u64>,
     pub body: Vec<u8>,
-    /// Whether the request carried this server's door.
-    pub door: bool,
 }
 
 /// What went wrong with a request to another server, without the address it
@@ -1210,10 +1215,6 @@ pub(crate) async fn body_within(
     max_bytes: usize,
 ) -> Result<Answer, String> {
     let mut response = answer.map_err(said)?;
-    let retry_after = response
-        .headers()
-        .get(axum::http::header::RETRY_AFTER)
-        .and_then(|wait| wait.to_str().ok()?.parse().ok());
     // Why it refuses may take more than the small file asked for.
     let max_bytes = if response.status().is_success() {
         max_bytes
@@ -1229,9 +1230,7 @@ pub(crate) async fn body_within(
     }
     Ok(Answer {
         status: response.status(),
-        retry_after,
         body,
-        door: false,
     })
 }
 

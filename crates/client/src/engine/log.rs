@@ -49,7 +49,7 @@ impl Engine {
 
     /// The same, taken by a server at `taken_at`.
     pub(crate) fn note_sent_at(&mut self, channel: Id, id: u64, text: &Queued, taken_at: u64) {
-        let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
+        let (hub, space) = (self.server_name().to_owned(), self.space());
         let since = self.stay_since().unwrap_or(0);
         if self.messages.noted(channel, id, since) {
             return;
@@ -282,14 +282,6 @@ impl Engine {
         }
         if let (Some(change), Ok(by)) = (&decoded.change, PublicKey::from_bytes(&decoded.author)) {
             self.settles_what_was_left(change, &by);
-        }
-        if let LogEffect::HubMoved(_) = &effect
-            && let Some(hub) = self.moved_away()
-        {
-            self.out.tell(Event::Moved {
-                domain: hub.domain.to_string(),
-                space: hub.space,
-            });
         }
         let c = self.replay.community.as_ref().expect("applied above");
         let was_waiting = self.replay.tracker.waiting();

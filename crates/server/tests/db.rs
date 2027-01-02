@@ -303,18 +303,16 @@ async fn ends(url: &str) -> (String, tokio::sync::watch::Sender<bool>) {
     (format!("{who}@{at}/{database}"), gone)
 }
 
-/// A group so far on that no step is left after it, as another server may have
-/// given it to an earlier version, keeps the server from starting neither after
-/// a restore nor later, and the other groups are moved on.
+/// A group so far on that no step is left after it keeps the server from
+/// starting neither after a restore nor later, and the other groups are moved
+/// on.
 #[tokio::test]
 async fn a_group_at_the_last_step_there_is_keeps_no_server_from_starting() {
     let pool = fresh_database().await;
     moose_server::db::after_restore(&pool).await.unwrap();
     let last = i64::MAX - 5;
     for sql in [
-        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space) VALUES
-             (5, sha256('x'), 2, true, 'a.example', 5), (6, sha256('x'), 2, true, 'a.example', 6)
-         ON CONFLICT DO NOTHING",
+        "INSERT INTO spaces (id, creator, kind) VALUES (5, sha256('x'), 2), (6, sha256('x'), 2)",
         "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
              VALUES (5, 1, $1, 3, 0), (6, 1, 9, 3, 0)",
     ] {
@@ -339,9 +337,6 @@ async fn a_group_at_the_last_step_there_is_keeps_no_server_from_starting() {
         .unwrap();
     assert_eq!(steps[0], last);
     assert!(steps[1] > 1 << 20, "{steps:?}");
-    // Nor does taking the conversation over fail on it.
-    let mut tx = server.pool.begin().await.unwrap();
-    moose_server::moves::settle_steps(&mut tx, 5).await.unwrap();
 }
 
 /// Of two last-resort packages with one key nothing says whose it is; one for
@@ -560,9 +555,7 @@ async fn a_database_put_back_from_a_backup_is_made_ready_once() {
     start().await;
     let (id, packages) = state().await;
     assert_eq!(packages, 1, "only the last-resort package is kept");
-    // Past all a failover may have left free since, and what it gave then.
-    let most = 2 * moose_server::moves::FAILOVER_GAP as i64;
-    assert!(id >= 2 * most, "{id}");
+    assert!(id >= 1 << 26, "{id}");
     start().await;
     assert_eq!(state().await, (id, 1), "done once");
     let mark = moose_server::db::setting(&pool, "restored").await.unwrap();
@@ -590,34 +583,37 @@ async fn a_restore_by_0_17_2_is_noted_in_each_conversation_too() {
     let pool = fresh_database().await;
     moose_server::db::after_restore(&pool).await.unwrap();
     sqlx::raw_sql(
-        "INSERT INTO spaces (id, creator, kind, landed, replica, replica_checked) VALUES
-             (5, decode(repeat('00', 32), 'hex'), 2, true, false, 0),
-             (6, decode(repeat('00', 32), 'hex'), 2, false, true, 40);
+        "INSERT INTO spaces (id, creator, kind) VALUES (5, decode(repeat('00', 32), 'hex'), 2);
          INSERT INTO server_settings (name, value) VALUES ('restored', convert_to(
              '{\"at\": 1, \"backup\": null, \"went_back\": true, \"steps_moved\": true}', 'UTF8'))",
     )
     .execute(&pool)
     .await
     .unwrap();
-    let noted = async || -> (Option<i64>, Option<i64>) {
-        sqlx::query_as(
-            "SELECT (SELECT max(id) FROM messages WHERE space = 5),
-                    (SELECT given_through FROM spaces WHERE id = 6)",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap()
+    let noted = async || -> Option<i64> {
+        sqlx::query_scalar("SELECT max(id) FROM messages WHERE space = 5")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
     };
-    assert_eq!(noted().await, (None, None));
+    assert_eq!(noted().await, None);
     moose_server::db::after_restore(&pool).await.unwrap();
     let once = noted().await;
     let last: i64 = sqlx::query_scalar("SELECT last_value FROM messages_id_seq")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(once, (Some(last), Some(40 + (1 << 26))));
+    assert_eq!(once, Some(last));
     moose_server::db::after_restore(&pool).await.unwrap();
     assert_eq!(noted().await, once, "noted once");
+}
+
+/// The last message number given.
+async fn last_number(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar("SELECT last_value FROM messages_id_seq")
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 /// How far a restore moves the numbers on: by the age of the backup, never by
@@ -650,6 +646,7 @@ async fn a_restore_goes_further_each_time_whatever_its_messages_are_dated() {
         .await
         .unwrap();
         let made = made.map_or(String::new(), |made: i64| made.to_string());
+        let before = last_number(&pool).await;
         let mut db = pool.acquire().await.unwrap().detach();
         for sql in [
             format!("SET moose.backup_made = '{made}'"),
@@ -660,14 +657,7 @@ async fn a_restore_goes_further_each_time_whatever_its_messages_are_dated() {
                 .await
                 .unwrap();
         }
-        let leap: i64 = sqlx::query_scalar(
-            "SELECT (convert_from(value, 'UTF8')::jsonb->>'leap')::bigint
-             FROM server_settings WHERE name = 'restored'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        leaps.push(leap);
+        leaps.push(last_number(&pool).await - before);
     }
     let least = 1i64 << 26;
     assert!(
@@ -683,16 +673,16 @@ async fn a_restore_goes_further_each_time_whatever_its_messages_are_dated() {
 
 /// The restore's own SQL notes in each conversation how far numbers went, since
 /// after `moose rollback --with-data` a server starts that doesn't. A backup
-/// that lacks the tables for it has this done once it was migrated.
+/// that lacks the column for it has this done once it was migrated.
 #[tokio::test]
 async fn a_restore_notes_how_far_numbers_went_whichever_server_starts_then() {
     let pool = fresh_database().await;
     moose_server::db::migrate(&pool).await.unwrap();
     let run = async |sql: &'static str| sqlx::raw_sql(sql).execute(&pool).await.unwrap();
-    let noted = async || -> (i64, i64, bool) {
+    let noted = async || -> (i64, bool) {
         sqlx::query_as(
             "SELECT (SELECT coalesce(max(id), 0) FROM messages WHERE space = 1 AND channel = 0),
-                    (r->>'leap')::bigint, (r->>'numbers_noted')::boolean
+                    (r->>'numbers_noted')::boolean
              FROM (SELECT convert_from(value, 'UTF8')::jsonb AS r
                    FROM server_settings WHERE name = 'restored') AS mark",
         )
@@ -710,19 +700,16 @@ async fn a_restore_notes_how_far_numbers_went_whichever_server_starts_then() {
     .await;
     let restore = include_str!("../../../deploy/after-restore.sql");
     run(restore).await;
-    let (own, leap, done) = noted().await;
-    assert!(own > leap && done, "{own}");
+    assert_eq!(noted().await, (last_number(&pool).await, true));
 
     run("DELETE FROM messages WHERE channel = 0;
-         ALTER TABLE takeovers RENAME TO not_yet")
+         ALTER TABLE messages RENAME COLUMN deleted_hash TO not_yet")
     .await;
     run(restore).await;
-    let (own, _, done) = noted().await;
-    assert_eq!((own, done), (0, false));
-    run("ALTER TABLE not_yet RENAME TO takeovers").await;
+    assert_eq!(noted().await, (0, false));
+    run("ALTER TABLE messages RENAME COLUMN not_yet TO deleted_hash").await;
     moose_server::db::after_restore(&pool).await.unwrap();
-    let (own, leap, done) = noted().await;
-    assert!(own > leap && done, "{own}");
+    assert_eq!(noted().await, (last_number(&pool).await, true));
 }
 
 /// A server put back to a backup gives no message a number it gave since,
@@ -768,6 +755,107 @@ async fn a_backup_put_back_twice_gives_no_number_again() {
         (alice, _) = Client::login_with(&a, &chat.alice, document).await;
         alice.open_space(chat.space).await.unwrap();
     }
+}
+
+/// A backup that still holds copies of other servers' conversations: what is
+/// this server's own goes on past all it ever gave out, and the rest goes.
+#[tokio::test]
+async fn a_backup_with_copies_of_others_conversations_is_put_back_and_goes_on_alone() {
+    const COPIES_GO: i64 = 478;
+    let pool = sqlx::PgPool::connect(&empty_database().await)
+        .await
+        .unwrap();
+    let mut before = sqlx::migrate!("./migrations");
+    before
+        .migrations
+        .to_mut()
+        .retain(|m| m.version < COPIES_GO);
+    before.run(&pool).await.unwrap();
+    // 1 is this server's own, 2 a copy, and 3 was on its way here.
+    sqlx::raw_sql(
+        "INSERT INTO spaces (id, creator, kind, landed, replica) VALUES
+             (1, sha256('x'), 2, true, false), (2, sha256('x'), 2, false, true),
+             (3, sha256('y'), 2, false, false);
+         INSERT INTO governance_log (space, sequence, entry, hash) VALUES
+             (0, 0, '\\x00', sha256('0')), (1, 0, '\\x00', sha256('1')),
+             (2, 0, '\\x00', sha256('2')), (3, 0, '\\x00', sha256('3'));
+         INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time)
+             VALUES (0, 6, 1, '', 1, '', 0), (1, 7, 1, '', 1, '', 0), (2, 8, 1, '', 1, '', 0),
+                    (3, 9, 1, '', 1, '', 0), (1, -5, 1, '', 1, '', 0);
+         INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
+             VALUES (0, 1, 3, 1, 0), (1, 1, 4, 1, 0), (2, 1, 5, 1, 0), (3, 1, 6, 1, 0);
+         INSERT INTO key_packages (space, device_key, package, last_resort)
+             VALUES (1, 'd', 'once', false), (1, 'd', 'last', true), (2, 'd', 'copy', true);
+         SELECT setval('messages_id_seq', 9)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let tokens = async || -> i64 {
+        sqlx::query_scalar("SELECT number FROM tokens_ended")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let tokens_before = tokens().await;
+
+    // The last number that the database it replaces had given.
+    const GIVEN: i64 = 1_000_000;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET moose.went_back = 'yes'; SET moose.numbered = '{GIVEN}'; {};
+         RESET moose.went_back; RESET moose.numbered",
+        include_str!("../../../deploy/after-restore.sql")
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    moose_server::db::migrate(&pool).await.unwrap();
+    moose_server::db::after_restore(&pool).await.unwrap();
+
+    let last = last_number(&pool).await;
+    assert!(last >= GIVEN + (1 << 26), "{last}");
+    assert!(tokens().await > tokens_before);
+    let state = async || {
+        let messages: Vec<(i64, i64, i64)> =
+            sqlx::query_as("SELECT space, id, channel FROM messages ORDER BY space, id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let groups: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT space, epoch FROM groups ORDER BY space")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let logs: Vec<i64> = sqlx::query_scalar("SELECT space FROM governance_log ORDER BY space")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let packages: Vec<String> =
+            sqlx::query_scalar("SELECT convert_from(package, 'UTF8') FROM key_packages")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        (messages, groups, logs, packages)
+    };
+    let once = state().await;
+    let (messages, groups, logs, packages) = &once;
+    // Each knows how far numbers went by the place of a deleted message.
+    let own = [(0, 6, 1), (0, last, 0), (1, 7, 1), (1, last, 0)];
+    assert_eq!(*messages, own);
+    assert_eq!(*logs, [0, 1]);
+    assert_eq!(*packages, ["last"]);
+    let [(0, community), (1, conversation)] = groups[..] else {
+        panic!("{groups:?}");
+    };
+    assert!(community > 1 << 20 && conversation == community + 1);
+    let spaces: Vec<i64> = sqlx::query_scalar("SELECT id FROM spaces WHERE id > 0")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(spaces, [1]);
+    moose_server::db::after_restore(&pool).await.unwrap();
+    assert_eq!(state().await, once, "done once");
+    assert_eq!(last_number(&pool).await, last);
 }
 
 /// Copies every table of the database beside it, as a backup.
@@ -831,18 +919,15 @@ async fn put_back(pool: &sqlx::PgPool) {
 }
 
 /// The steps go by the clock, so a backup put back twice gives none out
-/// twice. Space 5 is a conversation hosted here, 6 a replica of one hosted
-/// elsewhere.
+/// twice.
 #[tokio::test]
-async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_moved_on() {
+async fn only_a_database_that_went_back_has_the_steps_of_its_groups_moved_on() {
     let pool = fresh_database().await;
     moose_server::db::after_restore(&pool).await.unwrap();
     sqlx::raw_sql(
-        "INSERT INTO spaces (id, creator, kind, landed, replica) VALUES
-             (5, decode(repeat('00', 32), 'hex'), 2, true, false),
-             (6, decode(repeat('00', 32), 'hex'), 2, false, true);
+        "INSERT INTO spaces (id, creator, kind) VALUES (5, decode(repeat('00', 32), 'hex'), 2);
          INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
-             VALUES (0, 1, 7, 3, 2), (5, 1, 8, 3, 0), (6, 1, 9, 3, 0)",
+             VALUES (0, 1, 7, 3, 2), (5, 1, 8, 3, 0)",
     )
     .execute(&pool)
     .await
@@ -881,7 +966,7 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
     a.and(b).and(c).unwrap();
     let moved = steps().await;
     let further = moved[0].0 - 7;
-    assert_eq!(moved, [(7 + further, 2), (8 + further, 0), (9, 0)]);
+    assert_eq!(moved, [(7 + further, 2), (8 + further, 0)]);
     assert_eq!(further % (1 << 20), 0);
     assert!((before..=minutes()).contains(&(further >> 20)), "{further}");
     moose_server::db::after_restore(&pool).await.unwrap();
@@ -901,7 +986,7 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
                 .unwrap();
         }
         let mut conn = pool.acquire().await.unwrap();
-        let lost = moose_server::db::steps_lost(&mut conn, 0).await.unwrap();
+        let lost = moose_server::db::steps_lost(&mut conn).await.unwrap();
         let lost = lost.expect("steps were lost") as i64;
         assert!((before..=minutes()).contains(&(lost >> 20)), "{lost}");
         assert!(moose_server::db::went_back_lately(&pool).await.unwrap());

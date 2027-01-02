@@ -30,12 +30,10 @@ fn name(pending: &Pending) -> &'static str {
         Pending::CommitPart { .. } => "CommitPart",
         Pending::Commits { .. } => "Commits",
         Pending::ControlRows { .. } => "ControlRows",
-        Pending::CopyHead { .. } => "CopyHead",
         Pending::CreateSpace { .. } => "CreateSpace",
         Pending::Deletions { .. } => "Deletions",
         Pending::DropSet { .. } => "DropSet",
         Pending::Entries { .. } => "Entries",
-        Pending::GatherReports { .. } => "GatherReports",
         Pending::GiveBack { .. } => "GiveBack",
         Pending::Groups { .. } => "Groups",
         Pending::Head { .. } => "Head",
@@ -44,14 +42,11 @@ fn name(pending: &Pending) -> &'static str {
         Pending::HostState { .. } => "HostState",
         Pending::Idle { .. } => "Idle",
         Pending::KeepOpen { .. } => "KeepOpen",
-        Pending::KeepReplica { .. } => "KeepReplica",
         Pending::KeyringClaim { .. } => "KeyringClaim",
         Pending::Lease { .. } => "Lease",
-        Pending::LeaveReport { .. } => "LeaveReport",
         Pending::LeftSegments { .. } => "LeftSegments",
         Pending::LogAhead { .. } => "LogAhead",
         Pending::LostJoin { .. } => "LostJoin",
-        Pending::MoveSpace { .. } => "MoveSpace",
         Pending::Numbers { .. } => "Numbers",
         Pending::OpenSet { .. } => "OpenSet",
         Pending::OwnKeys { .. } => "OwnKeys",
@@ -126,32 +121,6 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::MoveSpace {
-                from: "other.example".into(),
-                space: 1,
-            },
-            Some(Reply::MoveState(Default::default())),
-            false,
-        ),
-        (
-            || Pending::KeepReplica {
-                from: "other.example".into(),
-                space: 1,
-            },
-            Some(Reply::ReplicaState(Default::default())),
-            false,
-        ),
-        (
-            || Pending::GatherReports { since: 1 },
-            Some(Reply::GatheredReports(Default::default())),
-            false,
-        ),
-        (
-            || Pending::LeaveReport,
-            Some(Reply::Ok(Default::default())),
-            false,
-        ),
-        (
             || Pending::KeepOpen,
             Some(Reply::Ok(Default::default())),
             true,
@@ -204,14 +173,6 @@ fn cases() -> Vec<Case> {
         (
             || Pending::Split,
             Some(Reply::Entries(Default::default())),
-            false,
-        ),
-        (
-            || Pending::CopyHead {
-                since: 1,
-                reports: Vec::new(),
-            },
-            Some(Reply::Head(Default::default())),
             false,
         ),
         (

@@ -52,10 +52,6 @@ impl Engine {
             self.fail(None, "Join the community first.");
             return false;
         };
-        if self.is_reading() {
-            self.fail(None, READING);
-            return false;
-        }
         if self.waits_for_names_key(&c, &change) {
             self.fail(None, self.no_names_key());
             return false;
@@ -130,7 +126,6 @@ impl Engine {
             || self.log_differs()
             || self.layout.pending().is_some()
             || self.out.requests.has_unanswered()
-            || (self.is_reading() && !self.changes().is_empty())
         {
             return;
         }
@@ -153,14 +148,6 @@ impl Engine {
         let Some(c) = &self.replay.community else {
             self.changes_mut().push_front(Asked { change, made, of });
             return;
-        };
-        let change = match change {
-            // A move builds on the entry it is signed after.
-            Change::HubMove(m) => Change::HubMove(pb::HubMove {
-                base_sequence: c.head_sequence,
-                ..m
-            }),
-            other => other,
         };
         let binds = only_binds(&change);
         if binds && !self.may_bind() {
@@ -238,8 +225,7 @@ impl Engine {
             | Change::Ban(_)
             | Change::Timeout(_)
             | Change::RevokeInvite(_)
-            | Change::DeleteChannel(_)
-            | Change::ReplicaSet(_) => made.is_none(),
+            | Change::DeleteChannel(_) => made.is_none(),
             Change::SetCommunity(s) => made.is_none() && taken_over::only_closes(s),
             _ => false,
         };
@@ -355,11 +341,7 @@ impl Engine {
 
     /// Settles what is unanswered, the log being whole.
     pub(crate) fn settle_unanswered(&mut self) {
-        if !self.signed_in()
-            || self.fetching_entries()
-            || self.out.requests.submitting()
-            || self.is_reading()
-        {
+        if !self.signed_in() || self.fetching_entries() || self.out.requests.submitting() {
             return;
         }
         let around = Around {

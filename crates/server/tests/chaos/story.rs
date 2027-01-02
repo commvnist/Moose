@@ -74,10 +74,6 @@ pub const ACTS: &[(&str, u64)] = &[
     ("kill", 2),
     ("stop", 1),
     ("nodb", 2),
-    ("apart", 2),
-    ("move", 3),
-    ("gone", 1),
-    ("split", 1),
     ("backup", 3),
     ("restore", 2),
     ("break", 1),
@@ -192,7 +188,7 @@ impl World {
         let all: Vec<usize> = seats
             .iter()
             .filter(|s| s.is_member())
-            .filter_map(|s| s.place)
+            .map(|s| s.place)
             .filter(|&p| !self.places[p].gone)
             .collect();
         if all.contains(&0) && by % 5 < 3 {
@@ -767,150 +763,53 @@ impl World {
                 } else {
                     Cut::After
                 };
-                let host = b as usize % self.hosts.len();
                 self.tell(format!(
                     "{} will lose its connection {how:?} the next ({step})",
                     self.devices[device].name
                 ));
-                self.cut(device, host, how);
+                self.cut(device, how);
             }
             "slow" => {
                 let device = pick(&self.here(), a)?;
-                let host = b as usize % self.hosts.len();
                 self.tell(format!(
                     "{} has a slow network ({step})",
                     self.devices[device].name
                 ));
-                self.devices[device].lines[host].slow_until = super::clock::now_ms() + 500 + c * 20;
+                self.devices[device].line.slow_until = super::clock::now_ms() + 500 + c * 20;
             }
             "days" => {
                 let days = 1 + b % 12;
-                // A server that slept a week tells of no takeover any more:
-                // both sides then go on (docs/other-servers.md).
-                for _ in 0..60 {
-                    if !self.takeovers_untold().await {
-                        break;
-                    }
-                    self.run(10_000).await;
-                }
                 self.tell(format!("{days} days go by ({step})"));
                 self.sleep(Duration::from_secs(days * 86_400)).await;
             }
             "kill" | "stop" => {
-                let host = b as usize % self.hosts.len();
-                self.tell(format!("server {host}: {} ({step})", step.act));
+                self.tell(format!("the server: {} ({step})", step.act));
                 if step.act == "kill" {
-                    self.hosts[host].kill();
+                    self.host.kill();
                 } else {
-                    self.hosts[host].stop().await;
+                    self.host.stop().await;
                 }
                 self.run([0, 200, 3_000, 40_000][c as usize % 4]).await;
-                self.hosts[host].start().await;
-                self.tell(format!("server {host} is back"));
+                self.host.start().await;
+                self.tell(format!("the server is back"));
             }
             "nodb" => {
-                let host = b as usize % self.hosts.len();
-                self.tell(format!("server {host} loses its database ({step})"));
-                self.hosts[host].database.set(false);
+                self.tell(format!("the server loses its database ({step})"));
+                self.host.database.set(false);
                 self.run([20, 500, 4_000, 15_000][c as usize % 4]).await;
-                self.hosts[host].database.set(true);
-                self.tell(format!("server {host} has its database again"));
-            }
-            // The servers can't reach each other.
-            "apart" if self.hosts.len() > 1 => {
-                self.tell(format!("the servers are apart ({step})"));
-                self.join_servers(false);
-                self.run([500, 5_000, 30_000, 120_000][c as usize % 4])
-                    .await;
-                self.join_servers(true);
-                self.tell("the servers reach each other again");
-            }
-            "move" if self.hosts.len() > 1 => {
-                let device = pick(&self.here(), a)?;
-                let seats = &self.devices[device].seats;
-                let all: Vec<usize> = seats
-                    .iter()
-                    .filter(|s| s.is_member())
-                    .filter_map(|s| s.place)
-                    .filter(|&p| p != 0 && !self.places[p].gone)
-                    .collect();
-                let place = pick(&all, b)?;
-                let seat = self.devices[device].online_at(place)?;
-                let (from, _) = seat.hub();
-                self.tell(format!(
-                    "{} moves {place} from {from} ({step})",
-                    self.devices[device].name
-                ));
-                self.move_place(device, place, 1 - from);
-            }
-            // Long enough that its conversations go on without it.
-            "gone" if self.hosts.len() > 1 => {
-                let host = b as usize % self.hosts.len();
-                if a % 2 == 0 {
-                    self.last_words(host).await;
-                }
-                self.tell(format!("server {host} is gone for long ({step})"));
-                self.hosts[host].kill();
-                self.join_servers(true);
-                self.leap = 10_000;
-                self.run((14 + c % 20) * 60_000).await;
-                self.leap = 2_000;
-                self.hosts[host].start().await;
-                self.tell(format!("server {host} is back"));
-            }
-            // The same, after a time apart in which both sides changed who
-            // is in their groups, so that these stand at the same step with
-            // different keys.
-            "split" if self.hosts.len() > 1 => {
-                let host = b as usize % self.hosts.len();
-                // Whoever is still on their way in would neither write nor
-                // fail over, and a copy takes a moment to have them.
-                self.let_everyone_in().await;
-                self.run(30_000).await;
-                self.tell(format!(
-                    "server {host} goes on alone, then is gone ({step})"
-                ));
-                self.last_words(host).await;
-                // Those at home elsewhere hear of nothing more there: a
-                // device that knows of a change its own server lacks can't
-                // take the conversation over.
-                let others: Vec<usize> = (0..self.devices.len())
-                    .filter(|&d| self.people[self.devices[d].person].home != host)
-                    .collect();
-                for &d in &others {
-                    self.devices[d].drop_line(host);
-                    self.devices[d].lines[host].retry_at = u64::MAX;
-                }
-                self.one_more_device(host, a);
-                self.run(3_000).await;
-                self.last_words(host).await;
-                self.hosts[host].kill();
-                for d in others {
-                    self.devices[d].lines[host].retry_at = 0;
-                }
-                self.join_servers(true);
-                self.leap = 10_000;
-                self.run(16 * 60_000).await;
-                self.one_more_device(1 - host, a);
-                self.run((1 + c % 20) * 60_000).await;
-                self.leap = 2_000;
-                self.hosts[host].start().await;
-                self.tell(format!("server {host} is back"));
+                self.host.database.set(true);
+                self.tell(format!("the server has its database again"));
             }
             "backup" => {
-                let host = b as usize % self.hosts.len();
-                self.tell(format!("server {host} is backed up ({step})"));
-                self.back_up(host).await;
+                self.tell(format!("the server is backed up ({step})"));
+                self.back_up().await;
             }
             // The same backup may be put back more than once.
             "restore" => {
-                let host = b as usize % self.hosts.len();
-                if !self.backups.contains_key(&host) {
-                    return None;
-                }
+                self.backup.as_ref()?;
                 let declared = a % 3 > 0;
                 self.tell(format!(
-                    "server {host} is put back to its backup {} ({step})",
+                    "the server is put back to its backup {} ({step})",
                     match declared {
                         true => "by moose restore",
                         false => "as a copy of its disk",
@@ -920,9 +819,8 @@ impl World {
                 let meanwhile = [5_000, 60_000, 600_000][c as usize / 3 % 3];
                 // Whoever knows what the backup lacks comes only once the
                 // server has gone on without that.
-                let late = declared && host == 0 && a % 6 > 2;
-                self.put_back(host, declared, down, meanwhile, late, None)
-                    .await;
+                let late = declared && a % 6 > 2;
+                self.put_back(declared, down, meanwhile, late, None).await;
             }
             // Whoever lost a right since the backup uses it after the restore.
             "foul" => return self.use_a_lost_right(a as usize, b % 2 == 1, c).await,
@@ -962,8 +860,7 @@ impl World {
                 let (mut ordered, mut round) = (0, a as usize);
                 while super::clock::now_ms() < until {
                     for one in &mut gang {
-                        one.open(self.hosts[0].door().unwrap(), &self.hosts[0].domain)
-                            .await;
+                        one.open(self.host.door().unwrap(), &self.host.domain).await;
                         let did = match step.act {
                             "break" => one.breaks(channel, c / 3 % 2 == 1).await,
                             _ => one.takes_out(channel, &victims).await,
@@ -1003,7 +900,7 @@ impl World {
                     gang[i] = Breaker::new(format!("mal{}", self.told.len() + i));
                 }
                 gang[i]
-                    .open(self.hosts[0].door().unwrap(), &self.hosts[0].domain)
+                    .open(self.host.door().unwrap(), &self.host.domain)
                     .await;
                 if gang[i].channels().await.is_some() {
                     break;
@@ -1036,76 +933,19 @@ impl World {
         self.say(device, place, channel, Kind::Text(text), None);
     }
 
-    /// Everyone at hand writes in every conversation `host` has.
-    pub async fn everyone_writes(&mut self, host: usize, when: &str) {
+    /// Everyone at hand writes in every conversation there is.
+    pub async fn everyone_writes(&mut self, when: &str) {
         for device in self.here() {
             for place in 0..self.places.len() {
                 let Some(seat) = self.devices[device].online_at(place) else {
                     continue;
                 };
-                if !seat.is_member() || seat.hub().0 != host {
+                if !seat.is_member() {
                     continue;
                 }
                 let first = seat.engine.text_channels().first().map(|(id, _)| *id);
                 if let Some(channel) = first {
                     self.write_if_allowed(device, place, channel, when);
-                }
-            }
-        }
-        self.run(500).await;
-    }
-
-    /// Someone at home on `host` gets one more device.
-    fn one_more_device(&mut self, host: usize, by: u64) {
-        let homes: Vec<usize> = self
-            .here()
-            .iter()
-            .map(|&d| self.devices[d].person)
-            .filter(|&p| self.people[p].home == host)
-            .collect();
-        if let Some(person) = pick(&homes, by) {
-            let new = self.add_device(person);
-            self.tell(format!(
-                "{} gets {}",
-                self.people[person].name, self.devices[new].name
-            ));
-        }
-    }
-
-    fn join_servers(&self, joined: bool) {
-        for way in self.hosts.iter().flat_map(|h| &h.ways) {
-            way.1.set(joined);
-        }
-    }
-
-    /// Everyone writes in the conversations `host` has, which takes it and
-    /// has no time to give it to the other server.
-    async fn last_words(&mut self, host: usize) {
-        self.join_servers(false);
-        for device in self.here() {
-            for place in 1..self.places.len() {
-                let there = self.devices[device]
-                    .online_at(place)
-                    .is_some_and(|s| s.is_member() && s.hub().0 == host);
-                let channel = self
-                    .view(device, place)
-                    .and_then(|c| c.channels.keys().next().copied());
-                if let (true, Some(channel)) = (there, channel) {
-                    let body = self.next_text();
-                    self.tell(format!(
-                        "{} says {body:?} in {place} {channel}, the last there",
-                        self.devices[device].name
-                    ));
-                    self.say(
-                        device,
-                        place,
-                        channel,
-                        Kind::Text(pb::Text {
-                            body,
-                            ..Default::default()
-                        }),
-                        None,
-                    );
                 }
             }
         }
@@ -1121,7 +961,7 @@ impl World {
             for s in &d.seats {
                 for channel in &s.calls {
                     rooms
-                        .entry((s.place.unwrap(), *channel))
+                        .entry((s.place, *channel))
                         .or_default()
                         .push(d.key.public());
                 }
@@ -1131,7 +971,7 @@ impl World {
             for s in &mut d.seats {
                 for channel in s.calls.clone() {
                     s.engine
-                        .call_room(channel, &rooms[&(s.place.unwrap(), channel)], now);
+                        .call_room(channel, &rooms[&(s.place, channel)], now);
                 }
             }
         }
