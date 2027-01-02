@@ -37,10 +37,9 @@ use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Chang
 use sha2::{Digest, Sha256};
 
 use crate::names::{self, KeyId};
-use crate::permissions::{self, Evaluation, Overwrite, Permissions};
+use crate::permissions::{self, Evaluation, Overwrite, Permissions, Standing, gives_power};
 use moose_crypto::keys::{KeyError, PublicKey, Purpose, Signer, SigningKey};
-use moose_identity::chain::{AccountState, Offer, StepError, WayKind};
-use moose_identity::recovery::RecoveryKey;
+use moose_identity::chain::{AccountState, Offer, StepError};
 
 pub type Hash = [u8; 32];
 /// Roles, categories and channels are named by the sequence number of the
@@ -81,6 +80,10 @@ pub enum EntryError {
     BadSignature,
     #[error("the device that signed this is not, or no longer, one of its account's")]
     UnlistedDevice,
+    #[error("the second signature is not by the author's password or recovery key")]
+    NotAWay,
+    #[error("this takes the author's password or recovery key as well")]
+    NeedsSecond,
     #[error("the entry is not the next one: expected sequence {expected}")]
     WrongSequence { expected: u64 },
     #[error("the entry does not follow the current head")]
@@ -356,9 +359,16 @@ pub struct Community {
     /// The member the owner offers the community to: it is theirs once they
     /// sign a `TakeOver`. Gone when either of them goes.
     pub offered_to: Option<PublicKey>,
-    /// The sequence of the last entry that made an offer or took one back:
-    /// the next [`pb::HandOver`] names it.
+    /// The owner's password or recovery key, whichever approved that offer. It
+    /// stands as long as this key is theirs.
+    offered_by: Option<PublicKey>,
+    /// The sequence of the last entry that made an offer or took one back.
     pub offer_changed: u64,
+    /// The member who may sign a new beginning in the owner's place
+    /// ([`pb::NameDeputy`]). Gone when either of them goes.
+    pub deputy: Option<PublicKey>,
+    /// The sequence of the last entry by which somebody was named, or nobody.
+    pub deputy_changed: u64,
     /// When the owner took the community over, by their `TakeOver`'s own
     /// time; `None` for its founder.
     pub taken_over_at: Option<u64>,
@@ -456,6 +466,7 @@ impl Community {
         if account.device(&key(&entry.device)?).is_none() {
             return Err(EntryError::UnlistedDevice);
         }
+        check_approver(&entry.approver, entry.created_at, &account)?;
         let hash = entry_hash(signed);
         let mut roles = BTreeMap::new();
         roles.insert(
@@ -510,7 +521,10 @@ impl Community {
             automod: Vec::new(),
             owner: author,
             offered_to: None,
+            offered_by: None,
             offer_changed: 0,
+            deputy: None,
+            deputy_changed: 0,
             taken_over_at: None,
             roles,
             role_order: vec![EVERYONE],
@@ -550,12 +564,25 @@ impl Community {
 
     /// Checks that an entry extends the head, that a device of its author's
     /// signed it and that its author was entitled to make it; if so, applies
-    /// it. On error nothing changes.
+    /// it. One that gives power ([`gives_power`]) takes the author's second
+    /// signature too, by what their password and recovery key are at this
+    /// place. On error nothing changes.
     ///
     /// Times (invite expiry, timeouts) are judged by the entry's own
     /// `created_at`, which only has to not go backwards here; the server
     /// refuses to append an entry whose time is far from its own clock.
     pub fn apply(&mut self, signed: &Signed) -> Result<Applied, EntryError> {
+        self.apply_as(signed, false)
+    }
+
+    /// As [`Self::apply`], as though a second signature that is missing were
+    /// there: to see what would become of a change that nobody approved yet.
+    /// Never for an entry that counts.
+    pub fn foresee(&mut self, signed: &Signed) -> Result<Applied, EntryError> {
+        self.apply_as(signed, true)
+    }
+
+    fn apply_as(&mut self, signed: &Signed, foreseen: bool) -> Result<Applied, EntryError> {
         let (entry, author) = open_entry(signed)?;
         if entry.sequence != self.head_sequence + 1 {
             return Err(EntryError::WrongSequence {
@@ -575,8 +602,14 @@ impl Community {
             device: key(&entry.device)?,
             sequence: entry.sequence,
             time: entry.created_at,
+            approver: match entry.approver.is_empty() {
+                true => None,
+                false => Some(key(&entry.approver)?),
+            },
             brings,
         };
+        let unapproved = context.approver.is_none() && !foreseen;
+        let unapproved = unapproved.then(|| (self.standing(None), self.kept(&change)));
         let before = match &change {
             PbChange::Account(c) => self.members.get(&key(&c.account)?),
             _ => None,
@@ -585,6 +618,12 @@ impl Community {
         let narrows = narrows_rights(&change);
         let was_member = self.is_member(&author);
         let effect = self.change(&context, change)?;
+        if let Some((stood, kept)) = unapproved
+            && gives_power(&stood, &self.standing(Some(&stood)))
+        {
+            self.put_back(kept);
+            return Err(EntryError::NeedsSecond);
+        }
         if let Some(before) = before
             && let Some(member) = self.members.get(before.account())
             && !(before.devices().keys()).all(|device| member.account.device(device).is_some())
@@ -785,8 +824,20 @@ struct Context {
     device: PublicKey,
     sequence: u64,
     time: u64,
+    /// The author's password or recovery key, where one signed as well.
+    approver: Option<PublicKey>,
     /// The account that the entry brings ([`Community::brings`]).
     brings: Option<Arc<AccountState>>,
+}
+
+/// Refuses an entry whose second signature is by no way of its author's
+/// `account` as it is at the entry's time, `at`.
+fn check_approver(approver: &[u8], at: u64, account: &AccountState) -> Result<(), EntryError> {
+    if approver.is_empty() {
+        return Ok(());
+    }
+    let way = account.which_way(&key(approver)?, at);
+    way.map(|_| ()).ok_or(EntryError::NotAWay)
 }
 
 /// The account of `author` that `steps`, a whole chain, begin or bring up to
@@ -819,6 +870,7 @@ pub mod beginning;
 mod benchmark;
 mod entry;
 mod fresh;
+mod grave;
 mod hidden;
 mod later_fields;
 mod lengths;

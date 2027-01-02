@@ -110,11 +110,6 @@ impl Community {
                             "only a member who isn't a bot or timed out can own the community",
                         ));
                     }
-                    if !self.offer_stands(&author, to, c.offer_order.as_ref(), entry.created_at) {
-                        return Err(EntryError::Invalid(
-                            "the owner's recovery key must sign the offer as it stands now",
-                        ));
-                    }
                     if self.offered_to == key(to).ok() {
                         return Err(EntryError::Invalid("the offer changes nothing"));
                     }
@@ -322,13 +317,15 @@ impl Community {
     }
 
     /// Whether `author` may make `change` next, at `time`, and isn't timed
-    /// out.
+    /// out. Whether it takes their second signature, [`Self::needs_second`]
+    /// says.
     pub fn takes_from(&self, author: &PublicKey, change: &PbChange, time: u64) -> bool {
         self.with_change(author, change, time).is_ok()
             && self.check_timeout(author, time, Some(change)).is_ok()
     }
 
-    /// This state after `change` by `author`, made next at `time`.
+    /// This state after `change` by `author`, made next at `time`, whatever
+    /// signatures it takes.
     pub(super) fn with_change(
         &self,
         author: &PublicKey,
@@ -342,6 +339,7 @@ impl Community {
             device: *author,
             sequence: self.head_sequence + 1,
             time,
+            approver: None,
             brings: self.brings(author, change, time)?,
         };
         after.change(&context, change.clone())?;

@@ -42,6 +42,8 @@ pub enum Lacked {
     Owner,
     /// It is offered there to somebody it was no longer offered to here.
     Offer(PublicKey),
+    /// The owner's deputy there is so no longer here.
+    Deputy(PublicKey),
     Invite(Hash),
     /// Anybody may join there.
     Joining,
@@ -72,6 +74,17 @@ impl Community {
         self.ways_in_lacked_by(theirs, base, now, &mut lacks);
         self.settings_lacked_by(theirs, base, &mut lacks);
         lacks
+    }
+
+    /// What makes the deputy in `next`, another record of this log, whom this one
+    /// has: nobody, where they can't be it there.
+    pub(super) fn deputy_there(&self, next: &Self) -> pb::NameDeputy {
+        let here = self
+            .deputy
+            .filter(|who| next.may_own(who, next.head_time) && next.deputy != Some(*who));
+        pb::NameDeputy {
+            member: here.map(|who| who.to_vec()).unwrap_or_default(),
+        }
     }
 
     /// Whether `who` is a member here or ever was, or is banned.
@@ -330,6 +343,16 @@ impl Community {
                 what: Lacked::Offer(to),
                 there: Some(to),
                 again: Some(again),
+            });
+        }
+        if let Some(who) = theirs.deputy
+            && base.deputy == Some(who)
+            && self.deputy != Some(who)
+        {
+            lacks.push(Lack {
+                what: Lacked::Deputy(who),
+                there: Some(who),
+                again: Some(PbChange::Deputy(self.deputy_there(theirs))),
             });
         }
     }
