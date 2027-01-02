@@ -1,16 +1,11 @@
 //! The chain of an account's steps, as others hand it over.
 
-use std::collections::BTreeMap;
-use std::sync::OnceLock;
-
-use moose_crypto::keys::{PublicKey, Purpose, SigningKey};
-use moose_identity::chain::{
-    AccountState, MAX_DEVICES, Offer, WayKind, consent, step_hash, way_proof,
-};
+use moose_crypto::keys::{PublicKey, Purpose};
+use moose_identity::chain::{AccountState, MAX_DEVICES, Offer, WayKind, step_hash};
 use moose_proto::Message;
 use moose_proto::v1::{AccountStep, Signed};
 
-use crate::people::people;
+use crate::people;
 use crate::reach::{reached, read};
 use crate::records::Records;
 
@@ -23,61 +18,38 @@ pub const OTHER: u8 = 1;
 pub const SIGNED: u8 = 2;
 const KINDS: u8 = 3;
 
-/// Every key an input may name, by its public half.
-fn holders() -> &'static BTreeMap<Vec<u8>, SigningKey> {
-    static HOLDERS: OnceLock<BTreeMap<Vec<u8>, SigningKey>> = OnceLock::new();
-    HOLDERS.get_or_init(|| {
-        let all = people().iter().flat_map(|p| {
-            let same = |key: &SigningKey| SigningKey::from_seed(&key.to_seed());
-            [
-                same(&p.key),
-                same(&p.device),
-                p.recovery.signing_key(),
-                p.next_recovery.signing_key(),
-            ]
-        });
-        all.map(|key| (key.public().to_vec(), key)).collect()
-    })
+fn body(signed: &Signed) -> AccountStep {
+    AccountStep::decode(signed.body.as_slice()).expect("it was read")
 }
 
-/// The step in `body` as its signers would send it: what an input can't hold,
-/// its place in the chain and the signatures, is filled in where it is empty.
-fn sign(body: &[u8], before: Option<&AccountState>) -> Option<Signed> {
-    let mut step = AccountStep::decode(body).ok()?;
-    if let Some(before) = before
-        && step.previous.is_empty()
-    {
-        step.previous = before.head().to_vec();
-        step.number = before.number() + 1;
-    }
-    if let Ok(account) = PublicKey::from_bytes(&step.account) {
-        for add in step.add.iter_mut().filter(|add| add.consent.is_empty()) {
-            if let Some(key) = holders().get(&add.key) {
-                add.consent = consent(&account, key);
-            }
-        }
-        for (way, kind) in [
-            (&mut step.password, WayKind::Password),
-            (&mut step.recovery, WayKind::Recovery),
-        ] {
-            if let Some(way) = way
-                && way.proof.is_empty()
-                && let Some(key) = holders().get(&way.key)
-            {
-                way.proof = way_proof(&account, kind, step.number, &step.previous, key);
-            }
-        }
-    }
-    let signer = holders().get(&step.signer)?;
-    let signed = signer.sign(Purpose::AccountStep, step.encode_to_vec());
-    match holders().get(&step.approver) {
-        Some(way) => way.sign_second(Purpose::AccountStep, signed),
-        None => Some(signed),
-    }
+/// The devices that one which stayed took off: each by a renewal.
+pub fn taken_off(state: &AccountState) -> Vec<PublicKey> {
+    let steps = state.steps().iter().map(|signed| body(signed));
+    let renewals = steps.filter(|step| step.secrets.is_some());
+    let removed = renewals.flat_map(|step| step.remove);
+    removed
+        .map(|key| PublicKey::from_bytes(&key).expect("it was listed"))
+        .collect()
 }
 
-fn whole(state: &AccountState) -> Vec<Signed> {
-    state.steps().iter().map(|s| Signed::clone(s)).collect()
+/// `after` is what `before` became by steps others offered: it goes on from
+/// there or takes its place, and no device that was taken off is back.
+pub fn moved(before: &AccountState, after: &AccountState) {
+    match before.offer_all(after) {
+        Ok(Offer::Known) => {
+            assert_eq!(before.head(), after.head(), "an account went back");
+        }
+        Ok(Offer::Newer(next) | Offer::Replaces(next)) => {
+            assert_eq!(next.head(), after.head());
+        }
+        other => panic!("an account went another way: {other:?}"),
+    }
+    for device in taken_off(before) {
+        assert!(
+            after.device(&device).is_none(),
+            "a device taken off is back"
+        );
+    }
 }
 
 /// Each record is one more step of one of two chains.
@@ -87,15 +59,21 @@ pub fn chain(data: &[u8]) {
         let kind = tag % KINDS;
         if kind == SIGNED {
             let signed = Signed::decode(bytes).unwrap_or_default();
-            let _ = AccountState::begin(&signed);
-            if let Some(state) = &chains[0] {
-                let _ = state.apply(&signed);
-                let _ = state.offer(&[signed]);
+            let begun = read("read as it is", AccountState::begin(&signed));
+            match &chains[0] {
+                Some(state) => {
+                    if let Ok(after) = state.apply(&signed) {
+                        follows(state, &after, &signed);
+                        reached("taken as it is");
+                    }
+                    let _ = state.offer(&[signed]);
+                }
+                None => chains[0] = begun.ok(),
             }
             continue;
         }
         let at = usize::from(kind == OTHER);
-        let Some(signed) = sign(bytes, chains[at].as_ref()) else {
+        let Some(signed) = people::step(bytes, chains[at].as_ref()) else {
             continue;
         };
         let after = match &chains[at] {
@@ -111,27 +89,57 @@ pub fn chain(data: &[u8]) {
         let Ok(after) = after else { continue };
         chains[at] = Some(after);
     }
-    let [Some(one), Some(other)] = &chains else {
-        return;
+    if let [Some(one), Some(other)] = &chains {
+        meet(one, other);
+    }
+}
+
+/// Two who hold another chain each are shown the other's.
+fn meet(one: &AccountState, other: &AccountState) {
+    let common = one.steps().iter().zip(other.steps());
+    let common = common.take_while(|(a, b)| a.body == b.body).count();
+    let renewed = |state: &AccountState| {
+        let after = &state.steps()[common..];
+        after.iter().any(|s| body(s).secrets.is_some())
     };
-    let (a, b) = (one.offer(&whole(other)), other.offer(&whole(one)));
-    let replaces = |offer: &Result<Offer, _>| matches!(offer, Ok(Offer::Replaces(_)));
-    assert!(!(replaces(&a) && replaces(&b)), "each takes the other's");
-    for (offer, offered) in [(a, other), (b, one)] {
+    for (held, offered) in [(one, other), (other, one)] {
+        let offer = held.offer(&offered.signed());
+        assert_eq!(held.offer_all(offered), offer);
+        // Without the steps both have it is the same offer.
+        if common > 0 {
+            assert_eq!(held.offer(&offered.signed_after(common)), offer);
+        }
+        let Ok(offer) = offer else {
+            assert_eq!(common, 0, "a chain that stands was refused");
+            continue;
+        };
+        assert!(common > 0, "a chain that begins otherwise was taken");
+        let (goes_on, parted) = (common < offered.steps().len(), common < held.steps().len());
+        // Whoever holds either ends with the one that was renewed after the
+        // parting, if one alone was.
+        let wins = renewed(offered) && !renewed(held);
         match offer {
-            Ok(Offer::Newer(taken)) => {
+            Offer::Known => assert!(!goes_on),
+            Offer::Newer(taken) => {
                 reached("newer");
-                assert_eq!(taken, *offered);
+                assert!(goes_on && !parted);
+                assert_eq!(taken.head(), offered.head());
+                assert_eq!(taken.devices(), offered.devices());
+                moved(held, &taken);
             }
-            Ok(Offer::Replaces(taken)) => {
+            Offer::Replaces(taken) => {
                 reached("replaces");
+                assert!(goes_on && parted && wins, "the wrong chain won");
                 // The steps both have are kept as they were held, so only a
                 // signature may differ.
                 assert_eq!(taken.head(), offered.head());
                 assert_eq!(taken.devices(), offered.devices());
+                moved(held, &taken);
             }
-            Ok(Offer::Parted) => reached("parted"),
-            _ => {}
+            Offer::Parted => {
+                reached("parted");
+                assert!(goes_on && parted && !wins, "the right chain lost");
+            }
         }
     }
 }
@@ -141,28 +149,62 @@ fn follows(before: &AccountState, after: &AccountState, signed: &Signed) {
     reached("step");
     assert_eq!(after.number(), before.number() + 1);
     assert_eq!(*after.head(), step_hash(&signed.body));
+    assert!(after.reaches(before.number(), before.head()));
     assert!(after.made_at() >= before.made_at());
     assert!(after.devices().len() <= MAX_DEVICES);
+    assert_eq!(after.is_bot(), before.is_bot());
     let at = after.made_at();
+    let ways = [WayKind::Password, WayKind::Recovery];
     let way = |state: &AccountState, kind| state.way(kind, at);
+    for kind in ways {
+        let key = way(after, kind);
+        assert_eq!(key.is_none(), after.is_bot());
+        assert_eq!(key.and_then(|k| after.which_way(&k, at)), key.map(|_| kind));
+    }
     let renewed = after.secrets() != before.secrets();
     let password = way(after, WayKind::Password) != way(before, WayKind::Password);
     assert_eq!(renewed, password, "half a renewal");
     let recovery = way(after, WayKind::Recovery) != way(before, WayKind::Recovery);
-    let gone = before
-        .devices()
-        .keys()
-        .filter(|key| after.device(key).is_none());
-    let gone: Vec<_> = gone.map(|key| key.to_vec()).collect();
-    let step = AccountStep::decode(signed.body.as_slice()).expect("it was read");
-    if recovery || !gone.is_empty() && gone != [step.signer] {
+    let step = body(signed);
+    let listed = before.devices().keys();
+    let gone: Vec<_> = listed.filter(|k| after.device(k).is_none()).collect();
+    if recovery || !gone.is_empty() && gone.iter().any(|k| k.as_bytes()[..] != step.signer) {
         assert!(renewed, "a device left without a renewal");
+    }
+    for device in gone {
+        assert!(after.was_device(device));
+        assert_eq!(after.removed_at(device), Some(at));
     }
     if renewed {
         reached("renewed");
         assert!(!signed.second.is_empty(), "a device renewed alone");
+        assert!(!after.owes_renewal());
     }
-    assert_eq!(before.offer(&whole(after)), Ok(Offer::Newer(after.clone())));
-    assert_eq!(after.offer(&whole(before)), Ok(Offer::Known));
-    assert_eq!(AccountState::replay(&whole(after)).as_ref(), Ok(after));
+    // One that left stays away, however it went.
+    for device in before.devices_ever().filter(|k| before.device(k).is_none()) {
+        assert!(after.device(device).is_none(), "a device that left is back");
+        assert!(after.was_device(device));
+    }
+    for device in after.devices_ever() {
+        let others = after.let_in_by(device);
+        assert!(!others.contains(device));
+        assert!(others.iter().all(|k| after.device(k).is_some()));
+    }
+    // The new device agreed to this account and no other.
+    for device in after
+        .devices()
+        .keys()
+        .filter(|k| before.device(k).is_none())
+    {
+        let agreed = Signed {
+            body: [after.account().to_vec(), device.to_vec()].concat(),
+            signature: step.add[0].consent.clone(),
+            second: Vec::new(),
+        };
+        assert!(device.verify(Purpose::DeviceConsent, &agreed).is_ok());
+    }
+    let steps = after.signed();
+    assert_eq!(before.offer(&steps), Ok(Offer::Newer(after.clone())));
+    assert_eq!(after.offer(&before.signed()), Ok(Offer::Known));
+    assert_eq!(AccountState::replay(&steps).as_ref(), Ok(after));
 }

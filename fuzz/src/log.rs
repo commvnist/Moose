@@ -1,18 +1,20 @@
 //! Entries of a community's log.
 
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use moose_crypto::keys::PublicKey;
+use moose_crypto::keys::{PublicKey, Signer};
 use moose_e2ee::names::{self, Field, NamesKey, NamesKeys};
 use moose_log::community::{
-    Community, EntryError, check_lengths, invite_code_hash, invite_code_key, invite_proof,
-    sign_entry, sign_entry_with,
+    Community, EntryError, check_lengths, decode_entry, invite_code_hash, invite_code_key,
+    invite_proof, sign_entry, sign_entry_with,
 };
 use moose_log::permissions::Permissions;
 use moose_proto::Message;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, Signed};
 
+use crate::chain;
 use crate::people::{self, BOT, PEOPLE, Person, people};
 use crate::reach::{reached, variant};
 use crate::records::{Records, push};
@@ -37,7 +39,7 @@ impl Log {
         let owner = &people()[0];
         let change = Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: Some(owner.signed_document(1)),
+            steps: owner.steps(),
             kind: kind as i32,
             ..Default::default()
         });
@@ -50,9 +52,14 @@ impl Log {
         }
     }
 
-    fn sign(&self, who: &Person, change: Change, names_key: Option<pb::NamesKeyStep>) -> Signed {
+    fn sign(
+        &self,
+        signer: Signer<'_>,
+        change: Change,
+        names_key: Option<pb::NamesKeyStep>,
+    ) -> Signed {
         sign_entry_with(
-            who.signer(),
+            signer,
             self.state.head_sequence + 1,
             Some(self.state.head_hash),
             self.time,
@@ -64,8 +71,9 @@ impl Log {
     /// Adds a change that must stand and gives its entry's sequence.
     pub fn by(&mut self, who: usize, mut change: Change) -> u64 {
         self.time += 10;
-        complete(&self.state, &mut change);
-        let signed = self.sign(&people()[who], change, None);
+        let who = &people()[who];
+        self.complete(who, &mut change);
+        let signed = self.sign(who.signer(), change, None);
         if let Err(e) = self.state.apply(&signed) {
             panic!("the change is refused: {e}");
         }
@@ -74,14 +82,67 @@ impl Log {
     }
 
     /// The change `bytes` hold, signed on this log as it stands: who makes it
-    /// and how much later is in the record's tag.
+    /// and how much later is in the record's tag. Their own device signs it
+    /// unless it names another.
     pub fn next(&mut self, tag: u8, bytes: &[u8]) -> Option<Signed> {
         let entry = pb::CommunityEntry::decode(bytes).ok()?;
         let (mut change, mut step) = (entry.change?, entry.names_key);
         step.iter_mut().for_each(complete_step);
         self.time += LATER[usize::from(tag) / PEOPLE % LATER.len()];
-        complete(&self.state, &mut change);
-        Some(self.sign(&people()[usize::from(tag) % PEOPLE], change, step))
+        let who = &people()[usize::from(tag) % PEOPLE];
+        self.complete(who, &mut change);
+        let signer = Signer {
+            account: who.public(),
+            device: people::holder(&entry.device).unwrap_or(&who.device),
+        };
+        Some(self.sign(signer, change, step))
+    }
+
+    /// Fills in what no input could hold of a change by `author`: signatures,
+    /// proofs, and the hashes they stand on.
+    fn complete(&self, author: &Person, change: &mut Change) {
+        let state = &self.state;
+        match change {
+            Change::Found(c) => people::steps(&mut c.steps, None),
+            Change::Account(c) => {
+                let held = PublicKey::from_bytes(&c.account);
+                let held = held.ok().and_then(|who| state.account(&who));
+                people::steps(&mut c.steps, held.map(|held| &**held));
+            }
+            Change::AddBot(c) => c.card.iter_mut().for_each(people::card),
+            Change::EditBot(c) => c.card.iter_mut().for_each(people::card),
+            Change::Join(c) => {
+                people::steps(&mut c.steps, None);
+                if c.code_proof.len() == 1 {
+                    let joiner = author.public();
+                    c.code_proof =
+                        invite_proof(PROVEN_CODE, &state.root_hash, &joiner, &state.head_hash);
+                }
+            }
+            Change::SetCommunity(c) => {
+                c.names_key_id.iter_mut().for_each(|id| {
+                    known_key(id);
+                });
+                if let (Some(order), Some(to)) = (&mut c.offer_order, &c.offer_to) {
+                    let owner = people::person(state.owner.as_bytes());
+                    let to = PublicKey::from_bytes(to);
+                    let offer = |owner: &Person, to| {
+                        let keys = [&owner.recovery, &owner.next_recovery];
+                        keys.into_iter()
+                            .find_map(|key| state.offer(key, to, self.time))
+                    };
+                    if order.body.is_empty()
+                        && let (Some(owner), Ok(to)) = (owner, to)
+                        && let Some(offer) = offer(owner, &to)
+                    {
+                        *order = offer.offer_order.expect("an offer carries its order");
+                    } else {
+                        people::hand_over(order);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -164,8 +225,8 @@ pub fn join(who: usize, code: &[u8]) -> Change {
     let proven = code == PROVEN_CODE;
     Change::Join(pb::Join {
         invite_code: if proven { vec![] } else { code.to_vec() },
-        identity_document: Some(people::unsigned(&people()[who].document(1))),
-        // A single byte stands for the proof, which `complete` makes.
+        steps: vec![people::unsigned(&people()[who].first_step())],
+        // A single byte stands for the proof, which is made as it is signed.
         code_proof: if proven { vec![0] } else { vec![] },
         code_hash: if proven {
             invite_code_hash(code).to_vec()
@@ -188,7 +249,7 @@ fn admit_all(log: &mut Log) {
 
 pub fn bot_card(commands: Vec<pb::BotCommand>) -> Signed {
     people::unsigned(&pb::BotCard {
-        identity_document: Some(people::unsigned(&people()[BOT].document(1))),
+        steps: vec![people::unsigned(&people()[BOT].first_step())],
         name: "Helper".into(),
         command_key: vec![9; 32],
         commands,
@@ -327,75 +388,26 @@ pub fn complete_step(step: &mut pb::NamesKeyStep) {
     }
 }
 
-/// Fills in what no input could hold: signatures, proofs, and the hashes
-/// they stand on.
-fn complete(state: &Community, change: &mut Change) {
-    match change {
-        Change::Found(c) => c.owner_document.iter_mut().for_each(people::document),
-        Change::UpdateIdentity(c) => c.document.iter_mut().for_each(people::document),
-        Change::RotateIdentity(c) => {
-            c.statement.iter_mut().for_each(people::rotation);
-            c.new_document.iter_mut().for_each(people::document);
-        }
-        Change::ChangeRecovery(c) => c.statement.iter_mut().for_each(people::recovery_change),
-        Change::AddBot(c) => c.card.iter_mut().for_each(people::card),
-        Change::EditBot(c) => c.card.iter_mut().for_each(people::card),
-        Change::Join(c) => {
-            c.identity_document.iter_mut().for_each(people::document);
-            let joiner = c.identity_document.as_ref().and_then(|d| {
-                let body = pb::IdentityDocument::decode(d.body.as_slice()).ok()?;
-                Some(people::person(&body.identity_key)?.key.public())
-            });
-            if c.code_proof.len() == 1
-                && let Some(joiner) = joiner
-            {
-                c.code_proof =
-                    invite_proof(PROVEN_CODE, &state.root_hash, &joiner, &state.head_hash);
-            }
-        }
-        Change::SetCommunity(c) => {
-            c.names_key_id.iter_mut().for_each(|id| {
-                known_key(id);
-            });
-            if let (Some(order), Some(to)) = (&mut c.offer_order, &c.offer_to) {
-                let owner = people::person(state.owner.as_bytes());
-                let to = PublicKey::from_bytes(to);
-                if order.body.is_empty()
-                    && let (Some(owner), Ok(to)) = (owner, to)
-                    && let Some(offer) = state.offer(&owner.recovery, &to)
-                {
-                    *order = offer.offer_order.expect("an offer carries its order");
-                } else {
-                    people::hand_over(order);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 /// How far each change's time is after the one before, by its author's byte.
 const LATER: [u64; 8] = [0, 1, 60, 700, 4_000, 90_000, 700_000, 40_000_000];
 
 /// An input for [`entry`]: `changes` on the fixed log `which`, each with who
 /// makes it and how much later ([`LATER`]).
 pub fn input(which: u8, changes: &[(usize, usize, Change)]) -> Vec<u8> {
-    let changes = changes.iter().cloned();
-    let changes: Vec<_> = changes
-        .map(|(who, later, c)| (who, later, c, None))
-        .collect();
-    naming(which, &changes)
+    let entry = |change: &Change| pb::CommunityEntry {
+        change: Some(change.clone()),
+        ..Default::default()
+    };
+    let entries = changes
+        .iter()
+        .map(|(who, later, c)| (*who, *later, entry(c)));
+    saying(which, &entries.collect::<Vec<_>>())
 }
 
-/// The same, with the names key each entry names.
-pub fn naming(which: u8, changes: &[Naming]) -> Vec<u8> {
+/// The same, with what else each entry says.
+pub fn saying(which: u8, entries: &[(usize, usize, pb::CommunityEntry)]) -> Vec<u8> {
     let mut out = vec![which];
-    for (who, later, change, names_key) in changes {
-        let entry = pb::CommunityEntry {
-            change: Some(change.clone()),
-            names_key: names_key.clone(),
-            ..Default::default()
-        };
+    for (who, later, entry) in entries {
         push(
             &mut out,
             (later * PEOPLE + who) as u8,
@@ -404,9 +416,6 @@ pub fn naming(which: u8, changes: &[Naming]) -> Vec<u8> {
     }
     out
 }
-
-/// Who, how much later, what, and the names key it names.
-pub type Naming = (usize, usize, Change, Option<pb::NamesKeyStep>);
 
 pub fn same(a: &Community, b: &Community) -> bool {
     format!("{a:?}") == format!("{b:?}")
@@ -463,7 +472,7 @@ pub fn take(log: &mut Log, signed: Signed) -> Result<(), EntryError> {
     let before = log.state.clone();
     let new = log.state.check_new(&signed);
     // Either costs what the rest does together, so they take turns.
-    let [first, second] = [0, 1].map(|n: usize| people()[n].key.public());
+    let [first, second] = [0, 1].map(|n: usize| people()[n].public());
     let _ = if signed.body.len().is_multiple_of(2) {
         log.state.check_relayed(&signed, &first).map(|_| ())
     } else {
@@ -475,6 +484,7 @@ pub fn take(log: &mut Log, signed: Signed) -> Result<(), EntryError> {
         changed = entry.change.as_ref().map(variant).unwrap_or_default();
     }
     log.state.apply(&signed)?;
+    speaks_for_its_author(&before, &log.state, &signed);
     if new.is_ok() {
         opens_nothing_unseen(&before, &log.state, &signed, log.time);
     }
@@ -483,6 +493,40 @@ pub fn take(log: &mut Log, signed: Signed) -> Result<(), EntryError> {
         reached(changed);
     }
     new
+}
+
+/// An entry that stands is by a device that its author's chain lists, before
+/// it or with the steps it brings, and accounts go on by steps alone.
+fn speaks_for_its_author(before: &Community, after: &Community, signed: &Signed) {
+    let entry = decode_entry(&signed.body).expect("it was read");
+    let key = |bytes: &[u8]| PublicKey::from_bytes(bytes).expect("it was read");
+    let (author, device) = (key(&entry.author), key(&entry.device));
+    let own = match &entry.change {
+        Some(Change::Join(_)) => true,
+        Some(Change::Account(c)) => c.account == entry.author,
+        _ => false,
+    };
+    let at = if own { after } else { before };
+    assert!(at.lists_device(&author, &device), "by nobody's device");
+    for who in people() {
+        let who = who.public();
+        let (Some(was), Some(is)) = (before.account(&who), after.account(&who)) else {
+            continue;
+        };
+        if was.head() != is.head() {
+            reached("an account moved");
+            chain::moved(was, is);
+            assert!(is.devices().keys().all(|d| after.ever_listed(&who, d)));
+        }
+    }
+    // A device is one member's.
+    let listed = after.members.values().map(|m| m.account.devices().len());
+    let apart: BTreeSet<_> = after
+        .members
+        .values()
+        .flat_map(|m| m.account.devices().keys())
+        .collect();
+    assert_eq!(listed.sum::<usize>(), apart.len(), "two have one device");
 }
 
 /// The community with a channel in each category that follows it, so that

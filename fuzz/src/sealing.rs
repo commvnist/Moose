@@ -21,6 +21,15 @@ pub fn with_nonce(key: &[u8; 32], aad: &[u8], msg: &[u8]) -> Vec<u8> {
     [&NONCE[..], &sealed(key, aad, msg)].concat()
 }
 
+/// A key made from `secret` for the use `label` names.
+pub fn derived(secret: &[u8; 32], label: &[u8]) -> [u8; 32] {
+    let mut key = [0; 32];
+    Hkdf::<Sha256>::new(None, secret)
+        .expand(label, &mut key)
+        .expect("32 bytes is a valid HKDF length");
+    key
+}
+
 pub fn public(secret: &[u8; 32]) -> [u8; 32] {
     *PublicKey::from(&StaticSecret::from(*secret)).as_bytes()
 }

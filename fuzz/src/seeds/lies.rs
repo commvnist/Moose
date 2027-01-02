@@ -6,17 +6,17 @@ use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::content::Kind;
 use moose_proto::v1::member_status::State;
 use moose_proto::v1::response::Result as Answer;
-use moose_proto::v1::{self as pb, Signed, set_overwrite};
+use moose_proto::v1::{self as pb, AccountStep, Signed, set_overwrite};
 
-use super::engine::{change, error, message, text, with};
+use super::engine::{change, error, message, steps, text, with};
 use super::messages::holding;
 use super::{Seeds, input};
 use crate::engine::{
     ACT, AGAIN, AUTOMATIC, CHANGE, CHOSEN, CONTROL, HIDDEN, JOINING, KEPT, KINDS, LATER, LIVE,
-    MEMBER, OTHER, REPORT, SETTLE, STATUS, TALKING, WITH, WRITE,
+    MEMBER, OTHER, REPORT, SETTLE, STATUS, STEPS, WITH, WRITE,
 };
-use crate::log::{SHOWN_CODE, ids, join};
-use crate::people::people;
+use crate::log::{SHOWN_CODE, bot_card, ids, join};
+use crate::people::{BOT, people, unsigned};
 
 type Record = (u8, Vec<u8>);
 
@@ -157,12 +157,25 @@ pub fn lies() -> Seeds {
         roles: vec![ids().managers, ids().helpers],
     });
     let let_in = set_overwrite::Subject::Member(people()[3].id());
-    let moved = Change::HubMove(pb::HubMove {
-        to_domain: "other.example".into(),
-        space: 6,
-        reason: pb::MoveReason::Manual as i32,
-        ..Default::default()
+    // Whether it takes bots is for the server alone.
+    let bot = Change::EditBot(pb::EditBot {
+        bot: people()[BOT].id(),
+        card: Some(bot_card(vec![])),
+        grants: vec![],
     });
+    // The server lists an account's steps one way, the log another.
+    let called = |who: usize, name: &str| AccountStep {
+        display_name: name.into(),
+        ..people()[who].next_step(&people()[who].device)
+    };
+    let logged = |who: usize, name: &str| {
+        let mut named = [unsigned(&called(who, name))];
+        crate::people::steps(&mut named, Some(people()[who].chain()));
+        Change::Account(pb::Account {
+            account: people()[who].id(),
+            steps: [people()[who].steps(), named.to_vec()].concat(),
+        })
+    };
     let retried = [later(3), settle(), later(3), settle(), later(3), settle()];
     vec![
         (
@@ -229,7 +242,7 @@ pub fn lies() -> Seeds {
         ),
         (
             "may be refused",
-            told(TALKING, &[hidden(1, moved)], &retried[..2]),
+            told(MEMBER, &[hidden(1, bot)], &retried[..2]),
         ),
         (
             "too far ahead",
@@ -364,6 +377,23 @@ pub fn lies() -> Seeds {
                     wants_entries(1, u64::MAX),
                     settle(),
                     later(3),
+                    settle(),
+                ],
+            ),
+        ),
+        (
+            "accounts part",
+            input(
+                &[MEMBER],
+                &[
+                    settle(),
+                    by(0, logged(0, "One")),
+                    steps(0, STEPS, &[called(0, "Two")]),
+                    // The log goes another way than the server did.
+                    steps(2, STEPS, &[called(2, "One")]),
+                    by(0, logged(2, "Two")),
+                    settle(),
+                    again(),
                     settle(),
                 ],
             ),

@@ -8,7 +8,6 @@ pub mod chain;
 pub mod engine;
 pub mod group;
 pub mod hub;
-pub mod identities;
 pub mod items;
 pub mod log;
 pub mod messages;

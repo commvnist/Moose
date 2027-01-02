@@ -9,8 +9,7 @@ use moose_proto::Message;
 use moose_proto::v1 as pb;
 use moose_server::{delivery, fuzzing};
 
-use crate::items::signed_item;
-use crate::people::{self, Person, people};
+use crate::people;
 use crate::reach::reached;
 use crate::records::Records;
 use crate::server::NOW;
@@ -35,12 +34,6 @@ pub const KINDS: u8 = 8;
 
 pub const NONCE: [u8; 32] = [1; 32];
 pub const HERE: &str = "home.example";
-
-fn by_device(key: &[u8]) -> Option<&'static Person> {
-    people()
-        .iter()
-        .find(|p| p.device.public().as_bytes() == key)
-}
 
 pub fn requests(data: &[u8]) {
     for (tag, bytes) in Records(data).take(8) {
@@ -80,7 +73,7 @@ pub fn requests(data: &[u8]) {
                 }
             }
             ITEM => {
-                let item = B64.encode(signed_item(bytes).encode_to_vec());
+                let item = B64.encode(people::item(bytes).encode_to_vec());
                 let post = serde_json::json!({ "item": item }).to_string();
                 if fuzzing::inbox_post(post.as_bytes(), NOW).is_some() {
                     reached("inbox post");
@@ -115,14 +108,16 @@ fn sign_in(bytes: &[u8]) {
     let Ok(mut auth) = pb::Auth::decode(bytes) else {
         return;
     };
-    auth.identity_document.iter_mut().for_each(people::document);
-    if let (Some(who), Some(challenge)) =
-        (by_device(&auth.device_key), &mut auth.challenge_signature)
-    {
+    people::steps(&mut auth.steps, None);
+    if let (Some(device), Some(challenge)) = (
+        people::holder(&auth.device_key),
+        &mut auth.challenge_signature,
+    ) {
         let said = std::mem::take(&mut challenge.body);
-        *challenge = who.device.sign(Purpose::LoginChallenge, said);
+        *challenge = device.sign(Purpose::LoginChallenge, said);
     }
-    if let Some((_, device)) = fuzzing::login(HERE, &NONCE, &auth) {
+    if let Some((account, device)) = fuzzing::login(HERE, &NONCE, &auth) {
+        assert_eq!(account.to_vec(), auth.account);
         assert_eq!(device.to_vec(), auth.device_key);
         reached("sign-in");
         for (here, nonce) in [(HERE, [2; 32]), ("other.example", NONCE)] {

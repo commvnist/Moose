@@ -4,7 +4,7 @@ use std::cell::RefCell;
 
 use moose_client::{library, mentions, rich};
 use moose_crypto::keys::Purpose;
-use moose_e2ee::encryption::{EncryptionError, Opened, key_commitment, verify_sealed};
+use moose_e2ee::encryption::{EncryptionError, Opened, Readers, key_commitment, verify_sealed};
 use moose_log::gossip::Heard;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb};
@@ -22,20 +22,19 @@ fn small<R>(use_it: impl FnOnce(&mut Small) -> R) -> R {
     SMALL.with_borrow_mut(use_it)
 }
 
-/// A `Sealed` with what `who` leaves out: where it was sent, the certificate
-/// and the signatures. A commitment of one byte stands for that of `key`.
+/// A `Sealed` with what `who` leaves out: where it was sent, their account and
+/// device and its signature. A commitment of one byte stands for that of `key`.
 pub fn signed(who: &Person, place: (u64, u64), key: &[u8; 32], bytes: &[u8]) -> Vec<u8> {
     let Ok(mut all) = pb::Sealed::decode(bytes) else {
         return bytes.to_vec();
     };
-    let certificate = all
-        .device_certificate
-        .get_or_insert_with(|| who.certificate());
-    people::by_identity(
-        certificate,
-        Purpose::DeviceCertificate,
-        |c: &pb::DeviceCertificate| &c.identity_key,
-    );
+    if all.account.is_empty() {
+        all.account = who.id();
+    }
+    if all.device.is_empty() {
+        all.device = who.device.public().to_vec();
+    }
+    let device = people::holder(&all.device).unwrap_or(&who.device);
     if let Some(body) = &mut all.body
         && body.signature.is_empty()
     {
@@ -48,9 +47,7 @@ pub fn signed(who: &Person, place: (u64, u64), key: &[u8; 32], bytes: &[u8]) -> 
             }
             body.body = inner.encode_to_vec();
         }
-        *body = who
-            .device
-            .sign(Purpose::Message, std::mem::take(&mut body.body));
+        *body = device.sign(Purpose::Message, std::mem::take(&mut body.body));
     }
     all.encode_to_vec()
 }
@@ -100,12 +97,13 @@ pub fn message(data: &[u8]) {
             let opened = small.seconds.open_live(&bytes, 1);
             if let Ok(live) = &opened {
                 assert_eq!((live.channel, live.epoch), place);
+                assert!(listed(&small.readers, live), "from a stranger's device");
                 reached("opened live");
             }
             for opened in [
                 opened,
                 read("opened", small.seconds.open(&bytes)),
-                read("opened older", small.seconds.open_history(&bytes, place.1)),
+                read("opened older", history(small, &bytes, place.1)),
             ]
             .into_iter()
             .flatten()
@@ -117,6 +115,31 @@ pub fn message(data: &[u8]) {
             }
         }
     });
+}
+
+/// Whether it names a reader and a device of theirs.
+fn listed(readers: &Readers, opened: &Opened) -> bool {
+    readers.devices.get(&opened.device) == Some(&opened.identity)
+}
+
+/// Opens what is stored of the older messages. What a device sent that isn't
+/// its account's says nothing of the keys.
+fn history(small: &mut Small, stored: &[u8], epoch: u64) -> Result<Opened, EncryptionError> {
+    let (held, readers) = (confirmed(small), &small.readers);
+    let mut theirs = false;
+    let opened = small.seconds.open_history(stored, epoch, |opened| {
+        theirs = listed(readers, opened);
+        theirs
+    });
+    still_held(small, &held);
+    assert!(
+        theirs || confirmed(small) == held,
+        "a stranger confirmed a key"
+    );
+    if opened.is_ok() && !theirs {
+        reached("a stranger's");
+    }
+    opened
 }
 
 /// What the app makes of an opened message.
@@ -170,7 +193,7 @@ pub fn keyring(data: &[u8]) {
                     &opened(who, content),
                     &small.readers,
                 );
-                let entitled = small.readers.history.contains(&who.key.public());
+                let entitled = small.readers.history.contains(&who.public());
                 assert!(taken.is_err() || entitled, "a stranger's keys were taken");
                 still_held(small, &held);
                 if taken.is_ok_and(|taken| taken.added > 0) {
@@ -192,9 +215,7 @@ pub fn keyring(data: &[u8]) {
                     let place = (OLDER, u64::from(epoch) % HISTORY_START);
                     let key = [key; 32];
                     let stored = envelope(place, &key, &signed(who, place, &key, bytes));
-                    let held = confirmed(small);
-                    let _ = read("opened older", small.seconds.open_history(&stored, place.1));
-                    still_held(small, &held);
+                    let _ = read("opened older", history(small, &stored, place.1));
                     let _ = small.seconds.vouchers(OLDER, place.1);
                 }
                 _ => {
@@ -210,9 +231,7 @@ pub fn keyring(data: &[u8]) {
                             1,
                         );
                         let answer = read("answered", answer);
-                        assert!(
-                            answer.is_err() || small.readers.history.contains(&who.key.public())
-                        );
+                        assert!(answer.is_err() || small.readers.history.contains(&who.public()));
                     }
                 }
             }
@@ -238,7 +257,7 @@ fn still_held(small: &Small, before: &[(u64, [u8; 32])]) {
 fn opened(who: &Person, kind: pb::content::Kind) -> Opened {
     Opened {
         channel: OLDER,
-        identity: who.key.public(),
+        identity: who.public(),
         device: who.device.public(),
         epoch: HISTORY_START,
         sent_at: 0,

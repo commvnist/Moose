@@ -3,6 +3,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_identity::pieces;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
+use moose_server::fuzzing::BODIES;
 
 use super::{Seeds, input};
 use crate::people::{people, unsigned};
@@ -22,7 +23,8 @@ fn vault_change() -> Vec<u8> {
 pub fn requests() -> Seeds {
     let me = &people()[0];
     let auth = pb::Auth {
-        identity_document: Some(unsigned(&me.document(1))),
+        account: me.id(),
+        steps: vec![unsigned(&me.first_step())],
         device_key: me.device.public().to_vec(),
         challenge_signature: Some(unsigned(&pb::LoginChallenge {
             nonce: NONCE.to_vec(),
@@ -41,7 +43,7 @@ pub fn requests() -> Seeds {
     };
     let item = pb::InboxItem {
         id: vec![1; 16],
-        sender_document: Some(unsigned(&me.document(1))),
+        sender: me.id(),
         recipient: people()[1].id(),
         sent_at: NOW,
         kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {})),
@@ -53,15 +55,21 @@ pub fn requests() -> Seeds {
         ..Default::default()
     };
     let key = B64.encode(me.id());
-    // By the order of `fuzzing::BODIES`.
-    let bodies = |from: u8, all: &[String]| {
-        let body = |(n, body): (u8, &String)| (BODY, [&[n][..], body.as_bytes()].concat());
-        input(&[], &(from..).zip(all).map(body).collect::<Vec<_>>())
+    let bodies = |all: &[(&str, String)]| {
+        let body = |(name, body): &(&str, String)| {
+            let which = BODIES.iter().position(|(other, _)| other == name);
+            let which = which.expect("the server reads such a body") as u8;
+            (BODY, [&[which][..], body.as_bytes()].concat())
+        };
+        input(&[], &all.iter().map(body).collect::<Vec<_>>())
     };
+    let piece = r#"{"name":"AAAA","sealed":"AAAA"}"#;
+    let wraps = r#"{"password":"AAAA","recovery":"AAAA","waiting":"AAAA"}"#;
     let account = format!(
-        r#"{{"identity_document":"AAAA","vault":[{{"name":"AAAA","sealed":"AAAA"}}],"wraps":{{"password":"AAAA","recovery":"AAAA","said":"AAAA"}},"device_key":"{key}"}}"#
+        r#"{{"steps":"AAAA","vault":[{piece}],"wraps":{wraps},"devices":{{"{key}":"AAAA"}}}}"#
     );
-    let proof = r#"{"document":"AAAA","signature":"AAAA","time":5}"#;
+    let sign_in =
+        format!(r#""account":"{key}","device_key":"{key}","ceremony":"a","signature":"AAAA""#);
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
     vec![
         ("sign-in", one(SIGN_IN, auth.encode_to_vec())),
@@ -69,74 +77,92 @@ pub fn requests() -> Seeds {
         ("uploader", one(PAYMENT, vec![9; 32])),
         (
             "passwords",
-            bodies(
-                0,
-                &[
-                    format!(r#"{{"name":"ada","request":"AAAA","member_proof":{proof}}}"#),
+            bodies(&[
+                (
+                    "PasswordRegisterStart",
+                    r#"{"name":"ada","request":"AAAA","invite_code":"AAAA"}"#.into(),
+                ),
+                (
+                    "PasswordRegisterFinish",
                     format!(r#"{{"ceremony":"a","upload":"AAAA","account":{account}}}"#),
+                ),
+                (
+                    "PasswordLoginStart",
                     r#"{"name":"ada","request":"AAAA"}"#.into(),
-                    format!(r#"{{"ceremony":"a","finalization":"AAAA","device_key":"{key}"}}"#),
-                    r#"{"request":"AAAA"}"#.into(),
-                ],
-            ),
+                ),
+                (
+                    "PasswordLoginFinish",
+                    r#"{"ceremony":"a","finalization":"AAAA"}"#.into(),
+                ),
+                ("InviteCode", r#"{"invite_code":"AAAA"}"#.into()),
+            ]),
         ),
         (
             "recovery",
-            bodies(
-                5,
-                &[
+            bodies(&[
+                (
+                    "RecoveryLogin",
+                    r#"{"name":"ada","ceremony":"a","signature":"AAAA"}"#.into(),
+                ),
+                ("RenewStart", r#"{"request":"AAAA"}"#.into()),
+                (
+                    "Renewal",
                     format!(
-                        r#"{{"proof":{{"recovery":"AAAA"}},"ceremony":"a","upload":"AAAA","document":"AAAA","base":1,"pieces":[{{"name":"AAAA","sealed":"AAAA"}}],"wraps":{{"password":"AAAA","recovery":"AAAA"}},"devices":{{"{key}":"AAAA"}}}}"#
+                        r#"{{"ceremony":"a","upload":"AAAA","steps":"AAAA","base":1,"pieces":[{piece}],"wraps":{wraps},"devices":{{"{key}":"AAAA"}}}}"#
                     ),
-                    r#"{"name":"ada"}"#.into(),
-                    format!(r#"{{"ceremony":"a","signature":"AAAA","device_key":"{key}"}}"#),
-                    r#"{"recovery":"AAAA","check":true}"#.into(),
-                    r#"{"ids":[1,2]}"#.into(),
-                    r#"{"invite_code":"AAAA"}"#.into(),
-                    format!(r#"{{"device_key":"{key}"}}"#),
-                    r#"{"signature":"AAAA"}"#.into(),
-                ],
-            ),
+                ),
+                (
+                    "LastRenewal",
+                    format!(
+                        r#"{{"record":"AAAA","base":1,"pieces":[{piece}],"wraps":{wraps},"devices":{{"{key}":"AAAA"}}}}"#
+                    ),
+                ),
+                (
+                    "AccountDeletion",
+                    r#"{"ceremony":"a","signature":"AAAA","check":true}"#.into(),
+                ),
+            ]),
         ),
         (
             "devices",
-            bodies(
-                13,
-                &[
-                    r#"{"address":"ada@other.example","version":2}"#.into(),
-                    r#"{"base":1,"put":[{"name":"AAAA","sealed":"AAAA"}],"drop":["AAAA"]}"#.into(),
-                    format!(r#"{{"device_key":"{key}"}}"#),
-                    r#"{"document":"AAAA"}"#.into(),
-                    r#"{"friend":true}"#.into(),
-                ],
-            ),
+            bodies(&[
+                ("DeviceSignIn", format!("{{{sign_in}}}")),
+                (
+                    "StepPut",
+                    format!(r#"{{"steps":"AAAA","devices":{{"{key}":"AAAA"}}}}"#),
+                ),
+                (
+                    "Again",
+                    format!(r#"{{"record":"AAAA","made":{account},"open":true,{sign_in}}}"#),
+                ),
+                ("NoticesSeen", r#"{"ids":[1,2],"signature":"AAAA"}"#.into()),
+                (
+                    "VaultChange",
+                    format!(r#"{{"base":1,"put":[{piece}],"drop":["AAAA"]}}"#),
+                ),
+                ("Contact", r#"{"friend":true}"#.into()),
+            ]),
         ),
         (
             "settings",
-            bodies(
-                18,
-                &[r#"{"friend_requests":"nobody"}"#.into()],
-            ),
+            bodies(&[("Settings", r#"{"friend_requests":"nobody"}"#.into())]),
         ),
         (
             "locks",
-            bodies(
-                19,
-                &[
+            bodies(&[
+                (
+                    "LockPut",
                     r#"{"id":"AAAA","share":"AAAA","auths":["AAAA"],"keep":"AAAA"}"#.into(),
-                    r#"{"id":"AAAA","auth":"AAAA"}"#.into(),
-                ],
-            ),
+                ),
+                ("LockOpen", r#"{"id":"AAAA","auth":"AAAA"}"#.into()),
+            ]),
         ),
         (
             "quiet",
-            input(
-                &[],
-                &[
-                    (BODY, b"\x17{\"until\":1800000000}".to_vec()),
-                    (BODY, b"\x17{\"until\":18446744073709551615}".to_vec()),
-                ],
-            ),
+            bodies(&[
+                ("Quiet", r#"{"until":1800000000}"#.into()),
+                ("Quiet", r#"{"until":18446744073709551615}"#.into()),
+            ]),
         ),
         ("vault", one(VAULT, vault_change())),
         ("inbox", one(ITEM, item.encode_to_vec())),

@@ -2,18 +2,21 @@
 //! that an engine under test holds real groups and gets real answers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use moose_client::Engine;
 use moose_crypto::keys::PublicKey;
 use moose_e2ee::encryption::{
     Assignment, GroupMode, ReaderTracker, commit_frame, key_package_ref, parse_group_id,
 };
+use moose_identity::chain::{AccountState, Offer};
 use moose_log::community::{
     ChannelKind, Community, Effect, EntryError, MESSAGE_TIMER, decode_entry, entry_hash,
     invite_code_hash,
 };
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
+use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::event::Event;
 use moose_proto::v1::response::Result as Answer;
 use moose_proto::v1::server_frame::Frame;
@@ -40,6 +43,8 @@ struct Packages {
 
 #[derive(Clone)]
 pub struct Hub {
+    /// Everybody's chain as it knows it, by their account.
+    chains: BTreeMap<Vec<u8>, Arc<AccountState>>,
     /// None before a community is founded.
     pub log: Option<Log>,
     tracker: ReaderTracker,
@@ -77,7 +82,9 @@ fn done() -> Answer {
 
 impl Hub {
     pub fn new(log: Option<&Log>, mode: GroupMode) -> Self {
+        let chains = people().iter().map(|p| (p.id(), p.chain().clone()));
         let mut hub = Hub {
+            chains: chains.collect(),
             log: None,
             tracker: ReaderTracker::default(),
             assignment: Assignment::new(mode),
@@ -106,6 +113,27 @@ impl Hub {
         self.log.as_ref().map(|log| &log.state)
     }
 
+    pub fn chain(&self, who: &Person) -> &Arc<AccountState> {
+        &self.chains[&who.id()]
+    }
+
+    /// Takes steps of an account from wherever they come, and gives those the
+    /// account has after the last that both hold. None where they begin after
+    /// what is held or don't stand.
+    pub fn take_steps(&mut self, given: &pb::Account) -> Option<pb::Account> {
+        let held = self.chains.get_mut(&given.account)?;
+        if let Offer::Newer(next) | Offer::Replaces(next) = held.offer(&given.steps).ok()? {
+            *held = Arc::new(next);
+        }
+        let first = given.steps.first();
+        let first = first.and_then(|s| pb::AccountStep::decode(s.body.as_slice()).ok());
+        let from = first.map_or(0, |step| step.number as usize);
+        let own = held.steps().iter().skip(from);
+        let same = own.zip(&given.steps).take_while(|(a, b)| a.body == b.body);
+        let skip = from + same.count();
+        Some(held.to_proto(skip))
+    }
+
     /// Takes the log's next entry and tells which groups it leaves behind;
     /// one made `now` must hold by the rules for new ones.
     pub fn append(&mut self, entry: &Signed, now: Option<u64>) -> Result<Vec<Event>, EntryError> {
@@ -129,6 +157,10 @@ impl Hub {
         let log = self.log.as_mut().expect("just made");
         log.entries.push(entry.clone());
         log.time = log.time.max(log.state.head_time);
+        if let Some(Change::Account(steps)) = decode_entry(&entry.body).and_then(|e| e.change) {
+            self.take_steps(&steps);
+        }
+        let log = self.log.as_ref().expect("just made");
         let changed = self.tracker.observe(&log.state, &effect, &|_| None);
         let change = self.assignment.update(&log.state, &self.tracker, &changed);
         let behind = change.changed.iter().chain(&change.started);
@@ -185,7 +217,7 @@ impl Hub {
             session: vec![1; 8],
             member: self
                 .state()
-                .is_some_and(|state| state.is_member(&who.key.public())),
+                .is_some_and(|state| state.is_member(&who.public())),
             head: self.head(),
             needs_founding: self.log.is_none(),
             shared_groups: self.assignment.mode() == GroupMode::Shared,
@@ -195,6 +227,8 @@ impl Hub {
             statuses: true,
             hidden: self.hidden.contains(&who.id()),
             server_time: self.log.as_ref().map_or(0, |log| log.time),
+            account_number: self.chain(who).number(),
+            account_head: self.chain(who).head().to_vec(),
             ..Default::default()
         }
     }
@@ -205,7 +239,31 @@ impl Hub {
         let mut events = vec![];
         let not_found = || refused(ErrorCode::NotFound);
         let answer = match request {
-            Request::Auth(_) | Request::OpenSpace(_) => Answer::Ready(self.ready(who)),
+            Request::Auth(a) => {
+                self.take_steps(&pb::Account {
+                    account: a.account,
+                    steps: a.steps,
+                });
+                if self.chain(who).device(&who.device.public()).is_some() {
+                    Answer::Ready(self.ready(who))
+                } else {
+                    Answer::Error(pb::Error {
+                        code: ErrorCode::DeviceRevoked as i32,
+                        account: Some(self.chain(who).to_proto(0)),
+                        ..Default::default()
+                    })
+                }
+            }
+            Request::OpenSpace(_) => Answer::Ready(self.ready(who)),
+            Request::GetSteps(g) => {
+                let held = self.chains.get(&g.account);
+                let held = held.map(|held| held.to_proto(g.skip as usize));
+                Answer::Account(held.unwrap_or_default())
+            }
+            Request::GiveSteps(g) => match self.take_steps(&g.account.unwrap_or_default()) {
+                Some(beyond) => Answer::Account(beyond),
+                None => refused(ErrorCode::StaleHead),
+            },
             Request::GetHead(_) => Answer::Head(self.head().unwrap_or_default()),
             Request::GetEntries(_) if self.fails => refused(ErrorCode::Internal),
             Request::SubmitEntry(pb::SubmitEntry { relay: Some(_), .. })

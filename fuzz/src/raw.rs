@@ -48,7 +48,7 @@ pub fn log(data: &[u8]) {
     let mut attested: Vec<(PublicKey, Attested)> = vec![];
     for (tag, bytes) in Records(rest).take(16) {
         let who = &people()[usize::from(tag / KINDS) % PEOPLE];
-        let signer = who.key.public();
+        let signer = who.public();
         let signed = |purpose| who.device.sign(purpose, bytes.to_vec());
         match tag % KINDS {
             ENTRY => {
@@ -91,7 +91,7 @@ pub fn log(data: &[u8]) {
     }
     replays_the_same(fixed, &log);
     let now = log.time;
-    let me = people()[1].key.public();
+    let me = people()[1].public();
     let ours = &log.entries[fixed.entries.len()..];
     for (_, a) in &attested {
         let heard = Heard::attested(a);
@@ -120,25 +120,24 @@ pub fn log(data: &[u8]) {
 }
 
 /// A signed entry as the input has it: what it leaves out of its place in the
-/// log is filled in, and its author's device signs it.
+/// log is filled in, and the device it names signs it, else its author's.
 fn entry(previous: &[u8; 32], sequence: u64, bytes: &[u8]) -> Signed {
     let mut body = bytes.to_vec();
-    let mut author = 0;
+    let mut device = &people()[0].device;
     if let Ok(mut entry) = pb::CommunityEntry::decode(bytes) {
         if entry.sequence == 0 && entry.previous_hash.is_empty() {
             entry.sequence = sequence + 1;
             entry.previous_hash = previous.to_vec();
             body = entry.encode_to_vec();
         }
-        author = (0..PEOPLE)
-            .find(|&n| people()[n].id() == entry.author)
-            .unwrap_or(0);
+        let author = people::person(&entry.author).unwrap_or(&people()[0]);
+        device = people::holder(&entry.device).unwrap_or(&author.device);
         if entry.device.is_empty() {
-            entry.device = people()[author].device.public().to_vec();
+            entry.device = device.public().to_vec();
             body = entry.encode_to_vec();
         }
     }
-    people()[author].device.sign(Purpose::CommunityEntry, body)
+    device.sign(Purpose::CommunityEntry, body)
 }
 
 /// `CommunityEntry.names_key`.
@@ -159,11 +158,11 @@ fn later_field(log: &mut Log, both: &Signed) {
     let Ok(plain) = pb::CommunityEntry::decode(plain.body.as_slice()) else {
         return;
     };
-    let Some(author) = people::person(&plain.author) else {
+    let Some(device) = people::holder(&plain.device) else {
         return;
     };
     let timer = how & 1 != 0 && matches!(plain.change, Some(Change::SetCommunity(_)));
-    let sign = |body| author.device.sign(Purpose::CommunityEntry, body);
+    let sign = |body| device.sign(Purpose::CommunityEntry, body);
     let with = |number| sign(with_field(&plain, timer, number, how >> 1, bytes));
     let known = with(if timer { MESSAGE_TIMER } else { NAMES_KEY });
     let skipped = with(UNKNOWN);

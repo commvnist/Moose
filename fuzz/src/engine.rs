@@ -1,6 +1,7 @@
 //! The app's engine, told things by a server.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use moose_client::{
     Engine, Event as Told, Intent, Keys, Lasting, Sending, Source, Status, Wish, rich,
@@ -9,7 +10,7 @@ use moose_crypto::keys::{Purpose, SigningKey};
 use moose_e2ee::encryption::{GroupMode, HeldKey};
 use moose_e2ee::names;
 use moose_e2ee::report;
-use moose_identity::secrets::Secrets;
+use moose_identity::chain::AccountState;
 use moose_log::community::ChannelKind;
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
@@ -19,6 +20,7 @@ use moose_proto::v1::response::Result as Answer;
 use moose_proto::v1::server_frame::Frame;
 use moose_proto::v1::{self as pb};
 
+use crate::chain;
 use crate::group::older_key;
 use crate::hub::{HOME, Hub, Side, World};
 use crate::items::reported;
@@ -84,6 +86,13 @@ pub const STATUS: u8 = 14;
 /// and sends them anyway.
 pub const ACT: u8 = 15;
 pub const KINDS: u8 = 16;
+/// The server tells how an account goes on, by the steps the bytes hold,
+/// which their holders sign. Whose it is is in the rest of the tag.
+pub const STEPS: u8 = ACT + 8 * KINDS;
+/// The person's own account goes on by such steps: the app hands them in.
+pub const OWN: u8 = STEPS + 4 * KINDS;
+/// The same, and only the server has them, which doesn't tell of it.
+pub const UNTOLD: u8 = OWN + KINDS;
 
 /// How the person sets their status, by its tag's choice / 4.
 pub const CHOSEN: u8 = 0;
@@ -119,11 +128,9 @@ const CONVERSATION: u64 = 5;
 fn keys(who: usize) -> Keys {
     let person = &people()[who];
     Keys {
-        secrets: Secrets::first(person.key.to_seed()),
-        identity: SigningKey::from_seed(&person.key.to_seed()),
+        secrets: person.secrets.clone(),
         device: SigningKey::from_seed(&person.device.to_seed()),
-        document: person.signed_document(1),
-        certificate: person.certificate(),
+        account: person.chain().clone(),
     }
 }
 
@@ -131,11 +138,9 @@ fn keys(who: usize) -> Keys {
 fn holding(who: usize, which: u8) -> Vec<u8> {
     let me = keys(who);
     pb::ClientState {
-        identity_seed: me.identity.to_seed().to_vec(),
-        secrets: Secrets::to_bytes(&me.secrets).to_vec(),
+        secrets: me.secrets.to_bytes().to_vec(),
         device_seed: me.device.to_seed().to_vec(),
-        document: Some(me.document),
-        certificate: Some(me.certificate),
+        account: Some(me.account.to_proto(0)),
         log: start(which).entries.clone(),
         space: if which == COMMUNITY { 0 } else { CONVERSATION },
         shared_groups: which == COMMUNITY,
@@ -468,6 +473,7 @@ impl Run {
             }
             CALL => self.call(choice),
             STATUS => self.status(choice, bytes),
+            ACT if choice >= 8 => self.steps(choice - 8, bytes),
             ACT => self.act(choice, bytes),
             _ => self.report(choice, bytes),
         }
@@ -680,6 +686,39 @@ impl Run {
         }
     }
 
+    fn steps(&mut self, choice: usize, bytes: &[u8]) {
+        let world = &mut self.world;
+        let own = choice >= 4;
+        let who = &people()[if own { world.sides[0].who } else { choice }];
+        let Ok(mut given) = pb::Account::decode(bytes) else {
+            return;
+        };
+        if given.account.is_empty() {
+            given.account = who.id();
+        }
+        if choice == 4 {
+            let engine = &mut world.sides[0].engine;
+            people::steps(&mut given.steps, Some(engine.account()));
+            let took = engine.take_account(&given, world.now);
+            reached(format!("took {}", variant(&took)));
+            world.sides[0].hear_back();
+            return;
+        }
+        people::steps(&mut given.steps, Some(world.hub.chain(who)));
+        world.hub.take_steps(&given);
+        if !own {
+            world.say(&[Event::AccountSteps(given)]);
+        }
+    }
+
+    /// Everybody's chain as the engine knows it.
+    fn accounts(&self) -> Vec<Option<Arc<AccountState>>> {
+        let engine = &self.world.sides[0].engine;
+        let all = people().iter();
+        all.map(|who| engine.account_of(&who.public()).cloned())
+            .collect()
+    }
+
     fn act(&mut self, choice: usize, bytes: &[u8]) {
         let now = self.world.now;
         let side = &mut self.world.sides[0];
@@ -773,6 +812,10 @@ fn answers(request: &Request, answer: &Answer) -> bool {
     matches!(
         (request, answer),
         (Request::Auth(_) | Request::OpenSpace(_), Answer::Ready(_))
+            | (
+                Request::GetSteps(_) | Request::GiveSteps(_),
+                Answer::Account(_)
+            )
             | (Request::GetHead(_), Answer::Head(_))
             | (Request::GetEntries(_), Answer::Entries(_))
             | (Request::SubmitEntry(_), Answer::EntryAccepted(_))
@@ -841,8 +884,19 @@ pub fn engine(data: &[u8]) {
         return;
     };
     let mut told = Run::new(which);
+    let mut before = told.accounts();
     for (tag, bytes) in Records(rest).take(40) {
         told.take(tag, bytes);
+        let after = told.accounts();
+        for (was, is) in before.iter().zip(&after) {
+            if let (Some(was), Some(is)) = (was, is)
+                && was.head() != is.head()
+            {
+                reached("an account moved");
+                chain::moved(was, is);
+            }
+        }
+        before = after;
     }
     let now = told.world.now;
     let side = &mut told.world.sides[0];
@@ -870,7 +924,7 @@ pub fn engine(data: &[u8]) {
     if side.engine.door().is_some() {
         reached("door");
     }
-    let shown = |who: &Person| side.engine.status_of(&who.key.public());
+    let shown = |who: &Person| side.engine.status_of(&who.public());
     for (n, who) in people().iter().enumerate() {
         if shown(who).is_some() {
             reached(if n == side.who {
@@ -890,7 +944,7 @@ pub fn engine(data: &[u8]) {
     let named = side.engine.community().map(|c| &c.names_steps);
     for (key, step) in named.into_iter().flatten() {
         if told.contains(key) {
-            let own = step.by == people()[side.who].key.public();
+            let own = step.by == people()[side.who].public();
             reached(if own {
                 "its names key told"
             } else {
@@ -901,6 +955,8 @@ pub fn engine(data: &[u8]) {
     let mut again = Engine::restore(&saved, HOME).expect("what was saved is restored");
     // Entries after one whose groups the server names wait to be sent again.
     assert!(side.engine.log().starts_with(again.log()), "another log");
+    let heads = [&side.engine, &again].map(|engine| *engine.account().head());
+    assert_eq!(heads[0], heads[1], "its account isn't kept");
     for engine in [&mut side.engine, &mut again] {
         settles(engine, now);
     }

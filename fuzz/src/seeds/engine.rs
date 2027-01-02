@@ -3,16 +3,17 @@ use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::content::Kind;
 use moose_proto::v1::event::Event;
 use moose_proto::v1::response::Result as Answer;
-use moose_proto::v1::{self as pb, Signed};
+use moose_proto::v1::{self as pb, AccountStep, DeviceKind, Signed};
 
 use super::messages::{holding, lasting};
 use super::{Seeds, input};
 use crate::engine::{
     ACT, ADDED, AGAIN, ANSWER, CALL, CHANGE, CONTROL, EVENT, FOUNDING, INVITED, JOINING, KINDS,
-    LATER, LIVE, MEMBER, MESSAGE, OTHER, PATCH, PINS, REPORT, SETTLE, STORED, TALKING, WITH, WRITE,
+    LATER, LIVE, MEMBER, MESSAGE, OTHER, OWN, PATCH, PINS, REPORT, SETTLE, STEPS, STORED, TALKING,
+    UNTOLD, WITH, WRITE,
 };
 use crate::log::{COMMUNITY, GROUP, ids, start};
-use crate::people::{people, unsigned};
+use crate::people::{SPARE, adding, people, traces, unsigned, way};
 use crate::raw::attestation;
 
 pub(super) fn answer(result: Answer) -> (u8, Vec<u8>) {
@@ -66,6 +67,15 @@ pub(super) fn text(body: &str) -> Kind {
     })
 }
 
+/// The account of `who` goes on by `all`, told as `how` says.
+pub(super) fn steps(who: u8, how: u8, all: &[AccountStep]) -> (u8, Vec<u8>) {
+    let account = pb::Account {
+        account: vec![],
+        steps: all.iter().map(unsigned).collect(),
+    };
+    (how + who * KINDS, account.encode_to_vec())
+}
+
 /// The hub's own answer with the fields of `part` added.
 pub(super) fn with(part: Answer) -> (u8, Vec<u8>) {
     (WITH, answer(part).1)
@@ -105,7 +115,27 @@ pub fn engine() -> Seeds {
             device: people()[0].device.public().to_vec(),
         }],
     }));
-    let updated = event(Event::IdentityUpdated(unsigned(&people()[0].document(2))));
+    let renamed_by = |who: usize, name: &str| AccountStep {
+        display_name: name.into(),
+        ..people()[who].next_step(&people()[who].device)
+    };
+    let updated = steps(0, STEPS, &[renamed_by(0, "Else")]);
+    let adds = |who: usize, device: usize| AccountStep {
+        add: vec![adding(&people()[device].device.public(), DeviceKind::App)],
+        ..people()[who].next_step(&people()[who].device)
+    };
+    // By a device that comes by the password and takes the first one's place.
+    let taken_over = |who: usize, by: usize| {
+        let device = &people()[by].device;
+        AccountStep {
+            add: vec![adding(&device.public(), DeviceKind::App)],
+            remove: vec![people()[who].device.public().to_vec()],
+            approver: people()[who].password.public().to_vec(),
+            password: Some(way(&people()[who].next_password.public())),
+            secrets: Some(traces(&people()[by].secrets, 9)),
+            ..people()[who].next_step(device)
+        }
+    };
     let wants_keys = Kind::KeyringRequest(pb::KeyringRequest {
         seal_key: vec![9; 32],
         ..Default::default()
@@ -459,6 +489,47 @@ pub fn engine() -> Seeds {
                     later(3),
                     settle(),
                     later(4),
+                    settle(),
+                ],
+            ),
+        ),
+        (
+            "accounts",
+            input(
+                &[MEMBER],
+                &[
+                    settle(),
+                    later(3),
+                    settle(),
+                    steps(0, STEPS, &[adds(0, SPARE)]),
+                    steps(2, STEPS, &[taken_over(2, SPARE + 1)]),
+                    message(2, LIVE, text("gone")),
+                    settle(),
+                    // The app hands in the person's own steps, for the log.
+                    steps(0, OWN, &[renamed_by(1, "More")]),
+                    // The server is given them as it signs in again.
+                    (AGAIN, vec![]),
+                    (WRITE, b"hello".to_vec()),
+                    settle(),
+                    later(3),
+                    settle(),
+                    steps(0, UNTOLD, &[renamed_by(1, "Most")]),
+                    (AGAIN, vec![]),
+                    later(3),
+                    settle(),
+                ],
+            ),
+        ),
+        (
+            "taken off",
+            input(
+                &[MEMBER],
+                &[
+                    settle(),
+                    steps(1, STEPS, &[taken_over(1, SPARE)]),
+                    (WRITE, b"hello".to_vec()),
+                    settle(),
+                    (AGAIN, vec![]),
                     settle(),
                 ],
             ),
