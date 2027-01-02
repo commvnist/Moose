@@ -25,7 +25,9 @@ pub(crate) fn first(who: &str) -> String {
 }
 
 impl Restoring {
-    /// Whether `c` takes `change` by this member next, which it then holds.
+    /// Whether `c` takes `change` by this member next, which it then holds. Where
+    /// that takes their password or recovery key, they are asked for it as they
+    /// start over.
     pub(crate) fn takes(
         &self,
         view: &RestoringView<'_>,
@@ -41,7 +43,7 @@ impl Restoring {
             change.clone(),
         );
         let taken = c.check_new(&entry);
-        taken.and_then(|()| c.apply(&entry).map(|_| ())).is_ok()
+        taken.and_then(|()| c.foresee(&entry).map(|_| ())).is_ok()
     }
 
     /// [`Restoring::who_in`] the record shown now.

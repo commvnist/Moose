@@ -35,6 +35,21 @@ pub(crate) fn sign_entry_with(
     community::sign_entry_with(who.signer(), sequence, previous, at, change, step)
 }
 
+/// `change` by `who` at `at`, next in `c`, approved by their password where the
+/// log asks for that.
+pub(crate) fn sign_on(
+    c: &Community,
+    who: &Person,
+    at: u64,
+    change: Change,
+    step: Option<NamesKeyStep>,
+) -> Signed {
+    let asks = c.needs_second(&who.id(), &change, at);
+    let way = asks.then_some(&who.password);
+    let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
+    community::sign_approved(who.signer(), way, next, head, at, change, step)
+}
+
 pub(crate) fn sign_card(bot: &Person) -> Signed {
     let steps = bot.state.signed();
     community::sign_card(&bot.device, steps, "Weather", [7; 32], &[])
