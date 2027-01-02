@@ -67,9 +67,7 @@ export function heardState(said: { [K in keyof HostState]?: unknown }): HostStat
     return time(since) && words.has(what as string) ? { since: time(since), what: what as string } : null;
   };
   const clock = (v: unknown) => (typeof v === "string" && TIME_OF_DAY.test(v) ? v : "");
-  const known = (v: unknown) => (typeof v === "boolean" ? v : null);
   const failed = parts(said.updateFailed);
-  const gap = parts(said.gap);
   return {
     now: time(said.now),
     written: time(said.written),
@@ -83,15 +81,10 @@ export function heardState(said: { [K in keyof HostState]?: unknown }): HostStat
     updateFailed: time(failed.at) && version(failed.version) ? { at: time(failed.at), version: version(failed.version) } : null,
     updateStuck: time(said.updateStuck),
     undone: time(said.undone),
-    gap: time(gap.from) && time(gap.until) ? { from: time(gap.from), until: time(gap.until) } : null,
     diskUsed: whole(said.diskUsed, 100),
     libraryUsed: whole(said.libraryUsed, Number.MAX_SAFE_INTEGER),
     libraryMost: whole(said.libraryMost, Number.MAX_SAFE_INTEGER),
     copied: time(said.copied),
-    away: said.away === true,
-    nightly: known(said.nightly),
-    encrypted: known(said.encrypted),
-    backupAt: clock(said.backupAt),
     backupWeeks: whole(said.backupWeeks, 104),
     calls: (["ok", "down", "off"] as const).find((c) => c === said.calls) ?? "",
     held: said.held === true,
@@ -165,12 +158,6 @@ export function troubles(h: HostState): Trouble[] {
     tell(`${DISK}${step}`, `Your server's disk is ${h.diskUsed}% full. Once it's full, nobody can send messages. To see what helps, type on the server: \`sudo moose doctor\``);
   }
   if (h.certificateEnds) tell(`certificate:${h.certificateEnds}`, `${certificate(h)} To see why, type on the server: \`sudo moose doctor\``);
-  if (h.gap) {
-    tell(
-      `gap:${h.gap.from}`,
-      `Your server noted nothing from ${dayOf(h.gap.from)} to ${dayOf(h.gap.until)}. If it was only switched off, or made no backups at night then, type there: \`sudo moose restored no\`. If its disk was put back to an earlier state: \`sudo moose restored yes\``,
-    );
-  }
   if (h.undone) {
     tell(`undone:${h.undone}`, `A change to your server was cut off on ${dayOf(h.undone)}, so it was undone. To see how the server is now, type there: \`sudo moose doctor\``);
   }
@@ -189,7 +176,7 @@ export function troubles(h: HostState): Trouble[] {
   if (h.copyFailed) {
     tell(
       `copy:${h.copyFailed.reason}`,
-      `${h.copyEvery ? "Your server's backups don't get to your other machine" : "Your server's last backup wasn't copied to your other machine"}${because(COPY, h.copyFailed.reason)}. To see what helps, type on the server: \`sudo moose doctor\``,
+      `Your server's backups don't get to your other machine${because(COPY, h.copyFailed.reason)}. To see what helps, type on the server: \`sudo moose doctor\``,
     );
   }
   // One that comes by itself at night the server names only once it is late.

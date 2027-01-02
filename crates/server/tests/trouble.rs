@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 async fn full_for(ago: &str, any_endpoint: bool, at: &str) -> (TestServer, Client, Person) {
     let folder = media_dir();
     std::fs::create_dir_all(&folder).unwrap();
-    let noted = "format: 1\nwritten: 9999-01-01T00:00:00Z\ndisk-used-percent: 100\n";
+    let noted = "format: 2\nwritten: 9999-01-01T00:00:00Z\ndisk-used-percent: 100\n";
     std::fs::write(folder.join("state"), noted).unwrap();
     let (server, owner, client) = founded_with(|c| {
         c.host_state = Some(folder.join("state"));
@@ -135,9 +135,7 @@ async fn an_address_is_told_when_new_versions_stay_away_though_they_should_insta
     })
     .await;
     let mut told = async |more: &str| {
-        let noted = format!(
-            "format: 1\nwritten: 9999-01-01T00:00:00Z\nnewest: 0.11.1\nnewer: yes\nupdates: on\n{more}"
-        );
+        let noted = format!("format: 2\nwritten: 9999-01-01T00:00:00Z\nupdates: on\n{more}");
         std::fs::write(folder.join("state"), noted).unwrap();
         look(&server).await;
         sqlx::query("UPDATE host_troubles SET since = since - interval '11 minutes'")
@@ -149,7 +147,7 @@ async fn an_address_is_told_when_new_versions_stay_away_though_they_should_insta
     };
     let early = told("").await;
     assert!(!early.is_some_and(|said| said.contains("new version")));
-    let said = told("overdue: yes\n").await.expect("the address is told");
+    let said = told("newer: 0.11.1\n").await.expect("the address is told");
     assert!(said.contains("hasn't installed itself"), "{said}");
 }
 
@@ -160,7 +158,7 @@ async fn an_address_is_told_once_of_each_certificate_that_is_not_renewed() {
     let folder = media_dir();
     std::fs::create_dir_all(&folder).unwrap();
     let note = |more: &str| {
-        let noted = format!("format: 1\nwritten: 9999-01-01T00:00:00Z\n{more}");
+        let noted = format!("format: 2\nwritten: 9999-01-01T00:00:00Z\n{more}");
         std::fs::write(folder.join("state"), noted).unwrap();
     };
     note("certificate-ends: 2027-01-20T04:00:00Z\n");
@@ -293,10 +291,10 @@ async fn the_owner_alone_asks_the_machine_for_one_of_two_things() {
     let folder = media_dir();
     std::fs::create_dir_all(folder.join("asked")).unwrap();
     let note = |rest: &str| {
-        let noted = format!("format: 1\nwritten: 9999-01-01T00:00:00Z\n{rest}");
+        let noted = format!("format: 2\nwritten: 9999-01-01T00:00:00Z\n{rest}");
         std::fs::write(folder.join("state"), noted).unwrap();
     };
-    note("buttons: on\n");
+    note("");
     let at = |name: &str| folder.join("asked").join(name);
     let (server, owner, mut at_owner) = founded_with(|c| {
         c.host_state = Some(folder.join("state"));
@@ -356,10 +354,14 @@ async fn the_owner_alone_asks_the_machine_for_one_of_two_things() {
     let past = "UPDATE host_asks SET asked_at = now() - interval '61 minutes'";
     sqlx::query(past).execute(&server.pool).await.unwrap();
     // A machine that doesn't look any more isn't asked.
-    note("");
+    std::fs::write(
+        folder.join("state"),
+        "format: 2\nwritten: 2026-01-02T03:04:05Z\n",
+    )
+    .unwrap();
     let refused = at_owner.request(ask(backup)).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::Unavailable);
-    note("buttons: on\n");
+    note("");
     at_owner.request(ask(backup)).await.unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 }

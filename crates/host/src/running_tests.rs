@@ -48,6 +48,7 @@ const SPOILED: &str = "spoiled";
 const COMPOSE: &str = "services:
   postgres:
     image: postgres:18
+    volume: ${MOOSE_DATABASE_VOLUME:-moose_postgres}
     password: ${POSTGRES_PASSWORD:?it}
   livekit:
     image: livekit:1
@@ -61,6 +62,14 @@ const COMPOSE: &str = "services:
     image: caddy:2
     private: ${MOOSE_PRIVATE:-false} ${MOOSE_DOOR:?it} ${MOOSE_DOOR_BEFORE:-}
     sum: ${MOOSE_CADDYFILE_SUM:-}
+
+volumes:
+  postgres:
+    name: ${MOOSE_DATABASE_VOLUME:-moose_postgres}
+  media:
+    name: moose_media
+  caddy:
+    name: moose_caddy
 ";
 
 fn env() -> String {
@@ -371,7 +380,14 @@ fn whole_with(w: &World, messages: &str) -> Result<State, String> {
             return Err("the server doesn't run".into());
         }
         let server = w.docker.of_service(run::SERVER).unwrap();
-        if server.part.image != text("image").trim() || server.settings != plain(&text(".env")) {
+        // Where the database lies is of no matter to this one.
+        let but_volume = |mut settings: std::collections::BTreeMap<String, String>| {
+            settings.remove(settings::DATABASE_VOLUME);
+            settings
+        };
+        if server.part.image != text("image").trim()
+            || but_volume(server.settings.clone()) != but_volume(plain(&text(".env")))
+        {
             return Err(format!("another server than that of set {set} runs"));
         }
     } else if w.docker.containers.iter().any(|c| c.part.running) {
@@ -416,6 +432,8 @@ fn says(case: &Case, new: bool) -> Result<(), String> {
     }
 }
 
+#[path = "install_tests.rs"]
+mod install_tests;
 #[path = "restore_tests.rs"]
 mod restore_tests;
 
@@ -1003,4 +1021,17 @@ fn the_units_are_put_in_place_once() {
             .unwrap();
         assert!(service.contains("moose-host work %i"));
     });
+}
+
+/// Docker starts a part that ends again and again, and in between it doesn't
+/// run. A stop that passes it over has it come back.
+#[test]
+fn a_part_that_docker_is_about_to_start_again_is_stopped_too() {
+    let world = server(|w| {
+        let mut all = w.docker.containers.iter_mut();
+        let server = all.find(|c| c.part.service == run::SERVER).unwrap();
+        (server.part.running, server.part.returns) = (false, true);
+    });
+    assert_eq!(world.run(change::stop).ended(), Exit::Done);
+    world.with(|w| assert!(!w.docker.containers.iter().any(|c| c.part.is_kept_up())));
 }

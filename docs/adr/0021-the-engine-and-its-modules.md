@@ -78,4 +78,4 @@ Option 1.
 | `host-borders.mjs` | the operator's program (`crates/host`) touches the machine outside of its module `machine`, or starts a shell |
 | `web/scripts/imports.mjs` | the worker and the page import each other, or a new circle of imports appears |
 
-Left as they are on purpose: `deploy/install.sh`, which has to be one signed file; `crates/wasm`, which only translates; erasing an account, which has to write several services' tables in one transaction.
+Left as they are on purpose: `deploy/install.sh`, which has to be one signed file (since January 2027 it only fetches and starts `moose-host`, and `crates/host` does its work); `crates/wasm`, which only translates; erasing an account, which has to write several services' tables in one transaction.

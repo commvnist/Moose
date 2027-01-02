@@ -54,7 +54,9 @@ pub fn update(
     let mut store = change::known(machine, talk, &lock)?;
     let (settings, _) = change::ready(machine, store.state())?;
     if let Source::Built(_) = Source::of(&settings)? {
-        return install(machine, talk, &lock, &mut store, releases, None).map(drop);
+        install(machine, talk, &lock, &mut store, releases, None)?;
+        // Of use where the program that they built anew runs this.
+        return Ok(releases.put_own()?);
     }
     talk.say("Looking for a new version");
     let release = releases.newest(Some(store.state()), newest)?;

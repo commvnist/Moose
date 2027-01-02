@@ -263,9 +263,8 @@ impl Host {
         Community::replay(&log.collect::<Vec<_>>()).ok()
     }
 
-    /// As the owner says it while the server is stopped: `moose restore`,
-    /// which knows the last number the server gave out, or `moose restored
-    /// yes`, which doesn't.
+    /// As `moose restore` says it while the server is stopped: with the last
+    /// number the server gave out, or without where nobody can know it.
     pub async fn say_it_went_back(&self, numbered: Option<i64>) {
         let mut db = self.pool.acquire().await.unwrap();
         let numbered = numbered.map(|n| n.to_string()).unwrap_or_default();
@@ -273,7 +272,7 @@ impl Host {
             "SET search_path = public, pg_catalog",
             "SET moose.went_back = 'yes'",
             &format!("SET moose.numbered = '{numbered}'"),
-            include_str!("../../../../deploy/after-restore.sql"),
+            include_str!("../../src/db/after-restore.sql"),
         ] {
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
                 .execute(&mut *db)

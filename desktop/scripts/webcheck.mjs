@@ -1,6 +1,5 @@
 // Runs the website check (src/webcheck.js) from a terminal, against a
-// release in a folder: for scripts/install-test.sh, and to look at a result
-// more closely than the app shows it.
+// release in a folder, to look at a result more closely than the app shows it.
 //
 //   node desktop/scripts/webcheck.mjs https://chat.example.org --release <folder> --signers deploy/release-signers
 //

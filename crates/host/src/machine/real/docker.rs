@@ -141,6 +141,7 @@ pub(super) fn part_of(value: &Value) -> Part {
         image_id: text(value, "/Image"),
         image: text(value, "/Config/Image"),
         running: text(value, "/State/Status") == "running",
+        returns: text(value, "/State/Status") == "restarting",
         health,
         failing: number(value, "/State/Health/FailingStreak") as u32,
         // Never started is the year 1.
@@ -385,14 +386,23 @@ impl Docker for RealDocker {
         let limit = how.wait.unwrap_or_default() + Duration::from_secs(600);
         self.compose(project, &up_args(how), limit, MOST).map(drop)
     }
-    fn down(&self, project: &Project) -> Done {
-        self.compose(
-            project,
-            &["down".into(), "--remove-orphans".into()],
-            Duration::from_secs(600),
+    fn down(&self) -> Done {
+        let of = format!("label=com.docker.compose.project={PROJECT}");
+        let ids = self.ask(
+            "Docker",
+            ["ps", "-aq", "--no-trunc", "--filter", &of],
+            SOON,
             MOST,
-        )
-        .map(drop)
+        )?;
+        if let Some(args) = with_ids(&["rm", "-fv"], &ids.lines().collect::<Vec<_>>()) {
+            self.ask("Docker", args, Duration::from_secs(600), MOST)?;
+        }
+        let networks = ["network", "ls", "-q", "--filter", &of];
+        let networks = self.ask("Docker", networks, SOON, MOST)?;
+        if let Some(args) = with_ids(&["network", "rm"], &networks.lines().collect::<Vec<_>>()) {
+            self.ask("Docker", args, SOON, MOST)?;
+        }
+        Ok(())
     }
     fn start(&self, ids: &[&str]) -> Done {
         with_ids(&["start"], ids).map_or(Ok(()), |args| {
@@ -564,9 +574,15 @@ impl Docker for RealDocker {
             answer => Ok(Some(answer?.trim_end_matches('\n').into())),
         }
     }
-    fn make_volume(&self, name: &str) -> Done {
-        self.ask("Docker", ["volume", "create", name], SOON, MOST)
-            .map(drop)
+    fn volumes(&self) -> Done<Vec<String>> {
+        let of = format!("label=com.docker.compose.project={PROJECT}");
+        let names = self.ask(
+            "Docker",
+            ["volume", "ls", "-q", "--filter", &of],
+            SOON,
+            MOST,
+        )?;
+        Ok(names.lines().map(str::to_string).collect())
     }
     fn remove_volume(&self, name: &str) -> Done {
         match self.ask("Docker", ["volume", "rm", name], SOON, MOST) {

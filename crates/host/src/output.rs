@@ -21,6 +21,8 @@ pub enum Stands {
     /// A change is open, and the run each minute goes on with it.
     HalfDone,
     Stopped,
+    /// An install that wasn't done: nothing of it is left that runs.
+    Nothing,
 }
 
 /// An error as a person gets it: what is wrong, how the server is now, and what
@@ -51,7 +53,7 @@ impl Trouble {
     pub fn exit(&self) -> Exit {
         match self.server {
             Stands::HalfDone => Exit::HalfDone,
-            Stands::AsBefore | Stands::Stopped => Exit::NotDone,
+            Stands::AsBefore | Stands::Stopped | Stands::Nothing => Exit::NotDone,
         }
     }
 }
@@ -101,6 +103,7 @@ impl<'m> Talk<'m> {
                 "The change is half done. It goes on by itself within some minutes."
             }
             Stands::Stopped => "The server is stopped.",
+            Stands::Nothing => "No server is installed here.",
         });
         if let Some(to_do) = &trouble.to_do {
             self.wrong(to_do);

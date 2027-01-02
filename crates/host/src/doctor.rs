@@ -77,14 +77,17 @@ impl Findings<'_> {
 
 pub fn command(machine: &Machine) -> Exit {
     let talk = Talk::new(machine);
-    let state = match state::read(machine) {
+    let read = state::read(machine);
+    let nothing = || {
+        talk.trouble(
+            &Trouble::as_before("No server is installed here")
+                .to_do("To install one: sudo moose install chat.example.org"),
+        )
+    };
+    let state = match read {
+        Ok(state) if state.current.is_none() => return nothing(),
         Ok(state) => state,
-        Err(fault) if fault.is(Kind::Gone) => {
-            return talk.trouble(
-                &Trouble::as_before("No server is installed here")
-                    .to_do("To install one: sudo moose install chat.example.org"),
-            );
-        }
+        Err(fault) if fault.is(Kind::Gone) => return nothing(),
         Err(fault) => return talk.trouble(&Trouble::from(fault)),
     };
     let settings = match backup::settings_now(machine, &state) {
@@ -199,6 +202,13 @@ fn runs(machine: &Machine, state: &State, settings: &Settings, found: &mut Findi
     }
     match state.wanted {
         Wanted::Running => {}
+        Wanted::Gone => {
+            found.wrong(
+                "The server is being deleted",
+                "To finish: sudo moose uninstall --delete-data",
+            );
+            return false;
+        }
         Wanted::Stopped => {
             found.look("The server is stopped", "To start it: sudo moose start");
             return false;

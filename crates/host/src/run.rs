@@ -61,7 +61,7 @@ pub fn all_run(parts: &[Part], settings: &Settings) -> bool {
 pub fn any_runs(parts: &[Part]) -> bool {
     parts
         .iter()
-        .any(|part| part.running && PARTS.contains(&part.service.as_str()))
+        .any(|part| part.is_kept_up() && PARTS.contains(&part.service.as_str()))
 }
 
 /// What compose.yaml has the containers look into, which has to be there before.
@@ -224,7 +224,7 @@ pub fn stop(machine: &Machine, database_too: bool) -> Done {
             .iter()
             .filter(|service| database_too || **service != DATABASE)
             .flat_map(|service| parts.iter().filter(move |part| part.service == **service))
-            .filter(|part| part.running)
+            .filter(|part| part.is_kept_up())
             .map(|part| (part.service.clone(), part.id.clone()))
             .collect())
     };

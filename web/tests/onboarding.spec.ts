@@ -12819,10 +12819,10 @@ test("an account isn't away while one of its devices is used, and is once none o
 
 test("only the owner of a server's community is told how its machine is doing", async ({ browser }) => {
   test.setTimeout(180_000);
-  // What install.sh writes beside the server.
+  // What moose-host writes beside the server.
   const at = (ago: number) => new Date(Date.now() - ago * 60_000).toISOString().replace(/\.\d+/, "");
   const file = `${tmpdir()}/moose-host-state-${process.pid}`;
-  writeFileSync(file, `format: 1\nwritten: ${at(1)}\nruns: 0.11.0\nbackup: ${at(60)}\nbackup-failed: ${at(2)} disk-full\ndisk-used-percent: 40\n`);
+  writeFileSync(file, `format: 2\nwritten: ${at(1)}\nruns: 0.11.0\nbackup: ${at(60)}\nbackup-failed: ${at(2)} disk-full\ndisk-used-percent: 40\n`);
   process.env.MOOSE_HOST_STATE = file;
   const home = await oneHome(browser, 124, "hs").finally(() => delete process.env.MOOSE_HOST_STATE);
   const { page: owner, end } = home;
@@ -12845,7 +12845,7 @@ test("only the owner of a server's community is told how its machine is doing", 
     await owner.reload();
     await arrived(owner, "hello");
     await expect(line(owner)).toHaveCount(0);
-    writeFileSync(file, `format: 1\nwritten: ${at(1)}\nruns: 0.11.0\nbackup: ${at(60)}\nupdates: on\nupdate-stuck: ${at(2)}\n`);
+    writeFileSync(file, `format: 2\nwritten: ${at(1)}\nruns: 0.11.0\nbackup: ${at(60)}\nupdates: on\nupdate-stuck: ${at(2)}\n`);
     await owner.reload();
     await expect(line(owner)).toContainText("didn't work, so 0.11.0 runs on.", { timeout: 30_000 });
     await expect(line(owner).locator("code")).toHaveText("sudo moose update");

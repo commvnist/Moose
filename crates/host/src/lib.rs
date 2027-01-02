@@ -1,9 +1,9 @@
 //! `moose-host`, the program of whoever runs a Moose server on a machine of
-//! their own. It will install the server, start and stop it, update it and go
-//! back when that fails, back it up and restore it. **It isn't used yet**:
-//! `deploy/install.sh` still does all of this.
+//! their own. It installs the server, starts and stops it, updates it and goes
+//! back when that fails, backs it up and restores it. `deploy/install.sh` only
+//! fetches it, checks who signed it, and starts it.
 //!
-//! What is here is what the rest stands on:
+//! What is here:
 //!
 //! - [`machine`]: the border to the world. Only there is a file touched, a
 //!   program started or a clock read (`scripts/host-borders.mjs`). Everything
@@ -18,6 +18,7 @@
 //!   making one, which ones stay, and copies on another machine.
 //! - [`sets`], [`switch`]: the files, settings and image that run together, and
 //!   the one way from one such set to another.
+//! - [`install`], [`uninstall`]: from nothing to the first set, and back.
 //! - [`run`], [`tick`]: the containers, and the run each minute, which ends what
 //!   was cut off and keeps the server as its owner wants it.
 //! - [`settings`], [`change`], [`private`], [`update`]: the owner's `.env`, and
@@ -44,6 +45,7 @@ pub mod copies;
 pub mod doctor;
 pub mod export;
 pub mod fault;
+pub mod install;
 pub mod keep;
 pub mod key;
 pub mod log;
@@ -65,6 +67,7 @@ pub mod switch;
 pub mod tick;
 pub mod time;
 pub mod told;
+pub mod uninstall;
 pub mod update;
 pub mod words;
 

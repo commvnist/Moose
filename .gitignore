@@ -7,5 +7,8 @@
 /fuzz/target
 node_modules/
 dist/
+# What an owner who builds their server puts there (docs/self-hosting.md).
+/deploy/moose-host-linux-amd64
+/deploy/moose-age.tar.gz
 *.local
 .env

@@ -501,6 +501,8 @@ fn docker_is_asked_by_a_list_of_words_and_understood() {
         (part.started, part.restarts, part.is_well()),
         (Some(Moment(1_798_812_192)), 2, false)
     );
+    let between = part_of(&serde_json::json!({"State": {"Status": "restarting", "Running": true}}));
+    assert_eq!((between.running, between.is_kept_up()), (false, true));
     let plan = plan_of(
         r#"{"services":{"caddy":{"image":"caddy:2"},"moosed":{"image":"moose:1"}}}"#,
         "moosed ff\ncaddy ee\n",

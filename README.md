@@ -379,17 +379,15 @@ cargo build --release --locked -p moose-server
 sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test.sh
 ```
 
-`scripts/install-test.sh` installs a server on this machine as a
-self-hoster would, from this checkout, checks it, and removes it again. It
-needs root and free ports 80, 443, 7881 and UDP 7882. **Run it on a machine
-that never had a Moose server:** it uses a real server's names and deletes
-what is under them at its end. Where it finds a server, or something left of
-one, it stops before changing anything, and says how to clear what an
-interrupted test left. Among what it tries is what a server does by itself:
-nightly backups, their copies, updates at night, and getting over a power cut
-or a full disk. It is made of parts, one after another; with their names it
-runs only those (`sh scripts/install-test.sh backups copies`), and on several
-machines they can run at once.
+`scripts/install-test.sh` installs servers on this machine as a self-hoster
+would, from this checkout, and removes them again. It needs root, systemd,
+Rust, and free ports 80, 443, 7881 and UDP 7882. **Run it on a machine that
+never had a Moose server:** it uses a real server's names and deletes what is
+under them at its end. Where it finds a server, or something left of one, it
+stops before changing anything. Its parts are an install, an update and one
+that fails, lost power in the middle of an update, backups, a move to another
+machine, and a full disk; with their names it runs only those
+(`sh scripts/install-test.sh update backup`).
 
 ## Security model
 
