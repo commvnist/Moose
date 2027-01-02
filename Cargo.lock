@@ -2111,6 +2111,8 @@ dependencies = [
 name = "moose-host"
 version = "0.19.0"
 dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
  "getrandom 0.2.17",
  "rustix",
  "serde",

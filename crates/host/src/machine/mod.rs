@@ -403,6 +403,11 @@ pub trait Programs: Send + Sync {
     /// Takes a tar into a folder that is there. Nothing gets outside of it, and
     /// all of it belongs to root.
     fn unpack(&self, folder: &Path) -> Done<Box<dyn Out>>;
+    /// Takes a tar packed with gzip, and these files alone out of it, into a
+    /// folder that is there. All the rest in it is left.
+    fn take_out(&self, folder: &Path, names: &[&str]) -> Done<Box<dyn Out>>;
+    /// Whether a program can start here: it says its version and ends well.
+    fn starts(&self, program: &Path) -> Done;
     /// What a `moose-host` elsewhere says when asked for its version: whether
     /// it can start here at all.
     fn version_of(&self, program: &Path) -> Done<String>;

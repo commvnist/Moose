@@ -64,6 +64,10 @@ impl Places {
     pub fn states(&self) -> [PathBuf; 2] {
         [self.at("host/state.a"), self.at("host/state.b")]
     }
+    /// What is being fetched of a release.
+    pub fn next(&self) -> PathBuf {
+        self.at("host/next")
+    }
     pub fn lock(&self) -> PathBuf {
         self.at("host/lock")
     }

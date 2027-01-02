@@ -3,6 +3,7 @@
 use crate::{
     machine::Machine,
     output::{Exit, Talk, Trouble},
+    release,
     words::{self, Command},
 };
 
@@ -20,6 +21,7 @@ pub fn main(machine: &Machine, typed: &[String]) -> Exit {
     match command {
         Command::Help => talk.say(words::HELP),
         Command::Version => talk.say(concat!("moose-host ", env!("CARGO_PKG_VERSION"))),
+        Command::AutoUpdate { on } => return release::auto_update(machine, on),
         _ => {
             return talk.trouble(&Trouble::as_before(
                 "This program can't do that yet: sudo moose does",
