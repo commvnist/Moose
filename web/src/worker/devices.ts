@@ -152,8 +152,15 @@ export async function notMine(ids: number[]): Promise<string[]> {
   const isHere = () => !!saved && [...told].every((device) => ownInfo(saved!).all.some((d) => d.device === device));
   if (!isHere()) await lookAtHome();
   if (!saved) return [];
+  return goWith([...told]);
+}
+
+/// The devices `first` with all that they let in, as far as the account has
+/// them; not this one.
+export function goWith(first: string[]): string[] {
+  if (!saved) return [];
   const { account } = keysOf(saved);
-  const all = [...told].flatMap((device) => [device, ...(JSON.parse(let_in_by(account, device)) as string[])]);
+  const all = first.flatMap((device) => [device, ...(JSON.parse(let_in_by(account, device)) as string[])]);
   return devices(saved)
     .filter((d) => !d.current && all.includes(d.device))
     .map((d) => d.device);

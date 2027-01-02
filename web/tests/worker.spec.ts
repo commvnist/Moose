@@ -141,7 +141,7 @@ async function device(context: BrowserContext, community = false, more: Record<s
       const { setApp } = await import(disk);
       setApp(() => Promise.resolve(undefined), () => Promise.resolve("done"));
       const account = {
-        ...{ home, list: [], vaultKey: null, token: null },
+        ...{ home, loginName: "ada", list: [], vaultKey: null, token: null },
         ...{ friends: [], verified: [], conversations: [] },
         ...{ asked: {}, outbox: [], dmsToStart: [], profileKey: "AA" },
         ...(community ? { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null } } : {}),
@@ -8095,6 +8095,15 @@ test("what a person confirms is what they were shown, or nothing is done", async
   await look('(i) => void i.made("K2")');
   await expect(ask(app, { op: "recoverySaved", key: "K1" })).rejects.toThrow("isn't your recovery key any more");
   expect(await look("(i) => i.showsKey()")).toBe("K2");
+});
+
+test("an app that ended before it kept the recovery key of a new account says so at the next start", async ({ context }) => {
+  await device(context, false, { recoverySaid: { of: "public of my key", is: "unsaved" } });
+  const app = await tab(context);
+  const ended = () => app.worker.evaluate(() => (globalThis as any).inside.saved().copyEnded);
+  expect(await ended()).toEqual({ of: "public of my key", told: false });
+  await ask(app, { op: "copyEndSeen" });
+  expect(await ended()).toEqual({ of: "public of my key", told: true });
 });
 
 test("what a person confirms as they were shown it is done", async ({ context }) => {

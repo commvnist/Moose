@@ -21,8 +21,13 @@ impl Engine {
                 }
             }
             Some(E::EntryAppended(entry)) => {
+                let held = self.replay.log.len();
                 let changed = self.take_entry(&entry);
-                self.after_entry(changed);
+                // The log of who was removed by the server's word lacks the
+                // entry that did it, and lists them until it goes on.
+                if !self.removed() || self.replay.log.len() > held {
+                    self.after_entry(changed);
+                }
             }
             Some(E::GroupBehind(b)) => {
                 // Readers changed, or a device that had no key packages of use
@@ -95,6 +100,7 @@ impl Engine {
             }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::TokensEnded(t)) => self.tokens_ended(t.number),
+            Some(E::LinesEnded(t)) => self.lines_ended(t.number),
             Some(E::AccountSteps(account)) => self.account_steps_came(&account),
             Some(E::Attestation(a)) => {
                 if let (Ok(signer), Some(signed)) =
@@ -225,6 +231,12 @@ impl Engine {
                 ch.read_late(m.id);
                 return;
             }
+            // The log is read again only up to some entry until the server has
+            // named the groups there, and the group stands at a later one: who
+            // is in it may be among what follows. It waits for that.
+            Ok(o) if o.channel == channel && group.head().map(|h| h.sequence) > whose.head() => {
+                return ch.wait_early(m);
+            }
             // By a device that isn't the account's it names, or sealed in
             // another channel of the same group: the server moved it.
             Ok(_) => Err(false),
@@ -251,6 +263,7 @@ impl Engine {
                 if opened.identity != self.identity() {
                     self.outbox.token_key_heard(&mut self.out, opened.token_key);
                     self.tokens_ended_heard(opened.tokens_ended, m.server_time);
+                    self.lines_ended_heard(opened.lines_ended, m.server_time);
                     if let Some(slot) = slot {
                         self.heard_beside(slot, opened.identity);
                     }

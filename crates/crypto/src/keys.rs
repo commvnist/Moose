@@ -36,6 +36,7 @@ pub enum Purpose {
     WayProof,
     WayOrder,
     VaultRenewed,
+    LineSpace,
 }
 
 impl Purpose {
@@ -66,6 +67,7 @@ impl Purpose {
             Purpose::WayProof => b"moose.v1 way-proof",
             Purpose::WayOrder => b"moose.v1 way-order",
             Purpose::VaultRenewed => b"moose.v1 vault-renewed",
+            Purpose::LineSpace => b"moose.v1 line-space",
         }
     }
 

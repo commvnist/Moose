@@ -232,12 +232,15 @@ async fn past_its_rights_number(
     if !both_have(in_use, restored, "tokens_ended").await? {
         return Ok(());
     }
-    let number: Option<i64> = sqlx::query_scalar("SELECT max(number) FROM tokens_ended")
-        .fetch_one(in_use)
+    let numbers: Vec<(i16, i64)> = sqlx::query_as("SELECT id, number FROM tokens_ended")
+        .fetch_all(in_use)
         .await?;
-    sqlx::query("UPDATE tokens_ended SET number = greatest(number, $1)")
-        .bind(number)
-        .execute(restored)
-        .await?;
+    for (id, number) in numbers {
+        sqlx::query("UPDATE tokens_ended SET number = greatest(number, $2) WHERE id = $1")
+            .bind(id)
+            .bind(number)
+            .execute(&mut *restored)
+            .await?;
+    }
     Ok(())
 }

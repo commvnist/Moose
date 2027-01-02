@@ -82,6 +82,9 @@ message SealedBody {
   // delete_tag was made from, so that its devices can delete it later. Counts
   // from 1; 0 where nothing says it.
   uint64 secret = 105;
+  // The number that ends passes for lines (gateway LinesEnded), compared as
+  // `tokens_ended` is.
+  optional uint64 lines_ended = 120;
   // Zero bytes in every message of everybody: as many as make it, `secret` and
   // a text's `profile_key` the same length together, with the lengths before
   // them. So a message's size doesn't

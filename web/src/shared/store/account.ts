@@ -1,6 +1,7 @@
 // This browser's saved account (store.ts).
 
 import type { Carried } from "../carried";
+import type { NewKeySeen } from "../newKey";
 import type { KeptCopies } from "../recoveryCopy";
 import type { PlaceEntry } from "../levels";
 import type { LastRenewal } from "../pieces";
@@ -302,6 +303,8 @@ export interface Saved {
   /// saved it, or typed it where this device couldn't show it, "typed" where
   /// it could.
   recoverySaid?: { of: string; is: "unsaved" | "held" | "typed" };
+  /// A new recovery key that the password alone brought (newKey.ts).
+  newKey?: NewKeySeen;
   /// The last copy of the recovery key whose public half is `of` came to its
   /// end here, and whether the person was told.
   copyEnded?: { of: string; told: boolean };

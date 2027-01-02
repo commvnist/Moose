@@ -80,7 +80,7 @@ impl Log {
     pub fn try_by(&mut self, author: &Person, change: PbChange) -> Result<Applied, EntryError> {
         let asks = self
             .state
-            .needs_second(&author.id(), &change, self.time + 10);
+            .would_need_second(&author.id(), &change, self.time + 10);
         let way = asks.then_some(&author.password);
         self.try_with(author, way, change)
     }

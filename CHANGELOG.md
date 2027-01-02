@@ -218,6 +218,12 @@ or before isn't carried over by it: install anew.
 - **The server no longer sees which lists your account keeps on it,** such as
   friends, blocked people and communities, or how long each one is. They lie
   there in sealed pieces of one size without a name.
+- **You can replace a recovery key you lost.** With the old one a new key counts
+  at once. With your password alone it counts after 7 days, and until then the
+  old one does. All your devices tell of it meanwhile and name the device that
+  asked. If that wasn't you, lock that device out there: that ends the wait.
+- If the app closes before it has kept the recovery key of a new account, it
+  says so the next time and offers to make a new one.
 - What the recovery key opens changes only with the recovery key or with new
   keys. A device that is merely signed in can't change it any more.
 - A second `moose-bot run` from one bot's folder is refused: the two spoiled
