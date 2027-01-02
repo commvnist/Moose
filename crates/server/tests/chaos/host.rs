@@ -273,7 +273,7 @@ impl Host {
             "SET search_path = public, pg_catalog",
             "SET moose.went_back = 'yes'",
             &format!("SET moose.numbered = '{numbered}'"),
-            include_str!("../../../../deploy/after-restore.sql"),
+            include_str!("../../src/db/after-restore.sql"),
         ] {
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
                 .execute(&mut *db)

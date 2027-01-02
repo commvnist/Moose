@@ -367,9 +367,8 @@ async fn take_turn(connection: &mut PgConnection, within: Duration) -> Result<()
     Ok(())
 }
 
-/// What a database put back from a backup needs before it's used; the
-/// installer runs the same file when it restores one.
-const AFTER_RESTORE: &str = include_str!("../../../deploy/after-restore.sql");
+/// What a database put back from a backup needs before it's used.
+const AFTER_RESTORE: &str = include_str!("db/after-restore.sql");
 
 /// Moves the steps of the encryption groups past every one given out since
 /// the backup: given out again, a step would have two keys, and whoever
