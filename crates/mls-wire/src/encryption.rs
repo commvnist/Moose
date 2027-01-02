@@ -404,6 +404,8 @@ pub struct VerifiedSealed {
     pub token_key: Option<[u8; 32]>,
     /// The number that ends tokens, as the sender's server told it.
     pub tokens_ended: Option<u64>,
+    /// The number that ends passes for lines, likewise.
+    pub lines_ended: Option<u64>,
     /// The number of the sender's account secret that deletes it; 0 where it
     /// doesn't say.
     pub secret: u64,
@@ -441,6 +443,7 @@ pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
         newest_names_key: body.newest_names_key.as_slice().try_into().ok(),
         token_key: body.token_key.as_slice().try_into().ok(),
         tokens_ended: body.tokens_ended,
+        lines_ended: body.lines_ended,
         secret: body.secret,
         disappears_after: body.disappears_after,
     })
