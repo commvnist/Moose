@@ -18,9 +18,8 @@ export interface FoundMessage extends SearchHit {
   /// The community's or conversation's name.
   place: string;
   channelName: string | null;
-  /// Who sent it, and the webhook it is a relayed post of.
+  /// Who sent it.
   name: string;
-  relayed: string | null;
 }
 
 export interface SearchReply extends SearchResult {

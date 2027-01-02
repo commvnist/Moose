@@ -39,7 +39,7 @@ interface Stands {
 }
 
 const rowOf = (online: boolean) => (shown: Shown): Row => ({ shown, ...(shown.message.saving ? { saving: online ? "sending" : "waiting" } : {}) });
-const hides = (s: Stands) => (m: ChatMessage) => s.blocked.has(m.sender) && m.webhook == null && !s.unhidden.has(m.id);
+const hides = (s: Stands) => (m: ChatMessage) => s.blocked.has(m.sender) && !s.unhidden.has(m.id);
 const rootOf = (s: Stands, shown: Shown[]) => shown.find((x) => x.message.id === s.root)?.message ?? null;
 
 /// Everything gone through, with nothing kept. What one message shows is
@@ -93,7 +93,6 @@ function happenings(seed: number) {
     else if (of && what < 5) Object.assign(m, { edit: { target }, targetRef: ref, sender: roll(5) ? of.sender : m.sender, ...(roll(6) ? {} : { held: "a rule" }) });
     else if (of && what < 7) Object.assign(m, { replyTo: target, targetRef: ref });
     if (of && s.threaded && roll(4) === 0) m.thread = of.thread ?? { id: target!, hash: roll(10) ? of.hash! : "another" };
-    if (roll(20) === 0) m.webhook = 7;
     if (roll(20) === 0) m.call = "ended" as ChatMessage["call"];
     if (roll(15) === 0) m.unsaved = { text: "unsaved", why: "" };
     kept.set(id, m);

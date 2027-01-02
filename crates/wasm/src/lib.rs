@@ -2014,11 +2014,6 @@ impl Session {
         Ok(())
     }
 
-    /// Whether this app relays webhook posts it may relay (on by default).
-    pub fn set_relaying(&mut self, on: bool, now_ms: f64) {
-        self.changing().set_relaying(on, now_ms as u64);
-    }
-
     /// As send_text, with uploaded files: `attachments` is a JSON array
     /// of `{blob, readSecret, key, name, type, size, paddedSize?}`, bytes
     /// base64url; `paddedSize` is 0 or absent for a file sent unpadded.
@@ -3348,7 +3343,6 @@ impl Session {
                 // Whom the owner offers the community to, hex.
                 "offeredTo": c.offered_to.as_ref().map(hex),
                 "permissions": c.base_permissions(&me).0,
-                "webhooks": manage::webhooks(c),
             })
         });
         let clock = self.engine.server_clock();
@@ -4080,10 +4074,7 @@ fn event_json(event: &Event) -> Value {
             "serverKnows": m.server_knows,
             "lastReplyAt": m.last_reply_at,
             "lastReply": m.last_reply,
-            // A relayed webhook post's webhook (shown under its name), or
-            // null; a command's bot (hex identity), or null.
-            "webhook": m.webhook,
-            "webhookGone": m.webhook_gone,
+            // A command's bot (hex identity), or null.
             "call": match m.call {
                 pb::CallNote::Missed => Some("missed"),
                 pb::CallNote::Declined => Some("declined"),

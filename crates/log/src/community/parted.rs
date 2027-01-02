@@ -51,9 +51,6 @@ pub enum Lacked {
     /// It is offered there to somebody it was no longer offered to here.
     Offer(PublicKey),
     Invite(Hash),
-    Webhook(Id),
-    /// Whoever knows a webhook's old address can post there.
-    WebhookAddress(Id),
     /// Anybody may join there.
     Joining,
     Verification,
@@ -78,13 +75,12 @@ pub struct Lack {
 
 impl Community {
     /// What was taken away or decided here since `base`, the last state both
-    /// records hold, and isn't so in `theirs` at `now`. `me`: whose webhook
-    /// addresses may be made again.
-    pub fn lacked_by(&self, theirs: &Self, base: &Self, me: &PublicKey, now: u64) -> Vec<Lack> {
+    /// records hold, and isn't so in `theirs` at `now`.
+    pub fn lacked_by(&self, theirs: &Self, base: &Self, now: u64) -> Vec<Lack> {
         let mut lacks = Vec::new();
         self.people_lacked_by(theirs, base, now, &mut lacks);
         self.rights_lacked_by(theirs, base, &mut lacks);
-        self.ways_in_lacked_by(theirs, base, me, now, &mut lacks);
+        self.ways_in_lacked_by(theirs, base, now, &mut lacks);
         self.settings_lacked_by(theirs, base, &mut lacks);
         lacks
     }
@@ -439,14 +435,7 @@ impl Community {
         !is_open(invite, now) && !self.members.keys().any(missing)
     }
 
-    fn ways_in_lacked_by(
-        &self,
-        theirs: &Self,
-        base: &Self,
-        me: &PublicKey,
-        now: u64,
-        lacks: &mut Vec<Lack>,
-    ) {
+    fn ways_in_lacked_by(&self, theirs: &Self, base: &Self, now: u64, lacks: &mut Vec<Lack>) {
         let mut lacks_this = |what, again| {
             lacks.push(Lack {
                 what,
@@ -469,33 +458,6 @@ impl Community {
         for id in base.channels.keys().filter(|id| both(id)) {
             if !self.channels.contains_key(id) {
                 lacks_this(Lacked::Channel(*id), None);
-            }
-        }
-        for (id, before) in &base.webhooks {
-            let Some(there) = theirs.webhooks.get(id) else {
-                continue;
-            };
-            match self.webhooks.get(id) {
-                // It went with its channel.
-                None if !self.channels.contains_key(&there.channel) => {}
-                None => {
-                    let again = PbChange::DeleteWebhook(pb::DeleteWebhook { webhook: *id });
-                    lacks_this(Lacked::Webhook(*id), Some(again));
-                }
-                Some(here)
-                    if here.token_hash != before.token_hash
-                        && there.token_hash == before.token_hash =>
-                {
-                    // Only this person's own: whoever chose it can post there.
-                    let again = (here.maker == *me).then(|| {
-                        PbChange::RotateWebhook(pb::RotateWebhook {
-                            webhook: *id,
-                            token_hash: here.token_hash.to_vec(),
-                        })
-                    });
-                    lacks_this(Lacked::WebhookAddress(*id), again);
-                }
-                Some(_) => {}
             }
         }
         let copy = |host: Option<&Host>, homes: bool| {

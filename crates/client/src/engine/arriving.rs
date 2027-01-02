@@ -97,7 +97,6 @@ impl Engine {
                 self.out.tell(Event::AccountActivity { active: a.active });
             }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
-            Some(E::WebhookPostsWaiting(_)) => self.ask_posts(),
             Some(E::TokensEnded(t)) => self.tokens_ended(t.number),
             Some(E::IdentityUpdated(document)) => {
                 let own = moose_core::identity::verify_document(&document)

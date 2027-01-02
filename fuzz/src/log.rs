@@ -104,7 +104,6 @@ pub struct Ids {
     pub voice: u64,
     pub in_category: u64,
     pub hidden: u64,
-    pub webhook: u64,
 }
 
 struct Fixed {
@@ -321,15 +320,6 @@ fn community() -> (Log, Ids) {
             }],
         }),
     );
-    let webhook = log.by(
-        0,
-        Change::CreateWebhook(pb::CreateWebhook {
-            channel: general,
-            name: "News".into(),
-            token_hash: vec![3; 32],
-            relay_bot: vec![],
-        }),
-    );
     let ids = Ids {
         managers,
         helpers,
@@ -340,7 +330,6 @@ fn community() -> (Log, Ids) {
         voice,
         in_category,
         hidden,
-        webhook,
     };
     (log, ids)
 }

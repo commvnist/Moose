@@ -1,11 +1,10 @@
-//! What moderation, a person's own changes and webhook posts ask, tell and
+//! What moderation and a person's own changes ask, tell and
 //! keep, through the engine.
 
 use moose_core::keys::{Purpose, SigningKey};
 use moose_core::report;
 use moose_proto::Message as _;
 
-use crate::engine::tests::{T0, engine};
 use crate::messages::moderation::Filing;
 use crate::names::names_keys::Read;
 use crate::*;
@@ -457,106 +456,6 @@ fn an_edit_from_another_device_is_what_a_text_says_from_then_on() {
     );
     assert_eq!(went(&mut r), (vec![], vec![]));
     assert_eq!(r.e.take_keep(), Keep::Soon);
-}
-
-#[test]
-fn posts_are_asked_for_once_at_a_time_and_again_when_asked_meanwhile() {
-    let mut r = Read::owned();
-    let posts = Request::GetWebhookPosts(pb::GetWebhookPosts {});
-    went(&mut r);
-    r.e.ask_posts();
-    r.e.ask_posts();
-    assert_eq!(went(&mut r).0, std::slice::from_ref(&posts));
-    let waiting = |p: &Pending| matches!(p, Pending::WebhookPosts);
-    r.answer(waiting, Reply::WebhookPosts(Default::default()));
-    assert_eq!(went(&mut r).0, std::slice::from_ref(&posts));
-    r.answer(waiting, Reply::WebhookPosts(Default::default()));
-    assert_eq!(went(&mut r).0, []);
-
-    // Refused, it may be asked anew.
-    r.e.ask_posts();
-    went(&mut r);
-    r.answer(waiting, Reply::Error(Default::default()));
-    r.e.ask_posts();
-    assert_eq!(went(&mut r).0, std::slice::from_ref(&posts));
-    r.answer(waiting, Reply::WebhookPosts(Default::default()));
-
-    // The clock was set back: what was passed on counts no more.
-    let later = r.e.now_ms() + 3 * crate::POSTS_AT_ONCE * crate::POST_MS;
-    r.e.set_posts_until(later);
-    r.e.ask_posts();
-    assert_eq!(went(&mut r).0, [posts]);
-    assert_eq!(r.e.posts_at(), None);
-}
-
-#[test]
-fn a_full_page_of_posts_has_the_next_asked_for_once_none_waits() {
-    for full in [false, true] {
-        let mut r = Read::owned();
-        let by = r.owner_key();
-        let hook = pb::CreateWebhook {
-            channel: r.channel,
-            name: "news".into(),
-            token_hash: vec![1; 32],
-            ..Default::default()
-        };
-        r.write(&by, Change::CreateWebhook(hook), None);
-        let webhook = r.log().head_sequence;
-        let (ch, posts) = (r.channel, Request::GetWebhookPosts(pb::GetWebhookPosts {}));
-        *r.e.slots_mut().entry(ch).or_default().busy_mut() = true;
-        went(&mut r);
-        r.e.ask_posts();
-        assert_eq!(went(&mut r).0, std::slice::from_ref(&posts));
-        let count = crate::WEBHOOK_POSTS_PAGE - usize::from(!full);
-        let page = (0..count as u64).map(|id| pb::WebhookPost {
-            id: id + 1,
-            webhook,
-            channel: ch,
-            content: "news".into(),
-            received_at: 0,
-        });
-        let page = pb::WebhookPosts {
-            posts: page.collect(),
-        };
-        let waiting = |p: &Pending| matches!(p, Pending::WebhookPosts);
-        r.answer(waiting, Reply::WebhookPosts(page));
-        assert_eq!(r.e.outbox().queue(ch).len(), count);
-        r.e.relayed_one();
-        assert!(!went(&mut r).0.contains(&posts), "some wait");
-        r.e.outbox_mut().queue_mut(ch).clear();
-        // Past the rate, so that it is the page alone that asks.
-        r.e.set_posts_until(0);
-        r.e.relayed_one();
-        assert_eq!(went(&mut r).0.contains(&posts), full);
-    }
-}
-
-#[test]
-fn a_conversation_has_no_posts_to_ask_for() {
-    let e = engine();
-    let found = sign_entry(
-        &e.keys().identity,
-        0,
-        None,
-        T0 / 1000,
-        Change::Found(pb::Found {
-            name: "Chat".into(),
-            owner_document: Some(e.keys().document.clone()),
-            kind: pb::SpaceKind::Group.into(),
-            ..Default::default()
-        }),
-    );
-    let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
-    state.log = vec![found];
-    let mut e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
-    e.tick(T0);
-    e.set_signed_in(true);
-    e.set_member(true);
-    assert!(e.community().unwrap().is_conversation());
-    e.take();
-    e.ask_posts();
-    e.pump();
-    assert_eq!(e.take().0.len(), 0);
 }
 
 // -- Pages, deletions and pins -------------------------------------------

@@ -14,7 +14,7 @@
 //! full: whoever sets somebody's roles anew says nothing of a role that was
 //! taken here and that they were still shown.
 //!
-//! Roles, channels, categories and webhooks are named by the number of the
+//! Roles, channels and categories are named by the number of the
 //! entry that made them, and both records gave out the same numbers since:
 //! those of the server's are moved on past this record's.
 //!
@@ -59,9 +59,6 @@ pub enum Undue {
     CategoryDeleted(Id),
     Grants(PublicKey),
     Invite(Hash),
-    Webhook(Id),
-    WebhookAddress(Id),
-    WebhookDeleted(Id),
     Joining,
     Verification,
     Automod,
@@ -465,22 +462,10 @@ impl Onward {
             }
             PbChange::SetCommunity(c) => self.sets(c),
             PbChange::AddBot(_) | PbChange::EditBot(_) => self.grants(change),
-            PbChange::CreateWebhook(mut c) => {
-                c.channel = self.id(c.channel);
-                Step::change(PbChange::CreateWebhook(c), [Undue::Webhook(sequence)])
-            }
-            PbChange::RotateWebhook(mut c) => {
-                let id = c.webhook;
-                c.webhook = self.id(id);
-                Step::change(PbChange::RotateWebhook(c), [Undue::WebhookAddress(id)])
-            }
-            PbChange::DeleteWebhook(c) => {
-                let webhook = self.id(c.webhook);
-                Step::change(
-                    PbChange::DeleteWebhook(pb::DeleteWebhook { webhook }),
-                    [Undue::WebhookDeleted(c.webhook)],
-                )
-            }
+            // A webhook entry of an older log: nothing to carry.
+            PbChange::CreateWebhook(_)
+            | PbChange::RotateWebhook(_)
+            | PbChange::DeleteWebhook(_) => Step::nothing(),
             change @ PbChange::CreateCategory(_) => Step::change(change, []),
             PbChange::DeleteCategory(c) => {
                 let category = self.id(c.category);
@@ -989,16 +974,6 @@ impl Onward {
                 let is = |c: &Community| c.invites.get(hash).is_some_and(|i| is_open(i, now));
                 is(there) && !is(here)
             }
-            Undue::Webhook(id) => {
-                there.webhooks.contains_key(id) && !here.webhooks.contains_key(&self.id(*id))
-            }
-            Undue::WebhookAddress(id) => {
-                let (a, b) = (there.webhooks.get(id), here.webhooks.get(&self.id(*id)));
-                a.zip(b).is_some_and(|(a, b)| a.token_hash != b.token_hash)
-            }
-            Undue::WebhookDeleted(id) => {
-                !there.webhooks.contains_key(id) && here.webhooks.contains_key(&self.id(*id))
-            }
             Undue::Joining => there.join_policy != here.join_policy,
             Undue::Verification => there.verification != here.verification,
             Undue::Automod => self.rules(&there.automod) != here.automod,
@@ -1098,9 +1073,6 @@ impl Onward {
                 all.push(Undue::Invite(*hash));
             }
         }
-        for id in there.webhooks.keys() {
-            all.extend([Undue::Webhook(*id), Undue::WebhookAddress(*id)]);
-        }
         all.extend(there.channels.keys().map(|id| Undue::ChannelMade(*id)));
         all.push(Undue::Owner);
         all.extend(there.offered_to.map(Undue::Offered));
@@ -1199,9 +1171,6 @@ impl Onward {
             Undue::Invite(hash) => PbChange::RevokeInvite(pb::RevokeInvite {
                 code_hash: hash.to_vec(),
             }),
-            Undue::Webhook(id) | Undue::WebhookAddress(id) => {
-                PbChange::DeleteWebhook(pb::DeleteWebhook { webhook: *id })
-            }
             Undue::Joining => {
                 return set(pb::SetCommunity {
                     join_policy: Some(match here.join_policy {
@@ -1243,7 +1212,6 @@ impl Onward {
             | Undue::ChannelMade(_)
             | Undue::ChannelDeleted(_)
             | Undue::CategoryDeleted(_)
-            | Undue::WebhookDeleted(_)
             | Undue::Automod
             | Undue::CopyEnded(_)
             | Undue::Hub
@@ -1354,11 +1322,6 @@ fn taken(what: &Undue, lacks: &[Lack], there: &Community) -> bool {
             any(&|what| matches!(what, Lacked::InCategory(at, _) if at == id))
         }
         Undue::Invite(hash) => is(Lacked::Invite(*hash)),
-        Undue::Webhook(id) => {
-            let channel = there.webhooks.get(id).map(|webhook| webhook.channel);
-            is(Lacked::Webhook(*id)) || channel.is_some_and(|id| is(Lacked::Channel(id)))
-        }
-        Undue::WebhookAddress(id) => is(Lacked::WebhookAddress(*id)),
         Undue::ChannelMade(id) => is(Lacked::Channel(*id)),
         Undue::Copy(host) => is(Lacked::Copy(host.clone())),
         Undue::CopiesOnHomes => is(Lacked::CopiesOnHomes),

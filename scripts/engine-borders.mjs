@@ -15,7 +15,7 @@ const blank = (text) => text.replace(/[^\n]/g, " ");
 
 /// Replaces Rust comments, strings and character literals with spaces, keeping
 /// newlines and positions.
-function cleanRust(text) {
+export function cleanRust(text) {
   let out = "";
   let i = 0;
   const n = text.length;
@@ -56,7 +56,7 @@ function cleanRust(text) {
 }
 
 /// Blanks inline `#[cfg(test)]` modules and `impl` blocks, `{ ... }` and all.
-function stripTestModules(cleaned) {
+export function stripTestModules(cleaned) {
   const chars = cleaned.split("");
   const marker = /#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*|impl\b[^{;]*)\s*\{/g;
   for (let match; (match = marker.exec(cleaned)); ) {

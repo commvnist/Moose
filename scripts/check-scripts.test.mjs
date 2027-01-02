@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkTableWriters, stripTestModules } from "./table-writers.mjs";
 import { checkEngineBorders } from "./engine-borders.mjs";
+import { checkHostBorders } from "./host-borders.mjs";
 import { checkClientState, savedStatePins } from "./client-state.mjs";
 import { checkLogOpenMls } from "./log-no-openmls.mjs";
 
@@ -104,6 +105,24 @@ test("engine-borders fails a converted module that names Engine, outside comment
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("host-borders fails what touches the machine outside of `machine`, and a shell anywhere", () => {
+  const bad = (file, text) => checkHostBorders([{ file, text }]);
+  assert.deepEqual(bad("machine/real/files.rs", "use std::{fs::File, io};\nuse rustix::fs::OFlags;\n"), []);
+  assert.deepEqual(bad("state/mod.rs", 'use std::{\n  collections::BTreeMap,\n  path::Path,\n};\n// std::fs\nconst A: &str = "std::process";\nfn f(process: u8) {}\n'), []);
+  for (const text of [
+    "use std::fs;", "fn f() { std::fs::read(p) }", "use std::process::Command;", "use std::{io, process::{Child, Command}};",
+    "use std::{\n  io,\n  fs,\n};", "use std::time::{Duration, SystemTime};", "fn f() { std::env::var(name) }",
+    "use std::os::unix::fs::MetadataExt;", "use std::net::TcpStream;", "use rustix::io;", "getrandom::getrandom(&mut x);",
+    "use std as s;", "use std::{self as s};", "use ::std::fs;",
+  ]) assert.equal(bad("backup.rs", `\n${text}\n`).length > 0, true, text);
+  assert.match(bad("backup.rs", "\nuse std::fs;\n")[0], /^backup\.rs:2: /);
+  // A program is started in one file alone, and never a shell.
+  assert.equal(bad("machine/real/docker.rs", 'fn f() { std::process::Command::new("docker"); }').length, 1);
+  assert.equal(bad("machine/real/docker.rs", 'fn f() { Program::new("sh", ["-c", x]); }').length, 1);
+  assert.equal(bad("machine/real/docker.rs", 'fn f() { Program::new("/bin/bash", []); }').length, 1);
+  assert.deepEqual(bad("machine/real/docker.rs", 'fn f() { Program::new("docker", []); }'), []);
 });
 
 /// Runs a check on a tree of `files`, and gives what it printed as wrong.

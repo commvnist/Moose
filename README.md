@@ -51,10 +51,10 @@ Caddy (for HTTPS).
   moderators, limits on how much one member sends in an hour, and signed
   sending for a channel that is misused, all without the server reading
   messages.
-- **Bots and webhooks.** Bots are members with keys of their own, so they
-  read and post encrypted messages only in the channels they are granted;
-  other services post into a channel by webhook, and a member's app or a
-  bot encrypts each post. See [docs/bots.md](docs/bots.md).
+- **Bots.** Bots are members with keys of their own, so they read and post
+  encrypted messages only in the channels they are granted; a script or a
+  monitoring tool posts through one with `moose-bot post`. See
+  [docs/bots.md](docs/bots.md).
 - **Friends.** Add a friend by their address (`name@chat.example`), on your
   server or on one your app is signed in to, then message them and call them. Group
   conversations hold up to 10 people, who can each rename the group, add
@@ -464,8 +464,7 @@ machines they can run at once.
   and roles a message names, so that it can notify them, and how large
   its files are, roughly. It is told the sender in a channel with slow
   mode, of everything written in a library and every file published there
-  (kept with each), of a pin, of a
-  webhook's message that an app passes on, when an app
+  (kept with each), of a pin, when an app
   asks for a channel's keys or a part of the member list's log or passes them
   on (which it keeps no record of), and where it gives the app no way to
   send without. By the time and the
@@ -480,7 +479,7 @@ machines they can run at once.
   channel, under a hash, and deletes that once the time is over. The app says
   so where slow mode is on. A server that wants to see who writes where it is
   off gets nothing until you say so. Messages in libraries, pin lists, and
-  what bots and webhooks post keep their sender.
+  what bots post keep their sender.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't

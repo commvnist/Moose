@@ -14,7 +14,6 @@ struct Base {
     other: Id,
     room: Id,
     group: Id,
-    hook: Id,
 }
 
 impl Base {
@@ -38,12 +37,6 @@ impl Base {
             vec![grant(room, VIEW | Permissions::SEND_MESSAGES)],
         ));
         makes(invite(b"open", 0, 0));
-        let hook = makes(PbChange::CreateWebhook(pb::CreateWebhook {
-            channel: room,
-            name: "news".into(),
-            token_hash: vec![1; 32],
-            ..Default::default()
-        }));
         makes(set(pb::SetCommunity {
             join_policy: Some(pb::JoinPolicy::Open as i32),
             ..Default::default()
@@ -58,17 +51,14 @@ impl Base {
             other,
             room,
             group,
-            hook,
         }
     }
 
     /// What `theirs`, the server's record after `there`, lacks of this one
     /// after `here`.
     fn lacks(&self, here: &Log, there: &Log) -> Vec<Lack> {
-        let me = self.owner.id();
         let now = here.time.max(there.time);
-        here.state
-            .lacked_by(&there.state, &self.log.state, &me, now)
+        here.state.lacked_by(&there.state, &self.log.state, now)
     }
 }
 
@@ -146,17 +136,6 @@ fn whatever_was_taken_away_is_named_and_done_again() {
             vec![Lacked::Invite(invite_code_hash(b"open"))],
         ),
         (
-            PbChange::DeleteWebhook(pb::DeleteWebhook { webhook: b.hook }),
-            vec![Lacked::Webhook(b.hook)],
-        ),
-        (
-            PbChange::RotateWebhook(pb::RotateWebhook {
-                webhook: b.hook,
-                token_hash: vec![2; 32],
-            }),
-            vec![Lacked::WebhookAddress(b.hook)],
-        ),
-        (
             set(pb::SetCommunity {
                 join_policy: Some(pb::JoinPolicy::InviteOnly as i32),
                 ..Default::default()
@@ -198,9 +177,7 @@ fn whatever_was_taken_away_is_named_and_done_again() {
         }
         assert_eq!(b.lacks(&here, &there), [], "{change:?}");
         // The other way about nothing was taken here.
-        let nothing = there
-            .state
-            .lacked_by(&here.state, &b.log.state, &b.owner.id(), here.time);
+        let nothing = there.state.lacked_by(&here.state, &b.log.state, here.time);
         assert_eq!(nothing, [], "{change:?}");
     }
     // What nobody does again unasked.
@@ -342,9 +319,7 @@ fn a_device_removed_here_that_counts_there_is_named() {
         document: Some(document(2, vec![device.public()])),
     });
     here.by(&who, removes);
-    let lacks = here
-        .state
-        .lacked_by(&there.state, &base.state, &b.owner.id(), here.time);
+    let lacks = here.state.lacked_by(&there.state, &base.state, here.time);
     assert_eq!(lacks.len(), 1, "{lacks:?}");
     assert_eq!(lacks[0].what, Lacked::Devices(who.id()));
 }
@@ -456,8 +431,8 @@ fn who_came_there_since_is_not_missing() {
     there.by(&b.owner, invite(b"again", 0, 0));
     there.by(&b.dave, join(&b.dave, b"again"));
     let lacks = |here: &Log, there: &Log| {
-        let (me, now) = (b.owner.id(), here.time.max(there.time));
-        here.state.lacked_by(&there.state, &base.state, &me, now)
+        let now = here.time.max(there.time);
+        here.state.lacked_by(&there.state, &base.state, now)
     };
     assert_eq!(lacks(&here, &there), []);
     here.by(&b.owner, ban(&b.dave));

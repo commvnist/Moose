@@ -351,13 +351,19 @@ async fn a_change_given_back_that_this_servers_settings_refuse_is_put_off_until_
     let (_server, owner, mut client) = founded().await;
     let founding = client.entries().await.unwrap().remove(0);
     let root = entry_hash(&founding).to_vec();
-    let hook = Change::CreateWebhook(pb::CreateWebhook {
-        channel: 1,
-        name: "CI".into(),
-        token_hash: vec![7; 32],
-        relay_bot: vec![],
+    let bot = Person::new();
+    let card = moose_core::community::sign_card(
+        &bot.identity,
+        bot.document_at("weather@bot.invalid", 1),
+        "Weather",
+        [7; 32],
+        &[],
+    );
+    let add = Change::AddBot(pb::AddBot {
+        card: Some(card),
+        ..Default::default()
     });
-    let entry = client.entry(&owner.identity, hook).await;
+    let entry = client.entry(&owner.identity, add).await;
     let sequence = client.head().await.sequence + 1;
     let relay = vouch(&owner, &root, sequence, &entry_hash(&entry));
     for _ in 0..2 {

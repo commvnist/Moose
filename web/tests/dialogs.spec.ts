@@ -69,7 +69,7 @@ const screen: Screen = {
     community: {
       name: "Book club", root: "", namesKey: null, channels: [channel(1, "general"), channel(2, "design")], categories: [], members: [member], roles: [],
       bans: [], invited: [], replicasOnHomes: true, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: true,
-      revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1, webhooks: [],
+      revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1,
     },
   },
   ready: [1, 2],
@@ -579,14 +579,12 @@ test("the settings say how each copy of a community is, and another server can s
   }
 });
 
-test("a community that moved says that webhooks and bots stay behind", async ({ page }) => {
+test("a community that moved says that bots stay behind", async ({ page }) => {
   await open(page, { moved: true }, { linkTo: { link: "https://here.example/" } });
   await page.getByRole("button", { name: "Community settings" }).click();
-  for (const [name, add] of [["Webhooks", "New webhook…"], ["Bots", "Add bot…"]]) {
-    await page.locator("dialog[open] nav").getByText(name, { exact: true }).click();
-    await expect(page.getByText(`This community has moved. Its ${name.toLowerCase()} stayed behind and don't work any more.`)).toBeVisible();
-    await expect(page.getByRole("button", { name: add })).toHaveCount(0);
-  }
+  await page.locator("dialog[open] nav").getByText("Bots", { exact: true }).click();
+  await expect(page.getByText("This community has moved. Its bots stayed behind and don't work any more.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Add bot…" })).toHaveCount(0);
 });
 
 test("a move that fails is told to whoever asked, with its settings closed or open", async ({ page }) => {

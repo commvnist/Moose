@@ -3,7 +3,7 @@ resolver = "3"
 # Built and run by scripts/check.sh fuzz alone: it needs Linux and a C++
 # compiler, which nothing shipped does.
 exclude = ["fuzz"]
-members = ["crates/proto", "crates/crypto", "crates/identity", "crates/log", "crates/mls-wire", "crates/e2ee", "crates/core", "crates/client", "crates/server", "crates/wasm", "crates/bot"]
+members = ["crates/proto", "crates/crypto", "crates/identity", "crates/log", "crates/mls-wire", "crates/e2ee", "crates/core", "crates/client", "crates/server", "crates/wasm", "crates/bot", "crates/host"]
 
 [workspace.package]
 edition = "2024"

@@ -32,13 +32,6 @@ export interface Message {
   text: string;
   /** Whether the sender is a bot. */
   bot: boolean;
-  /** A relayed webhook post's webhook. */
-  webhook?: number;
-  /**
-   * A post of a webhook that was removed, or that can't be told to be one's:
-   * not the sender's own words.
-   */
-  webhookGone?: true;
 }
 
 export interface Command {
