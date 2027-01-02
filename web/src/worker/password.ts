@@ -6,6 +6,7 @@ import type { Vault } from "../shared/pieces";
 import { account_code, is_account_code, PasswordLogin } from "../wasm/moose_wasm.js";
 import { hub } from "./hub";
 import { saved } from "./state";
+import { keyOf } from "./vault";
 
 /// Reads the account's vault with the session `token`.
 type Read = (token: string) => Promise<Vault>;
@@ -27,10 +28,11 @@ export interface PasswordMade {
 /// that password's wrap, which holds it.
 export async function ownCode(read: Read): Promise<{ code: string; wrapped: string }> {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device first.");
-  const wrapped = (await read(saved.token)).wraps.password;
+  const { wraps } = await read(saved.token);
+  const wrapped = wraps.password;
   try {
     if (!wrapped) throw new Error("no wrap");
-    return { code: account_code(wrapped, saved.vaultKey), wrapped };
+    return { code: account_code(wrapped, keyOf(wraps) ?? saved.vaultKey), wrapped };
   } catch {
     throw new Problem("Your server didn't give what belongs to your password. Try again in a moment.");
   }

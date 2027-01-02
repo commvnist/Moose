@@ -84,7 +84,7 @@ class Home {
     return taken ? version : null;
   }
   put(item: string, text: string, over: string[], clear?: string[]) {
-    const home: PieceHome = { vault: () => this.vault(), read: () => this.vault(), open: (v) => open(v.pieces), seal, change: (change) => this.change(item, change) };
+    const home: PieceHome = { vault: () => this.vault(), read: () => this.vault(), open: (v) => open(v.pieces), key: () => KEY, seal, change: (change) => this.change(item, change) };
     return replaceItem(home, item, text, over, clear);
   }
   join(device: string) {
@@ -221,7 +221,7 @@ function uncounted(...devices: string[]): Home {
   const home = new Home();
   home.devices = devices;
   const put = (item: string, value: unknown) => home.items.set(item, seal(item, JSON.stringify(value)));
-  put("identity", { identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+  put("identity", { identitySeed: SEED, document: "the first", later: { kept: true } });
   put("profile", { key: "the profile's" });
   put("friends", [{ id: "fay", addedAt: 1 }]);
   put("blocked", [{ id: "mallory", addedAt: 1 }]);
@@ -244,7 +244,7 @@ test("a vault without counters gets one in each item and an index, says nothing,
     expect(home.index().items[item], item).toBe(counterOf(home.text(item)));
   }
   expect(home.index().document).toBe(home.version);
-  expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+  expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", later: { kept: true } });
   expect(one.told).toEqual([]);
   expect(await missing(home)).toEqual([]);
   // Nothing is left to do: the next reading saves nothing.
@@ -265,12 +265,12 @@ for (const arrives of [false, true]) {
       await one.quiet();
       if (one.stops.after === 0) stopped += 1;
       // As it is left, the seed opens and a new device can sign in.
-      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", later: { kept: true } });
       expect(await missing(home), `after ${after}`).toEqual([]);
       one.restart();
       await one.read();
       await one.quiet();
-      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", later: { kept: true } });
       expect(await missing(home)).toEqual([]);
       expect(one.told).toEqual([]);
       expect([one.ids("friends"), one.ids("blocked"), one.ids("members")]).toEqual([["fay"], ["mallory"], ["club"]]);
@@ -1017,16 +1017,24 @@ test("a change of vault pieces is made again with the same ones after another it
   home.items.set("friends", seal("friends", "[]"));
   const over = home.names();
   const sent: string[][] = [];
+  let key = KEY;
   const from: PieceHome = {
     vault: async () => ({ version: 0, pieces: home.items.get("friends")!, wraps: {} }),
     read: () => home.vault(),
     open: (v) => open(v.pieces),
+    key: () => key,
     seal,
     change: async ({ base, put }) => (sent.push(put.map((p) => p.name)), base === 0 ? null : 2),
   };
   const saved = await replaceItem(from, "friends", '[{"n":1}]', over);
   expect(saved?.text).toBe('[{"n":1}]');
   expect(sent).toEqual([saved!.pieces, saved!.pieces]);
+  // Sealed anew where the reading brought another vault key.
+  sent.length = 0;
+  from.read = () => ((key = "another"), home.vault());
+  const anew = await replaceItem(from, "friends", '[{"n":1}]', over);
+  expect(sent[1]).toEqual(anew!.pieces);
+  expect(sent[0]).not.toEqual(sent[1]);
   from.read = async () => ({ version: 1, pieces: seal("friends", '[{"n":5}]'), wraps: {} });
   expect(await replaceItem(from, "friends", '[{"n":1}]', over)).toBe(null);
 });

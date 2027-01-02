@@ -41,7 +41,11 @@ fn bob_names_a_key(r: &mut Read) -> (SigningKey, names::NamesKey) {
     let bob = SigningKey::generate();
     r.admit(&bob);
     r.e.after_entry(vec![]);
-    let (key, step) = names::next_step(&bob, r.log(), &NamesKeys::default());
+    let (key, step) = names::next_step(
+        Secrets::first(bob.to_seed()).newest(),
+        r.log(),
+        &NamesKeys::default(),
+    );
     let change = Change::SetNickname(pb::SetNickname {
         member: bob.public().to_vec(),
         nickname: "Bobby".into(),

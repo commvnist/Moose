@@ -795,11 +795,11 @@ sudo moose start
 | Names stay unreadable for many, or statuses don't show, again and again | A member with a changed app can hold them up for some minutes at a time, or for one hour more where nobody has the key any longer. It opens no messages to them | If the community's audit log shows one member making new keys for the names again and again, remove them. Not every such trick leaves a trace there |
 | "… let people into #…, a channel … can't see" | A server let someone do what the community's rules don't allow. What people write in that channel waits until they press **Send anyway**; in a call their voice doesn't go to whoever was let in, until they press **Let them hear you**. A bot's posts wait too, and its program says so. A device added to an account later doesn't hold what was opened before; the person's other devices do | Someone who may set who sees the channel presses **Who can see it…** and takes out who shouldn't be there. |
 | "… joined by an invite of …, who is banned", "… made while timed out" or "… was timed out, left and joined again" | The same, but they joined the community against its rules | Someone who may remove members presses **Remove …**, unless they belong there |
-| "This device can't show your recovery key any more" | The copy the app kept is gone or doesn't open, as after a change of password on another device | If they saved the key, nothing. If not, they keep the password and account code safe and stay signed in on a second device: nobody can make them another key |
+| "This device can't show your recovery key any more" | The copy the app kept is gone or doesn't open, as after a new password on another device | If they saved the key, nothing. If not, they keep the password and account code safe and stay signed in on a second device: nobody can make them another key |
 | "Codes can't be read here just now" in the Android app | The phone's reader of codes failed several times | Try again later, or link the device the way the app names |
 | The Android app doesn't start, or stays white | Its Android System WebView is too old. Moose says so where it can tell the age, but not for makes of their own, such as Huawei's | Update Android System WebView, or use a browser |
 | A phone shows as offline though its owner only left the app | Android 15 and newer cut an app off a few seconds after it is left | Nothing: messages still notify them |
-| What Moose stored on the device was deleted | The disk was full and the browser or Android made room, or somebody cleared it | Sign in again with the password and account code, or the recovery key. Messages come back from the person's other devices or the people they talk with, as far as those still have them. If every device was lost, a channel's older messages come back only from somebody who can still read that channel: where nobody is left who can, they are gone, and those who could once and no longer may don't hand them on. Without another device, the recovery key, or friends they chose for this, are the only way back if the password or its account code is lost |
+| What Moose stored on the device was deleted | The disk was full and the browser or Android made room, or somebody cleared it | Sign in again with the password and account code, or the recovery key. Messages come back from the person's other devices or the people they talk with, as far as those still have them. If every device was lost, a channel's older messages come back only from somebody who can still read that channel: where nobody is left who can, they are gone, and those who could once and no longer may don't hand them on. Without another device, the recovery key is the only way back if the password or its account code is lost |
 | An invite to a private server opens in the browser, but their account is elsewhere, and the page says that it needs the whole link | They came by an invite before the server's last update, or typed its address | Open the invite once more from where it was sent. Or copy it and paste it in their own app, under "Add a server" |
 | A community they left is still in their list | The app was closed before the server had answered | Leave it again |
 | An empty place in a thread | A reply names a message that this device never had | Nothing |
@@ -863,10 +863,9 @@ scanner, is tried for some seconds first. Only where the person chooses to sign 
 again instead is the rest deleted; a copy stays, and nothing of it is put back
 over the new account. An account that somebody signed out of here, or that was
 shut out from elsewhere, is never put back, and is deleted again where the
-damage itself brings it back. If the account's keys were changed since, this
-device deletes what it keeps, and the copy of it too, as any other device with the old
-keys does, and the new password with its account code, or the recovery key,
-opens the account.
+damage itself brings it back. If the device was taken off the account
+since, it deletes what it keeps, and the copy of it too, as any removed device
+does.
 
 Two things look the same to the app as what a full disk leaves, and are mended
 too, with the copy kept: a disk that copied part of such a file over a place

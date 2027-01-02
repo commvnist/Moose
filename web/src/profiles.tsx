@@ -1,15 +1,12 @@
 // Profiles: the pictures, status lines and descriptions people share with
-// whoever reads their messages, and where this account's own profile and
-// recovery key are changed.
+// whoever reads their messages, and where this account's own profile is
+// changed.
 
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
 import type { Client } from "./client";
-import type { Screen } from "./shared/protocol";
-import { Dialog } from "./ui/Dialog";
 import { Avatar } from "./ui/Avatar";
 import { chosenPicture, smallUrl } from "./paint";
 import { PROFILE_ABOUT_MAX, PROFILE_PICTURE_MAX } from "./shared/protocol";
-import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
 import { SectionEnd } from "./ui/SettingsSurface";
 import { Profiles, useProfile, type Shown } from "./profileStore";
@@ -205,89 +202,5 @@ export function ProfileSettings({
         }}
       />
     </form>
-  );
-}
-
-/// Replaces the account's recovery key with a new one, which then shows
-/// for saving. Needs the current key, unless this device still shows the
-/// one it made.
-export function NewRecoveryKey({
-  client,
-  state,
-  onMade,
-  onClose,
-}: {
-  client: Client;
-  state: Screen["recoveryState"];
-  onMade: () => void;
-  onClose: () => void;
-}) {
-  const holdsCurrent = state === "plain";
-  const [current, setCurrent] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!holdsCurrent && !current.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await client.request({ op: "changeRecovery", recovery: holdsCurrent ? "" : current });
-      onMade();
-    } catch (e) {
-      setError((e as Error).message);
-      setBusy(false);
-    }
-  }
-
-  return (
-    <Dialog title="New recovery key" onClose={onClose}>
-      <form className="stack" onSubmit={submit}>
-        <p>
-          Make a new recovery key if one of your copies is missing, or if someone else may have seen it. You need the
-          current key for this. The new one shows next for you to save.
-        </p>
-        <p>
-          The old key still opens copies made before now. If someone else may have it, change your keys next, under Settings ›
-          Privacy and security: what's in those copies can't sign in as you after that. In communities on other servers,
-          leave and join again too.
-        </p>
-        <p className="muted">
-          Servers that haven't updated to this version yet won't let this account sign in after the change, until they
-          do.
-        </p>
-        {holdsCurrent ? (
-          <p className="muted">This device still has your current recovery key, so you don't need to enter it.</p>
-        ) : (
-          <label>
-            <span>Your current recovery key</span>
-            <input
-              value={current}
-              onChange={(e) => setCurrent(e.target.value)}
-              autoComplete="off"
-              spellCheck={false}
-              disabled={busy}
-            />
-            <small className="muted">
-              {state === "copy" && "“Save…” beside your recovery key shows it. "}
-              Without it, no one can change the recovery key, not even you: that keeps a stolen device from locking
-              you out.
-              {state !== "copy" &&
-                " If you lost it, look under Settings › Privacy and security on your other devices: one may still have it. If not, your password with its account code is your only way in, and only a new account has a recovery key again."}
-            </small>
-          </label>
-        )}
-        {error && (
-          <Notice kind="error">{error}</Notice>
-        )}
-        <FormEnd
-          action="Make a new key"
-          busy={busy && "Making it…"}
-          disabled={!holdsCurrent && !current.trim()}
-          onCancel={onClose}
-        />
-      </form>
-    </Dialog>
   );
 }

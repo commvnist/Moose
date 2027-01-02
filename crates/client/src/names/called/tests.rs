@@ -1,6 +1,7 @@
 use moose_core::community::{invite_code_hash, sign_card};
 use moose_core::identity::{DocumentContent, RecoveryKey, sign_document, sign_rotation};
 use moose_core::keys::SigningKey;
+use moose_core::secrets::Secrets;
 use moose_e2ee::encryption::{GroupMode, ReaderTracker};
 
 use super::*;
@@ -271,8 +272,9 @@ fn what_a_member_is_called_takes_only_the_log_and_who_is_here() {
     let layout = Layout::new(GroupMode::PerChannel);
     let session = Session::default();
     let document = Signed::default();
+    let secrets = Secrets::first(built.newcomer.to_seed());
     let around = Around {
-        identity: &built.newcomer,
+        secrets: &secrets,
         document: &document,
         session: &session,
         seen: Seen {

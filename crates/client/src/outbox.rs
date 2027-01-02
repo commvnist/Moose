@@ -85,6 +85,9 @@ pub(crate) struct Outbox {
     /// Texts over the member's allowance ([`allowance`]): the refused one's
     /// send id by channel, and until when it waits, ms.
     over_limit: BTreeMap<Id, ([u8; 16], u64)>,
+    /// The account secrets that messages of this member's were sent with, by
+    /// ref, as this device was told ([`crate::Engine::sent_with`]).
+    sent_with: BTreeMap<[u8; 16], u64>,
 }
 
 impl Outbox {
@@ -104,6 +107,7 @@ impl Outbox {
     /// sending goes on. The files that wait keep their handles, so these
     /// count on too.
     pub(crate) fn goes_on_as(&mut self, before: &mut Self) {
+        self.sent_with = std::mem::take(&mut before.sent_with);
         self.sealing = std::mem::take(&mut before.sealing);
         self.uploads = self.uploads.max(before.uploads);
     }
@@ -117,7 +121,24 @@ impl Outbox {
         }
         saved.queued.append(&mut self.queued);
         saved.uploads = self.uploads;
+        saved.sent_with = std::mem::take(&mut self.sent_with);
         *self = saved;
+    }
+
+    /// The message with ref `reference` was sent with the account secret
+    /// `number`.
+    pub(crate) fn note_sent_with(&mut self, reference: [u8; 16], number: u64) {
+        if number > 0 {
+            self.sent_with.insert(reference, number);
+        }
+    }
+
+    /// Those secrets for the messages `named`, by id, where they are known.
+    pub(crate) fn sent_with(&self, named: &[(u64, [u8; 16])]) -> BTreeMap<u64, u64> {
+        named
+            .iter()
+            .filter_map(|(id, reference)| Some((*id, *self.sent_with.get(reference)?)))
+            .collect()
     }
 
     /// What slow mode may still count at `now`, by the server's clock.

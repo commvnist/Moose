@@ -6,6 +6,8 @@ decision-makers: project owner
 
 # Sign-ins that last by a device's key
 
+> **Renewals since 0.19.0.** A new password needs the one before or the recovery key. None counts after a wait, and no device alone asks for one. Removing a device, a new password, a new recovery key and a sign-in by the recovery key each renew the account in one request (design 0001, "Renewing an account"). What follows on a new password without the old one is how it was.
+
 > **Passkeys removed since 0.19.0.** Passkeys are gone, in the apps and in Settings. Where this record asks for the password, a passkey or the recovery key, it is the password or the recovery key. What follows on passkeys is how it was.
 
 ## Context and Problem Statement

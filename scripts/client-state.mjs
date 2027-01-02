@@ -114,6 +114,7 @@ const PINNED = {
     [334, "optional uint64 stay_since"],
     [340, "repeated BehindKey behind_keys"],
     [341, "repeated LastSent last_sent"],
+    [342, "singular bytes secrets"],
   ],
   "DeletedByAuthor": [
     [1, "singular uint64 channel"],
@@ -215,6 +216,7 @@ const PINNED = {
   "QueuedDeletion": [
     [1, "singular uint64 id"],
     [2, "singular bytes message_ref"],
+    [3, "singular uint64 secret"],
   ],
   "QueuedSince": [
     [1, "singular uint64 channel"],
@@ -239,6 +241,7 @@ const PINNED = {
     [64, "singular uint64 tried_at"],
     [65, "singular bytes set"],
     [66, "singular bool agreed_signed"],
+    [67, "singular uint64 secret"],
   ],
   "SavedGroup": [
     [1, "singular uint64 name"],

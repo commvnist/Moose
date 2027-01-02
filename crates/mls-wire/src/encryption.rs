@@ -466,6 +466,9 @@ pub struct VerifiedSealed {
     pub token_key: Option<[u8; 32]>,
     /// The number that ends tokens, as the sender's server told it.
     pub tokens_ended: Option<u64>,
+    /// The number of the sender's account secret that deletes it; 0 where it
+    /// doesn't say.
+    pub secret: u64,
     /// How long the message stays, as its sender signed it, in seconds.
     pub disappears_after: u32,
 }
@@ -514,6 +517,7 @@ pub fn verify_sealed_by(
         sealed_profile: body.sealed_profile,
         token_key: body.token_key.as_slice().try_into().ok(),
         tokens_ended: body.tokens_ended,
+        secret: body.secret,
         disappears_after: body.disappears_after,
     })
 }

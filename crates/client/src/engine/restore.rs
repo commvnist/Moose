@@ -59,6 +59,7 @@ impl Engine {
         };
         let mut state = pb::ClientState {
             identity_seed: self.keys.identity.to_seed().to_vec(),
+            secrets: self.keys.secrets.to_bytes().to_vec(),
             device_seed: self.keys.device.to_seed().to_vec(),
             document: Some(self.keys.document.clone()),
             certificate: Some(self.keys.certificate.clone()),
@@ -160,6 +161,7 @@ impl Engine {
         };
         let keys = Keys {
             identity: seed(&state.identity_seed)?,
+            secrets: Secrets::from_bytes(&state.secrets).ok_or(ClientError::Malformed)?,
             device: seed(&state.device_seed)?,
             document: state.document.clone().ok_or(ClientError::Malformed)?,
             certificate: state.certificate.clone().ok_or(ClientError::Malformed)?,

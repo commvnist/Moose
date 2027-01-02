@@ -14,6 +14,9 @@ export interface Wraps {
   password?: string;
   recovery?: string;
   said?: string;
+  /// For the device that asks: the vault key as the account's last renewal
+  /// sealed it to that one. Only read.
+  device?: string;
 }
 
 /// The vault as its home has it.
@@ -72,6 +75,8 @@ export interface PieceHome {
   /// Reads it again.
   read(): Promise<Vault | null>;
   open(vault: Vault): OpenedVault;
+  /// The vault key now: a reading can bring another.
+  key(): string;
   seal(item: string, text: string): Piece[];
   /// The vault's new version, or null where it changed since `change.base`.
   /// Throws where the home refused it or can't be reached.
@@ -85,15 +90,16 @@ const isSame = (one: string[], other: string[]) => one.length === other.length &
 /// `clear` too. Null where another device changed the item meanwhile. What
 /// it changed of other items doesn't matter.
 export async function replaceItem(home: PieceHome, item: string, text: string, over: string[], clear: string[] = []): Promise<VaultItem | null> {
-  const put = home.seal(item, text);
-  const saved = { item, text, pieces: put.map((p) => p.name) };
   let vault = await home.vault();
+  let key = home.key();
+  let put = home.seal(item, text);
   for (let attempt = 0; attempt < ATTEMPTS && vault; attempt++) {
+    if (home.key() !== key) [key, put] = [home.key(), home.seal(item, text)];
     const there = home.open(vault).items.find((i) => i.item === item)?.pieces ?? [];
     if (!isSame(there, over)) return null;
     const names = new Set(vault.pieces.map((p) => p.name));
     const drop = [...new Set([...over, ...clear])].filter((name) => names.has(name));
-    if ((await home.change({ base: vault.version, put, drop })) !== null) return saved;
+    if ((await home.change({ base: vault.version, put, drop })) !== null) return { item, text, pieces: put.map((p) => p.name) };
     vault = await home.read();
   }
   return null;

@@ -8,20 +8,16 @@ import { ScanQrCodeIcon, TrashIcon } from "./icons/index";
 import { Setting } from "./ui/Setting";
 import { OpenElsewhere } from "./OpenElsewhere";
 import { APP } from "./shared/name";
-import { claimedName } from "./shared/names";
 import type { HomeScreen, Screen, SignedIn } from "./shared/protocol";
 import { client } from "./session";
 import { platform } from "./platform";
-import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, quietly } from "./ui/Notice";
 import { canScan, Scanner } from "./ui/Scanner";
-import { keyHere } from "./recovery";
 import { useListsHere } from "./ui/listsHere";
 import { useRun } from "./settingsState";
-import { RemoveEarlier } from "./removeEarlier";
-import { RemoveDevice } from "./RemoveDevice";
+import { deviceName, Renew } from "./renew";
 import { SignOut } from "./SignIn";
 
 // -- Devices --------------------------------------------------------------------
@@ -29,9 +25,7 @@ import { SignOut } from "./SignIn";
 export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [leaving, setLeaving] = useState(false);
   const [linking, setLinking] = useState(false);
-  const [removing, setRemoving] = useState<{ device: string; name: string; erases: boolean } | null>(null);
-  /// The earlier device already off the account and to be erased.
-  const [earlier, setEarlier] = useState<{ device: string; name: string } | null>(null);
+  const [removing, setRemoving] = useState<string | null>(null);
   const { busy, error, run } = useRun();
   const [signIns, setSignIns] = useState<SignedIn[] | null>(null);
   const read = () => client.request<SignedIn[] | null>({ op: "signIns" }).then(setSignIns);
@@ -57,7 +51,7 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
         {home.devices.map((d) => (
           <li key={d.device}>
             <span className="who">
-              <strong>{claimedName(d.label) || "Unnamed device"}</strong>
+              <strong>{deviceName(d.label)}</strong>
               <small className="muted">
                 Added {date(d.issuedAt)}
                 {d.current ? " · This device" : lastUsed(d.device)}
@@ -71,45 +65,14 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
             {!d.current && (
               <button
                 className="icon-button small"
-                aria-label={`Remove ${claimedName(d.label) || "Unnamed device"}`}
+                aria-label={`Remove ${deviceName(d.label)}`}
                 title="Remove device"
                 disabled={busy}
-                onClick={async () => {
-                  const name = claimedName(d.label) || "Unnamed device";
-                  const erases = await client.request<boolean>({ op: "removalErases", device: d.device }).catch(() => true);
-                  setRemoving({ device: d.device, name, erases });
-                }}
+                onClick={() => setRemoving(d.device)}
               >
                 <TrashIcon size={16} />
               </button>
             )}
-          </li>
-        ))}
-        {home.signedOut.map((d) => (
-          <li key={d.device}>
-            <span className="who">
-              <strong>{d.label || "Unnamed device"}</strong>
-              <small className="muted">Signed out. It may still hold messages.</small>
-            </span>
-            <button
-              className="small"
-              aria-label={`Erase it: ${d.label || "Unnamed device"}`}
-              disabled={busy}
-              onClick={async () => {
-                const yes = await ask({
-                  title: `Erase ${d.label || "Unnamed device"}?`,
-                  about:
-                    "This device was signed out but not told to delete its messages. If it's yours and you didn't sign it out, someone has your account's keys: keep it, and change your keys.",
-                  act: "Erase",
-                });
-                if (!yes) return;
-                const erases = await client.request<boolean>({ op: "removalErases", device: d.device }).catch(() => true);
-                if (erases) void run(() => client.request({ op: "eraseOther", device: d.device }));
-                else setEarlier({ device: d.device, name: d.label || "Unnamed device" });
-              }}
-            >
-              Erase it
-            </button>
           </li>
         ))}
       </ul>
@@ -118,7 +81,7 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
           <h3>Other sign-ins</h3>
           <p className="muted">
             These haven't shown that they are one of the devices above. An app that wasn't updated yet doesn't. If you
-            don't know one, change your keys below: ending it here only signs it out.
+            don't know one, end it here, then change your password below.
           </p>
           <ul className="people" aria-label="Other sign-ins">
             {others.map((s) => (
@@ -171,8 +134,7 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
         </button>
       </Setting>
       {linking && <LinkDevice onClose={() => setLinking(false)} />}
-      {removing && <RemoveDevice {...removing} home={home} keyHere={keyHere(screen)} onClose={() => setRemoving(null)} />}
-      {earlier && <RemoveEarlier {...earlier} off onClose={() => setEarlier(null)} />}
+      {removing && <Renew why="device" home={home} off={[removing]} onClose={() => setRemoving(null)} />}
       {leaving && <SignOut home={home} screen={screen} onClose={() => setLeaving(false)} />}
     </>
   );

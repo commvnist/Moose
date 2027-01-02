@@ -17,22 +17,20 @@ import { checksOf, headline, type Check, type Fix } from "./protection";
 import type { HomeScreen, Screen, SignedIn, SystemState } from "./shared/protocol";
 import { CheckRecoveryKey, isUnsaved, RecoverySetting, ReplaceRecoveryKey } from "./recovery";
 import { client } from "./session";
-import { ChangeKeys } from "./changeKeys";
+import { Renew } from "./renew";
 import { Devices, LinkDevice } from "./devices";
 import { DeviceLock, KeptByBrowser } from "./deviceLock";
 import { LOCK_CHANGED, useRun, type Part } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
 import { AccountCodeSetting } from "./AccountCode";
-import { ChangePassword } from "./SignIn";
 import { StricterDialog, StrictToggle, useLockState } from "./Stricter";
-import { NewRecoveryKey } from "./profiles";
 import { platform } from "./platform";
 import { useListsHere } from "./ui/listsHere";
 import { Notice, orSay } from "./ui/Notice";
 
 export type { Part };
 
-type Open = "save" | "check" | "recovery" | "keys" | "password" | "link" | "stricter" | null;
+type Open = "save" | "check" | "recovery" | "password" | "link" | "stricter" | null;
 
 const LOOK_AGAIN_MS = 10_000;
 
@@ -243,19 +241,13 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
           Choose…
         </button>
       </Setting>
-      <Setting name="Account keys" about="Change them if someone may have copied a device's files. Every other device is signed out.">
-        <button type="button" aria-label="Change keys…" onClick={() => setOpen("keys")}>
-          Change…
-        </button>
-      </Setting>
       {home && <ReplaceRecoveryKey unsaved={isUnsaved(screen)} onReplace={() => setOpen("recovery")} />}
       {open === "stricter" && <StricterDialog screen={screen} onClose={close} />}
-      {open === "recovery" && <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setOpen("save")} onClose={close} />}
+      {open === "recovery" && home && <Renew why="recovery" home={home} onClose={close} />}
       {open === "save" && <SaveRecoveryKey screen={screen} onClose={close} />}
       {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
-      {open === "keys" && <ChangeKeys onClose={close} />}
       {open === "link" && <LinkDevice onClose={close} />}
-      {open === "password" && home && <ChangePassword home={home} onClose={close} />}
+      {open === "password" && home && <Renew why="password" home={home} onClose={close} />}
     </>
   );
 }

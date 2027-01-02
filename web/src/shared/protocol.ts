@@ -52,10 +52,10 @@ export type Admission = { claimToken: string } | { inviteCode: string } | { move
 /// device and vault with them.
 export interface Handover {
   identitySeed: string;
+  /// The account's secrets (worker/renewal.ts).
+  secrets: string;
   /// The identity's current document, base64url.
   document: string;
-  /// When the account's keys last changed (the vault's identity item).
-  changedAt?: number;
   list: ListEntry[];
   friends: FriendEntry[];
   /// Absent from a page of a release before contact verification.
@@ -398,16 +398,13 @@ export type Request =
   /// Takes the newest of the account's saved lists from its home, and answers
   /// the names of those a move would lose, as neither has them; null for none.
   | { op: "moveLoses" }
-  /// Replaces the account's recovery key with a new one, shown for saving
-  /// once its home holds it. `recovery` is the current one; empty uses the
-  /// one this device made and still shows.
-  | { op: "changeRecovery"; recovery: string }
-  /// Brings `vaultLocked` and `stuckIn` up to date with the home.
+  /// A fresh recovery key, for the person to save before a renewal puts it in
+  /// place of the one the account has: string.
+  | { op: "newRecoveryKey" }
+  /// Brings `vaultLocked`  /// Brings `vaultLocked` up to date with the home.
   | { op: "refreshRecovery" }
-  /// Opens what the home keeps for the account with the recovery key, and
-  /// brings `stuckIn` up to date. Answers as `askCompared` does.
-  /// `compared`, here and with a password or keys changed by the recovery
-  /// key: the person compared safety numbers, where `askCompared` said to ask.
+  /// Opens what the home keeps for the account with the recovery key. Answers
+  /// as `askCompared` does. `compared`, here and with a renewal: the person compared safety numbers, where `askCompared` said to ask.
   | { op: "checkRecovery"; recovery: string; compared?: boolean }
   /// Whether nothing shows that this is the account that `recovery`, the
   /// account's recovery key as far as it is typed, was made for: boolean.
@@ -438,11 +435,16 @@ export type Request =
   | { op: "signInPassword"; name: string; password: string; code: string; inviteCode?: string }
   /// Answers the account code, for a sign-in elsewhere.
   | { op: "accountCode" }
-  /// Signs in with the recovery key, as typed, and sets `password`.
+  /// Begins to sign in with the recovery key, as typed, and answers the
+  /// account's devices (`HomeScreen["devices"]`). Nothing changes yet.
   /// `anyway`: the warning they go on from, that nothing shows it to be the
   /// key's account (`UNCONFIRMED`).
-  | { op: "signInRecovery"; name: string; recovery: string; password: string; inviteCode?: string; anyway?: string }
-  /// Makes this device's account again, with the same keys, at a home that
+  | { op: "signInRecovery"; name: string; recovery: string; inviteCode?: string; anyway?: string }
+  /// Ends it: sets `password`, and takes every device but those in `keep` off
+  /// the account. `anyway`, here and with `renew`: though the home left
+  /// saved lists out (`LISTS_OLDER`).
+  | { op: "signInRenew"; password: string; keep: string[]; anyway?: boolean }
+  /// Makes this device's account again  /// Makes this device's account again, with the same keys, at a home that
   /// went back to before it was made. Answers its new address where its
   /// name was taken.
   | { op: "signUpAgain"; password: string }
@@ -618,46 +620,34 @@ export type Request =
   /// `identity` is a hex key they are known by. They aren't told.
   | { op: "block"; identity: string; name: string; address?: string }
   | { op: "unblock"; identity: string }
-  /// With `recovery`, the recovery key as typed, it also deletes what it
-  /// kept where it was on the account before this one.
-  | { op: "removeDevice"; device: string; recovery?: string }
-  /// Whether removing that device also has it delete what it kept, or only
-  /// signs it out, as one that was on the account before this one.
-  | { op: "removalErases"; device: string }
-  /// Takes this device off the account and deletes all it kept; `anyway`:
+  /// Renews the account: new keys, for the devices that stay. One that was
+  /// taken off, and whoever has the password from before with its code, gets
+  /// nothing of what comes after. Fails with `DEVICES_CHANGED` where the
+  /// devices aren't those in `seen` any more.
+  | { op: "renew"; ask: NewAccess }
+  /// The devices that the password alone has delete what they kept; the
+  /// others, which were on the account before this one, take the recovery
+  /// key: string[].
+  | { op: "erasable" }
+  /// The person wrote down the account code that a renewal made.
+  | { op: "newCodeSeen" }
+  /// Takes this device off the account and deletes  /// Takes this device off the account and deletes all it kept; `anyway`:
   /// even where the home can't be told, which then still lists it.
   | { op: "signOutHere"; anyway: boolean }
   /// Whether the account this device keeps is from before the server was set
   /// up anew, asked before a setup link (`claim`: its token) or an invite
   /// link opens. Resolves once the server has said, or can't be asked.
   | { op: "fromBefore"; claim: string | null }
-  /// Puts password `next` in place of `current`.
-  /// `recovery`: the recovery key as typed, in place of `current`. Answers
-  /// the recovery key where nobody saved it and this device couldn't keep a
-  /// copy for `next`: string | null.
-  | {
-      op: "changePassword";
-      current: string;
-      next: string;
-      recovery?: string;
-      compared?: boolean;
-    }
   /// Joins the community shown again, as `Screen.joinsAgain` says.
   | { op: "joinAgain" }
   /// This device's answer to password changes and sign-ins: they were the
   /// person's own.
   | { op: "noticesSeen"; ids: number[] }
-  /// The sign-ins these notices tell of weren't the person's: signs each out,
-  /// and takes the device it added off the account; answers false where nothing of
-  /// it was left. The notices stay.
+  /// The sign-ins these notices tell of weren't the person's: signs each out
+  /// but those of devices on the account, which it answers (`NotMine`), for a
+  /// renewal to take off. The notices stay.
   | { op: "notMine"; ids: number[] }
-  /// Asks for the password `next` without the old one, which counts three
-  /// days later unless somebody objects; answers when. `current` proves this
-  /// device's lock, where it has one.
-  | { op: "askPassword"; next: string; current?: { pin: string } }
-  /// Drops the password that waits.
-  | { op: "cancelPassword" }
-  /// Has this home let the account move to `host`; false where it can't be
+  /// Has this home let the account move  /// Has this home let the account move to `host`; false where it can't be
   /// reached.
   | { op: "moveAllow"; host: string; way: WayIn }
   /// The person read that the last copy of the recovery key ended.
@@ -670,20 +660,13 @@ export type Request =
   | { op: "signIns" }
   /// Ends one that `signIns` answered.
   | { op: "endSignIn"; id: number }
-  /// A device already off the account is to delete what it kept.
-  | { op: "eraseOther"; device: string; recovery?: string }
   /// The person changed the keys this device heard were changed: it deletes
   /// what it kept.
   | { op: "followKeys" }
-  /// Whether this device can show the recovery key a key change takes:
-  /// `{ keyHere: boolean }`.
-  | { op: "keyChangeNeeds" }
-  /// How many messages written on this device weren't sent, or not yet.
-  | { op: "unsentCount" }
-  /// Changes the account's keys by the recovery key, and its password to
-  /// `password`. Answers the recovery key where nobody saved it and this
-  /// device couldn't keep a copy for the new sign-in: string | null.
-  | { op: "changeKeys"; recovery: string; compared?: boolean; password: string; anyway?: boolean };
+  /// The account's names, which its password mustn't hold: string[].
+  | { op: "ownNames" }
+  /// How many messages  /// How many messages written on this device weren't sent, or not yet.
+  | { op: "unsentCount" };
 
 /// A change to the community the member asks for; members are hex
 /// identity keys and permissions bit sets.
@@ -1256,6 +1239,9 @@ export type Community = NonNullable<View["community"]>;
 
 export interface ChatMessage {
   id: number;
+  /// On this member's own: the number of the account's secret it was sent
+  /// with, which deleting it takes.
+  secret?: number;
   channel: number;
   sender: string;
   sentAt: number;
@@ -1559,10 +1545,8 @@ export interface Screen {
   inviteLink: string | null;
   /// Offer the owner who just set the server up a test call.
   callCheck: boolean;
-  /// The recovery key, until it is saved, and when this device drops it
-  /// (Unix milliseconds).
+  /// The recovery key, until it is saved or the app is closed.
   recovery: string | null;
-  recoveryUntil: number;
   /// What this device has or knows of the recovery key: the key, not saved
   /// yet; a copy that only the password opens; one that it
   /// doesn't open any more; that it went unsaved; that the person has it; or
@@ -1577,8 +1561,6 @@ export interface Screen {
   wrote: boolean;
   /// The last copy of it here came to its end, and nobody was told yet.
   recoveryLost?: boolean;
-  /// A copy that the password opens is left once the key goes.
-  recoveryCopied: boolean;
   /// Whether the recovery key opens what the home keeps for the account:
   /// "unknown" until this device stored it there itself, "signedOut" while
   /// it can't, its sign-in at the home having lapsed.
@@ -1586,13 +1568,10 @@ export interface Screen {
   /// Where the account couldn't have the name it was to have: that name, and
   /// its address now. `moved`: it had the name before it moved.
   renamed: { from: string; address: string; moved: boolean } | null;
-  /// The communities where a key change can't replace this account's
-  /// member key, as far as this device knows.
-  stuckIn: string[];
   /// The communities where somebody else may be using this account's member
-  /// key. `stays`: a key change can't replace it there.
-  keyTakenIn: { name: string; stays: boolean }[];
-  /// A standing problem with the account (not the server), shown until it
+  /// key.
+  keyTakenIn: string[];
+  /// A standing problem with the account  /// A standing problem with the account (not the server), shown until it
   /// clears.
   warning: string | null;
   /// `warning` tells of something that is over, and goes once read.
@@ -1889,6 +1868,28 @@ export interface AccountChange {
 /// this device can't read now.
 export type Deleted = { deleted: true; listing: string[] } | { deleted: false; unread: string[] };
 
+/// What a renewal of the account asks for (worker/renewal.ts).
+export interface NewAccess {
+  /// What shows that the account is theirs.
+  way: WayIn;
+  /// The account's new password. Absent, the one in `way` stays.
+  next?: string;
+  /// A new recovery key, which the person has saved, and the one it replaces.
+  recovery?: { current: string; fresh: string };
+  /// The devices it takes off, of those the person was shown.
+  off: string[];
+  seen: string[];
+  compared?: boolean;
+  anyway?: boolean;
+}
+
+/// What came of sign-ins that weren't the person's: whether any was ended,
+/// and those of their devices on the account.
+export interface NotMine {
+  ended: boolean;
+  devices: string[];
+}
+
 /// What shows that the person has a way into their account.
 export type WayIn =
   | { password: string }
@@ -1933,11 +1934,13 @@ export interface HomeScreen {
   passwordChanged: AccountChange | null;
   /// The sign-ins since this device's own that it hasn't answered.
   newSignIns: AccountChange | null;
-  /// A new password asked for without the old one, from `at` on, which
-  /// counts from `due` on (Unix seconds): by this device (`mine`), or by the
-  /// one that calls itself `device`.
-  passwordWaiting?: { at: number; due: number; mine: boolean; device: string | null } | null;
-  /// A change this device heard of and its home has no word of: the person
+  /// Why the account is to be renewed: a device left it since the last time,
+  /// or the home was put back to a backup from before its keys.
+  renewalDue: "left" | "back" | null;
+  /// A renewal made here gave the account another code, which the person
+  /// hasn't said they wrote down.
+  newCode: boolean;
+  /// A change this device heard of and its home  /// A change this device heard of and its home has no word of: the person
   /// is asked. `address`, where it moves the account; `removed`, that it
   /// takes this device off the account.
   heardMove: { address: string | null; removed: boolean } | null;
@@ -1962,8 +1965,6 @@ export interface HomeScreen {
   /// For another administrator there: something has been wrong with it for a
   /// week, and only its owner, called so, can mend it.
   needsOwner?: { owner: string };
-  /// Devices off the account that nobody told to delete what they kept.
-  signedOut: { device: string; label: string }[];
   /// When to ask whether the recovery key is still at hand (Unix ms); absent
   /// where that isn't asked.
   keyAskAt?: number;

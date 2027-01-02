@@ -395,9 +395,17 @@ impl Engine {
         queued.deletes = std::iter::once(named[0])
             .chain(edits[newest..].iter().copied())
             .collect();
+        queued.sent_with = self.outbox.sent_with(&queued.deletes);
         queued.signing = signing;
         queued.pay = Pay::first(signing);
         self.queue_text(channel, queued);
+    }
+
+    /// The message of this member's with ref `reference` was sent with the
+    /// account secret `number` ([`Message::secret`]), which deletes it: to be
+    /// said before [`Engine::delete_message`], as an account gets new ones.
+    pub fn sent_with(&mut self, reference: [u8; 16], number: u64) {
+        self.outbox.note_sent_with(reference, number);
     }
 
     /// This member deletes a message: its edits that never went out don't.

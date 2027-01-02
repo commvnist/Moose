@@ -6,11 +6,11 @@ import { useEffect, useState } from "react";
 import { APP } from "./shared/name";
 import { full, sentence, when } from "./shared/dates";
 import { useNotice } from "./notices";
-import type { HomeScreen, Screen } from "./shared/protocol";
+import type { HomeScreen, NotMine, Screen } from "./shared/protocol";
 import { client } from "./session";
-import { ChangeKeys } from "./changeKeys";
+import { ShowAccountCode } from "./AccountCode";
+import { Renew } from "./renew";
 import { openSettings, useRun } from "./settingsState";
-import { ShutOut } from "./ShutOut";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
@@ -36,14 +36,70 @@ export function PasswordChanged({ home }: { home: HomeScreen }) {
               The device that did it calls itself "<bdi>{change.device}</bdi>".{" "}
             </>
           )}
-          Your account code changed with it. Not you? Change your keys: that signs out every other device and ends that password. You need your recovery key. Without
-          it, remove every device you don't know under Settings › Privacy and security.
+          Your account code changed with it. Not you? Set a new password, and tick every device you don't know: that locks them out. If your password doesn't
+          work, use your recovery key for it.
         </span>
       ),
       actions: [
         { label: "It was me", run: () => seen(change.ids) },
-        { label: "Change keys…", dialog: (close) => <ChangeKeys onClose={close} /> },
+        { label: "Set a new password…", dialog: (close) => <Renew why="stranger" home={home} onClose={close} /> },
       ],
+    },
+  );
+  return null;
+}
+
+/// The account is to get new keys: a device left it by itself, or its server
+/// was put back to a backup.
+export function RenewalDue({ home }: { home: HomeScreen }) {
+  const due = home.renewalDue;
+  useNotice(
+    due && {
+      id: `renewal:${due}`,
+      level: "act",
+      name: due === "left" ? "A device signed out" : "Your server was put back",
+      text:
+        due === "left" ? (
+          <>
+            <strong>A device signed out.</strong> Type your password to make new keys.
+          </>
+        ) : (
+          <>
+            <strong>Your server was put back to a backup.</strong> Type your password to make new keys: until then, what you change in your lists isn't saved
+            there.
+          </>
+        ),
+      actions: [{ label: "Make new keys…", dialog: (close) => <Renew why={due} home={home} onClose={close} /> }],
+      later: () => DAY_MS,
+    },
+  );
+  return null;
+}
+
+/// The account code that a renewal made here, in place of the one that was
+/// written down.
+export function NewCode({ home }: { home: HomeScreen }) {
+  useNotice(
+    home.newCode && {
+      id: "new-code",
+      level: "ask",
+      name: "Your new account code",
+      text: "Your account has a new account code. The one you wrote down before doesn't work any more.",
+      actions: [
+        {
+          label: "Show it…",
+          dialog: (close) => (
+            <Dialog title="Your new account code" onClose={close}>
+              <div className="stack">
+                <p>Write it down. You need it with your password to sign in where none of your devices lets you in.</p>
+                <ShowAccountCode />
+                <FormEnd action="I wrote it down" onAction={() => void client.request({ op: "newCodeSeen" }).then(close, (e: Error) => say(e.message))} cancel="Later" onCancel={close} />
+              </div>
+            </Dialog>
+          ),
+        },
+      ],
+      later: () => DAY_MS,
     },
   );
   return null;
@@ -53,39 +109,17 @@ const DAY_MS = 24 * 3600 * 1000;
 const inOne = new Intl.ListFormat("en");
 
 /// Somebody else may be using the account's key in a community: only the person
-/// can end that. Two notices, as a change of keys doesn't reach every one.
+/// can end that.
 export function KeyTaken({ places }: { places: Screen["keyTakenIn"] }) {
-  const inThose = (stays: boolean) => inOne.format(places.filter((p) => p.stays === stays).map((p) => p.name));
-  const [changes, stays] = [inThose(false), inThose(true)];
-  const what = (where: string) => (
-    <>
-      <strong>Somebody else may be using your key in {where}.</strong> They could write there as you, and others may see that it isn't certain who you
-      are.
-    </>
-  );
   useNotice(
-    !!changes && {
+    places.length > 0 && {
       id: "key-taken",
       level: "act",
       name: "Somebody else may be using your key",
       text: (
         <>
-          {what(changes)} Change your keys to end it: you get a new one and keep your roles. You need your recovery key.
-        </>
-      ),
-      actions: [{ label: "Change keys…", dialog: (close) => <ChangeKeys onClose={close} /> }],
-      later: () => DAY_MS,
-    },
-  );
-  useNotice(
-    !!stays && {
-      id: "key-taken:stays",
-      level: "act",
-      name: "Somebody else may be using your key",
-      text: (
-        <>
-          {what(stays)} Changing your keys doesn't replace this one. To get a new one, leave and join again with a new invite. Your roles have to be given
-          to you again.
+          <strong>Somebody else may be using your key in {inOne.format(places)}.</strong> They could write there as you, and others may see that it isn't
+          certain who you are. To get a new one, leave and join again with a new invite. Your roles have to be given to you again.
         </>
       ),
       actions: [],
@@ -138,7 +172,7 @@ export function useLockLeft(left: true | undefined) {
 
 /// A sign-in from elsewhere, or a device linked by another one: the question
 /// stands until it is answered.
-export function NewSignIns({ home, keyHere }: { home: HomeScreen; keyHere: boolean }) {
+export function NewSignIns({ home }: { home: HomeScreen }) {
   const change = home.newSignIns;
   const often = change && change.ids.length > 1 ? ` ${change.ids.length} times, the last` : "";
   useNotice(
@@ -159,81 +193,25 @@ export function NewSignIns({ home, keyHere }: { home: HomeScreen; keyHere: boole
       ),
       actions: [
         { label: "Yes", run: () => seen(change.ids) },
-        { label: "No", dialog: (close) => <NotMe ids={change.ids} home={home} keyHere={keyHere} onClose={close} /> },
+        { label: "No", dialog: (close) => <NotMe ids={change.ids} home={home} onClose={close} /> },
       ],
     },
   );
   return null;
 }
 
-/// A new password that somebody asked for without the old one: it waits so
-/// that any device can object.
-export function PasswordWaiting({ home }: { home: HomeScreen }) {
-  const waiting = home.passwordWaiting;
-  const due = waiting && full(waiting.due);
-  const cancel = () =>
-    client.request({ op: "cancelPassword" }).then(
-      () => say(waiting?.mine ? "Your password stays as it was." : "The new password was cancelled. Your old one stays."),
-      (e: Error) => say(e.message),
-    );
-  useNotice(
-    waiting &&
-      (waiting.mine
-        ? {
-            // Each request by itself: putting off one says nothing of the next.
-            id: `password-reset:${waiting.at}`,
-            level: "ask",
-            name: "Your new password",
-            text: (
-              <>
-                <strong>A new password was asked for on this device.</strong> It counts from {due} on, and your account code changes then. Until then your old password still works,
-                and any of your devices can cancel this. Not you? Cancel it.
-              </>
-            ),
-            actions: [{ label: "Cancel it", run: cancel }],
-            // Someone who held this device for a moment may have pressed it.
-            later: (times) => (times ? 24 : 1) * 3600 * 1000,
-          }
-        : {
-            id: `password-reset:${waiting.at}`,
-            level: "act",
-            name: "Someone asked for a new password",
-            text: (
-              <>
-                <strong>
-                  {waiting.device ? (
-                    <>
-                      "<bdi>{waiting.device}</bdi>"
-                    </>
-                  ) : (
-                    "A device"
-                  )}{" "}
-                  asked for a new password for your account.
-                </strong>{" "}
-                It counts from {due} on, and changes your account code too. If that wasn't you, cancel it and remove that device.
-              </>
-            ),
-            actions: [
-              { label: "Cancel it", run: cancel },
-              { label: "Remove a device…", run: () => openSettings("devices") },
-            ],
-            later: () => 12 * 3600 * 1000,
-          }),
-  );
-  return null;
-}
-
-/// Signs out what the notices `ids` tell of, then says what is left to do.
+/// Ends the sign-ins that the notices `ids` tell of, then has the account
+/// renewed without the devices they are of.
 /// Closed before that, the question stands as before.
-function NotMe({ ids, home, keyHere, onClose }: { ids: number[]; home: HomeScreen; keyHere: boolean; onClose: () => void }) {
-  const [out, setOut] = useState<"now" | "before" | null>(null);
+function NotMe({ ids, home, onClose }: { ids: number[]; home: HomeScreen; onClose: () => void }) {
+  const [out, setOut] = useState<string[] | null>(null);
   const { busy, error, run } = useRun();
   const signOut = () =>
     run(async () => {
-      setOut((await client.request<boolean>({ op: "notMine", ids })) ? "now" : "before");
+      setOut((await client.request<NotMine>({ op: "notMine", ids })).devices);
     });
   useEffect(() => void signOut(), []);
-  if (out) return <ShutOut before={out === "before"} home={home} keyHere={keyHere} onDone={() => void seen(ids)} onClose={onClose} />;
+  if (out) return <Renew why="stranger" home={home} off={out} onDone={() => void seen(ids)} onClose={onClose} />;
   return (
     <Dialog title="Signing it out" onClose={onClose}>
       <div className="stack">

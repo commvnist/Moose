@@ -296,18 +296,29 @@ impl Engine {
             Outgoing::Text(text) => text.secrets.clone(),
             Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => vec![],
         };
+        // One tried before keeps the secret its first try named.
+        let secrets = &self.keys.secrets;
+        let account = match next {
+            Outgoing::Text(text) => secrets.numbered(text.secret),
+            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
+        };
+        let account = account.unwrap_or(secrets.newest());
         let (delete_tag, deletes) = match next {
             // Nothing deletes a deletion.
             Outgoing::Text(text) if text.deletes.is_empty() => {
-                let me = &self.keys.identity;
-                let own = moose_e2ee::encryption::message_ref(&me.public(), &text.send_id);
-                let secret = deletion::secret(me, &own);
+                let me = self.keys.identity.public();
+                let own = moose_e2ee::encryption::message_ref(&me, &text.send_id);
+                let secret = deletion::secret(account, &own);
                 (deletion::tag(&secret).to_vec(), vec![])
             }
             Outgoing::Text(text) => {
-                let deletion = |(id, reference): &(u64, [u8; 16])| pb::Deletion {
-                    id: *id,
-                    secret: deletion::secret(&self.keys.identity, reference).to_vec(),
+                let deletion = |(id, reference): &(u64, [u8; 16])| {
+                    let with = text.sent_with.get(id).and_then(|n| secrets.numbered(*n));
+                    pb::Deletion {
+                        id: *id,
+                        secret: deletion::secret(with.unwrap_or(secrets.newest()), reference)
+                            .to_vec(),
+                    }
                 };
                 (vec![], text.deletes.iter().map(deletion).collect())
             }
@@ -324,7 +335,9 @@ impl Engine {
             Outgoing::Text(t) if t.deletes.is_empty() => own_profile,
             _ => Vec::new(),
         };
+        let account = account.number();
         self.device.carry_profile(profile);
+        self.device.carry_secret(account);
         self.device.carry_newest_names_key(newest_names_key);
         // Said of everything a person sends, for good too; a control message
         // or a pin list is never timed.
@@ -397,6 +410,7 @@ impl Engine {
             .map_or(0, |c| c.head_sequence);
         if let Some(text) = self.outbox.front_text_mut(channel) {
             repeat = std::mem::replace(&mut text.tried, true);
+            text.secret = account;
             if !repeat {
                 text.tried_at = head;
             }

@@ -154,13 +154,15 @@ fn the_longest_profile_and_certificate_fit_the_room_of_a_message() {
     let lists = Some(vec![1; 48]);
     let certificate = crate::identity::issue_own_certificate(
         &identity,
+        &crate::secrets::Secrets::generate(),
         device,
         "Firefox on Windows",
         u64::from(u32::MAX),
         lists,
     );
-    // And a text's profile key, each with the lengths before it.
-    let beside = certificate.encoded_len() + 3 + 34 + 2;
+    // And a text's profile key, each with the lengths before it, and the number
+    // of the account secret.
+    let beside = certificate.encoded_len() + 3 + 34 + 2 + 4;
     let room = in_room(&profile, beside);
     assert_eq!(room.len() + beside, SENDER_BYTES);
     // No more room than that takes.

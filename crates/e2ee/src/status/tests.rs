@@ -6,6 +6,7 @@ use moose_identity::identity::{
     DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
     revoke_device, sign_document,
 };
+use moose_identity::secrets::Secrets;
 use moose_log::community::sign_entry;
 
 const T0: u64 = 1_750_000_000;
@@ -38,7 +39,7 @@ impl Place {
                 version: 1,
             },
         );
-        let (key, id) = names::new_key(&identity);
+        let (key, id) = names::new_key(Secrets::first(identity.to_seed()).newest());
         let found = Change::Found(pb::Found {
             name: "Friends".into(),
             owner_document: Some(document.clone()),

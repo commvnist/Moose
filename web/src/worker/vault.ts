@@ -2,10 +2,11 @@
 // say, and how devices keep them the same, is in shared/vault.ts.
 
 import { Problem } from "../problem";
-import { changedVault, readPieces, replaceItem, type GivenVault, type OpenedVault, type Piece, type PieceHome, type Vault, type VaultItem } from "../shared/pieces";
+import { changedVault, readPieces, replaceItem, type GivenVault, type OpenedVault, type Piece, type PieceHome, type Vault, type VaultItem, type Wraps } from "../shared/pieces";
 import { refusalOf } from "../shared/refusal";
 import { counterOf } from "../shared/vault";
-import { vault_cut, vault_join } from "../wasm/moose_wasm.js";
+import { account_code, open_as_device, vault_cut, vault_join } from "../wasm/moose_wasm.js";
+import { info, keysOf } from "./document";
 import { account } from "./friends";
 import { hub } from "./hub";
 import { saved } from "./state";
@@ -21,6 +22,47 @@ export function sealItems(vaultKey: string, texts: Record<string, string>): Piec
   return (JSON.parse(vault_cut(vaultKey, JSON.stringify(items))) as Piece[][]).flat();
 }
 
+/// Whether `vaultKey` is the one that `wraps` seal.
+export function isOpenedBy({ password }: Wraps, vaultKey: string): boolean {
+  // The account code is sealed with the vault key.
+  try {
+    return !password || !!account_code(password, vaultKey);
+  } catch {
+    return false;
+  }
+}
+
+/// The vault key as it was sealed to this device, with the number of the
+/// account's secret that goes with it, and the device that sealed it.
+export interface OwnWrap {
+  vaultKey: string;
+  number: number;
+  by: string;
+}
+
+/// What `wraps` hold for this device; null for nothing that opens the vault
+/// they are of.
+export function ownWrap(wraps: Wraps): OwnWrap | null {
+  if (!saved || !wraps.device) return null;
+  try {
+    const opened = JSON.parse(open_as_device(keysOf(saved).deviceSeed, wraps.device) ?? "null") as OwnWrap | null;
+    return opened && isOpenedBy(wraps, opened.vaultKey) ? opened : null;
+  } catch {
+    return null;
+  }
+}
+
+/// The vault key that `wraps` seal, where this device has it: its own, one
+/// that a listed device sealed to it, or one from before a renewal, as a home
+/// put back to a backup may have.
+export function keyOf(wraps: Wraps): string | null {
+  if (!saved?.vaultKey) return null;
+  const sealed = ownWrap(wraps);
+  const listed = sealed && info(keysOf(saved).document).devices.some(({ device }) => device === sealed.by);
+  const known = [saved.vaultKey, ...(listed ? [sealed.vaultKey] : []), ...Object.values(saved.pastKeys ?? {})];
+  return known.find((key) => isOpenedBy(wraps, key)) ?? null;
+}
+
 /// The vault as this device last read or changed it, and the key it is of:
 /// what it has needn't come again.
 let held: { of: string; vault: Vault } | null = null;
@@ -34,9 +76,15 @@ async function readOwn(get: (path: string) => Promise<Response>, refused: (answe
     return answer.ok ? ((await answer.json()) as GivenVault) : refused(answer);
   };
   const vault = await readPieces(ask, held?.of === of ? held.vault : null);
-  if (vault && saved?.vaultKey === of) held = { of, vault };
+  if (!vault) return null;
+  // A renewal made on another device gives this one a new key.
+  await hub.look(vault);
+  if (saved?.vaultKey) held = { of: saved.vaultKey, vault };
   return vault;
 }
+
+/// Whether this device's key opens the vault as it was last read.
+export const isVaultOwn = () => !!saved?.vaultKey && held?.of === saved.vaultKey && isOpenedBy(held.vault.wraps, saved.vaultKey);
 
 /// Reads this account's vault with its own sign-in; null where the home
 /// doesn't give it.
@@ -61,6 +109,7 @@ const home: PieceHome = {
   vault: async () => (held && held.of === saved?.vaultKey ? held.vault : ownVault()),
   read: ownVault,
   open: (vault) => openVault(saved!.vaultKey!, vault),
+  key: () => saved!.vaultKey!,
   seal: (item, text) => sealItems(saved!.vaultKey!, { [item]: text }),
   async change(change) {
     const of = saved?.vaultKey;

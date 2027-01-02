@@ -3,6 +3,7 @@ use moose_core::identity::{
     Document, RecoveryKey, issue_device_certificate, sign_rotation, verify_document,
 };
 use moose_core::keys::SigningKey;
+use moose_core::secrets::Secrets;
 use moose_proto::Message as _;
 use moose_proto::v1::ErrorCode;
 
@@ -520,6 +521,7 @@ pub(crate) fn member() -> (Read, SigningKey) {
     let me = SigningKey::from_seed(&engine.keys().identity.to_seed());
     let device = member::device_key(&me, &engine.keys().device.public());
     let keys = Keys {
+        secrets: Secrets::first(me.to_seed()),
         certificate: issue_device_certificate(&me, device.public(), "", 0),
         document: member_document(&me, &verify_document(&engine.keys().document).unwrap()),
         identity: SigningKey::from_seed(&me.to_seed()),

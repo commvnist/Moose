@@ -512,15 +512,11 @@ test("where the account from before a damage can't be read any more the first pa
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     const settings = page.getByRole("dialog", { name: "Settings", exact: true });
     await settings.getByRole("button", { name: "Privacy and security", exact: true }).click();
-    await page.getByRole("button", { name: "Save recovery key…" }).click({ timeout: 30_000 });
-    const shown = page.getByRole("dialog", { name: "Save your recovery key" });
-    const recovery = (await shown.locator("code.recovery-key").textContent())!.trim();
-    await shown.getByRole("button", { name: "Close" }).click();
-    await page.getByRole("button", { name: "Change keys…" }).click();
-    const dialog = page.getByRole("dialog", { name: "Change keys" });
-    await dialog.getByLabel("Recovery key").fill(recovery);
-    await dialog.getByLabel("New password").fill("staple horse battery");
-    await dialog.getByRole("button", { name: "Change keys" }).click();
+    await page.getByRole("button", { name: "Change password…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Change password" });
+    await dialog.getByLabel("Your password", { exact: true }).fill("correct horse battery");
+    await dialog.getByLabel("New password", { exact: true }).fill("staple horse battery");
+    await dialog.getByRole("button", { name: "Change", exact: true }).click();
     await expect.poll(() => dialog.allInnerTexts(), { timeout: 60_000 }).toEqual([]);
     await page.waitForTimeout(5_000);
     // New keys, and a new code with the password.

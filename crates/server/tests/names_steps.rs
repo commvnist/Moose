@@ -18,6 +18,7 @@ use moose_core::community::Community;
 use moose_core::encryption::GroupMode;
 use moose_core::names::{self, Field, NamesKeys, PLACEHOLDER};
 use moose_core::permissions::Permissions;
+use moose_core::secrets::Secrets;
 
 fn channel(name: &str) -> Change {
     Change::CreateChannel(pb::CreateChannel {
@@ -216,7 +217,11 @@ async fn another_device_of_whoever_named_a_key_reads_it_at_once_and_tells_the_ot
 
     let log = bob_app.engine.community().unwrap();
     let held = NamesKeys::of(log, bob_app.engine.kept_names_keys());
-    let (key, step) = names::next_step(&owner.identity, log, &held);
+    let (key, step) = names::next_step(
+        Secrets::first(owner.identity.to_seed()).newest(),
+        log,
+        &held,
+    );
     let mut change = channel("plans");
     names::seal_change(&mut change, &key, true);
     let entry = moose_core::community::sign_entry_with(
@@ -271,6 +276,7 @@ async fn with_changed_keys(server: &TestServer, person: &Person) -> App {
     )
     .unwrap();
     let keys = Keys {
+        secrets: Secrets::first(identity.to_seed()),
         identity,
         device,
         document,
@@ -483,6 +489,7 @@ async fn phone_of(server: &TestServer, person: &Person) -> App {
     })
     .unwrap();
     let keys = Keys {
+        secrets: Secrets::first(person.identity.to_seed()),
         identity: SigningKey::from_seed(&person.identity.to_seed()),
         device: phone,
         document: listed,
@@ -577,6 +584,7 @@ async fn names_are_written_anew_beside_another_device_of_the_same_account() {
     laptop.engine.set_document(document.clone(), at);
     assert!(!laptop.engine.names_lost());
     let keys = Keys {
+        secrets: Secrets::first(identity.to_seed()),
         identity,
         device,
         document,
@@ -958,7 +966,8 @@ async fn keys_that_parted_are_joined_for_whoever_comes_later() {
     });
     let held = NamesKeys::of(&log, [first]);
     for (by, mut change) in [(&owner, channel("plans")), (&bob, nickname)] {
-        let (key, step) = names::next_step(&by.identity, &log, &held);
+        let (key, step) =
+            names::next_step(Secrets::first(by.identity.to_seed()).newest(), &log, &held);
         names::seal_change(&mut change, &key, true);
         let entry = moose_core::community::sign_entry_with(
             &by.identity,
