@@ -6,6 +6,8 @@ decision-makers: project owner
 
 # Sign-ins that last by a device's key
 
+> **Accounts are chains of steps since 0.19.0.** A sign-in is a device's alone: it signs a challenge with its own key, and the server lets in only one that the account's chain lists. A device that was removed knows nothing that brings it back. What follows on documents and on sessions that showed no key is how it was.
+
 > **Renewals since 0.19.0.** A new password needs the one before or the recovery key. None counts after a wait, and no device alone asks for one. Removing a device, a new password, a new recovery key and a sign-in by the recovery key each renew the account in one request (design 0001, "Renewing an account"). What follows on a new password without the old one is how it was.
 
 > **Passkeys removed since 0.19.0.** Passkeys are gone, in the apps and in Settings. Where this record asks for the password, a passkey or the recovery key, it is the password or the recovery key. What follows on passkeys is how it was.

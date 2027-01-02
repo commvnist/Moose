@@ -735,12 +735,7 @@ and conversations come back from the device. On their other devices they then
 press "Sign in again…" and use that password, with the new account code, which
 the first device shows under Settings › Privacy and security. If someone took the name
 meanwhile, the account gets a number after it, and the app shows the new
-name. The same goes for the account of someone who changed their keys after
-the backup. In communities, their app hands in that change again by itself,
-also where the server went on without it. If an app names somebody who "is
-there in their place", or says that their keys were changed there, another
-person used the recovery key they had replaced: remove that member, and invite
-the right one again.
+name.
 
 A device whose "Remote wipe" was turned on, or whose PIN was changed with it
 on, after the backup can't be unlocked any more: half of what opens it was on
@@ -749,22 +744,14 @@ such a device or clear its data before: it may hold the only copy of their
 account.
 
 **What can be refused:** the server takes the changes back in order. It
-refuses one that lists a device belonging to another member, and no later
-change comes back past it. Its log then says "refused a change that
-lists another member's device" with `given_back=true` and the community's
-number. Outside a restore, that line is someone trying to stop another
-member reading; the change was refused and nothing else changed. The log
-doesn't say who, as it keeps no one's keys.
-
-It also refuses a change of keys by someone whose account the backup holds as
-suspended, and a community's handover to them, though you had let them in
-again since. Look at `sudo moose accounts` right after the restore, and
-resume those first.
+refuses a community's handover to someone whose account the backup holds as
+suspended, though you had let them in again since. Look at
+`sudo moose accounts` right after the restore, and resume those first.
 
 **Before you delete or suspend an account again that the backup brought
 back,** open the app yourself, ask members to, and wait until the server
 takes changes again, as in step 1. If a community was offered to that person,
-or taken over by them, or they changed their keys, after the backup, the
+or taken over by them, after the backup, the
 server refuses that change once the account is gone or suspended, and no later
 change comes back past it. If none of these happened, you needn't wait.
 

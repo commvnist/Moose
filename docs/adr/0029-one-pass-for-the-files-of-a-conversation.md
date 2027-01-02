@@ -36,7 +36,7 @@ Option 3.
 How it works:
 
 - **The same token for everybody.** A token's output follows from its input, from what it is for and from the server's key. In the community the input is random. In a conversation it is a hash of the conversation's number (`tokens::shared_input`), so every member who asks gets the same token. The server takes no other there.
-- **It says which members there are.** What it is for holds the log's `rights`, which rises as somebody leaves, is removed or changes their keys, the number that rises with a suspension or a deleted account, and the hour. So the old one is good for nothing from that moment.
+- **It says which members there are.** What it is for holds the log's `rights`, which rises as somebody leaves, or is removed, the number that rises with a suspension or a deleted account, and the hour. So the old one is good for nothing from that moment.
 - **The server can't mark anybody by it.** With each token comes a proof that it was made with the server's published key. Apps take only one of this hour, of their own log's `rights` and of the number they were told. Every message names the key and the number its sender was given, now in conversations too, and apps say so if they differ.
 - **Asking says nothing.** An app that asked as a file is opened would tell whose device reads it. So it asks as the conversation opens, at a random moment in the first five minutes of each hour, and at once after somebody left. After a suspension, which ends the passes of all conversations together, apps ask over five minutes.
 - **Nothing is counted.** A pass that all share can't have a limit of its own: one member could use it up for the others. Neither the asking nor the showing is stored.

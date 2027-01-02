@@ -26,7 +26,7 @@ Under [record 0006](0006-reducing-what-servers-can-see.md) a person from another
 
 Option 3. No released version has to be read before 1.0, and options 1 and 2 keep a second answer to who somebody is.
 
-- **The log alone says who a member is:** the account whose document it holds, with the name there, and the nickname members gave them.
+- **The log alone says who a member is:** the account whose steps it holds, with the name there, and the nickname members gave them.
 - **A message carries no profile.** Its sealed body keeps the room the profile had, so that a short text, a reaction and a longer text are still of one size.
 - **The numbers of the fields and of the entry are reserved.** A log that holds such an entry is refused like one with any unknown change.
 - **Somebody without a name** is "someone unnamed". Where two look the same, their addresses tell them apart.

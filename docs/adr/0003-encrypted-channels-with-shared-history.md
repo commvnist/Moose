@@ -6,6 +6,8 @@ decision-makers: Nick (project owner; chose this option and signed permission ch
 
 # End-to-end encrypted community channels with history for new members
 
+> **Accounts are chains of steps since 0.19.0.** A message counts as somebody's only from a device that the steps of their account list, as the log has them. No certificate goes along with a message. Where this record says certificate or identity key, read that.
+
 ## Context and Problem Statement
 
 Communities have text channels whose readers are decided by roles and permissions (owner's request, 2026-12-09). The stack record (0001) encrypts all messages with MLS. Plain MLS lets a member read only messages sent while they were in the group, so someone who joins a channel, or a user who adds a new device, sees an empty channel. Community chat is expected to show its past to new members who are allowed to read it.

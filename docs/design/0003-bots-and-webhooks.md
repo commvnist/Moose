@@ -20,10 +20,10 @@ Non-goals: bots in voice calls; bots in direct or group conversations; a bot mar
 
 Sources: the owner's accepted plan (project chat, 2026-12-15), quoted in record 0007 as outcomes 1 to 6.
 
-- **R1 Bot identity (outcome 1, 2).** A bot has its own identity key, device key and identity document, made and kept only on the machine its owner runs it on. *Given* `moose-bot init --name Weather`, *then* a state file holds the keys and `moose-bot card` prints a code; the server never receives a private key.
+- **R1 Bot identity (outcome 1, 2).** A bot is an account of one device, whose chain of steps and key are made and kept only on the machine its owner runs it on. *Given* `moose-bot init --name Weather`, *then* a state file holds the keys and `moose-bot card` prints a code; the server never receives a private key.
 - **R2 Adding a bot (outcome 3).** An admin with Manage Server pastes the card, ticks channels and permissions, and signs `AddBot`. *Given* the bot is granted View and Send in #ops only, *then* its devices join #ops's group and no other; *and* a moderator without Manage Server is refused; *and* an admin who cannot send in #ops cannot grant Send there (no escalation); *and* a card whose signature fails is refused.
 - **R3 Least privilege (outcome 1, 3).** A bot's permissions in a channel are exactly its grant (within View, Send, Read History, Attach, Embed); @everyone, roles and overwrites never widen or narrow them; it holds no community permissions. *Edge:* a channel created after the bot was added, which @everyone can view, is not readable by the bot.
-- **R4 Bot-authored entries.** A bot may sign only `Leave` and `UpdateIdentity` of its own document; the log has no deletion of one's own messages (`DeleteMessage` needs Manage Messages, which a bot never holds). *Given* a bot signs `CreateInvite`, *then* every client and the server refuse it.
+- **R4 Bot-authored entries.** A bot may sign only `Leave` and steps of its own account (`Account`), which can change nothing but its name; the log has no deletion of one's own messages (`DeleteMessage` needs Manage Messages, which a bot never holds). *Given* a bot signs `CreateInvite`, *then* every client and the server refuse it.
 - **R5 Revocation (outcome 6).** `RemoveBot` (or a kick or ban) removes the bot from every channel group at once, by the same path as a kick. *Given* a removed bot, *then* it reads nothing sent after, and its identity cannot `Join` through an invite or open policy; `AddBot` can bring it back.
 - **R6 Visible (outcome 1, 3).** Every member sees a "Bot" badge on bot members and messages, and each channel lists the bots that can read it. *Given* a bot granted #ops, *then* #ops's header shows it and #general's does not.
 - **R7 Audit (outcome 6).** Every `AddBot`, `EditBot`, `RemoveBot`, `CreateWebhook`, `RotateWebhook`, `DeleteWebhook` appears in the community's audit list with author and time; each is a signed log entry.
@@ -45,7 +45,7 @@ See [record 0007](../adr/0007-bots-and-webhooks.md): bots are members with a sig
 Smaller choices:
 - **Operator switch `MOOSE_BOTS`** (`true`/`false`, default `false` in the first release with bots): while off, the server refuses `AddBot`, `EditBot`, `CreateWebhook` and `RotateWebhook` and `/v1/hooks` answers 404; `RemoveBot` and `DeleteWebhook` stay accepted, so bots and webhooks added while it was on can always be removed. Apps of that release replay the new kinds whatever the switch, so a later release can turn it on by default once apps in use understand them. This follows the project's rule that log formats change by staged migrations after a release (design 0001, Rollout) and its other switches (`MOOSE_HUB_MOVES`, `MOOSE_FAILOVER`); parsed by the same `switch()` and passed through `deploy/compose.yaml` as `MOOSE_BOTS: ${MOOSE_BOTS:-false}`.
 - Bot address `<handle>@bot.invalid`: a bot has no home server; `.invalid` can never resolve (RFC 6761), so nothing mistakes it for a person's address.
-- Command key: an X25519 key in the bot card rather than the identity document's recovery seal key, so command boxes never share a key with recovery.
+- Command key: an X25519 key in the bot card of its own, so that it can be changed alone.
 - TypeScript SDK as a wrapper over the CLI (JSON lines on stdio) rather than the engine compiled to WebAssembly for Node: one implementation of the protocol and of key storage, which the TypeScript side never touches.
 
 ## Design
@@ -66,11 +66,11 @@ bot runner --forward (HMAC-signed JSON)--> owner's URL
 
 ```proto
 message BotCard {              // signed by the bot's device, purpose BOT_CARD
-  Signed identity_document = 1;
+  repeated Signed steps = 5;   // the bot's whole chain of steps
   string name = 2;             // 1–32 characters
   bytes command_key = 3;       // X25519 public, 32 bytes
   repeated BotCommand commands = 4; // ≤ 25
-  bytes device = 6;            // the device that signs it, which the document lists
+  bytes device = 6;            // the device that signs it, which the account lists
 }
 message BotCommand { string name = 1; string description = 2; } // name: 1–32 of a-z 0-9 _ -; description ≤ 100
 message ChannelGrant { uint64 channel = 1; uint64 permissions = 2; }
@@ -114,7 +114,7 @@ message WebhookPost { uint64 id = 1; uint64 webhook = 2; uint64 channel = 3; str
 
 - Log entries: as every entry (append-only, kept for the community's life).
 - `webhook_posts` (migration 0130_bots_webhook_posts): `space bigint NOT NULL DEFAULT 0, id bigserial PK, webhook bigint, channel bigint, content text, received_at bigint, claimed_by bytea NULL, claimed_until bigint`, index on `(space, webhook, id)`. Written by the HTTP handler; deleted by the relaying send (same transaction), by deleting or rotating the webhook (rotation keeps posts already accepted), and by an hourly sweep after 24 hours. Growth bounded by 100 per webhook × 100 webhooks. Readable only through `GetWebhookPosts` by eligible relayers.
-- Bot state file (`<state>/bot.json`, mode 0600, on the owner's machine): identity, device, recovery and command secret keys, the forward secret, and the engine snapshot.
+- Bot state file (`<state>/bot.json`, mode 0600, on the owner's machine): the account's steps, the device's and the command secret keys, the forward secret, and the engine snapshot.
 
 ### Dependencies
 

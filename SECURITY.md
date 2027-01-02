@@ -74,29 +74,9 @@ server sees is under [Security model](README.md#security-model).
   everyone from the start and the person is known by lookups there alone.
   Compare safety numbers, or use a friend link
   ([record 0016](docs/adr/0016-finding-swapped-keys.md)).
-- **Who is behind a name in a community.** The name of a member who joined
-  under a key made for that community, as apps before 0.19 did from other
-  servers, is certain only once their app has tied their key there to who
-  they are, and this device has read something they wrote with it. Until then
-  it says "(not confirmed yet)", and they can't be verified there.
-- **"(may be someone else)"** means that more than one person was seen under a
-  member's key. It ends when they change their keys or, where that leaves their
-  key there as it is, when they leave and join again with a new invite.
-- **Whoever always appears offline** and writes only where not every member can
-  see stays unconfirmed, as confirming them would tell the others that they are
-  there. A block of who they are doesn't find them there.
-- **Somebody you blocked who uses a changed app** can stay unconfirmed for
-  good, and is then never matched with the block. Block that member there, on
-  their card. That block goes on as they change their keys, until they join
-  again under a new one: block them again then.
 - **While somebody appears offline,** their app still writes some things into
-  the community's log, with the time: changed devices, keys, name or address,
-  and after a server was put back what was lost, such as a removal. For a member from
-  before 0.18 the server may also guess that the text just before the entry
-  that ties their key is theirs. It doesn't learn what the text says.
-- **Whoever stole a member's key** from before 0.18, or that of a member whose
-  tie was lost when a server was put back, can tie it to themselves first. The
-  member's app then tells them, and changing their keys ends it.
+  the community's log, with the time: changed devices or a changed name,
+  and after a server was put back what was lost, such as a removal.
 - **When you speak in a call.** A steady clock lets a voice's packets go, so
   that sound and silence look alike. A test that knew when there was sound
   found it no more often than chance would. That was measured with
