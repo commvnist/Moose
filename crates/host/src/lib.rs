@@ -1,0 +1,41 @@
+//! `moose-host`, the program of whoever runs a Moose server on a machine of
+//! their own. It will install the server, start and stop it, update it and go
+//! back when that fails, back it up and restore it. **It isn't used yet**:
+//! `deploy/install.sh` still does all of this.
+//!
+//! What is here is what the rest stands on:
+//!
+//! - [`machine`]: the border to the world. Only there is a file touched, a
+//!   program started or a clock read (`scripts/host-borders.mjs`). Everything
+//!   else takes a [`machine::Machine`], so tests run it on one that is made up
+//!   and break it at every step (`machine::made_up`, `walk`).
+//! - [`state`]: what is known of the server, and the journal of a change under
+//!   way, in two places with a checksum each; the two locks.
+//! - [`pipe`]: what flows from one program into the next, counted and summed.
+//! - [`words`], [`output`], [`log`]: what a person types, and what they are told.
+//!
+//! Still to come, each as a module of its own: `release` (signature, download,
+//! waiting days), `sets`, `switch`, `run`, `tick` and `settings` (running and
+//! changing), `key`, `backup`, `keep` and `copies` (backups), `restore` and
+//! `export`, `told` and `doctor`.
+//!
+//! Rules for all of it: no shell starts a program, only a list of arguments; no
+//! secret is in an argument, in the log or in a [`fault::Fault`]; a file with a
+//! secret has mode 600 from the moment it exists; whatever comes from outside
+//! is read up to a limit.
+
+#![deny(unsafe_code)]
+
+pub mod commands;
+pub mod fault;
+pub mod log;
+pub mod machine;
+pub mod output;
+pub mod pipe;
+pub mod places;
+pub mod state;
+pub mod time;
+pub mod words;
+
+#[cfg(test)]
+pub mod walk;
