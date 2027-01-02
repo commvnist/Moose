@@ -2339,6 +2339,10 @@ impl Session {
                     "moderators": c.moderators,
                     "strict": c.strict,
                 })),
+                // From whom this server keeps entries that took something
+                // away, hex: they went on naming an older head though
+                // others sent them those.
+                "keptFrom": self.engine.kept_from().iter().map(hex).collect::<Vec<_>>(),
                 "channels": channels,
                 "categories": categories,
                 "members": members,
