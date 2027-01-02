@@ -930,7 +930,7 @@ pub async fn serve(
         async move {
             let mut tick = tokio::time::interval(Duration::from_secs(3600));
             let mut told: Option<std::time::Instant> = None;
-            let mut senders = senders::Looks::default();
+            let mut named = true;
             let hold_ends = || {
                 let left = expiring.delivery.clock.hold_ends(gateway::now_seconds());
                 left.map(|left| tokio::time::Instant::now() + left)
@@ -1023,6 +1023,11 @@ pub async fn serve(
                     .await;
                     step("forgetting allowances", allowances::expire(&expiring.pool)).await;
                     step(
+                        "forgetting who wrote where slow mode is on",
+                        delivery::slow::expire(&expiring.pool, gateway::now_seconds()),
+                    )
+                    .await;
+                    step(
                         "forgetting spent send tokens",
                         sealed::expire(&expiring.pool, gateway::now_seconds()),
                     )
@@ -1064,11 +1069,6 @@ pub async fn serve(
                 // At time 0 none has waited too long for its message.
                 let now = if likely { gateway::now_seconds() } else { 0 };
                 step("deleting unused files", expiring.media.sweep(now)).await;
-                step(
-                    "forgetting who sent texts a week old",
-                    senders::forget_week_old(&expiring.pool, now),
-                )
-                .await;
                 // They are kept while a conversation here can't be read.
                 if sure {
                     step(
@@ -1083,11 +1083,10 @@ pub async fn serve(
                         tracing::warn!(error = %e, "reading what files outside the community hold failed; retrying tomorrow");
                     }
                 }
-                if senders.due(std::time::Instant::now()) {
-                    match senders::forget(&expiring).await {
-                        Ok(done) => senders.found(done),
+                if named {
+                    match senders::forget(&expiring.pool).await {
+                        Ok(done) => named = !done,
                         Err(e) => {
-                            senders.found(false);
                             tracing::warn!(error = %e, "forgetting who sent what failed; retrying in an hour");
                         }
                     }

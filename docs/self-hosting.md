@@ -1234,12 +1234,14 @@ come and go, for its log, and for the apps of everybody who reads the channel.
 Moose names nobody to them, as that can point at the wrong person.
 
 Who wrote a community's message it normally doesn't know (README.md, "Who
-wrote a message"). It keeps the sender of a pin list, of a webhook's or bot's
-post, and of a text in a channel with slow mode. In a library it knows and
+wrote a message"). It keeps the sender of a pin list and of a webhook's or bot's
+post. In a library it knows and
 keeps who published every message and file, also after their account here is
 deleted, and which files form one release. Of any other text sent signed in,
-while a moderator requires signed sending or over the sending limit, say, it
-keeps the sender for 7 days and then forgets it. It also keeps which messages
+in slow mode or over the sending limit, say, it sees the sender as it arrives
+and doesn't keep it. In slow mode it notes until when a member can't write
+again in that channel, under a hash, and deletes that once the time is over.
+It also keeps which messages
 change how a post or item is listed, and, for each device with notifications
 for the closed app on, which channels and threads it chose. Backups
 hold what the server held when they were taken: up to 4 weeks of it here
@@ -1385,7 +1387,7 @@ Each member may also send 600 texts an hour in a community, and a new member
 200: one who joined less than 24 hours ago and has no role. A text counts as
 one for each 4 KiB begun, and one that changes how a post is listed as four
 more. One over the limit waits in the app and goes by itself, signed in, so the
-server keeps its sender for 7 days. Bots, webhooks,
+server sees its sender, and doesn't keep it. Bots, webhooks,
 deletions and conversations are not counted. This and the other hourly limits
 are counted in the database, so a restart gives nobody more. What is kept of
 each is only when it will be whole again, for an hour at most (a day for

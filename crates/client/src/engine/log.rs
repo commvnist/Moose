@@ -38,6 +38,7 @@ impl Engine {
         self.caught_up();
         self.load_if_answered();
         self.fetched_for_catch_up();
+        self.asks_who_waits();
     }
 
     /// Notes what this device sent, now stored as message `id`: sent again if

@@ -1591,20 +1591,6 @@ impl Session {
         self.changed = true;
         &mut self.engine
     }
-
-    /// [`event_json`], saying whose device the log holds an unopened
-    /// message's to be, where it knows one.
-    fn with_member(&self, event: &Event) -> Value {
-        let mut json = event_json(event);
-        if let Event::Unopened { device, .. } = event {
-            let member = device.as_ref().and_then(|device| {
-                let mut members = self.engine.community()?.members.iter();
-                members.find(|(_, m)| m.identity.document().device(device).is_ok())
-            });
-            json["member"] = json!(member.map(|(id, _)| hex(id)));
-        }
-        json
-    }
 }
 
 #[wasm_bindgen]
@@ -2403,7 +2389,6 @@ impl Session {
             again: send_id.is_some() && m["again"].as_bool().unwrap_or_default(),
             lasting,
             set: m["set"].as_str().map(unb64).transpose()?,
-            saw_signed: m["sawSigned"].as_bool(),
             ..Sending::new(content)
         };
         let reference = self.engine.send(channel, sending, now_ms);
@@ -2788,14 +2773,6 @@ impl Session {
     /// (`mayNameAnew` in the view): only where the person said so.
     pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
         let action: Value = serde_json::from_str(action).map_err(err)?;
-        // `{kind: "signedSending", channel, hours: 0 | 1 | 8 | 24}`: texts
-        // there go signed in for so long, or no more.
-        if action["kind"] == "signedSending" {
-            let (channel, hours) = manage::signed_sending(&action)?;
-            self.changing()
-                .signed_sending(channel, hours, now_ms as u64);
-            return Ok(());
-        }
         let change = match (action["kind"].as_str(), self.engine.community()) {
             // `{kind: "approve", member}`: lets a member held back by the
             // approval level take part.
@@ -3091,7 +3068,7 @@ impl Session {
                 JsValue::from(item)
             })
             .collect();
-        let events = events.iter().map(|event| self.with_member(event));
+        let events = events.iter().map(event_json);
         let events = Value::Array(events.collect()).to_string();
         let out = js_sys::Object::new();
         js_sys::Reflect::set(&out, &"frames".into(), &frames)
@@ -3237,8 +3214,7 @@ impl Session {
                         "forum": ch.forum,
                         "library": ch.library,
                         "tags": ch.tags.iter().map(|t| json!({"id": t.id, "name": t.name})).collect::<Vec<_>>(),
-                        "signedUntil": ch.signed_until,
-                        // Something written before waits to be asked about.
+                        // The server asks who wrote what waits here.
                         "signedAsks": !self.engine.held_for_signed(*id).is_empty(),
                         "category": ch.category,
                         "position": ch.position,
@@ -4336,7 +4312,6 @@ fn event_json(event: &Event) -> Value {
             channel,
             message,
             server_time,
-            ..
         } => json!({
             "type": "unopened",
             "channel": channel,
@@ -4450,9 +4425,6 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Notice(Notice::TrackingSenders) => {
             json!({"type": "notice", "notice": "trackingSenders"})
-        }
-        Event::Notice(Notice::AsksWhoSends) => {
-            json!({"type": "notice", "notice": "asksWhoSends"})
         }
         Event::Notice(Notice::InvalidState { channel, id }) => {
             json!({"type": "notice", "notice": "invalidState", "channel": channel, "id": id})
@@ -4827,7 +4799,6 @@ mod tests {
                 forum: false,
                 library: false,
                 tags: Vec::new(),
-                signed_until: 0,
                 synced,
                 overwrites: rules[id as usize % 4].clone(),
                 slowmode_seconds: 0,

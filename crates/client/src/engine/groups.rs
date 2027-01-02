@@ -356,9 +356,9 @@ impl Engine {
             || over
     }
 
-    /// Whether `next` would tell the server who wrote it only because signed
-    /// sending came on since, and so waits for [`Engine::send_signed`]. Not
-    /// what has left already: its answer decides.
+    /// Whether `next` would tell the server who wrote it only because the
+    /// server asks, and so waits for [`Engine::send_signed`], or for the log
+    /// to explain that. Not what has left already: its answer decides.
     fn waits_before_signing(&self, channel: Id, next: &Outgoing) -> bool {
         let Outgoing::Text(text) = next else {
             return false;
@@ -369,25 +369,23 @@ impl Engine {
                 && self.outbox.with_server(&self.out, channel)
         };
         let around = self.outbox_around();
-        (self.outbox.asks_before_signing(&around, channel, text)
-            || (self.fetching_entries()
-                && (self.outbox).asks_the_log_before_signing(&around, channel, text)))
+        self.outbox.asks_before_signing(&around, channel, text)
             && !self.says_nothing(channel, text)
             && !left()
     }
 
     /// The `send_id`s of the texts in `channel` that wait for the person to
-    /// send them signed in, or to keep them.
+    /// send them signed in, or to keep them: once the log is fetched, which
+    /// may have slow mode there.
     pub fn held_for_signed(&self, channel: Id) -> Vec<[u8; 16]> {
-        let around = self.outbox_around();
+        if self.fetching_entries() {
+            return Vec::new();
+        }
         let held = self
             .outbox
             .in_channel(channel)
             .filter_map(|next| match next {
-                Outgoing::Text(text)
-                    if self.waits_before_signing(channel, next)
-                        && self.outbox.asks_before_signing(&around, channel, text) =>
-                {
+                Outgoing::Text(text) if self.waits_before_signing(channel, next) => {
                     Some(text.send_id)
                 }
                 _ => None,
@@ -417,18 +415,27 @@ impl Engine {
         let gone: BTreeSet<[u8; 16]> = rest.iter().map(|text| text.send_id).collect();
         self.drop_queued(channel, |text| gone.contains(&text.send_id));
         for text in rest {
-            self.unsent(channel, &text, "Not sent: signed sending is on here.");
+            self.unsent(
+                channel,
+                &text,
+                "Not sent: this server wanted to see who wrote it.",
+            );
+        }
+        if messages.is_empty() {
+            self.outbox.answered_who(channel);
         }
         self.out.tell(Event::CommunityChanged);
         messages
     }
 
-    /// In how long signed sending ends for what waits in `channel` for it.
-    pub(crate) fn signed_ends_in(&self, channel: Id) -> Option<u64> {
-        if self.held_for_signed(channel).is_empty() {
-            return None;
+    /// The log was fetched: the person is asked about what waits still.
+    pub(crate) fn asks_who_waits(&mut self) {
+        let mut waiting = self.outbox.waiting_channels();
+        let asks = waiting.any(|channel| !self.held_for_signed(channel).is_empty());
+        drop(waiting);
+        if asks {
+            self.out.tell(Event::CommunityChanged);
         }
-        self.outbox.signed_ms_left(&self.outbox_around(), channel)
     }
 
     /// The person's answer to [`Engine::held_for_signed`]: what waits in

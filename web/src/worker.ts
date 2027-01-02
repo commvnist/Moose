@@ -146,7 +146,7 @@ import {
 import { forumAsks, ForumReading, type Answer as PostsAnswer } from "./forum";
 import { rich, setPostState } from "./worker/posts";
 import { Publishing } from "./worker/publishing";
-import { noteSigned, signed, signedOn } from "./worker/signed";
+import { keepUnopened, whoSends } from "./worker/unopened";
 import { ThreadReading, type ThreadAnswer } from "./thread";
 import { isRow, Reading } from "./shared/reading";
 import { deletionKey, disappeared, emptied } from "./shared/deletions";
@@ -2704,7 +2704,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       // Only signing in here: the community is followed elsewhere.
       continue;
     }
-    changed = noteSigned(screen, event) || changed;
+    changed = keepUnopened(screen, event) || changed;
     switch (event.type) {
       case "moved":
         followCommunity(c, event.domain, event.space);
@@ -3134,9 +3134,6 @@ function notice(
     case "trackingSenders":
       screen.notice =
         "This server may be tracking who sends: it gave another member different keys for sending without signing in.";
-      break;
-    case "asksWhoSends":
-      screen.notice = "This server asked to see who sends here, and nobody in the community turned that on.";
       break;
     case "invalidState": {
       change(screen.messages[event.channel], event.id, { invalidState: true });
@@ -7219,7 +7216,6 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
     title: request.title?.trim() ?? "",
     tags: request.tags,
     disappearsAfter: request.disappearsAfter,
-    sawSigned: request.sawSigned,
   };
   // Tried again, it stays as long as it was to at first.
   request.disappearsAfter ??= placeKnown(where)?.screen.view?.community?.messageTimer;
@@ -15838,7 +15834,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         throw new Problem("Another tab of the app has already sent or removed this message.", "ELSEWHERE");
       }
       const target = sessionOf(where);
-      request.sawSigned ??= signedOn(placeKnown(where)?.screen.view, request.channel);
       const others = target?.screen.pending.filter((p) => p.key !== request.key) ?? [];
       const foreign = (u: Upload) => u.where !== where || u.channel !== request.channel || u.root !== request.thread?.id;
       try {
@@ -16619,7 +16614,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "removeUnopened": {
       const c = shown(on);
       if (cantTake(c)) return null;
-      const done = signed(engineOf(c)!, c.screen, (key) => unsent.get(key)?.request.sendId, request);
+      const done = whoSends(engineOf(c)!, c.screen, (key) => unsent.get(key)?.request.sendId, request);
       flush(c);
       push();
       return done;

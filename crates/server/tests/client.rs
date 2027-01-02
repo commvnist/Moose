@@ -540,6 +540,7 @@ impl Peer {
                 .bytes()
                 .await
                 .unwrap();
+            note_sealed(self.addr, &answer);
             let now = self.clock();
             self.engine.receive(&answer, now).unwrap();
         }
@@ -13168,19 +13169,43 @@ async fn a_key_change_moves_a_member_key_membership_to_a_new_member_key() {
 
 // -- Sealed sending (decision record 0006) -----------------------------------
 
-/// Texts stored with no sender device: those sent sealed.
+/// What each server answered it stored of sealed requests, as what is stored
+/// doesn't tell how it came.
+static CAME_SEALED: std::sync::Mutex<Vec<(SocketAddr, i64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes what the server at `addr` says it stored in `answer`.
+fn note_sealed(addr: SocketAddr, answer: &[u8]) {
+    if let Ok(pb::ServerFrame {
+        frame:
+            Some(Frame::Response(pb::Response {
+                result: Some(Reply::MessageAccepted(accepted)),
+                ..
+            })),
+        ..
+    }) = pb::ServerFrame::decode(answer)
+    {
+        let stored = (addr, accepted.id as i64);
+        CAME_SEALED.lock().unwrap().push(stored);
+    }
+}
+
+/// The texts stored that came sealed.
 async fn sealed_texts(server: &TestServer) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM messages WHERE sender_device = '' AND NOT control")
+    let came: Vec<i64> = {
+        let all = CAME_SEALED.lock().unwrap();
+        let here = all.iter().filter(|(addr, _)| *addr == server.addr);
+        here.map(|(_, id)| *id).collect()
+    };
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = ANY($1) AND NOT control")
+        .bind(came)
         .fetch_one(&server.pool)
         .await
         .unwrap()
 }
 
+/// The texts stored that came signed in.
 async fn signed_texts(server: &TestServer) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM messages WHERE sender_device <> '' AND NOT control")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap()
+    rows(server).await.len() as i64 - sealed_texts(server).await
 }
 
 #[tokio::test]
@@ -13323,7 +13348,7 @@ async fn texts_in_a_slow_mode_channel_go_signed_in() {
 }
 
 #[tokio::test]
-async fn a_member_sends_signed_in_and_sealed_again_after_it_ended() {
+async fn a_member_sends_signed_in_in_slow_mode_and_sealed_again_after_it() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
     let mut alice_peer = Peer::of(&server, &alice, joining()).await;
@@ -13332,32 +13357,34 @@ async fn a_member_sends_signed_in_and_sealed_again_after_it_ended() {
     alice_peer.send(general, "before").await;
     owner_peer.text(general, "before").await;
 
-    // Turned on for an hour, which she hasn't heard of as she writes. She
-    // may read it before or after her text leaves: it asks either way.
     let next = owner_peer.engine.community().unwrap().head_sequence + 1;
-    assert!(owner_peer.engine.signed_sending(general, 1, now_ms()));
-    owner_peer.at_head(next).await;
-    alice_peer.engine.send_text(general, "meanwhile", now_ms());
-    let from = tokio::time::Instant::now();
-    while alice_peer.engine.held_for_signed(general).is_empty() {
-        assert!(from.elapsed() < Duration::from_secs(60), "it didn't ask");
-        alice_peer.run_for(Duration::from_millis(50)).await;
+    for (seconds, text, counts) in [(1, "slowly", (1, 1)), (0, "after", (2, 1))] {
+        let slow = Change::EditChannel(pb::EditChannel {
+            channel: general,
+            slowmode_seconds: Some(seconds),
+            ..Default::default()
+        });
+        assert!(owner_peer.engine.change(slow, now_ms()));
+        let at = next + counts.0 as u64 - 1;
+        owner_peer.at_head(at).await;
+        alice_peer.at_head(at).await;
+        // What she wrote before counts.
+        alice_peer.run_for(Duration::from_secs(2)).await;
+        alice_peer.send(general, text).await;
+        let read = alongside(&mut alice_peer, owner_peer.text(general, text)).await;
+        assert_eq!(read.sender, alice.id());
+        let stored = (sealed_texts(&server).await, signed_texts(&server).await);
+        assert_eq!(stored, counts, "{text}");
     }
-    assert_eq!(sealed_texts(&server).await, 1);
-    assert_eq!(signed_texts(&server).await, 0);
-    alice_peer.engine.send_signed(general, now_ms());
-    alongside(&mut owner_peer, alice_peer.text(general, "meanwhile")).await;
-    owner_peer.text(general, "meanwhile").await;
-    assert_eq!(sealed_texts(&server).await, 1);
-    assert_eq!(signed_texts(&server).await, 1);
+    assert_eq!(signers(&server).await, 0);
+}
 
-    assert!(owner_peer.engine.signed_sending(general, 0, now_ms()));
-    owner_peer.at_head(next + 1).await;
-    alice_peer.at_head(next + 1).await;
-    alice_peer.send(general, "after").await;
-    owner_peer.text(general, "after").await;
-    assert_eq!(sealed_texts(&server).await, 2);
-    assert_eq!(signed_texts(&server).await, 1);
+/// How many texts are stored with the device that sent them.
+async fn signers(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE sender_device <> '' AND NOT control")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
 }
 
 /// The texts a member may name people in: everyone, who is online, `member`
@@ -14067,7 +14094,8 @@ async fn send_and_forget(
             gone = true;
             let url = format!("http://{}/v1/sealed", server.addr);
             let post = reqwest::Client::new().post(url).body(frame);
-            post.send().await.unwrap();
+            let answer = post.send().await.unwrap().bytes().await.unwrap();
+            note_sealed(server.addr, &answer);
         }
         if !gone {
             assert!(tokio::time::Instant::now() < deadline, "not sent in 20 s");
@@ -15943,7 +15971,7 @@ async fn someone_who_may_no_longer_send_still_deletes_their_own_and_says_nothing
 }
 
 #[tokio::test]
-async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_counts_for_slow_mode() {
+async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_takes_no_turn() {
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     bob_peer.engine.set_sealed_sending(true);
     bob_peer.send(general, "whistle").await;
@@ -15996,8 +16024,8 @@ async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_counts_fo
     let entry = owner_client.entry(&owner.identity, slow).await;
     let sequence = owner_client.submit(entry).await.unwrap().sequence;
     alongside(&mut owner_peer, bob_peer.at_head(sequence)).await;
-    // His texts are two seconds old by now, so the wait is shorter than it
-    // is once his deletion counts.
+    // His texts are older than a deletion made now, which would have him
+    // wait longer if it counted.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     bob_peer.engine.tick(bob_peer.clock());
     let before = bob_peer
@@ -16010,7 +16038,7 @@ async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_counts_fo
     let after = bob_peer
         .engine
         .slowmode_wait(general, bob_peer.clock() / 1000);
-    assert!(after > before, "{before} then {after}");
+    assert!(after <= before, "{before} then {after}");
 }
 
 #[tokio::test]
@@ -16091,11 +16119,11 @@ async fn a_server_that_claims_to_know_who_wrote_a_message_isnt_told_by_its_delet
     let alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
-    // Sent signed in: the device that did so knows that the server knows.
+    // Sent signed in, which the server keeps no word of either.
     laptop.engine.set_sealed_sending(false);
     let now = laptop.clock();
     laptop.engine.send_text(general, "signed", now);
-    assert!(laptop.text(general, "signed").await.server_knows);
+    assert!(!laptop.text(general, "signed").await.server_knows);
     laptop.engine.set_sealed_sending(true);
     let now = laptop.clock();
     laptop.engine.send_text(general, "whistle", now);

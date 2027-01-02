@@ -485,24 +485,21 @@ machines they can run at once.
   network address, whoever runs a server can often tell the sender of the
   others too.
 
-  A moderator can also have one channel's texts sent signed in for 1, 8 or 24
-  hours, when somebody misuses it: the server then sees who writes there for
-  that time, not what, and nothing written before. The app sends a text signed
-  in also when it is over its hourly limit or the server gives it no other
-  way. Of every ordinary text a member's app sends signed in, also one over
-  the limit, and with signed sending on or not, the server keeps who sent it
-  for 7 days and then forgets it. Copies on other servers never get it;
-  backups made in those days hold it. Texts in channels with slow mode and in
-  libraries, pin lists, and what bots and webhooks post keep their sender as
-  before. Whoever runs the server can have noted it meanwhile, and what time
-  and network address tell stays as above.
+  The app sends a text signed in where slow mode is on, when it is over its
+  hourly limit, and when the server gives it no other way. The server then
+  sees who sent it as it arrives, and doesn't keep it: it is stored as any
+  other, and backups and copies on other servers don't say who wrote it. In
+  slow mode the server notes until when somebody can't write again in that
+  channel, under a hash, and deletes that once the time is over. The app says
+  so where slow mode is on. A server that wants to see who writes where it is
+  off gets nothing until you say so. Messages in libraries, pin lists, and
+  what bots and webhooks post keep their sender.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't
   keep it: the stored message, the copies other servers hold and new
   backups don't say who wrote it. Someone who controls the server while
-  you write can still see it. A channel in slow mode is the exception:
-  there the sender is kept with the message.
+  you write can still see it.
   So that nobody fills the server's space for files alone, it remembers, in
   memory only, how many megabytes of files each person sent in the last 30
   to 60 days.

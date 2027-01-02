@@ -13216,7 +13216,7 @@ test("moderators set automod and slow mode, members report a message, and modera
     await expect(refused).toHaveCount(0);
     await send(ben, "the tomatoes are in");
     await expect(log(ada).getByText("the tomatoes are in")).toBeVisible({ timeout: 30_000 });
-    await expect(ben.getByText(/^Slow mode: your next message goes in \d+ seconds\.$/)).toBeVisible();
+    await expect(ben.getByText(/^Slow mode: your next message goes in \d+ seconds\. While it is on, this server sees who writes here\.$/)).toBeVisible();
     // The next one waits for its time, or for slow mode to end.
     await send(ben, "and the beans");
     await expect(log(ben).locator(".message.pending", { hasText: "and the beans" })).toContainText(/Slow mode: goes in \d+ seconds/);

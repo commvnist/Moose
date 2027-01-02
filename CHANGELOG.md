@@ -34,6 +34,20 @@ can't open the community's files with the new server.
   One person can open about 200 GB of them an hour, or more where the files are
   very large.
 - Backups no longer hold who used how much of their hourly limits.
+- **The server no longer keeps who wrote a community's text,** also where it was
+  sent signed in: in slow mode, over the hourly limit, or for want of another
+  way. It kept that for 7 days before, and in slow mode as long as the message.
+  Libraries, pin lists, bots and webhooks are as they were.
+- In slow mode the app says that the server sees who writes there while it is
+  on. Deleting a message doesn't let you write again sooner.
+- Where a server wants to see who writes in a channel without slow mode, your
+  message waits until you choose **Send** or **Keep as draft**.
+- Whoever moderates is still told when many messages can't be opened, and can
+  remove them. The app no longer says whom the server names as their sender.
+
+### Removed
+
+- **Signed sending for a while.** Use slow mode where a channel is misused.
 
 ### Fixed
 
