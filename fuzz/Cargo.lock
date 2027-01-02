@@ -2145,6 +2145,7 @@ dependencies = [
  "moose-client",
  "moose-crypto",
  "moose-e2ee",
+ "moose-host",
  "moose-identity",
  "moose-log",
  "moose-mls-wire",
@@ -2153,6 +2154,21 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "x25519-dalek 2.0.1",
+]
+
+[[package]]
+name = "moose-host"
+version = "0.19.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "signal-hook-registry",
+ "zeroize",
 ]
 
 [[package]]

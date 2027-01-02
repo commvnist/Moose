@@ -28,7 +28,10 @@ use crate::{
     },
     output::Exit,
 };
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
 
 /// Minutes until which a change has to be ended, one way or the other. A next
 /// try comes after an hour at most.
@@ -90,6 +93,15 @@ impl Walked {
     }
 }
 
+/// Takes down the steps when the command ends, however it does.
+struct Noted<'a>(&'a MadeUp, &'a RefCell<Vec<String>>);
+
+impl Drop for Noted<'_> {
+    fn drop(&mut self) {
+        *self.1.borrow_mut() = self.0.steps();
+    }
+}
+
 impl Walk<'_> {
     /// Every step in every way.
     pub fn walk(&self) -> Walked {
@@ -148,12 +160,14 @@ impl Walk<'_> {
     /// The names of the steps of the unbroken command.
     fn steps(&self) -> Vec<String> {
         let world = (self.world)();
-        let names = world.run(|machine| {
-            let before = world.steps().len();
+        let names = RefCell::new(Vec::new());
+        world.break_at(0, Way::Fail);
+        // Also where the command ends by becoming another program.
+        let _ = world.run(|machine| {
+            let _at_the_end = Noted(&world, &names);
             (self.command)(machine);
-            world.steps().split_off(before)
         });
-        names.ended()
+        names.into_inner()
     }
 
     fn run(&self, world: &MadeUp, broken: Option<(usize, Way)>) -> Option<Exit> {

@@ -12,10 +12,11 @@
 //! - [`state`]: what is known of the server, and the journal of a change under
 //!   way, in two places with a checksum each; the two locks.
 //! - [`pipe`]: what flows from one program into the next, counted and summed.
+//! - [`release`]: who signed a release, getting its files, which version a
+//!   server takes and when, and how this program renews itself.
 //! - [`words`], [`output`], [`log`]: what a person types, and what they are told.
 //!
-//! Still to come, each as a module of its own: `release` (signature, download,
-//! waiting days), `sets`, `switch`, `run`, `tick` and `settings` (running and
+//! Still to come, each as a module of its own: `sets`, `switch`, `run`, `tick` and `settings` (running and
 //! changing), `key`, `backup`, `keep` and `copies` (backups), `restore` and
 //! `export`, `told` and `doctor`.
 //!
@@ -33,6 +34,7 @@ pub mod machine;
 pub mod output;
 pub mod pipe;
 pub mod places;
+pub mod release;
 pub mod state;
 pub mod time;
 pub mod words;
