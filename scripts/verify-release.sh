@@ -3,17 +3,22 @@
 # deploy/release-signers as it says there, that each file matches it, and that
 # its list of releases goes together with RELEASES here. With --rebuild, also
 # builds the commit RELEASE names from source and checks the files
-# built are the same bytes.
+# built are the same bytes, Android's app without its signature. With
+# --rebuild-server it leaves out the apps, which need more tools.
 #
-#   scripts/verify-release.sh [--rebuild] <dir with the release's files>
+#   scripts/verify-release.sh [--rebuild | --rebuild-server] <dir with the release's files>
 #
 # Run it from a checkout of the repository (its deploy/release-signers is
 # what the signature is checked against). Needs ssh-keygen and sha256sum;
-# --rebuild also needs git and docker with buildx.
+# --rebuild-server also needs git and docker with buildx, and --rebuild what
+# scripts/release-apps.sh needs on top, but no key.
 set -eu
 rebuild=no
-if [ "${1:-}" = --rebuild ]; then rebuild=yes; shift; fi
-dir="$(cd "${1:?usage: scripts/verify-release.sh [--rebuild] <dir>}" && pwd)"
+case "${1:-}" in
+    --rebuild) rebuild=yes; shift ;;
+    --rebuild-server) rebuild=server; shift ;;
+esac
+dir="$(cd "${1:?usage: scripts/verify-release.sh [--rebuild | --rebuild-server] <dir>}" && pwd)"
 cd "$(dirname "$0")/.."
 . scripts/release-lib.sh
 signatures="$(signature_files)"
@@ -51,7 +56,7 @@ else
 fi
 echo "Signed release of $(head -n 1 "$dir/RELEASE" | cut -d' ' -f2), commit $commit."
 
-if [ "$rebuild" = yes ]; then
+if [ "$rebuild" != no ]; then
     git cat-file -e "$commit^{commit}" 2>/dev/null || git fetch -q origin "$commit"
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
@@ -65,4 +70,15 @@ if [ "$rebuild" = yes ]; then
             exit 1
         fi
     done
+    if [ "$rebuild" = server ]; then
+        echo "The apps weren't rebuilt or compared. --rebuild does that too."
+        exit 0
+    fi
+    if ! listed moose-apps.tools; then
+        echo "The apps weren't compared: this release is from before they could be rebuilt to the same bytes." >&2
+        exit 1
+    fi
+    mkdir "$work/apps"
+    sh scripts/release-apps.sh --to-compare "$commit" "$work/apps" || { echo "The apps couldn't be built here, so they weren't compared. Everything above is the same." >&2; exit 1; }
+    node scripts/same-apps.mjs "$dir" "$work/apps"
 fi

@@ -19,6 +19,7 @@ in seconds, *can this be merged?* in minutes and without gaps.
 | `desktop/`, or what its window asks of the page | `scripts/check.sh desktop` |
 | what reads other people's data (`crates/proto`, `crates/crypto`, `crates/identity`, `crates/log`, `crates/mls-wire`, `crates/e2ee`, `crates/host/src/release`) | `scripts/check.sh fuzz` |
 | a lock file | `scripts/check.sh advisories` |
+| what builds the apps (`scripts/release-apps.sh`, `desktop/electron-builder.yml`, `build.gradle`), or a new Electron, electron-builder or Android Gradle plugin | `scripts/apps-twice.sh <commit>`: builds them twice and compares, some ten minutes |
 
 ## The Rust tests
 
