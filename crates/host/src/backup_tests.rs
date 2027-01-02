@@ -906,23 +906,8 @@ fn a_new_key_holds_wherever_it_breaks() {
     assert!(all.others.is_empty(), "{:?}", all.others);
 }
 
-/// What `deploy/install.sh` leaves out is left out here too.
 #[test]
-fn the_tables_left_out_are_those_of_the_installer() {
-    let script = include_str!("../../../deploy/install.sh");
-    let named: BTreeSet<&str> = script
-        .split("--exclude-table-data=")
-        .skip(1)
-        .filter_map(|rest| {
-            rest.split(|c: char| !c.is_ascii_lowercase() && c != '_')
-                .next()
-        })
-        .filter(|name| !name.is_empty())
-        .collect();
-    assert!(named.len() >= 5, "{named:?}");
-    for name in named {
-        assert!(LEFT_OUT.contains(&name), "{name}");
-    }
+fn what_is_of_the_machine_or_passes_soon_is_left_out() {
     let world = server();
     let steps = world
         .run(|machine| {

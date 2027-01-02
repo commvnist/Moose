@@ -92,9 +92,9 @@ machine has another public address, or its address changes, set it:
 | `sudo moose auto-update on` | have new versions [installed at night](#new-versions-at-night) |
 | `sudo moose backup` | back up now; it also happens each night |
 | `sudo moose backup-copy` | copy each night's backup [to another machine](#copies-on-another-machine) too |
-| `sudo moose backup-key` | have backups [encrypted](#encrypted-backups) |
+| `sudo moose backup-key` | see about the key that [opens the backups](#encrypted-backups) |
 | `sudo moose restore` | put a backup back, here or on a new machine |
-| `sudo moose restored yes` (or `no`) | after you put a database in place by hand: say whether it went back in time |
+| `sudo moose export`, `import` | take the server [to another machine](#moving-to-a-new-machine) |
 | `sudo moose notice` | send a test to the address that [hears of trouble](#word-to-an-address-of-yours) |
 | `sudo moose set` | see the settings, and `set NAME=value` to change one |
 | `sudo moose start` | start the server, after it or a part of it stopped |
@@ -109,7 +109,7 @@ again, and says whether your data is safe and what to type next. Only one
 change runs at a time.
 
 Another program is called `moose` too. If the machine has it, the installer
-leaves it alone and says so: use `sudo /opt/moose/moose` then wherever this
+leaves it alone and says so: use `sudo /opt/moose/bin/moose-host` then wherever this
 guide says `sudo moose`.
 
 Some settings people look for (all are [below](#every-setting)):
@@ -183,8 +183,9 @@ The server's program can't do either itself. It writes a byte into a file in
 someone who took over that program could have these two done, and nothing else;
 the version is one signed with the release key that the machine found by itself.
 To have neither, turn the job off: `sudo systemctl disable --now
-moose-asked.timer`, or empty `/etc/cron.d/moose-asked`. The buttons are gone
-then, and a part of the server that hangs is no longer started again by itself.
+moose-tick.timer`. The buttons are gone then, and so is all else that happens by
+itself: backups, their copies, new versions at night, and starting a part of the
+server again that hangs.
 
 When something needs you, the app shows one line about it to the owner of the server's community,
 with what to do. **OK** puts it away until something new is wrong. Its other
@@ -197,7 +198,7 @@ needed, not why.
 | The disk is 90, 95 or 99% full | Free some space or add a disk: once it's full, nobody can send |
 | The certificate wasn't renewed, with the day it ends | `sudo moose doctor` says why. Once it ends, nobody who reaches the server directly can use it, nor anyone through a proxy of yours that checks it, as Cloudflare's "Full (strict)" does. The line goes a minute after it was renewed |
 | The last backup wasn't copied to your other machine | `sudo moose doctor` |
-| The server noted nothing for some days | If it was only switched off: `sudo moose restored no`. If its disk was put back to an earlier state: `sudo moose restored yes` |
+| The server noted nothing for some days | `sudo moose doctor` says why: the job that looks after it each minute doesn't run |
 | A change was cut off, so it was undone | `sudo moose doctor` shows how the server is now |
 | A new version didn't start, or the update at night didn't work | `sudo moose update` tries again and says why |
 | It can't be told which versions are out, for 3 days | `sudo moose update` tries and says why not. Until then no new version is installed at night |
@@ -355,7 +356,7 @@ sudo moose rollback
 This runs the version before again, with your messages, files and settings
 as they are now. Updates then stay on that version, and say so, until you
 run `sudo moose update --newest`. To go back to another version, name its
-backup: `sudo moose rollback 20261219T101500Z`.
+backup: `sudo moose rollback --with-data 20261219T101500Z`, which is a restore.
 
 If the earlier version can't use the database as it is now, the rollback
 says so and leaves the server as it was. Then you can go back with that
@@ -389,7 +390,6 @@ they don't start.
   the next night, but for 3 nights at most (1 if it is urgent). Then it is
   installed at the end of the 2 hours, call or not. The server is away for some
   seconds, as at any update.
-- On a machine without systemd, a night on which it was off isn't made up for.
 - One that didn't start isn't tried again. The app tells you, and `sudo moose update`
   says why.
 - After a `rollback` the server stays on its version, at night too. A server
@@ -400,9 +400,8 @@ you chose is in each backup, and goes along to a new machine.
 
 ## Backups
 
-Your server backs itself up each night at about 3:30, and before each
-update. For another time, by the machine's clock: `sudo moose set
-MOOSE_BACKUP_TIME=05:00`. Each backup is a folder in `/opt/moose/backups`, readable only by
+Your server backs itself up each hour, and before each update. For fewer:
+`sudo moose set MOOSE_BACKUP_EVERY=6` makes one every 6 hours. Each backup is a folder in `/opt/moose/backups`, readable only by
 root and named by its time (UTC). It holds the database, members' files,
 `.env` with the server's secrets, and which version ran. It is read back
 once it is written. Files are stored once, however many backups hold them.
@@ -427,8 +426,7 @@ goes, so do they. So have them [copied to another
 machine](#copies-on-another-machine) too.
 
 `sudo moose doctor` says when the last one was made. To turn them off:
-`sudo systemctl disable --now moose-backup.timer`. The server then neither
-looks for new versions nor copies backups at night.
+`sudo moose set MOOSE_BACKUP_EVERY=off`.
 
 ### Copies on another machine
 
@@ -478,9 +476,6 @@ server's machine, into one place, and name the first:
 `sudo moose restore /root/back/20261219T101500Z`. That is all it takes on a new
 machine too, with the [install script](#moving-to-a-new-machine).
 
-If you copied them with a line in `sudo crontab -e` until now, delete it once
-this works. It goes on working if you'd rather keep it.
-
 Whoever can read a copy can't read messages or files, which are end-to-end
 encrypted, but can see who is in what, when they wrote, who has set
 themselves to appear offline and until when they don't want to be disturbed,
@@ -501,7 +496,7 @@ here. An install or update at a terminal offers this too.
 Making backups, updating and `moose rollback` go on without the key. It is
 needed to put a backup back: `sudo moose restore` and `rollback --with-data`
 ask for it. A script gives it on standard input, which leaves no copy of it
-on the server: `sudo moose restore --yes --key-file - < /media/usb/key`.
+on the server: `sudo moose restore --key-file - < /media/usb/key`.
 `--key-file /root/key` reads it from a file on the server. Delete that file
 afterwards: whoever copies it with the backups can open them.
 
@@ -526,7 +521,7 @@ What this does and doesn't do:
   a `postgres.dump`. Those still on this machine are then copied anew,
   encrypted. What is deleted can be recovered from a disk for a while, here too.
 - Put back only copies that nobody else could write to: whoever has
-  `/opt/moose/backup-recipient` can make a false one that opens with your key.
+  `/opt/moose/host/backup-key` can make a false one that opens with your key.
 - The key stays on the screen until you press Enter, and is cleared from it
   and from what scrolled by where the terminal allows that. If yours keeps a
   log, delete it.
@@ -538,8 +533,6 @@ computer with age 1.3 or later and a file `key` that holds your key:
 ```sh
 age -d -i key -o postgres.dump postgres.dump.age
 ```
-
-To go back to readable backups, delete `/opt/moose/backup-recipient`.
 
 ## Putting a backup back
 
@@ -555,11 +548,6 @@ start with the backup, it goes back by itself to how it was.
 
 Restore only when the data itself is lost or broken. For a new version that
 misbehaves, `sudo moose rollback` keeps everything.
-
-A backup that isn't encrypted shows nobody who wrote it. So `restore` asks
-before it takes one that was elsewhere, or that isn't encrypted where this
-server's backups are, and with `--key-file` it takes only one that the key
-opens. `--yes` answers all it asks.
 
 **What is gone afterwards:** every message, account, group and setting made
 since the backup is gone from the server. Messages that people's apps had
@@ -591,8 +579,7 @@ one, which then couldn't come back. So these are refused for now:
 With anything else that somebody does, the app tries for up to five minutes
 and then says that the server is still collecting. Make the change again after
 that: it isn't kept. Messages don't
-wait, except those of someone whose app is still trying to remove somebody. Nor does anything where the server only noticed that its database was
-put in place by hand, until you say `sudo moose restored yes`.
+wait, except those of someone whose app is still trying to remove somebody.
 
 **To keep somebody out at once meanwhile,** suspend their account:
 `sudo moose accounts suspend <name>`. Don't wait for the app first: it tries a
@@ -699,59 +686,33 @@ Use the command rather than `pg_restore` or a copy of the disk. A restored
 server has to skip the message numbers given out since the backup, or
 nobody sees new messages, and have the channels' encryption start again.
 
-**If you did it by hand all the same,** tell the server:
-
-- `sudo moose restored yes` if what was written after the backup is missing.
-- `sudo moose restored no` if nothing is, as when you moved the database to
-  another machine or a new PostgreSQL after stopping the server.
-
-The server notices a database loaded into another PostgreSQL, skips message
-numbers at once, and `moose doctor` asks which of the two it was. When a copy
-or snapshot of the whole disk is put back, it can't tell that from a machine
-that was off. If more than a day and a half is missing, the app and `moose
-doctor` ask the owner which it was. If it's less, nobody asks: say
-`restored yes` by yourself.
-
 ### If the database itself is damaged
 
-`restore` first backs up what there is, so it stops where the disk or the
-database is so damaged that this fails. Then set the server up anew from the
-backup, on this machine. What was written since the backup is lost with it.
-
-```sh
-sudo cp -a /opt/moose /root/moose-before
-sudo cp /opt/moose/install.sh /root/install.sh
-sudo moose uninstall --delete-data
-sudo sh /root/install.sh restore /root/moose-before/backups/20261219T101500Z
-```
-
-The first line keeps all backups and settings, so look that it worked before
-you go on. If backups were
-[copied to another machine](#copies-on-another-machine), the last command shows
-which one at its end and asks whether that is to go on, as long as the backup
-you name is in the folder that the first line made. Say yes only if the machine
-it names is yours: whoever has it gets every backup from then on. Where the disk
-is failing, move to a new machine instead.
+`restore` first backs up what there is. Where the database is so damaged that
+this fails, it says so and asks whether to go on without: what was written
+since the backup is lost then. The damaged database isn't deleted. It stays in
+a Docker volume, and `restore` says which, and how to remove it once nobody
+needs it. Where the disk is failing, move to a new machine instead.
 
 ## Moving to a new machine
 
-1. On the old machine: `sudo moose backup`, then `sudo moose uninstall`,
-   which stops the server and keeps its data.
-2. Copy the newest folder in `/opt/moose/backups` to the new machine, with
-   everything in it (`rsync -aH`).
-3. Point your domain's DNS record at the new machine.
-4. On the new machine, with Docker installed and, if the backup is encrypted,
-   its key at hand:
+With both machines on, and Docker installed on the new one, type this there:
 
 ```sh
 curl -fLO https://github.com/commvnist/Moose/releases/latest/download/install.sh
-sudo sh install.sh restore /root/20261219T101500Z
+ssh root@old-machine moose export --close - | sudo sh install.sh import -
 ```
 
-It sets up the newest release. If the old machine ran an image you built, it
-says so and stops: add `--releases` to go over to the signed releases, or
-[build it here](#building-it-yourself) first. After a rollback, it sets up
-the release you went back to, or the newest one if that was a build of yours.
+The old server closes, and the new one goes on with all it had. Then point your
+domain's DNS record at the new machine. `sudo moose export <file>` writes the
+same to a file, if the machines can't reach each other.
+
+If the old machine is gone, copy a backup's folder and the folder `files` beside
+it to the new one, and have the key that opens it at hand:
+
+```sh
+sudo sh install.sh restore /root/back/20261219T101500Z
+```
 
 If the server was in [private mode](#private-mode) when the backup was made,
 it is on the new machine too, and the command ends with its link. If it wasn't,
@@ -779,7 +740,7 @@ can show it to someone who helps.
 | "Back in a moment" | The server is starting, or stopped | If it stays for more than 2 minutes: `doctor`. |
 | `doctor` says a part no longer answered and was started again | Docker starts a part again that ended, and the machine's job that looks each minute one that runs and hasn't answered for some minutes, at most once in ten | Nothing, if it was once. If it happens again, the machine is too small or too busy. To start one yourself: `sudo moose start`. |
 | `doctor` says the last backup is from a time still to come | The machine's clock was ahead when it was made, or is behind now | `sudo timedatectl set-ntp true`, then `sudo moose backup`. A backup from a time to come counts as the oldest, so `restore latest` doesn't take it. |
-| `moose restore` on a machine without the database says that a date is still to come | The machine's clock is behind, or was ahead when the backup was made. With a wrong clock, people could miss messages written after the restore | `sudo timedatectl set-ntp true`, or without internet `sudo date -u -s '2027-01-31 18:30'` with the time in UTC, then the same command again. If the clock is right and the backup's date is the wrong one, add `--wrong-date`. If that is taken for the name of a backup, `install.sh` is an older one: [download it anew](#moving-to-a-new-machine) first |
+| `moose restore` on a machine without the database says that a date is still to come | The machine's clock is behind, or was ahead when the backup was made. With a wrong clock, people could miss messages written after the restore | `sudo timedatectl set-ntp true`, or without internet `sudo date -u -s '2027-01-31 18:30'` with the time in UTC, then the same command again |
 | Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `MOOSE_PUBLIC_IP` with `sudo moose set`. |
 | "Your network seems to block calls", for some people only | Their network allows only web pages | [Let calls use port 443](#calls-on-restricted-networks) |
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
@@ -793,7 +754,7 @@ can show it to someone who helps.
 `https` for the other parts, and `-f` to go on reading as it writes. Lines
 with `ERROR` matter; `WARN` ones are worth a look if they repeat. Times are
 in UTC. What Docker said during the last change is in
-`/opt/moose/last.log`. Lines about a conversation give its number (`space`).
+`/opt/moose/host/log`. Lines about a conversation give its number (`space`).
 They name a member only by the first 8 characters of their key, when they fill a
 community's log: the app shows the same for someone whose name it can't read.
 Docker keeps up to 50 MB of log for each part and deletes the oldest beyond
@@ -804,7 +765,9 @@ version or settings change. To delete all logs now, make the containers again,
 which takes the server away for some seconds and ends calls:
 
 ```sh
-cd /opt/moose && sudo docker compose up -d --force-recreate
+sudo moose stop
+sudo docker ps -aq --filter label=com.docker.compose.project=moose | xargs sudo docker rm
+sudo moose start
 ```
 
 ### What members may ask you
@@ -978,7 +941,7 @@ after that until the server runs again, as nothing new is written. `doctor`
 says that you stopped it, and when. It also works on a server that is broken
 and doesn't start. `update`, `restore`, `rollback` and `set` start it where they
 change what it runs, and say so. A setting that only this machine reads, such as
-`MOOSE_BACKUP_TIME`, is saved without that. A start by hand, with `docker`, counts
+`MOOSE_BACKUP_WEEKS`, is saved without that. A start by hand, with `docker`, counts
 as `sudo moose start`.
 
 To people it is a server that is gone for a while: they read what is on their
@@ -1019,7 +982,7 @@ backup is made. They are kept in `/opt/moose/.env`.
 | `MOOSE_MAX_RELEASE_FILES` | `100` | How many files one release may have, up to 1000 |
 | `MOOSE_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
 | `MOOSE_MEMORY_MB` | a fifth of the machine's, when installed | The most memory each part of the server (database, server process, call server, web server) may take, in MB. After adding memory to the machine, raise it |
-| `MOOSE_BACKUP_TIME` | `03:30` | When it is backed up each night, by the machine's clock; within half an hour after |
+| `MOOSE_BACKUP_EVERY` | `1` | Every how many hours it is backed up, 1 to 24, or `off` |
 | `MOOSE_BACKUP_WEEKS` | `4` | How many weeks back one backup of each week is kept, 1 to 104 |
 | `MOOSE_UPDATE_DAYS` | `3` | How many days a new version waits before it is installed at night, 1 to 30 |
 | `MOOSE_NOTICE_URL` |  | An `https` address of yours that is [told of trouble](#word-to-an-address-of-yours) |
@@ -1051,8 +1014,7 @@ something of your own, put it in another Compose file and name that in
 page gives you at that moment. The key that releases are checked against is
 in that script, so a changed script could bring a key of its own. To check
 it before you run it, take the key from somewhere else than that page: from
-someone who runs a server already (`grep ssh-ed25519 /opt/moose/install.sh`)
-or a copy of the repository you've had for a while
+someone who checked it before, or a copy of the repository you've had for a while
 ([deploy/release-signers](../deploy/release-signers)). Write it on one line
 to a file called `signers`, as here:
 
@@ -1073,7 +1035,7 @@ It is the released script if this prints `Good "moose-release" signature` and
 `install.sh: OK`.
 
 **Updates trust the key, not GitHub.** An installed server takes only what is
-signed with a key its own script names, and nothing older than has run on it.
+signed with a key that its `moose-host` holds, and nothing older than has run on it.
 Someone who takes over the repository or its page of releases can't have
 your server run their code. They can keep a new version from you:
 `moose update` then says you have the newest. It names that version's date,
@@ -1094,7 +1056,8 @@ on the machine the server runs on:
 git clone https://github.com/commvnist/Moose
 cd Moose
 sudo docker build -f deploy/Dockerfile -t moose .
-sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh chat.example.org
+sudo docker build -f deploy/Dockerfile --target built -o deploy .
+sudo MOOSE_SOURCE="built:$PWD/deploy" sh deploy/install.sh chat.example.org
 ```
 
 Keep the folder. To update, in the same folder:
@@ -1102,17 +1065,14 @@ Keep the folder. To update, in the same folder:
 ```sh
 git pull
 sudo docker build -f deploy/Dockerfile -t moose .
-sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never moose update
+sudo docker build -f deploy/Dockerfile --target built -o deploy .
+sudo deploy/moose-host-linux-amd64 update
 ```
 
-`MOOSE_SOURCE` and `MOOSE_IMAGE` say that you want your own build, which
-nothing can check but you: the update runs the `install.sh` in that folder,
-as root. Give them each time. Without them, `moose update` stops, so that it
-never puts a release in place of your build by itself. After a rollback, add
-`--newest`: until then the server stays on the version it went back to, and
-the update stops when you give it a build. To go over to the releases:
-`sudo moose update --releases`. On a new machine, build first and
-give the same settings to `restore`.
+`built:` says that you want your own build, which nothing can check but you. The
+server keeps that as its setting `MOOSE_SOURCE`, so no update puts a release in
+place of your build by itself. To go over to the releases, set it to nothing:
+`sudo moose set MOOSE_SOURCE=`, then `sudo moose update`.
 
 The build takes its base images by digest and its dependencies by lockfile,
 so they change only when the source does. To build a particular version, name
@@ -1122,8 +1082,9 @@ its tag or commit before: `git switch --detach <commit>`. Read
 ### A machine that can't download
 
 Download all files of a release elsewhere, copy them to the machine in one
-folder, and name it: `sudo MOOSE_RELEASE=/root/moose-release moose update`,
-or `sudo MOOSE_RELEASE=/root/moose-release sh install.sh chat.example.org`.
+folder, and name it: `sudo moose set MOOSE_SOURCE=/root/moose-release`, then
+`sudo moose update`, or for a new server
+`sudo MOOSE_SOURCE=/root/moose-release sh install.sh chat.example.org`.
 They are checked all the same. The other four images, named in the release's
 `compose.yaml`, come with `docker save` and `docker load`. The machine then
 needs Docker's containerd image store, the default on new installs since
@@ -1138,11 +1099,12 @@ To install or update to a particular release
 rather than the newest, name where it is:
 
 ```sh
-sudo MOOSE_RELEASE=https://github.com/commvnist/Moose/releases/download/v0.17.2 moose update
+sudo moose set MOOSE_SOURCE=https://github.com/commvnist/Moose/releases/download/v0.19.0
+sudo moose update
 ```
 
-It must be signed like any other, and no older than what has run. New versions
-at night are off from then on. To go back, use `sudo moose rollback`.
+It must be signed like any other, and no older than what has run. The
+server stays with that address until you set it to nothing. To go back, use `sudo moose rollback`.
 
 ### What the server keeps about people
 

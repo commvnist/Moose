@@ -65,6 +65,14 @@ impl Places {
     pub fn units(&self) -> PathBuf {
         PathBuf::from("/etc/systemd/system")
     }
+    /// Names the image that is being fetched. Once it is surely whole, this goes.
+    pub fn fetching(&self) -> PathBuf {
+        self.host().join("fetching")
+    }
+    /// The command people type, a link to the program.
+    pub fn command(&self) -> PathBuf {
+        PathBuf::from("/usr/local/bin/moose")
+    }
     /// What this program keeps for itself.
     pub fn host(&self) -> PathBuf {
         self.at("host")

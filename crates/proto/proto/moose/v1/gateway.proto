@@ -1332,43 +1332,32 @@ message GetHostState {}
 
 // What the server's machine noted, and the server's own look at its disk.
 // Times are Unix seconds. Empty or 0: not known, or nothing to tell. All are
-// so but the clock and the disk where the machine notes nothing (an older
-// installer, or none).
+// so but the clock and the disk where the machine notes nothing.
 message HostState {
-  reserved 16;
-  reserved "goes_on_at";
+  reserved 13, 14, 16, 19, 20, 21, 22;
+  reserved "gap_from", "gap_until", "goes_on_at", "away", "nightly", "encrypted", "backup_at";
   uint64 now = 1;      // the server's clock, to tell how old the rest is
   uint64 written = 2;  // when the machine last noted anything
   uint64 backup = 3;   // the newest whole backup
-  // The machine made no backup, or noted nothing, for more than 48 hours.
+  // A backup is overdue.
   bool stale = 4;
   HostFailure backup_failed = 5;  // the last backup, while it stays so
   HostFailure copy_failed = 6;    // likewise its copy on another machine
   string runs = 7;                // the version the machine runs
-  // A newer one that is out; with updates_at_night, once it could have been
-  // installed for a week.
+  // A newer one that is out; with updates_at_night, once it should have been
+  // installed and wasn't.
   string newer = 8;
   bool updates_at_night = 9;      // new versions are installed by themselves
   // An update that didn't start: the version before it runs on.
   uint64 update_failed_at = 10;
   string update_failed = 11;
   uint64 undone = 12;  // when a change cut off halfway was undone
-  // Nothing ran on the machine in between: it was off, or its disk was put
-  // back to an earlier state.
-  uint64 gap_from = 13;
-  uint64 gap_until = 14;
   // Of the fullest disk the server or, lately, the machine sees.
   uint32 disk_used_percent = 15;
   // With updates_at_night, when an update last ended before the new version
   // was even started, while it stays so.
   uint64 update_stuck = 17;
   uint64 copied = 18;  // when backups were last copied to another machine
-  // The backups are kept on another machine's disk.
-  bool away = 19;
-  // Whether backups are made each night, and encrypted; absent: not known.
-  optional bool nightly = 20;
-  optional bool encrypted = 21;
-  string backup_at = 22;    // "03:30", by the machine's clock
   uint32 backup_weeks = 23; // how long one backup of each week is kept
   string calls = 24;        // ok, down or off
   // Since a rollback the server stays on its version.
@@ -1397,15 +1386,15 @@ message HostState {
   // in bytes.
   uint64 library_used = 38;
   uint64 library_most = 39;
-  // Where the machine is looked after each minute and not each night: every how
-  // many hours it is backed up, 0 where that isn't known or `nightly` is false.
-  // And how many lie between two, where a backup takes so long that there are
-  // fewer. `stale` is then a backup that is overdue by that.
+  // Every how many hours it is backed up; 0: not by itself. And how many lie
+  // between two, where a backup takes so long that there are fewer. `stale` is
+  // a backup that is overdue by that.
   uint32 backup_every = 40;
   uint32 backup_rests = 41;
   // Every how many hours backups are copied to another machine; 0: nowhere.
   uint32 copy_every = 42;
   // When new versions are installed at night: "03:30", by the machine's clock.
+  // Empty where the machine notes nothing.
   string update_at = 43;
   // The server went to another machine, and this one isn't to run.
   bool moved = 44;
@@ -1426,8 +1415,7 @@ message HostState {
 
 // In space 0, on the server itself, by the owner of
 // this server's own community: has the machine do one of two things. BACKUP:
-// back up now, or an hour after the last that was asked for (6 hours with
-// an older installer). UPDATE: install
+// back up now, or an hour after the last that was asked for. UPDATE: install
 // the version in HostState.offer tonight, without the rest of its wait.
 // Answered with the new HostState. NOT_PERMITTED for everybody else, MALFORMED
 // for another wish, RATE_LIMITED for the same within an hour, UNAVAILABLE where

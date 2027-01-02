@@ -256,6 +256,33 @@ impl Net for RealNet {
                 .unwrap_or_else(|| Fault::failed("It shows no certificate"))),
         }
     }
+    fn addresses(&self, name: &str) -> Done<Vec<String>> {
+        let (ending, said) = Program::new("getent", ["ahosts", plain(name)?])
+            .limit(Duration::from_secs(30))
+            .read(&self.stop, 100_000)?;
+        // 2: there is no such name.
+        if ending.status.code() != Some(2) {
+            super::program::well("getent", &ending)?;
+        }
+        let mut all: Vec<String> = Vec::new();
+        for line in String::from_utf8_lossy(&said).lines() {
+            let address = line.split_whitespace().next().unwrap_or_default();
+            if !address.is_empty() && !all.iter().any(|one| one == address) {
+                all.push(address.to_string());
+            }
+        }
+        Ok(all)
+    }
+    fn own_address(&self) -> Done<Option<String>> {
+        // The way to an address outside, which nothing is sent to.
+        let (ending, said) = Program::new("ip", ["-4", "route", "get", "192.0.2.1"])
+            .limit(Duration::from_secs(30))
+            .read(&self.stop, 10_000)?;
+        let said = String::from_utf8_lossy(&said).into_owned();
+        let mut words = said.split_whitespace();
+        let from = words.find(|word| *word == "src").and_then(|_| words.next());
+        Ok(from.filter(|_| ending.status.success()).map(str::to_string))
+    }
     fn host_key(&self, machine: &str, port: u16) -> Done<String> {
         let port = port.to_string();
         for kind in ["ed25519", "ecdsa", "rsa"] {

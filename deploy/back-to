@@ -1,0 +1,4 @@
+# The oldest version that works with the database as this one leaves it: to an
+# older one `sudo moose rollback` goes only with a backup. Raise it to the
+# version at hand together with a migration that what ran before can't bear.
+0.19.0

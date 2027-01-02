@@ -2,8 +2,8 @@
 //! process can do neither. It writes a byte into one of two files the machine
 //! made for it (`MOOSE_HOST_ASKED`), which can't make, rename or delete any
 //! there. The machine sees that a file isn't empty, never reads what is in it,
-//! and decides itself whether, when and what it does (deploy/install.sh, and
-//! crates/host/src/tick.rs, which takes one byte and no more for a wish).
+//! and decides itself whether, when and what it does (crates/host/src/tick.rs,
+//! which takes one byte and no more for a wish).
 
 use std::io::Write;
 use std::path::PathBuf;

@@ -1,7 +1,7 @@
 //! `moosed`: the server. `moosed claim-link` prints a fresh link that
 //! finishes setting the server up;
 //! `moosed check-config` says whether the settings can work, changing
-//! nothing (the installer asks before it applies them);
+//! nothing (moose-host asks before it applies them);
 //! `moosed accounts` lists, suspends and deletes the accounts at home here;
 //! `moosed private-check` says who and what wouldn't get in through this
 //! server's door (`moose private` asks);
@@ -296,7 +296,7 @@ async fn claim_link(config: &Config) -> std::process::ExitCode {
 }
 
 /// `moosed accounts`: lists the accounts here, or with `suspend`,
-/// `resume` or `delete` and a name changes one. Asks nothing: the installer
+/// `resume` or `delete` and a name changes one. Asks nothing: moose-host
 /// does before it deletes.
 async fn accounts(config: &Config) -> std::process::ExitCode {
     use moose_server::operator;

@@ -1,6 +1,6 @@
 [package]
 name = "moose-host"
-description = "The program of whoever runs a Moose server: installs, updates, backs up and restores it. Not in use yet"
+description = "The program of whoever runs a Moose server: installs, updates, backs up and restores it."
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true

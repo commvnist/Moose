@@ -117,6 +117,9 @@ pub struct World {
     /// What answers over HTTP, by URL.
     pub pages: BTreeMap<String, Page>,
     pub web: Web,
+    /// The address a name leads to, and the machine's own.
+    pub names: BTreeMap<String, String>,
+    pub address: Option<String>,
     pub there: There,
     pub terminal: Keyboard,
     pub now: Moment,
@@ -217,6 +220,7 @@ impl MadeUp {
             places.backups(),
             docker::FOLDER.into(),
             "/etc/systemd/system".into(),
+            "/usr/local/bin".into(),
         ] {
             disk.set_folder(&folder);
         }
@@ -227,6 +231,8 @@ impl MadeUp {
             started: Vec::new(),
             pages: BTreeMap::new(),
             web: Arc::new(|_, _| None),
+            names: BTreeMap::new(),
+            address: None,
             there: There::default(),
             terminal: Keyboard::default(),
             now: Moment(1_798_812_192),

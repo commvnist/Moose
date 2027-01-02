@@ -53,10 +53,14 @@ pub fn place(machine: &Machine) -> PathBuf {
 /// Writes it, if there is something new. It fails for nobody: what is wrong here
 /// only goes into the log.
 pub fn tell(machine: &Machine, seen: &Seen) {
-    // Without a state there is no server, or nothing that could be said of it.
+    // Without a state or a set there is no server, or nothing that could be said
+    // of it.
     let Ok(state) = state::read(machine) else {
         return;
     };
+    if state.current.is_none() {
+        return;
+    }
     let now = machine.clock.now();
     let old = Old::read(machine);
     let lines = Lines::of(machine, &state, seen, &old, now);
@@ -163,7 +167,7 @@ impl Lines {
             "wanted",
             match state.wanted {
                 Wanted::Running => "running",
-                Wanted::Stopped => "stopped",
+                Wanted::Stopped | Wanted::Gone => "stopped",
                 Wanted::Moved => "moved",
             },
         );

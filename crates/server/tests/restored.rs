@@ -65,7 +65,7 @@ async fn restored_with(declared: bool, alone: bool) -> Restored {
             true => "SET moose.went_back = 'yes'",
             false => "SET moose.went_back = ''",
         },
-        include_str!("../../../deploy/after-restore.sql"),
+        include_str!("../src/db/after-restore.sql"),
         "RESET moose.went_back",
     ] {
         sqlx::raw_sql(sql).execute(&mut *db).await.unwrap();
