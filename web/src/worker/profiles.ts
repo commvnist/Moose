@@ -227,7 +227,7 @@ export function profilesCame(event: { asked: string[]; came: { id: string; seale
     const sealed = came.get(id);
     const profile = sealed ? openProfile(key, id, unb64(sealed)) : null;
     // The key came meanwhile, and the profile sealed with it perhaps after.
-    if (!profile && with_ !== key) askProfile(id);
+    if (!profile && with_ && with_ !== key) askProfile(id);
     else profiles.set(id, { at, profile });
   }
   profilesCome();
