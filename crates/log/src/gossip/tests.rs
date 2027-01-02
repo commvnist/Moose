@@ -1,5 +1,7 @@
 use super::*;
-use crate::community::{invite_code_hash, sign_attestation, sign_entry, verify_attestation};
+use crate::community::{
+    invite_code_hash, sign_approved, sign_attestation, sign_entry, verify_attestation,
+};
 use crate::testing::Person;
 use moose_proto::Message as _;
 use moose_proto::v1 as pb;
@@ -31,13 +33,11 @@ impl Log {
 
     /// Signs the next entry without appending it.
     fn next(&self, author: &Person, change: Change) -> Signed {
-        sign_entry(
-            author.signer(),
-            self.state.head_sequence + 1,
-            Some(self.state.head_hash),
-            self.time + 10,
-            change,
-        )
+        let (next, at) = (self.state.head_sequence + 1, self.time + 10);
+        let asks = self.state.needs_second(&author.id(), &change, at);
+        let way = asks.then_some((&author.password, &self.state.root_hash));
+        let head = Some(self.state.head_hash);
+        sign_approved(author.signer(), way, next, head, at, change, None)
     }
 
     fn push(&mut self, signed: Signed) -> Signed {
@@ -591,7 +591,7 @@ fn a_message_gossips_the_newest_entry_that_leaves_it_room() {
     assert_eq!(to_gossip(&log.entries), Some(&small));
     let mut carol = Person::new();
     while carol.state.steps().len() < 100 {
-        carol.rename("Carol");
+        carol.step();
     }
     log.admit(&owner, &carol);
     let [.., invites, joins] = &log.entries[..] else {
@@ -713,14 +713,7 @@ fn others_read_where_someone_but_the_two_of_them_does() {
 fn a_new_owner_counts_from_taking_over_and_the_owner_before_no_more() {
     let (owner, bob, mut log) = community();
     let before = attested(&log, &owner, 5000);
-    log.by(
-        &owner,
-        Change::SetCommunity(
-            log.state
-                .offer(&owner.recovery, &bob.id(), log.time)
-                .unwrap(),
-        ),
-    );
+    log.by(&owner, crate::community::offer_to(&bob.id()));
     let from = owner.id().to_vec();
     log.by(&bob, Change::TakeOver(pb::TakeOver { from }));
     let taken = log.state.head_time;

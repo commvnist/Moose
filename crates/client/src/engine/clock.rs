@@ -14,6 +14,7 @@ impl Engine {
             .chain(self.history.catch_up_wakeup())
             .chain(self.kept_back_wakeup())
             .chain(self.restoring_wakeup())
+            .chain(self.out.requests.approvals_wakeup())
             .chain(self.missing_keys_wakeup())
             .chain(self.told_keys_wakeup())
             .chain(self.names.names_ask_wakeup())
@@ -30,6 +31,7 @@ impl Engine {
                     .map(|at| self.out.clock.waits_until(at)),
             )
             .chain(self.sealing_wakeup())
+            .chain(self.line_wakeup())
             .min()
             .map(|at| at.saturating_sub(self.out.clock.set_back_ms))
     }
@@ -45,6 +47,7 @@ impl Engine {
         self.catch_up_tick();
         self.kept_back_tick();
         self.restoring_tick();
+        self.approvals_tick();
         self.missing_keys_tick();
         self.told_keys_tick();
         self.ask_for_names();

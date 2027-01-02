@@ -5,13 +5,12 @@ import { Problem } from "../problem";
 import { claimedName } from "../shared/names";
 import type { AccountChange, LastUse, WayIn } from "../shared/protocol";
 import type { Saved } from "../shared/store";
-import { let_in_by, notice_answer, way_order, way_public } from "../wasm/moose_wasm.js";
-import { devices, homeName, keysOf, lookAtHome, ownInfo } from "./account";
+import { let_in_by, notice_answer, way_order } from "../wasm/moose_wasm.js";
+import { devices, keysOf, lookAtHome, ownInfo } from "./account";
 import { account, refusal } from "./friends";
+import { opens } from "./grave";
 import { hub } from "./hub";
-import { exportKeyOf } from "./renewal";
 import { saved } from "./state";
-import { keyOf, vaultOf } from "./vault";
 
 // -- Where they were used ---------------------------------------------------------------
 
@@ -153,8 +152,15 @@ export async function notMine(ids: number[]): Promise<string[]> {
   const isHere = () => !!saved && [...told].every((device) => ownInfo(saved!).all.some((d) => d.device === device));
   if (!isHere()) await lookAtHome();
   if (!saved) return [];
+  return goWith([...told]);
+}
+
+/// The devices `first` with all that they let in, as far as the account has
+/// them; not this one.
+export function goWith(first: string[]): string[] {
+  if (!saved) return [];
   const { account } = keysOf(saved);
-  const all = [...told].flatMap((device) => [device, ...(JSON.parse(let_in_by(account, device)) as string[])]);
+  const all = first.flatMap((device) => [device, ...(JSON.parse(let_in_by(account, device)) as string[])]);
   return devices(saved)
     .filter((d) => !d.current && all.includes(d.device))
     .map((d) => d.device);
@@ -167,24 +173,8 @@ export async function notMine(ids: number[]): Promise<string[]> {
 export async function deletionBy(way: WayIn): Promise<{ ceremony: string; signature: string }> {
   const state = saved;
   if (!state?.token) throw new Problem("Sign in again on this device to delete your account.");
-  const { id, ways } = ownInfo(state);
-  let exportKey: string | undefined;
-  let recovery: string | undefined;
-  if ("password" in way) {
-    const { wraps } = await vaultOf(state.token);
-    const key = keyOf(wraps);
-    if (!key) throw new Problem("Your server didn't give what belongs to your password. Try again in a moment.");
-    exportKey = await exportKeyOf(way.password, homeName(state), wraps, key);
-  } else {
-    recovery = way.recovery.trim();
-    let known: string | null = null;
-    try {
-      known = way_public(undefined, recovery);
-    } catch {
-      // Not a key at all.
-    }
-    if (known !== ways.recovery) throw new Problem("That isn't your recovery key.");
-  }
+  const { id } = ownInfo(state);
+  const { exportKey, recovery } = await opens(way);
   const { ceremony, challenge } = await hub.api<{ ceremony: string; challenge: string }>("/v1/account/challenge", {});
   return { ceremony, signature: way_order(exportKey, recovery, location.hostname, "delete", id, challenge) };
 }

@@ -234,28 +234,10 @@ fn hex(key: &PublicKey) -> String {
 
 // -- New accounts -------------------------------------------------------------
 
-/// The user name `typed` is as it stands, in lowercase, or else one suggested
-/// from it.
+/// The login name `typed` is, in lowercase; None where it can't be one.
 #[wasm_bindgen]
-pub fn user_name(typed: &str) -> String {
-    address::parse_name(typed).unwrap_or_else(|_| address::suggest_name(typed))
-}
-
-/// The user names an account whose person typed `typed` may have, as JSON, the
-/// likeliest first: `typed` itself where it is one, else what sign-up makes of
-/// it, and what apps up to 0.10.0 made of it.
-#[wasm_bindgen]
-pub fn names_meant(typed: &str) -> String {
-    let mut names = vec![user_name(typed)];
-    for name in [
-        address::suggest_name(typed),
-        address::suggest_name_before(typed),
-    ] {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    serde_json::json!(names).to_string()
+pub fn login_name(typed: &str) -> Option<String> {
+    address::parse_name(typed.trim()).ok()
 }
 
 fn signing_key(seed: &str) -> Result<SigningKey, JsError> {
@@ -898,6 +880,18 @@ pub struct Session {
 }
 
 impl Session {
+    fn change_asked(
+        &self,
+        action: &Value,
+    ) -> Result<moose_proto::v1::community_entry::Change, JsError> {
+        match (action["kind"].as_str(), self.engine.community()) {
+            // `{kind: "approve", member}`: lets a member held back by the
+            // approval level take part.
+            (Some("approve"), Some(c)) => manage::approval(c, action),
+            _ => manage::change_of(action),
+        }
+    }
+
     /// The engine, for a call that may change what [`Session::view`] gives.
     /// Sending, reading back and what arrives use the engine itself: they
     /// come with each message, and what they change has an event.
@@ -1050,8 +1044,7 @@ impl Session {
     }
 
     /// What each of `ids` (a JSON list of hex identities) that isn't a member now
-    /// is called: `{id: {loginName, name, nickname}}`, all as in [`Session::view`],
-    /// without those that nothing here knows of.
+    /// is called: `{id: name}`, without those that nothing here gives a name.
     pub fn former(&self, ids: &str) -> Result<String, JsError> {
         let ids: Vec<String> =
             serde_json::from_str(ids).map_err(|_| JsError::new("ids are a JSON list"))?;
@@ -1063,22 +1056,9 @@ impl Session {
             else {
                 continue;
             };
-            let Some(last) = self.engine.last_said(&key) else {
-                continue;
-            };
-            let nickname = moose_core::names::open_nickname(
-                self.engine.names_keys(),
-                &last.nickname,
-                &last.sealed_nickname,
-            );
-            people.insert(
-                id,
-                json!({
-                    "loginName": last.login_name,
-                    "name": self.called(&key),
-                    "nickname": nickname,
-                }),
-            );
+            if let Some(name) = self.engine.called(&key) {
+                people.insert(id, json!(name));
+            }
         }
         Ok(Value::Object(people).to_string())
     }
@@ -1790,6 +1770,13 @@ impl Session {
         Ok(())
     }
 
+    /// What this person is called here from now on, where they join or found,
+    /// or where nobody could read the name they have
+    /// ([`Engine::set_own_name`]).
+    pub fn set_own_name(&mut self, name: &str) {
+        self.changing().set_own_name(name);
+    }
+
     /// Joins `channel`'s call: a `callToken` event follows, then `callKeys`
     /// events with the keys to put into the keyring, in that order, and
     /// `callPeople` ones.
@@ -1845,28 +1832,44 @@ impl Session {
     /// [`manage::change_of`]). A change refused at once comes back as a
     /// `failed` event. With `anew: true` beside its `kind`, one that writes
     /// a name may name a new key while others may hold the older one
-    /// (`mayNameAnew` in the view): only where the person said so.
-    pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
+    /// (`mayNameAnew` in the view): only where the person said so. One that
+    /// gives power ([`Session::takes_approval`]) is approved by the password, by
+    /// its `export_key`, or by the recovery key.
+    #[allow(clippy::needless_pass_by_value)] // what the page hands over
+    pub fn act(
+        &mut self,
+        action: &str,
+        now_ms: f64,
+        export_key: Option<String>,
+        recovery: Option<String>,
+    ) -> Result<(), JsError> {
         let action: Value = serde_json::from_str(action).map_err(err)?;
-        let change = match (action["kind"].as_str(), self.engine.community()) {
-            // `{kind: "approve", member}`: lets a member held back by the
-            // approval level take part.
-            (Some("approve"), Some(c)) => manage::approval(c, &action)?,
-            // `{kind: "offerCommunity", member, recovery}`.
-            (Some("offerCommunity"), Some(c)) => manage::offer(c, &action, now_ms)?,
-            _ => manage::change_of(&action)?,
-        };
+        let change = self.change_asked(&action)?;
+        let anew = action["anew"].as_bool() == Some(true);
+        if export_key.is_some() || recovery.is_some() {
+            let way = account::way_of(export_key.as_deref(), recovery.as_deref())?;
+            self.changing()
+                .change_approved(change, way, now_ms as u64, anew);
+            return Ok(());
+        }
         if let moose_proto::v1::community_entry::Change::DeleteMessage(d) = &change
             && let Some(id) = action["id"].as_u64()
         {
             self.changing()
                 .delete_as_moderator(d.channel, id, now_ms as u64);
-        } else if action["anew"].as_bool() == Some(true) {
+        } else if anew {
             self.changing().change_anew(change, now_ms as u64);
         } else {
             self.changing().change(change, now_ms as u64);
         }
         Ok(())
+    }
+
+    /// Whether `action`, as [`Session::act`] takes it, gives power, so that it
+    /// takes the person's password or recovery key.
+    pub fn takes_approval(&self, action: &str) -> Result<bool, JsError> {
+        let action: Value = serde_json::from_str(action).map_err(err)?;
+        Ok(self.engine.takes_approval(&self.change_asked(&action)?))
     }
 
     /// Reports message `id` of `channel` to its moderators, for `reason`
@@ -1943,10 +1946,17 @@ impl Session {
     /// The person starts over from the state of a server that went back to an
     /// older one, as the view's `wentOn` says by `id`, and wants done again what
     /// its lines `done` say. False where that isn't theirs to say, or it says
-    /// something else by now.
+    /// something else by now. Approved as in [`Session::act`].
     #[allow(clippy::needless_pass_by_value)] // what the page hands over
-    pub fn start_over(&mut self, id: &str, done: Vec<String>) -> bool {
-        self.changing().start_over(id, &done)
+    pub fn start_over(
+        &mut self,
+        id: &str,
+        done: Vec<String>,
+        export_key: Option<String>,
+        recovery: Option<String>,
+    ) -> Result<bool, JsError> {
+        let way = account::way_of(export_key.as_deref(), recovery.as_deref())?;
+        Ok(self.changing().start_over(id, &done, way))
     }
 
     /// What `identity` (hex) is called, as in [`Session::view`], also once they
@@ -2178,7 +2188,7 @@ impl Session {
     /// canView, canSend, canMentionEveryone, canManageMessages, canConnect, canSpeak, canVideo,
     /// canShareScreen, overwrites, synced, viewers, voice: [{identity, device}],
     /// callStarted: Unix ms the call was seen to begin, or null}],
-    /// categories: [{id, name, position}], members: [{id, name, loginName, nickname, owner,
+    /// categories: [{id, name, position}], members: [{id, name, named, owner,
     /// roles, timeoutUntil, online}], roles,
     /// bans: [{id, name, reason}], `name` null where nothing gives one,
     /// permissions (this member's, across the community)}}`; `community` is
@@ -2288,8 +2298,7 @@ impl Session {
                     json!({
                         "id": hex(id),
                         "name": self.called(id),
-                        "loginName": m.account.login_name(),
-                        "nickname": m.nickname,
+                        "named": self.engine.called(id).is_some(),
                         "owner": c.acts_as_owner(id),
                         "roles": m.roles,
                         "timeoutUntil": m.timeout_until,
@@ -2377,6 +2386,8 @@ impl Session {
                 "moderates": self.engine.moderates(),
                 // Whom the owner offers the community to, hex.
                 "offeredTo": c.offered_to.as_ref().map(hex),
+                // Who may start over in the owner's place, hex.
+                "deputy": c.deputy.as_ref().map(hex),
                 "permissions": c.base_permissions(&me).0,
             })
         });
@@ -3615,7 +3626,7 @@ mod tests {
     #[test]
     fn who_views_a_channel_is_the_same_where_channels_share_their_overwrites() {
         use moose_core::community::{Bot, Category, ChannelKind, EVERYONE, sign_entry};
-        let owner = account::tests::Somebody::new("olga", "Olga");
+        let owner = account::tests::Somebody::new();
         let found = pb::community_entry::Change::Found(pb::Found {
             name: "Friends".into(),
             steps: owner.steps(),
@@ -3668,7 +3679,7 @@ mod tests {
                 overwrites: rules[1].clone(),
             },
         );
-        c.channels.clear();
+        c.channels.retain(|_, _| false);
         for id in 0..16 {
             let synced = id % 5 == 4;
             let channel = Channel {

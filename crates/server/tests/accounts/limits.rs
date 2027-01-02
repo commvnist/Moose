@@ -115,7 +115,7 @@ async fn wrong_passwords_are_limited_per_site_and_per_name_across_networks() {
     http.forwarded_for = Some("10.2.0.1".into());
     assert_eq!(password_login(&http, "owner", "pw").await.status, 200);
     http.forwarded_for = Some("10.3.0.1".into());
-    let recovered = recovery_login(&http, "owner", &owner.id(), &owner.recovery).await;
+    let recovered = recovery_login(&http, "owner", &owner.recovery).await;
     assert_eq!(recovered.status, 200, "{:?}", recovered.body);
     // Every /64 of one /56 spends the same 10 a minute, and what comes back
     // while the guesses are made.

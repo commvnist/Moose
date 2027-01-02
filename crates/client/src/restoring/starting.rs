@@ -20,8 +20,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use moose_core::community::{
-    Begun, Hash, Onward, Word, beginning, entry_hash, open_entry, sign_entry,
+    Begun, Hash, Onward, Word, beginning, entry_hash, open_entry, sign_approved, sign_entry,
 };
+use moose_core::keys::SigningKey;
 use moose_proto::Message as _;
 use moose_proto::v1::{
     self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
@@ -30,6 +31,7 @@ use moose_proto::v1::{
 use super::Restoring;
 use super::host::{RestoringHost, RestoringView};
 use super::lacking::{Decides, Lacking, Parted, WentOn, deletes};
+use crate::approval::{Approval, FOR_STARTING_OVER_MS};
 use crate::{Community, Event, Pending, random_below};
 
 /// What is lost is handed in after up to this long, at random.
@@ -41,6 +43,10 @@ const BYTES_IN_ONE: usize = 4 * 1024 * 1024;
 const WAITS_MS: [u64; 6] = [1_000, 2_000, 5_000, 15_000, 30_000, 60_000];
 /// The most ways on that are looked at in what others handed in.
 const WAYS: usize = 50;
+
+const NOT_TAKEN: &str =
+    "The server didn't take it that you start over. Look at what it lacks and try again.";
+const NOT_APPROVED: &str = "Starting over was stopped half way, as it takes your password or recovery key again. Look at what the server lacks and start over once more.";
 
 /// The person starts over, until that is done.
 #[derive(Default)]
@@ -61,6 +67,9 @@ pub(crate) struct Starting {
     /// When to go on, where that waits, and how often it did.
     at: Option<u64>,
     waits: usize,
+    /// What the person approves it by. Never saved, so an app that was closed
+    /// half way asks again.
+    approval: Option<Approval>,
 }
 
 impl Starting {
@@ -170,7 +179,9 @@ impl Restoring {
 
     pub(super) fn starting_wakeup(&self) -> Option<u64> {
         let starting = self.starting.as_ref().and_then(|s| s.at);
-        starting.into_iter().chain(self.lost_known.give_at).min()
+        let approval = { self.starting.as_ref() }.and_then(|s| s.approval.as_ref()?.ends_at());
+        let waits = starting.into_iter().chain(self.lost_known.give_at);
+        waits.chain(approval).min()
     }
 
     pub(super) fn starting_tick(&mut self, host: &mut RestoringHost<'_>) {
@@ -180,6 +191,8 @@ impl Restoring {
             self.lost_known.give_at = None;
             self.give_lost(host);
         }
+        let approval = { self.starting.as_mut() }.and_then(|s| s.approval.as_mut());
+        approval.map(|approval| approval.end(now));
         if let Some(starting) = &mut self.starting
             && due(starting.at)
         {
@@ -249,7 +262,7 @@ impl Restoring {
             };
             ours = shown;
         }
-        let mut onward = Onward::new((*parted.base).clone(), ours.clone(), &lost);
+        let mut onward = Onward::new((*parted.base).clone(), ours.clone());
         if parted.entries.iter().any(|e| onward.take(e).is_err()) {
             return;
         }
@@ -409,6 +422,7 @@ impl Restoring {
         host: &mut RestoringHost<'_>,
         id: &str,
         done: &[String],
+        way: SigningKey,
     ) -> bool {
         let Some(parted) = self.parted.take() else {
             return false;
@@ -429,6 +443,7 @@ impl Restoring {
             tip,
             leave,
             undo,
+            approval: Some(Approval::new(way, host.now_ms() + FOR_STARTING_OVER_MS)),
             ..Starting::default()
         });
         host.keep_state(self);
@@ -450,9 +465,12 @@ impl Restoring {
         let me = host.identity();
         let theirs = parted.onward.there();
         let keys = host.keys();
-        let change = if !theirs.lists_device(&me, &keys.device.public()) {
-            // Else the log takes nothing that this device signs.
-            keys.steps_for(theirs)
+        // First the steps that the log lacks of this account: it takes nothing of a
+        // device, a password or a recovery key that it doesn't know.
+        let steps = keys.steps_for(theirs);
+        let steps = steps.filter(|steps| !starting.tried.contains(&bytes_of(steps)));
+        let change = if steps.is_some() || !theirs.lists_device(&me, &keys.device.public()) {
+            steps
         } else if theirs.may_begin_anew(&me) {
             let mut next = None;
             while let Some(change) = parted.lacking.again.pop_front() {
@@ -475,11 +493,14 @@ impl Restoring {
                     .find(|beginning| !said(&beginning.known))
                     .map(Change::NewBeginning)
             })
-        } else if theirs.offered_to == Some(me) {
+        } else if theirs.offered_to == Some(me) && parted.ours.acts_as_owner(&me) {
             let from = theirs.owner.to_vec();
             Some(Change::TakeOver(pb::TakeOver { from }))
         } else {
-            let since = parted.ours.owner_since(&me, &parted.lost);
+            let (ours, lost) = (&parted.ours, &parted.lost);
+            let owned = ours.acts_as_owner(&me);
+            let owned = owned.then(|| ours.owner_since(&me, lost)).flatten();
+            let since = owned.or_else(|| ours.deputy_since(&me, lost));
             since.map(|since| {
                 Change::NewBeginning(pb::NewBeginning {
                     replaces_sequence: parted.after + parted.lost.len() as u64,
@@ -499,12 +520,22 @@ impl Restoring {
             return self.cannot_start(host);
         };
         let time = host.view().next_time(theirs);
-        let entry = sign_entry(
+        let way = { starting.approval.as_ref() }.and_then(|a| a.way(host.now_ms()));
+        let needs = parted.onward.needs_second(&me, &change, time);
+        let theirs = parted.onward.there();
+        let way = match needs {
+            true if way.is_none() => return self.stop_starting(host, NOT_APPROVED),
+            true => way,
+            false => None,
+        };
+        let entry = sign_approved(
             host.keys().signer(),
+            way.map(|way| (way, &theirs.root_hash)),
             theirs.head_sequence + 1,
             Some(theirs.head_hash),
             time,
             change,
+            None,
         );
         starting.sent = Some(entry.clone());
         host.request(
@@ -570,10 +601,14 @@ impl Restoring {
 
     /// The server doesn't take it: the person can try again.
     fn cannot_start(&mut self, host: &mut RestoringHost<'_>) {
+        self.stop_starting(host, NOT_TAKEN);
+    }
+
+    fn stop_starting(&mut self, host: &mut RestoringHost<'_>, why: &str) {
         self.starting = None;
         host.keep_state(self);
         host.event(Event::ChangeLost {
-            message: "The server didn't take it that you start over. Look at what it lacks and try again.".to_owned(),
+            message: why.to_owned(),
         });
         if let Some(parted) = self.parted.take() {
             self.settle(host, parted, true);
@@ -705,7 +740,7 @@ impl Restoring {
             }
             let mut parted = Parted {
                 after,
-                onward: Box::new(Onward::new(base.clone(), known.clone(), &way)),
+                onward: Box::new(Onward::new(base.clone(), known.clone())),
                 base: Box::new(base),
                 deleted: since.iter().filter_map(deletes).collect(),
                 entries: since.to_vec(),
@@ -757,7 +792,7 @@ impl Restoring {
         let at = usize::try_from(after).unwrap();
         let base = Community::replay(&host.log()[..=at]).unwrap();
         let ours = host.community().cloned().unwrap();
-        let mut onward = Box::new(Onward::new(base, ours, &host.log()[at + 1..]));
+        let mut onward = Box::new(Onward::new(base, ours));
         for entry in &entries {
             onward.take(entry).unwrap();
         }

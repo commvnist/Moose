@@ -107,7 +107,7 @@ fn steps_dated_ahead_are_taken_from_nobody() {
     let now = r.e.now();
     for who in [&mut me, &mut eve] {
         who.at = now + CLOCK_SLACK + 1;
-        who.rename("Later");
+        who.step();
     }
     // Told by the server, of somebody else and of this account.
     hears(&mut r, &eve, 1);
@@ -152,8 +152,8 @@ fn a_parted_chain_is_not_followed_and_is_told_once() {
     r.admit(&eve);
     for who in [&me, &eve] {
         let (mut one, mut other) = (who.clone(), who.clone());
-        one.rename("One");
-        other.rename("Other");
+        one.step();
+        other.step();
         hears(&mut r, &one, 1);
         told(&mut r, parted);
         for _ in 0..2 {
@@ -161,7 +161,7 @@ fn a_parted_chain_is_not_followed_and_is_told_once() {
         }
         assert_eq!(told(&mut r, parted), 1);
         let held = r.e.account_of(&who.id()).unwrap();
-        assert_eq!(held.display_name(), "One");
+        assert_eq!(held.head(), one.state.head());
     }
 }
 
@@ -275,8 +275,8 @@ fn steps_that_somebody_else_put_into_the_log_are_not_sent_again() {
 fn a_server_that_is_behind_is_given_the_steps_it_lacks() {
     let (mut r, mut me) = member();
     let first = *me.state.head();
-    me.rename("Bee");
-    me.rename("Cee");
+    me.step();
+    me.step();
     let now = r.e.now_ms();
     r.e.take_account(&steps(&me, 1), now);
     r.requests();

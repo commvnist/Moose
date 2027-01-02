@@ -17,8 +17,8 @@ pub type KeyId = [u8; 16];
 pub const PLACEHOLDER: &str = "…";
 
 /// The placeholder a sealed value takes where [`PLACEHOLDER`] would equal
-/// the plain value it replaces (a nickname, which older replays refuse to
-/// set to what it already is).
+/// the plain value it replaces: a member's name written again under the same
+/// seal still has to change something.
 pub const OTHER_PLACEHOLDER: &str = "⋯";
 
 /// The placeholder other than `current`.
@@ -39,6 +39,19 @@ pub const MAX_OLDER: usize = 4;
 pub const NONCE: usize = 24;
 pub const TAG: usize = 16;
 pub const MIN_PLAIN: usize = 32;
+/// The longest name of a person, in characters.
+pub const MAX_OWN_NAME: usize = 32;
+/// What a person's name is padded to, whatever its length: room for the
+/// longest, of four bytes a character, and its length.
+const OWN_NAME_PLAIN: usize = 4 + 4 * MAX_OWN_NAME;
+/// What automod's rules are padded to: at least the first, doubling up to the
+/// second, then the third, which an entry still has room for.
+const AUTOMOD_PLAIN: [usize; 3] = [1024, 8 * 1024, 14 * 1024];
+/// The longest encoded rules that are sealed.
+pub const MAX_AUTOMOD_BYTES: usize = AUTOMOD_PLAIN[2] - 4;
+/// Every sealed name of a person is of this many bytes, so that none tells its
+/// length.
+pub const SEALED_OWN_NAME: usize = CHECK + NONCE + OWN_NAME_PLAIN + TAG;
 
 /// A new names key for a log, made from the account secret `secret` of whoever
 /// names it, and the id the log names it by.
@@ -105,8 +118,11 @@ pub enum Field {
     ChannelName,
     ChannelTopic,
     RoleName,
+    /// What a member is called.
     Nickname,
     BanReason,
+    /// Automod's rules, encoded.
+    Automod,
     /// Why someone was removed or timed out.
     Reason,
     /// An older names key, under a newer one.
@@ -127,6 +143,7 @@ impl Field {
             Field::RoleName => b"moose.v1 name role",
             Field::Nickname => b"moose.v1 name nickname",
             Field::BanReason => b"moose.v1 name ban-reason",
+            Field::Automod => b"moose.v1 name automod",
             Field::Reason => b"moose.v1 name reason",
             Field::OlderKey => b"moose.v1 name older-key",
             Field::Status => b"moose.v1 name status",
@@ -135,17 +152,17 @@ impl Field {
     }
 
     /// The most characters a shown value of this field may hold, as the
-    /// log's limits for the plain field; none for keys and statuses, which
-    /// are bytes.
+    /// log's limits for the plain field; none for keys, statuses and rules,
+    /// which are bytes.
     pub fn max_chars(self) -> Option<usize> {
         match self {
             Field::CommunityName | Field::CategoryName | Field::ChannelName | Field::RoleName => {
                 Some(100)
             }
             Field::ChannelTopic | Field::BanReason | Field::Reason => Some(1024),
-            Field::Nickname => Some(32),
+            Field::Nickname => Some(MAX_OWN_NAME),
             Field::TagName => Some(30),
-            Field::OlderKey | Field::Status => None,
+            Field::OlderKey | Field::Status | Field::Automod => None,
         }
     }
 
@@ -154,15 +171,22 @@ impl Field {
     pub fn max_sealed(self) -> Option<usize> {
         let bytes = match self {
             Field::OlderKey => 32,
+            Field::Automod => MAX_AUTOMOD_BYTES,
             _ => 4 * self.max_chars()?,
         };
         Some(CHECK + NONCE + self.padded(bytes) + TAG)
     }
 
     /// The bytes a value of `len` bytes is padded to, its length before it.
-    /// Statuses are all of one size, so none is told by it.
+    /// Statuses are all of one size, and so are people's names, so none is
+    /// told by it.
     pub fn padded(self, len: usize) -> usize {
         let least = match self {
+            Field::Nickname => return OWN_NAME_PLAIN.max(4 + len),
+            Field::Automod if 4 + len > AUTOMOD_PLAIN[1] => {
+                return AUTOMOD_PLAIN[2].max(4 + len);
+            }
+            Field::Automod => AUTOMOD_PLAIN[0],
             Field::Status => 512,
             _ => MIN_PLAIN,
         };

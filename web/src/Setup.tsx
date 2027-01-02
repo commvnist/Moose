@@ -22,7 +22,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { ADMIN_SEEN, DATA_SEEN, SETUP } from "./shared/storageNames";
 import { Notice, Told, say } from "./ui/Notice";
 import { PersonChoice } from "./ui/PersonChoice";
-import { shownName } from "./shared/names";
+import { markOf } from "./shared/names";
 
 type Step = "call" | "data" | "invite" | "admin";
 
@@ -218,7 +218,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
   const sent = useRef({ steps: new Set<string>(), seen: false });
   const everybody = useNamed(community.members);
   const people = useMemo(() => everybody.filter((m) => !m.bot && !m.former && !m.owner), [everybody]);
-  const choices = useMemo(() => people.map((m) => ({ id: m.id, name: `${shownName(m)} (${m.address})` })), [people]);
+  const choices = useMemo(() => people.map((m) => ({ id: m.id, name: m.alike ? `${m.name} (${markOf(m.id)})` : m.name })), [people]);
   const role = community.roles.find(administers);
   const above = role ? community.roles.indexOf(role) : 0;
   // One that people have already stands where someone put it.
@@ -266,7 +266,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
           e.preventDefault();
           if (!here || waits || giving) return;
           sent.current = { steps: new Set(), seen: false };
-          setAsked({ id: here.id, name: here.nickname || here.name, failures: screen.failures });
+          setAsked({ id: here.id, name: here.name, failures: screen.failures });
           setState("giving");
         }}
       >
@@ -278,6 +278,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
           If you lose your account, they can keep the community going. After a week without you, they're asked before they write in
           private channels, until two moderators other than them have been here. They can make people moderators.
         </p>
+        {!role && <p>You're asked for your password twice: as the role is made, and as they get it.</p>}
         {role && !giving && (
           <p>
             They get the role “{roleName(role)}”, which is here already.
@@ -293,7 +294,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
           value={here?.id ?? ""}
           onChange={(id) => {
             const m = people.find((m) => m.id === id);
-            setChosen(m ? { id: m.id, name: m.nickname || m.name } : null);
+            setChosen(m ? { id: m.id, name: m.name } : null);
           }}
           none={
             <option value="" disabled>
@@ -443,7 +444,7 @@ export function KeyToSave({
       </div>
       {copying.failure}
       <p className="muted">
-        Nobody will ever ask you for it. {address && <>Keep your address, {address}, with it.</>}
+        Nobody will ever ask you for it. {address && <>Keep what you sign in with, {address}, with it.</>}
       </p>
       <p className="fine">{note}</p>
       {error && <Notice kind="error">{error}</Notice>}

@@ -339,7 +339,7 @@ test("only one emoji counts as someone's emoji, and offline outdoes what they ch
 const me = "01".repeat(32);
 const person = (n: number, name: string, more: Partial<Member> = {}): Member => ({
   ...{ id: String(n).padStart(2, "0").repeat(32), name },
-  ...{ address: `${name.toLowerCase().split(" ")[0]}@here.example`, nickname: "", owner: n === 1, roles: [], timeoutUntil: 0 },
+  ...{ named: true, owner: n === 1, roles: [], timeoutUntil: 0 },
   ...{ online: true, joinedAt: 0, unverified: false, bot: null, ...more },
 });
 const says = (state: "online" | "away" | "dnd", emoji = "", text = "") => ({ state, stateUntil: 0, emoji, text, textUntil: 0, ownText: true });
@@ -365,7 +365,7 @@ const screen = (status: Partial<OwnStatus> = {}, more: Partial<Screen> = {}): Sc
     community: {
       ...{ name: "Book club", root: "", namesKey: null, categories: [], members, roles: [], bans: [], invited: [] },
       ...{ verification: "none", automod: [], verifyWait: 0, moderates: true, messageTimer: 0, mayChangeTimer: false },
-      ...{ offeredTo: null, permissions: 1 },
+      ...{ offeredTo: null, deputy: null, permissions: 1 },
       channels: [
         {
           ...{ id: 1, name: "general", topic: "", kind: "text", forum: false, category: null, position: 1, canView: true, canSend: true },
@@ -377,9 +377,9 @@ const screen = (status: Partial<OwnStatus> = {}, more: Partial<Screen> = {}): Sc
   } as View,
   ready: [1],
   home: {
-    friends: members.slice(1).map((m, i) => ({ identity: m.id, hex: m.id, address: m.address, name: m.name, conversation: `here.example/${i + 2}`, waiting: false })),
+    friends: members.slice(1).map((m, i) => ({ identity: m.id, hex: m.id, name: m.name, conversation: `here.example/${i + 2}`, waiting: false })),
     ...{ requests: [], asked: [], conversations: [tab(2), tab(3, { muted: true }), tab(4, { unread: true, count: 3 }), tab(5)], conversation: null },
-    ...{ devices: [], address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null },
+    ...{ devices: [], address: "ada@here.example", hex: "01".repeat(32), name: "Ada", notice: null, passwordChanged: null, newSignIns: null },
     ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
   },
   ...more,
@@ -446,7 +446,7 @@ test("a member shows their state and message, on the list and on their card", as
   expect(new Set(tall).size, "rows of one height").toBe(1);
   await shot(page, "70-status-members");
   await list.getByRole("button", { name: /Bea Holt/ }).click();
-  await expect(page.getByRole("dialog", { name: "Bea Holt" })).toContainText("bea@here.example · Away");
+  await expect(page.getByRole("dialog", { name: "Bea Holt" })).toContainText("0202 0202 0202 · Away");
   await shot(page, "71-status-card");
 });
 

@@ -3,7 +3,7 @@
 
 import { blockedKeys } from "../blocked";
 import { hexOf } from "../shared/bytes";
-import { personName, visible } from "../shared/clean";
+import { personName } from "../shared/clean";
 import { unnamedGroup } from "../shared/names";
 import type { ConversationScreen, Former } from "../shared/protocol";
 import { present } from "../shared/standing";
@@ -11,12 +11,12 @@ import { isStrict, type StrictChoice } from "../shared/strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry } from "../shared/store";
 import type { Session } from "../wasm/moose_wasm.js";
 import type { Keeper, Space } from "./conn";
-import { addressOf, ownInfo } from "./account";
+import { ownName } from "./account";
 import { findSpace, me, saved } from "./state";
 
-/// A person as their account's steps have them: its id, base64url and hex,
-/// which never changes, their address, and the name they go by.
-export type Found = { identity: string; hex: string; address: string; name: string };
+/// A person: their account's id, base64url and hex, which never changes, and
+/// what they say they are called.
+export type Found = { identity: string; hex: string; name: string };
 
 let blockedNow: { list: BlockedEntry[] | undefined; keys: Set<string> } = { list: undefined, keys: new Set() };
 
@@ -62,15 +62,15 @@ export const ASK_AGAIN_MS = 5 * 60 * 1000;
 
 /// Who `ids` were in the log of `session`, as last known, by their id.
 export function formersOf(session: Session, ids: string[]): Record<string, Former> {
-  const known = JSON.parse(session.former(JSON.stringify(ids))) as Record<string, Omit<Former, "address"> & { loginName: string }>;
-  return Object.fromEntries(Object.entries(known).map(([id, { loginName, name, nickname }]) => [id, { address: `${loginName}@${location.hostname}`, name, nickname }]));
+  const known = JSON.parse(session.former(JSON.stringify(ids))) as Record<string, string>;
+  return Object.fromEntries(Object.entries(known).map(([id, name]) => [id, { name }]));
 }
 
 /// Who `id` was in `k`, as last known, where they aren't a member now.
 export const formerOf = (k: Keeper, id: string): Former | undefined => (k.session ? formersOf(k.session, [id])[id] : undefined);
 
 /// Someone who left, or is here, with their name as it may be shown.
-export const formerly = <T extends Former>(who: T): T => ({ ...who, name: personName(who.name), nickname: visible(who.nickname) });
+export const formerly = <T extends Former>(who: T): T => ({ ...who, name: personName(who.name) });
 
 /// Names for whoever wrote in conversation `key`, as this device knows them
 /// now: those it keeps, every friend of this account by their name, in it
@@ -78,7 +78,7 @@ export const formerly = <T extends Former>(who: T): T => ({ ...who, name: person
 export function peopleOf(key: string): ConversationScreen["people"] {
   return {
     ...saved!.spaces[key]?.people,
-    ...Object.fromEntries(present(saved!.friends).map((f) => [hexOf(f.identity), { name: f.name, address: f.address }])),
-    ...(me ? { [me.hex]: { name: ownInfo(saved!).displayName, address: addressOf(saved!) } } : {}),
+    ...Object.fromEntries(present(saved!.friends).map((f) => [hexOf(f.identity), { name: f.name }])),
+    ...(me ? { [me.hex]: { name: personName(ownName(saved!)) } } : {}),
   };
 }

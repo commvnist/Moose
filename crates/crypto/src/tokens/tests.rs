@@ -126,3 +126,35 @@ fn whoever_asks_for_a_conversations_pass_gets_the_same_one() {
     assert_ne!(one, other);
     assert_ne!(shared_input(9), shared_input(8));
 }
+
+#[test]
+fn what_an_account_gets_for_its_lines_is_no_spaces_and_ends_by_its_own_number() {
+    let key = TokenKey::generate();
+    let classes = [
+        Class::Line,
+        Class::Talk,
+        Class::Begin,
+        Class::Inbox,
+        Class::Wake,
+        Class::ReadTalk,
+    ];
+    for class in classes {
+        assert!(class.by_line());
+        assert_eq!(Class::from_u32(class.to_u32()), Some(class));
+        let issued = info_by_line(class, 3, 500);
+        let token = &fetched(&key, &issued, 1)[0];
+        assert!(key.check(&issued, token));
+        for other in [
+            info_by_line(class, 4, 500),
+            info_by_line(class, 3, 501),
+            info(0, class, 0, (3, 0), 500),
+            info(7, class, 0, (0, 3), 500),
+        ] {
+            assert!(!key.check(&other, token));
+        }
+        for other in classes.into_iter().filter(|other| *other != class) {
+            assert!(!key.check(&info_by_line(other, 3, 500), token));
+        }
+    }
+    assert!(!Class::Send.by_line() && !Class::Read.by_line());
+}

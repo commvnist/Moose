@@ -9,7 +9,7 @@ import { ask } from "./ui/ask";
 import { Told } from "./ui/Notice";
 import { PersonChoice } from "./ui/PersonChoice";
 import type { Channel, Overwrite, Screen } from "./shared/protocol";
-import { shownName } from "./shared/names";
+import { markOf } from "./shared/names";
 
 type Answer = "allow" | "inherit" | "deny";
 type Subject = { role: number } | { member: string };
@@ -40,14 +40,14 @@ export function Access({ client, screen, community, channel }: { client: Client;
     () =>
       everybody
         .filter((m) => !m.bot && !m.owner && !listed.has(`m${m.id}`) && (m.id === me || rankOf(community, m) < height))
-        .map((m) => ({ id: `m${m.id}`, name: `${shownName(m)}${m.address ? ` (${m.address})` : ""}` })),
+        .map((m) => ({ id: `m${m.id}`, name: m.alike ? `${m.name} (${markOf(m.id)})` : m.name })),
     [everybody, community.roles, height, me, [...listed].join()],
   );
 
   function nameOf(s: Subject): string {
     if ("role" in s) return roleName(community.roles.find((r) => r.id === s.role));
     const m = community.members.find((x) => x.id === s.member);
-    return m ? shownName(m) : "A former member";
+    return m ? m.name : "A former member";
   }
 
   /// Sets all of `s`'s answers here; none of them leaves it unlisted.

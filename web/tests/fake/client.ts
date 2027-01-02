@@ -32,8 +32,7 @@ const NAMES = ["Alex Reyes", "Maren Holt", "Jun", "Priya Raman", "Bartholomew Fe
 const members: Member[] = Array.from({ length: MEMBERS }, (_, i) => NAMES[i] ?? `Member ${i + 1}`).map((name, i) => ({
   id: who(i + 1),
   name,
-  address: `member${i + 1}@example.com`,
-  nickname: "",
+  named: true,
   owner: i === 0,
   roles: [],
   timeoutUntil: 0,
@@ -237,7 +236,7 @@ const screen: Screen = {
       verifyWait: 0,
       moderates: false,
       messageTimer: 0, mayChangeTimer: false,
-      offeredTo: null,
+      offeredTo: null, deputy: null,
       permissions: 0x70060,
     },
   },
@@ -263,7 +262,6 @@ const screen: Screen = {
   recovery: null,
     recoveryState: "held",
     wrote: true,
-  renamed: null,
   warning: null,
   warningEnds: false,
   repairable: null,
@@ -599,6 +597,8 @@ export class Client {
   subscribeScreen = (listener: (s: Screen) => void) => this.onScreen(listener);
   screen = () => told;
   whilePuttingBack = { subscribe: () => () => {}, part: () => null };
+  wayAsked = { subscribe: () => () => {}, now: () => null };
+  answerWay = () => {};
   whileLeaving = { subscribe: () => () => {}, says: () => null, stay: () => false };
   onNotice = (listener: (notice: Notice) => void) => {
     noticed.add(listener);

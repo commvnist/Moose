@@ -40,19 +40,21 @@ pub fn requests() -> Seeds {
             input: vec![1; 32],
             output: vec![2; 64],
         }],
+        ..Default::default()
     };
     let item = pb::InboxItem {
         id: vec![1; 16],
         sender: me.id(),
         recipient: people()[1].id(),
         sent_at: NOW,
-        kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {})),
+        kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {
+            sealed: vec![7; moose_identity::inbox::SEALED_BYTES],
+        })),
         device: me.device.public().to_vec(),
     };
     let packages = pb::PublishKeyPackages {
         packages: vec![vec![1; 40]],
         last_resort: vec![2; 40],
-        ..Default::default()
     };
     let key = B64.encode(me.id());
     let bodies = |all: &[(&str, String)]| {
@@ -133,7 +135,9 @@ pub fn requests() -> Seeds {
                 ),
                 (
                     "Again",
-                    format!(r#"{{"record":"AAAA","made":{account},"open":true,{sign_in}}}"#),
+                    format!(
+                        r#"{{"name":"ada","record":"AAAA","made":{account},"open":true,{sign_in}}}"#
+                    ),
                 ),
                 ("NoticesSeen", r#"{"ids":[1,2],"signature":"AAAA"}"#.into()),
                 (

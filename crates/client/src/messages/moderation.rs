@@ -2,8 +2,8 @@
 //! filed to moderators, and reports opened and checked for a moderator.
 //! Slow mode and verification pacing belong to [`crate::outbox`].
 //!
-//! Automod rules are in the community's log, so every member's device
-//! applies the same ones. A report is sealed to each moderator device's
+//! Automod rules are in the community's log, sealed under its names key, so
+//! every member's device applies the same ones and the server reads none. A report is sealed to each moderator device's
 //! report key; the server stores it without knowing who filed it, and the
 //! moderator's device checks the message it carries against the server's
 //! record of that message.
@@ -108,7 +108,8 @@ impl Around<'_> {
     /// server takes that one again by its send id before judging slow mode.
     pub(crate) fn automod_refusal(&self, channel: Id, text: &str) -> Option<String> {
         let c = self.community()?;
-        let rule = c.automod_match(&self.seen.me, channel, text)?;
+        let rules = self.names.automod(c);
+        let rule = c.automod_match(&rules, &self.seen.me, channel, text)?;
         Some(format!(
             "This message wasn't sent: it matches this server's rule \"{rule}\"."
         ))
@@ -122,8 +123,9 @@ impl Around<'_> {
         channel: Id,
         text: &str,
     ) -> Option<String> {
-        self.community()?
-            .automod_match(sender, channel, text)
+        let c = self.community()?;
+        let rules = self.names.automod(c);
+        c.automod_match(&rules, sender, channel, text)
             .map(str::to_owned)
     }
 

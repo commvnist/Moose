@@ -193,6 +193,24 @@ pub(crate) struct Ways {
     pub(crate) waiting: Option<Vec<u8>>,
 }
 
+impl Ways {
+    /// What is given out at `now`: for the recovery key that counts then, and
+    /// nothing for one that waits.
+    fn given_out(self, chain: &AccountState, now: u64) -> Self {
+        let counts = chain.way(WayKind::Recovery, now);
+        let recovery = match chain.sealed_for() {
+            Some(of) if counts == Some(of.counts) => self.recovery,
+            Some(of) if counts == of.waits => self.waiting,
+            _ => None,
+        };
+        Self {
+            password: self.password,
+            recovery,
+            waiting: None,
+        }
+    }
+}
+
 pub(crate) fn parse_wraps(wraps: &Wraps) -> Result<Ways, Failure> {
     let read = |way: &Option<String>| way.as_deref().map(parse_wrap).transpose();
     Ok(Ways {
@@ -241,14 +259,9 @@ pub(crate) fn parse_whole(vault: &[VaultPiece], wraps: &Wraps) -> Result<Whole, 
 impl Whole {
     /// Checks that it came with `record` and the newest renewal of `chain`:
     /// wrapped for each of the account's ways, and nothing put in its place.
-    pub(super) fn fits(
-        &self,
-        chain: &AccountState,
-        record: &[u8],
-        now: u64,
-    ) -> Result<(), Failure> {
+    pub(super) fn fits(&self, chain: &AccountState, record: &[u8]) -> Result<(), Failure> {
         let wraps = &self.wraps;
-        let waits = chain.waiting(now).is_some();
+        let waits = chain.sealed_for().is_some_and(|of| of.waits.is_some());
         if wraps.password.is_none() || wraps.recovery.is_none() || waits != wraps.waiting.is_some()
         {
             return Err(Failure::bad_request(
@@ -446,20 +459,14 @@ pub async fn vault_list(
         name: B64.encode(name),
         sealed: sealed.map(|sealed| B64.encode(sealed)),
     });
-    // The key that waited counts from its day on, and the one before doesn't.
-    let now = crate::gateway::now_seconds();
-    let last = chain.way(WayKind::Recovery, 0);
-    let recovery = match chain.way(WayKind::Recovery, now) == last {
-        true => ways.recovery,
-        false => ways.waiting,
-    };
+    let ways = ways.given_out(&chain, crate::gateway::now_seconds());
     let shown = |sealed: Option<Vec<u8>>| sealed.map(|sealed| B64.encode(sealed));
     Ok(Json(Vault {
         version,
         pieces: pieces.collect(),
         wraps: Wraps {
             password: shown(ways.password),
-            recovery: shown(recovery),
+            recovery: shown(ways.recovery),
             waiting: None,
             device: shown(device),
         },
@@ -556,4 +563,94 @@ async fn identity_of(conn: &mut sqlx::PgConnection, name: &str) -> Result<Public
             .fetch_one(conn)
             .await?;
     PublicKey::from_bytes(&identity).map_err(|e| ServerError::Corrupt(e.to_string()).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use moose_crypto::keys::SigningKey;
+    use moose_identity::chain::{Secrets, StepDraft, WAIT, consent};
+    use moose_proto::v1::DeviceKind;
+
+    use super::*;
+
+    const T0: u64 = 1_800_000_000;
+
+    fn key(n: u8) -> SigningKey {
+        SigningKey::from_seed(&[n; 32])
+    }
+
+    /// New secrets by the number `n`, and the password's key that goes with it.
+    fn renewed(draft: StepDraft, n: u8) -> StepDraft {
+        draft.password(&key(100 + n)).secrets(&Secrets {
+            seal_key: [n; 32],
+            vault_id: [n; 16],
+            kept: [n; 32],
+        })
+    }
+
+    /// Lets in the device `n`.
+    fn with(draft: StepDraft, n: u8) -> StepDraft {
+        let agrees = consent(draft.account(), &key(n));
+        draft.add(&key(n).public(), agrees, vec![n; 73], DeviceKind::App)
+    }
+
+    /// The recovery key 60 counts, and 61 waits: it came by the password at T0.
+    fn waits() -> AccountState {
+        let first = StepDraft::begin(T0, |d| renewed(with(d, 1), 3).recovery(&key(60)));
+        let first = AccountState::begin(&first).unwrap();
+        let asks = renewed(StepDraft::after(&first, T0), 1).recovery(&key(61));
+        first.apply(&asks.sign_with(&key(1), &key(103))).unwrap()
+    }
+
+    fn given(chain: &AccountState, now: u64) -> Option<Vec<u8>> {
+        let ways = Ways {
+            password: Some(b"password".to_vec()),
+            recovery: Some(b"old".to_vec()),
+            waiting: Some(b"new".to_vec()),
+        };
+        let given = ways.given_out(chain, now);
+        assert!(given.password.is_some() && given.waiting.is_none());
+        given.recovery
+    }
+
+    #[test]
+    fn recovery_waiting_wrap_is_held_back() {
+        let (old, new) = (Some(b"old".to_vec()), Some(b"new".to_vec()));
+        let (chain, due) = (waits(), T0 + WAIT);
+        assert_eq!(given(&chain, due - 1), old);
+        assert_eq!(given(&chain, due), new);
+        // A step after that day seals nothing anew.
+        let later = with(StepDraft::after(&chain, due + 1), 2).sign(&key(1));
+        let later = chain.apply(&later).unwrap();
+        assert_eq!(given(&later, due + 1), new);
+        // The device that brought it left: the old one counts for good.
+        let left = StepDraft::after(&chain, T0 + 1).remove(&key(1).public());
+        let left = chain.apply(&left.sign(&key(1))).unwrap();
+        assert_eq!(given(&left, due + 1), old);
+    }
+
+    /// What is given back after a restore is what the renewal sealed, whether
+    /// the key it was sealed for still waits or not.
+    #[test]
+    fn recovery_waiting_wrap_comes_with_its_renewal_at_any_time() {
+        let whole = |waiting: bool| Whole {
+            pieces: Pieces::new(),
+            wraps: Ways {
+                password: Some(vec![1]),
+                recovery: Some(vec![2]),
+                waiting: waiting.then(|| vec![3]),
+            },
+        };
+        let chain = waits();
+        let later = with(StepDraft::after(&chain, T0 + WAIT + 1), 2).sign(&key(1));
+        for chain in [&chain, &chain.apply(&later).unwrap()] {
+            // Another's hash, so neither fits; what is missing is said first.
+            let says = |waiting| match whole(waiting).fits(chain, b"record") {
+                Ok(()) => String::new(),
+                Err(failure) => format!("{failure:?}"),
+            };
+            assert!(says(false).contains("for each way"), "{}", says(false));
+            assert!(says(true).contains("step names"), "{}", says(true));
+        }
+    }
 }

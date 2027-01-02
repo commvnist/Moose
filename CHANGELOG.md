@@ -118,6 +118,9 @@ or before isn't carried over by it: install anew.
   server stores, what it tells of whom, and for how long.
 - **The app asks now and then whether you still have your recovery key:** 30
   days after you saved it, 90 days after that, then twice a year.
+- **A deputy.** The owner can name one member who may say how the community goes
+  on after its server went back to an older state, and nothing else: in the
+  member list, under Ownership. Everybody sees who it is.
 - **Each release names all releases before it,** in the new file `RELEASES`. The
   desktop and Android apps remember what they saw and refuse a version that hides
   another, as one made for you alone would. They also tell you if the version
@@ -139,6 +142,23 @@ or before isn't carried over by it: install anew.
 
 ### Changed
 
+- **The server can't read what people are called any more.** When you sign up you
+  choose two names: what people call you, which members and friends see and the
+  server doesn't, and what you sign in with, which only you and whoever runs the
+  server see. The name you sign in with stays as it is; the other you can change
+  under **Settings › Profile**, and it changes everywhere.
+- **You have one name in each community,** not a name and a nickname. Who may
+  change nicknames may change names.
+- **The server can't read automod's words and links any more.** Apps go by them
+  as before.
+- **Friends are added by a friend link,** or from a community or group you are
+  both in. Nobody can be looked up by a name or an address. Your friend link is
+  in your profile. Two people of one name are told apart by the start of
+  their account's id.
+- **An invite link also holds the key to the community's names,** so that who
+  joins can read them.
+- Friend requests and invitations to conversations no longer tell the server the
+  names in them.
 - **The server isn't told any more who reads which channel of your community.** Apps
   ask for messages without signing in, with a pass that says only that its holder
   may read there. What the server can still see is in
@@ -156,6 +176,11 @@ or before isn't carried over by it: install anew.
   `MOOSE_CALLS_ON_443`.
 - `sudo moose uninstall --delete-data` deletes no Docker volume but the server's
   own, also where another of your Docker projects is called `moose`.
+- **Giving power asks for your password or recovery key:** making somebody an
+  administrator or letting them manage the server or roles, offering the
+  community, naming a deputy, and starting over after a restore. Every app checks
+  it, so nobody who only has your device can do these. Handing a community over
+  takes either of the two now, not the recovery key alone.
 - **A removed device is shut out for good.** Removing one asks for your
   password or your recovery key, and gives your account new keys in the same
   step: whoever holds that device can open nothing your account keeps from then
@@ -186,6 +211,12 @@ or before isn't carried over by it: install anew.
 - **The server no longer sees which lists your account keeps on it,** such as
   friends, blocked people and communities, or how long each one is. They lie
   there in sealed pieces of one size without a name.
+- **You can replace a recovery key you lost.** With the old one a new key counts
+  at once. With your password alone it counts after 7 days, and until then the
+  old one does. All your devices tell of it meanwhile and name the device that
+  asked. If that wasn't you, lock that device out there: that ends the wait.
+- If the app closes before it has kept the recovery key of a new account, it
+  says so the next time and offers to make a new one.
 - What the recovery key opens changes only with the recovery key or with new
   keys. A device that is merely signed in can't change it any more.
 - A second `moose-bot run` from one bot's folder is refused: the two spoiled

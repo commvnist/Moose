@@ -26,10 +26,10 @@ Under [record 0006](0006-reducing-what-servers-can-see.md) a person from another
 
 Option 3. No released version has to be read before 1.0, and options 1 and 2 keep a second answer to who somebody is.
 
-- **The log alone says who a member is:** the account whose steps it holds, with the name there, and the nickname members gave them.
+- **The log alone says who a member is:** the account whose steps it holds, with the one name they have there, sealed for its members.
 - **A message carries no profile.** Its sealed body keeps the room the profile had, so that a short text, a reaction and a longer text are still of one size.
 - **The numbers of the fields and of the entry are reserved.** A log that holds such an entry is refused like one with any unknown change.
-- **Somebody without a name** is "someone unnamed". Where two look the same, their addresses tell them apart.
+- **Somebody without a name** is "someone unnamed". Where two look the same, the start of their accounts' ids tells them apart.
 - **A friend is followed to a new key** where the community's log says that the key changed and their recovery key signed for it.
 
 ### Consequences
@@ -40,5 +40,5 @@ Option 3. No released version has to be read before 1.0, and options 1 and 2 kee
 
 ### Confirmation
 
-- Engine tests: who somebody is called, with and without a nickname, after they left, and for bots; every text of ordinary length is sealed to one size.
+- Engine tests: who somebody is called, before and after a change of name, after they left, and for bots; every text of ordinary length is sealed to one size.
 - Log tests: an entry of a reserved kind is refused.

@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 use moose_core::community::Id;
 #[cfg(test)]
 use moose_core::keys::PublicKey;
+use moose_core::keys::SigningKey;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 
 use crate::{ClientError, Engine};
@@ -235,9 +236,12 @@ impl Engine {
     /// The person starts the community over from the server's state, which
     /// [`Engine::went_on`] said as `id`. This device does again what the lines
     /// `done` say. False where that isn't theirs to say, or something else is
-    /// missing by now.
-    pub fn start_over(&mut self, id: &str, done: &[String]) -> bool {
-        let starts = self.with_restoring(|restoring, host| restoring.start_over(host, id, done));
+    /// missing by now. `way` is the key of their password or recovery key, which
+    /// approves that the log counts; it is held until this is done, for ten
+    /// minutes at most.
+    pub fn start_over(&mut self, id: &str, done: &[String], way: SigningKey) -> bool {
+        let starts =
+            self.with_restoring(|restoring, host| restoring.start_over(host, id, done, way));
         if starts {
             self.pump();
         }

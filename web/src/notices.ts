@@ -61,6 +61,8 @@ export const ORDER = [
   "password-reset",
   "moved",
   "signed-out",
+  // Someone else may be making their own recovery key the account's.
+  "new-recovery-key",
   // Someone else may have a device that still knows the account's keys.
   "renewal",
   "warning",
@@ -70,8 +72,6 @@ export const ORDER = [
   "new-sign-in",
   // Where nobody saw it on their first day (RecoveryNotices.tsx).
   "forgets-unseen",
-  // What to type to sign in, which a phone shows before the card.
-  "renamed",
   "lists-from",
   "battery",
   "recovery-key",

@@ -21,6 +21,8 @@ const KEY: usize = 32;
 const NONCE: usize = 24;
 
 const TAG: usize = 16;
+/// How much longer a box is than what it holds.
+pub const OVERHEAD: usize = KEY + NONCE + TAG;
 
 /// The X25519 public half of a validated key, or None for a low-order point.
 /// Used across crates by identity and e2ee; this module is deliberately not

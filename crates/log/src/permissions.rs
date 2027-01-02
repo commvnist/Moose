@@ -2,6 +2,16 @@
 //!
 //! The bit positions are part of the signed log's format: never renumber or
 //! reuse one.
+//!
+//! [`gives_power`] says which changes to a community take more than a device
+//! that is signed in: whoever got at one must not make themselves, or a friend,
+//! hard to get rid of.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use moose_crypto::keys::PublicKey;
+
+use crate::community::{Id, Subject};
 
 /// A set of permissions.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -93,6 +103,11 @@ impl Permissions {
     pub const EVERYONE_FOUNDED: Permissions =
         Permissions(Self::EVERYONE_DEFAULT.0 & !Self::CREATE_INVITE.0);
 
+    /// What apps found a conversation with. Manage Server covers its name there,
+    /// how long messages stay and revoking invites to it, not who is in it.
+    pub const EVERYONE_IN_CONVERSATION: Permissions =
+        Permissions(Self::EVERYONE_DEFAULT.0 | Self::MANAGE_SERVER.0);
+
     /// What a member the verification level holds back loses: anything
     /// that puts their words or picture in front of others.
     pub const UNVERIFIED_REVOKES: Permissions =
@@ -111,6 +126,19 @@ impl Permissions {
     /// What a timed-out member loses.
     pub const TIMEOUT_REVOKES: Permissions =
         Permissions(Self::SEND_MESSAGES.0 | Self::CONNECT.0 | Self::SPEAK.0);
+
+    /// The rights by which somebody can give others rights, or keep them from
+    /// being taken.
+    pub const POWER: Permissions =
+        Permissions(Self::ADMINISTRATOR.0 | Self::MANAGE_SERVER.0 | Self::MANAGE_ROLES.0);
+
+    /// What of [`Self::POWER`] these come to: an administrator has all.
+    pub const fn power(self) -> Self {
+        match self.contains(Self::ADMINISTRATOR) {
+            true => Self::POWER,
+            false => Permissions(self.0 & Self::POWER.0),
+        }
+    }
 
     /// Keeps only the defined bits; unknown bits from a newer client are
     /// ignored rather than granted.
@@ -226,6 +254,136 @@ impl std::ops::BitOr for Permissions {
     fn bitor(self, rhs: Self) -> Self {
         self.union(rhs)
     }
+}
+
+/// A role, in the order of [`Standing::roles`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RoleStands {
+    pub(crate) id: Id,
+    pub(crate) rights: Permissions,
+    /// Somebody has it. Noted where a role moved, and of the newer state.
+    pub(crate) held: bool,
+}
+
+/// A person who has roles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stands {
+    /// By those and by what everybody has.
+    pub(crate) rights: Permissions,
+    /// Where their highest role is in [`Standing::roles`].
+    pub(crate) rank: usize,
+}
+
+/// What of a community [`gives_power`] compares. All rights in it are
+/// [`Permissions::power`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Standing {
+    pub(crate) conversation: bool,
+    pub(crate) owner: PublicKey,
+    /// To whom the community is offered, and by which entry.
+    pub(crate) offered: Option<(PublicKey, u64)>,
+    pub(crate) deputy: Option<(PublicKey, u64)>,
+    /// How many new beginnings there are.
+    pub(crate) begun: usize,
+    /// From the lowest, @everyone, to the highest.
+    pub(crate) roles: Vec<RoleStands>,
+    /// Who isn't the owner and has one of the three rights by a role in the newer
+    /// state, as far as that touched them.
+    pub(crate) people: BTreeMap<PublicKey, Stands>,
+    /// What is allowed in a channel (false) or a category (true), to whom, where
+    /// that was touched.
+    pub(crate) overwrites: BTreeMap<(bool, Id, Subject), Permissions>,
+    /// Of the owner and the deputy before the change, who is still a member.
+    pub(crate) stayed: BTreeSet<PublicKey>,
+}
+
+/// Whether what led from `before` to `after` takes the second signature of
+/// whoever did it, by their password or recovery key. It does where
+///
+/// - somebody, a role or an overwrite has one of [`Permissions::POWER`] that it
+///   had not, an administrator having all of them. Who is new has what everybody
+///   had before;
+/// - a role with one of them, which somebody has, stands above another that it
+///   stood below, or somebody with one of them does;
+/// - the community is offered to somebody, or changes hands without that;
+/// - another deputy is named, or none instead of one;
+/// - the log begins anew.
+///
+/// It is asked about every entry, and looks at no kind of change.
+pub fn gives_power(before: &Standing, after: &Standing) -> bool {
+    hands_over(before, after)
+        || after.begun > before.begun
+        || gives_rights(before, after)
+        || lifts(before, after)
+}
+
+fn hands_over(before: &Standing, after: &Standing) -> bool {
+    let stayed = |who: &PublicKey| after.stayed.contains(who);
+    let offered = before.offered.map(|(to, _)| to);
+    let owner = after.owner != before.owner
+        && offered != Some(after.owner)
+        // Whose conversation it was left it.
+        && !(after.conversation && !stayed(&before.owner));
+    let offer = after.offered.is_some() && after.offered != before.offered;
+    let deputy = after.deputy != before.deputy
+        && match after.deputy {
+            Some(_) => true,
+            // It ends with the owner, and as the deputy goes.
+            None => {
+                after.owner == before.owner && before.deputy.is_some_and(|(who, _)| stayed(&who))
+            }
+        };
+    owner || offer || deputy
+}
+
+/// What everybody has, by @everyone.
+fn of_everyone(standing: &Standing) -> Permissions {
+    let everyone = standing.roles.first();
+    everyone.map_or(Permissions::NONE, |role| role.rights)
+}
+
+fn gives_rights(before: &Standing, after: &Standing) -> bool {
+    let roles = after.roles.iter().any(|role| {
+        let was = before.roles.iter().find(|was| was.id == role.id);
+        let was = was.map_or(Permissions::NONE, |was| was.rights);
+        !role.rights.minus(was).is_empty()
+    });
+    let people = after.people.iter().any(|(who, now)| {
+        let was = before.people.get(who).map(|was| was.rights);
+        let was = was.unwrap_or_else(|| of_everyone(before));
+        *who != before.owner && !now.rights.minus(was).is_empty()
+    });
+    let overwrites = after.overwrites.iter().any(|(at, now)| {
+        let was = before.overwrites.get(at).copied().unwrap_or_default();
+        !now.minus(was).is_empty()
+    });
+    roles || people || overwrites
+}
+
+fn lifts(before: &Standing, after: &Standing) -> bool {
+    let ids = |standing: &Standing| -> Vec<Id> { standing.roles.iter().map(|r| r.id).collect() };
+    let (was, now) = (ids(before), ids(after));
+    let same = was == now;
+    // Whether what stands at `rank` now and stood at `from` has come to stand
+    // above a role that was there already.
+    let rises = |from: usize, rank: usize| {
+        let below = now.iter().take(rank);
+        below
+            .clone()
+            .any(|id| was.iter().position(|w| w == id).is_some_and(|w| w >= from))
+    };
+    let roles = after.roles.iter().enumerate().any(|(rank, role)| {
+        let from = was.iter().position(|id| *id == role.id);
+        !same && role.held && !role.rights.is_empty() && from.is_some_and(|from| rises(from, rank))
+    });
+    let people = after.people.iter().any(|(who, stands)| {
+        let from = before.people.get(who).map_or(0, |was| was.rank);
+        *who != before.owner
+            && !stands.rights.is_empty()
+            && !(same && stands.rank <= from)
+            && rises(from, stands.rank)
+    });
+    roles || people
 }
 
 #[cfg(test)]

@@ -100,6 +100,7 @@ impl Engine {
             }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::TokensEnded(t)) => self.tokens_ended(t.number),
+            Some(E::LinesEnded(t)) => self.lines_ended(t.number),
             Some(E::AccountSteps(account)) => self.account_steps_came(&account),
             Some(E::Attestation(a)) => {
                 if let (Ok(signer), Some(signed)) =
@@ -262,6 +263,7 @@ impl Engine {
                 if opened.identity != self.identity() {
                     self.outbox.token_key_heard(&mut self.out, opened.token_key);
                     self.tokens_ended_heard(opened.tokens_ended, m.server_time);
+                    self.lines_ended_heard(opened.lines_ended, m.server_time);
                     if let Some(slot) = slot {
                         self.heard_beside(slot, opened.identity);
                     }

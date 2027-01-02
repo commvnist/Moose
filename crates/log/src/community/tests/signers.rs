@@ -78,7 +78,7 @@ fn entry_by_removed_device_is_refused_whatever_steps_it_brings() {
     let change = account(&alice, vec![again]);
     refused_as(&log, alice.signer(), change, EntryError::Steps(back));
     alice.device = second;
-    alice.rename("Alice");
+    alice.step();
     refused(&log, alice.by(&first), steps(&alice, 3));
     log.by(&alice, lost());
 }

@@ -12,7 +12,7 @@ pub use moose_core::community::{
 };
 pub use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
 pub use moose_core::recovery::RecoveryKey;
-pub use moose_core::testing::adding;
+pub use moose_core::testing::{adding, sealed_name, sign_by};
 pub use moose_proto::Message;
 pub use moose_proto::v1::{
     self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
@@ -27,6 +27,7 @@ pub use moose_e2ee::encryption::{Device, Group, Head, Readers};
 pub mod files;
 pub mod home;
 pub mod kept;
+pub mod line;
 pub mod restore;
 pub mod sets;
 pub mod tokens;
@@ -430,6 +431,8 @@ pub struct Client {
     pub space: u64,
     /// The space of every frame received, in order.
     pub frame_spaces: Vec<u64>,
+    /// What a line said of itself and its spaces ([`line`]), with the space.
+    pub line_said: Vec<(u64, Frame)>,
     /// Said as it signs in (`Auth.says_got`).
     pub says_got: bool,
     /// Whoever signs in without an account is made one first.
@@ -465,32 +468,37 @@ impl Client {
         server: &TestServer,
         header: Option<(&'static str, &str)>,
     ) -> (Self, pb::Challenge) {
+        let mut client = Client::connect(server, "/v1/gateway", header.as_slice()).await;
+        let Frame::Challenge(challenge) = client.frame().await else {
+            panic!("expected a challenge first")
+        };
+        (client, challenge)
+    }
+
+    async fn connect(server: &TestServer, path: &str, headers: &[(&'static str, &str)]) -> Self {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let mut request = format!("ws://{}/v1/gateway", server.addr)
+        let mut request = format!("ws://{}{path}", server.addr)
             .into_client_request()
             .unwrap();
-        if let Some((name, value)) = header {
+        for &(name, value) in headers {
             request.headers_mut().insert(name, value.parse().unwrap());
         }
         // In a box, so that no caller's stack has to hold all of it.
         let connects = Box::pin(tokio_tungstenite::connect_async(request));
         let (socket, _) = connects.await.unwrap();
-        let mut client = Client {
+        Client {
             socket,
             next_id: 1,
             events: Vec::new(),
             space: 0,
             frame_spaces: Vec::new(),
+            line_said: Vec::new(),
             says_got: false,
             makes_account: true,
             passes: Default::default(),
             addr: server.addr,
             pool: server.pool.clone(),
-        };
-        let Frame::Challenge(challenge) = client.frame().await else {
-            panic!("expected a challenge first")
-        };
-        (client, challenge)
+        }
     }
 
     /// Signs in with the person's device, or hears why not.
@@ -708,6 +716,10 @@ impl Client {
                     };
                 }
                 Frame::Event(e) => self.events.push(e),
+                said @ (Frame::LineOld(_) | Frame::SpaceClosed(_)) => {
+                    let space = *self.frame_spaces.last().unwrap();
+                    self.line_said.push((space, said));
+                }
                 other => panic!("unexpected frame {other:?}"),
             }
         }
@@ -816,6 +828,14 @@ impl Client {
             change,
         )
     }
+
+    /// The same, approved by their password where it may give power.
+    pub async fn approved(&mut self, author: &Person, change: Change) -> Signed {
+        let head = self.head().await;
+        let previous = Some(head.hash.try_into().unwrap());
+        let root = head.root_hash.try_into().unwrap();
+        sign_by(author, &root, head.sequence + 1, previous, now(), change)
+    }
 }
 
 pub fn code(e: &pb::Error) -> ErrorCode {
@@ -824,6 +844,7 @@ pub fn code(e: &pb::Error) -> ErrorCode {
 
 pub fn found(owner: &Person) -> Signed {
     let change = Change::Found(pb::Found {
+        sealed_own_name: sealed_name(),
         name: "Friends".into(),
         steps: owner.state.signed(),
         ..Default::default()
@@ -842,6 +863,7 @@ pub fn invite(code: &[u8]) -> Change {
 
 pub fn join(person: &Person, code: &[u8]) -> Change {
     Change::Join(pb::Join {
+        sealed_name: sealed_name(),
         invite_code: code.to_vec(),
         steps: person.state.signed(),
         ..Default::default()
@@ -1107,7 +1129,7 @@ pub async fn session_of_device(server: &TestServer, name: &str, device: &PublicK
 pub async fn takes_steps_dated_back(server: &TestServer) -> bool {
     let mut person = Person::at(now() - 3_600);
     let (mut client, _) = Client::login(server, &person).await;
-    person.rename("Before");
+    person.step();
     client.give_steps(person.account()).await.is_ok()
 }
 
@@ -1146,6 +1168,7 @@ impl Client {
 /// The founding entry of a conversation of `kind`.
 pub fn found_conversation(owner: &Person, kind: pb::SpaceKind) -> Signed {
     let change = Change::Found(pb::Found {
+        sealed_own_name: sealed_name(),
         everyone: None,
         names_key_id: Default::default(),
         sealed_name: Default::default(),
@@ -1217,7 +1240,7 @@ pub async fn read_pass(server: &TestServer) -> String {
         .fetch_one(&server.pool)
         .await
         .unwrap();
-    let ended: i64 = sqlx::query_scalar("SELECT number FROM tokens_ended")
+    let ended: i64 = sqlx::query_scalar("SELECT number FROM tokens_ended WHERE id = 1")
         .fetch_one(&server.pool)
         .await
         .unwrap();

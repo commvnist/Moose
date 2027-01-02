@@ -11,6 +11,7 @@ import { laterFor } from "./savedKey";
 import { client } from "./session";
 import { openSettings } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
+import { quietly } from "./ui/Notice";
 import { Renew } from "./renew";
 import { FORGETS_TOLD } from "./shared/storageNames";
 
@@ -59,9 +60,9 @@ function useForgets() {
 }
 
 /// A new recovery key, with the devices as they are by then.
-function MakeNew({ first, onClose }: { first: Screen; onClose: () => void }) {
+function MakeNew({ first, onDone, onClose }: { first: Screen; onDone?: () => void; onClose: () => void }) {
   const { home } = useSyncExternalStore(client.subscribeScreen, client.screen) ?? first;
-  return home && <Renew why="recovery" home={home} onClose={onClose} />;
+  return home && <Renew why="recovery" home={home} onDone={onDone} onClose={onClose} />;
 }
 
 /// Whether the time `at` (Unix ms) has come, also while the app stays open.
@@ -106,16 +107,10 @@ export function RecoveryNotices({ screen }: { screen: Screen }) {
       id: "recovery-key-gone",
       level: "ask",
       name: "Recovery key",
-      text: "This device can't show your recovery key any more. If you never saved it, nobody can make you another: keep your password and account code safe, and stay signed in on a second device.",
+      text: "This device can't show your recovery key any more. If you never saved it, make a new one with your password: it counts after 7 days.",
       actions: [
+        { label: "Make a new one…", dialog: (close) => <MakeNew first={screen} onDone={() => quietly(client.request({ op: "copyEndSeen" }))} onClose={close} /> },
         { label: "OK", run: () => client.request({ op: "copyEndSeen" }) },
-        {
-          label: "Open settings",
-          run: () => {
-            openSettings("keys");
-            return client.request({ op: "copyEndSeen" });
-          },
-        },
       ],
     },
   );

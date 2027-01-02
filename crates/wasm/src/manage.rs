@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, HashMap};
 use moose_core::community::{Community, Subject, decode_entry, invite_named};
 use moose_core::keys::PublicKey;
 use moose_core::permissions::{Overwrite, Permissions};
-use moose_core::recovery::RecoveryKey;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 use serde_json::{Value, json};
@@ -124,10 +123,14 @@ fn automod_rule(v: &Value) -> Result<pb::AutomodRule, JsError> {
 }
 
 /// The community's automod rules as the app edits them, in the form
-/// [`change_of`]'s `setAutomod` takes.
+/// [`change_of`]'s `setAutomod` takes; null where this device can't open them.
 pub fn automod(c: &Community) -> Value {
     use pb::automod_rule::Trigger;
-    c.automod
+    let none = Vec::new();
+    let Some(rules) = (c.automod.as_ref()).or(c.sealed_automod.is_empty().then_some(&none)) else {
+        return Value::Null;
+    };
+    rules
         .iter()
         .map(|r| {
             let mut rule = json!({
@@ -166,17 +169,6 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
     }))
 }
 
-/// The owner's offer of the community to `member`, by the recovery key
-/// typed (`recovery`).
-pub fn offer(c: &Community, action: &Value, now_ms: f64) -> Result<Change, JsError> {
-    let wrong = || JsError::new("That isn't your recovery key.");
-    let recovery = RecoveryKey::parse(&text(action, "recovery")?).map_err(|_| wrong())?;
-    let to = PublicKey::from_bytes(&member(action)?).map_err(crate::err)?;
-    let now = (now_ms / 1000.0) as u64;
-    let offer = c.offer(&recovery, &to, now).ok_or_else(wrong)?;
-    Ok(Change::SetCommunity(offer))
-}
-
 /// The change an app action asks for. Actions: `{kind: "createCategory",
 /// name}`, `{kind: "createChannel", name, voice?, forum?, library?,
 /// category?}`, `{kind:
@@ -190,11 +182,11 @@ pub fn offer(c: &Community, action: &Value, now_ms: f64) -> Result<Change, JsErr
 /// channel | category, role? | member?, allow, deny}`, `{kind: "unban", member}`,
 /// `{kind: "kick" | "ban", member, reason?}`, `{kind: "timeout", member,
 /// until, reason?}`, `{kind: "revokeInvite", invite}` (its id, as
-/// [`invites`] gives it), `{kind: "setNickname", member, nickname}`,
+/// [`invites`] gives it), `{kind: "setName", member, name}`,
 /// `{kind: "rename", name}`, `{kind: "closeJoining"}` (people come in by
-/// invite alone), `{kind: "withdrawOffer"}` (takes back
-/// the offer [`offer`] makes), `{kind: "takeOver", member}` (from the
-/// owner), `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
+/// invite alone), `{kind: "offerCommunity", member}`, `{kind:
+/// "withdrawOffer"}` (takes that back), `{kind: "takeOver", member}` (from the
+/// owner), `{kind: "nameDeputy", member?}` (without one: nobody), `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
 /// "wait" | "approval"}`, `{kind: "setAutomod", rules}` (see [`automod`]),
 /// `{kind: "addBot", card, channels: [{channel, permissions}]}`, `{kind:
 /// "editBot", member, channels}`, `{kind: "removeBot", member}`.
@@ -324,10 +316,10 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "revokeInvite" => Change::RevokeInvite(pb::RevokeInvite {
             code_hash: crate::unb64(&text(action, "invite")?).map_err(|_| bad("invite"))?,
         }),
-        "setNickname" => Change::SetNickname(pb::SetNickname {
+        "setName" => Change::SetNickname(pb::SetNickname {
             sealed_nickname: Default::default(),
             member: member(action)?,
-            nickname: text(action, "nickname")?,
+            nickname: text(action, "name")?,
         }),
         "setVerification" => Change::SetCommunity(pb::SetCommunity {
             verification_level: Some(match text(action, "level")?.as_str() {
@@ -362,6 +354,16 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "closeJoining" => Change::SetCommunity(pb::SetCommunity {
             join_policy: Some(pb::JoinPolicy::InviteOnly as i32),
             ..Default::default()
+        }),
+        "offerCommunity" => {
+            let to = PublicKey::from_bytes(&member(action)?).map_err(crate::err)?;
+            moose_core::community::offer_to(&to)
+        }
+        "nameDeputy" => Change::Deputy(pb::NameDeputy {
+            member: match action["member"].is_null() {
+                true => vec![],
+                false => member(action)?,
+            },
         }),
         "withdrawOffer" => Change::SetCommunity(pb::SetCommunity {
             offer_to: Some(vec![]),
@@ -580,7 +582,7 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::Ban(c) => ("banned", Some(c.member.clone())),
                 Change::Unban(c) => ("unbanned", Some(c.member.clone())),
                 Change::Timeout(c) => ("timed out", Some(c.member.clone())),
-                Change::SetNickname(c) => ("changed the nickname of", Some(c.member.clone())),
+                Change::SetNickname(c) => ("changed the name of", Some(c.member.clone())),
                 Change::DeleteMessage(_) => ("deleted a message", None),
                 Change::Account(c) => ("changed the account of", Some(c.account.clone())),
                 // No log takes one.
@@ -588,6 +590,8 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                     ("changed the community's server", None)
                 }
                 Change::TakeOver(c) => ("took over the community from", Some(c.from.clone())),
+                Change::Deputy(c) if c.member.is_empty() => ("named no deputy any more", None),
+                Change::Deputy(c) => ("named as their deputy", Some(c.member.clone())),
                 Change::NewBeginning(_) => ("started over", None),
             };
             let mut v = json!({

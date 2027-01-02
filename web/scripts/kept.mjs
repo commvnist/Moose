@@ -13,15 +13,15 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 /// these, wherever they stand. Adding a use adds its line here.
 const PROTOCOL = [
   // Signatures (crates/crypto/src/keys.rs).
-  ..."login-challenge,community-entry,attestation,vouch,message,inbox-item,server-card,call-ask,call-setup,invite-proof,report-key,bot-card,device-sign-in,notice-answer,hand-over,safety-number,device-details,member-status"
+  ..."login-challenge,community-entry,attestation,vouch,message,inbox-item,server-card,call-ask,call-setup,invite-proof,report-key,bot-card,device-sign-in,notice-answer,safety-number,device-details,member-status"
     // An account's steps, its ways and its vault's id (crates/identity/src/chain.rs, ways.rs).
-    .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,way password,vault-id")
+    .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,line-space,way password,vault-id")
     // A renewed account's secrets and the vault key sealed to its devices (crates/identity/src/secrets.rs).
     .concat(",vault-renewed,vault-wrap device,account seal")
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
     .concat(",vault-wrap password,vault-piece,account-code,vault-wrap recovery,recovery sign")
     .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive")
-    .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name older-key,name status,name tag")
+    .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name automod,name reason,name older-key,name status,name tag")
     .concat(",bot command,invite code key,report seal,report,send-token,shared-pass,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id,allowances")
     // Giving frame keys in a call (crates/e2ee/src/call_keys.rs).
     .concat(",call-setup\\0,call-key")
@@ -37,13 +37,13 @@ const PROTOCOL = [
 /// holds it: the text must stand there as it is.
 const KEPT = {
   // Between servers, and between app and server.
-  "crates/server/src/lib.rs": ["account/{id}", "profile/{name}", "id/{name}", "server"]
+  "crates/server/src/lib.rs": ["account/{id}", "profile/{id}", "server"]
     .map((path) => `"/.well-known/moose/${path}"`),
   "crates/bot/src/lib.rs": [`"x-moose-signature"`],
   "crates/crypto/src/keys.rs": [`"moose-verify:1:"`],
   "crates/proto/src/lib.rs": [`moose.v1`],
   "web/src/worker/profiles.ts": [`/.well-known/moose/profile/`],
-  "web/src/worker/hub.ts": [`"id" | "account" | "profile"`],
+  "web/src/worker/hub.ts": [`"account" | "profile"`],
   // In the account's vault, which every device of it reads.
   "web/src/worker/renewal.ts": [`secrets: JSON.stringify(own)`, `"last-renewal": JSON.stringify(last)`],
   "web/src/worker.ts": ["server", "${what}/"]

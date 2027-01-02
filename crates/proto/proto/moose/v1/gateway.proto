@@ -11,6 +11,19 @@ syntax = "proto3";
 // A connection that sends nothing for 120 seconds is closed. Clients keep
 // it open with a WebSocket ping, or (browsers, which cannot send pings) a
 // GetHead, every 60 seconds.
+//
+// Beside it a device may have a line: a WebSocket at wss://{server}/v1/line
+// that says no account, neither when it opens nor later. What it may do it
+// shows by a pass that names nobody, and by the keys it has in each space.
+//
+// 1. The client sends OpenLine, with a pass. Until then nothing else is
+//    accepted.
+// 2. The server answers with LineOpen. Then the client opens spaces with
+//    OpenSpaces, and requests and events flow as on the other connection.
+// 3. After LineOld the client shows a new pass with OpenLine.
+//
+// A line reads no cookie, no Authorization and no query, and is kept open as
+// the other connection is.
 package moose.v1;
 
 import "moose/v1/signed.proto";
@@ -74,6 +87,8 @@ message ClientFrame {
     GetLost get_lost = 141;
     GetSteps get_steps = 150;
     GiveSteps give_steps = 151;
+    OpenLine open_line = 160;
+    OpenSpaces open_spaces = 161;
   }
   reserved 80;
 }
@@ -85,6 +100,8 @@ message ServerFrame {
     Challenge challenge = 1;
     Response response = 2;
     Event event = 3;
+    LineOld line_old = 10;
+    SpaceClosed space_closed = 11;
   }
   uint64 space = 4; // the space the reply or event is about
 }
@@ -126,6 +143,81 @@ enum Hidden {
 message LoginChallenge {
   bytes nonce = 1;
   string server_name = 2;
+}
+
+// On a line alone, in space 0: opens it, or keeps it open once LineOld came or
+// the hour of its pass is ending. `pass` holds one token of class LINE. One
+// pass opens one line: shown on another, the line that had it is closed.
+// STALE_TOKEN where it ended, NOT_PERMITTED where it is no such pass. Answered
+// with LineOpen.
+message OpenLine {
+  TokenPayment pass = 1;
+}
+
+message LineOpen {
+  // 32 random bytes, the same for as long as the line lives: what its client
+  // signs for each space (LineSpace).
+  bytes challenge = 1;
+  string server_name = 2; // the server's domain, as clients address it
+  // In how many seconds from now the pass is good no more, unless passes are
+  // ended before.
+  uint32 good_for = 3;
+}
+
+// The line's pass is good no more: its hour is over, or passes were ended
+// (LinesEnded). From here on the server tells nothing on the line and answers
+// STALE_TOKEN, until OpenLine brings a new one. What happened meanwhile isn't
+// kept: the client asks from the last it has, as on a new connection. A line
+// that shows none within a minute is closed.
+message LineOld {}
+
+// On a line alone, in space 0: opens conversations, at most 200 at once and
+// 1,000 in all. A line has each open once; opened again, as with another key,
+// that takes the place of the one before.
+message OpenSpaces {
+  repeated OpenedBy spaces = 1;
+}
+
+message OpenedBy {
+  uint64 space = 1;
+  bytes member = 2;     // who this is in the space, as its log names them
+  bytes device_key = 3; // one of their devices there
+  Signed signature = 4; // of LineSpace, by that key
+}
+
+// What a device's key signs to open a space on a line.
+message LineSpace {
+  bytes challenge = 1;    // LineOpen.challenge
+  string server_name = 2; // LineOpen.server_name
+  uint64 space = 3;
+  bytes member = 4;
+}
+
+// In the order asked for.
+message SpacesOpened {
+  repeated SpaceOpened spaces = 1;
+}
+
+message SpaceOpened {
+  uint64 space = 1;
+  oneof result {
+    Ready ready = 2;
+    // NOT_FOUND where there is no such space, or it doesn't list the key as
+    // that member's: nobody learns which.
+    Error error = 3;
+  }
+}
+
+// The space the frame names isn't open on this line any more.
+message SpaceClosed {
+  Why why = 1;
+
+  enum Why {
+    WHY_UNSPECIFIED = 0;
+    WHY_TAKEN = 1;  // the same key opened it on a newer line
+    WHY_GONE = 2;   // it doesn't list the key any more, or is gone
+    WHY_ANEW = 3;   // the key's packages there were dropped: open it again
+  }
 }
 
 message Ready {
@@ -174,6 +266,8 @@ message Ready {
   // (GetSteps), or gives those the server lacks (GiveSteps).
   uint32 account_number = 33;
   bytes account_head = 34;
+  // At the sign-in alone: LinesEnded.number as it is now.
+  uint64 lines_ended = 50;
 }
 
 // A message numbered after `after`, up to and with `through`, is no longer on
@@ -810,6 +904,14 @@ message TokensEnded {
   uint64 number = 1;
 }
 
+// Space 0, to everybody signed in: passes for lines and the other tokens of an
+// account (GetSendTokens) from before are void, since an account was suspended
+// or deleted or a device taken off. `number` is what they name from now on. It
+// rises at most 24 times a day.
+message LinesEnded {
+  uint64 number = 1;
+}
+
 // To the devices that may commit to `group`: `device`, which the log
 // entitles to it, asks to be added anew. They take turns as after a
 // GroupBehind with this `head_sequence` and `ranked`. A device added anew in
@@ -903,6 +1005,8 @@ message Response {
     SetOpened set_opened = 130;
     Sets sets = 131;
     Account account = 150;
+    LineOpen line_open = 160;
+    SpacesOpened spaces_opened = 161;
   }
   reserved 80;
 }
@@ -942,13 +1046,27 @@ message Response {
 // devices may read the history of.
 // A server from before 0.14 answers MALFORMED to a request that asks for
 // either of those two, whatever else it asks for.
+//
+// Those of classes from 13 on are the account's, for no space and no channel:
+// what they pay for is done on a line or with no connection, by who the server
+// doesn't know. Anybody with an account here gets them in space 0, member of
+// the community or not, but for bots. One request asks for these alone or for
+// others alone. They end as LinesEnded says, and by nothing in the log:
+// `rights` is 0 in the answer and `ended` is the number of LinesEnded.
+//   13 LINE: a pass to open one line with; one to a batch, 32 in an hour
+//   14 TALK: a text in a conversation; 600 in an hour, 200 for who is new
+//   15 BEGIN: starting a conversation; 20 in a day
+//   16 INBOX: an item to somebody's inbox; 20 in a day
+//   17 WAKE: having devices woken; as many as SEND and TALK together
+//   18 READ_TALK: a pass for files of conversations
 message GetSendTokens {
   repeated TokenBatch batches = 1;
 }
 
 message TokenBatch {
   // 1 SEND, 2 SEND_FILES, 3 CONTROL, 4 UPLOAD, 5 MENTION, 6 MENTION_ALL,
-  // 7 READ, 8 READ_OLDER
+  // 7 READ, 8 READ_OLDER, 13 LINE, 14 TALK, 15 BEGIN, 16 INBOX, 17 WAKE,
+  // 18 READ_TALK
   uint32 class = 1;
   uint64 channel = 2;          // 0 for UPLOAD and MENTION, and for READ in a conversation
   repeated bytes blinded = 3;  // POPRF blinded elements, 32 bytes each
@@ -1163,6 +1281,7 @@ message Event {
     LostGiven lost_given = 140;
     // To everybody who shares a space with the account: its newest steps.
     Account account_steps = 150;
+    LinesEnded lines_ended = 160;
   }
   reserved 80;
 }

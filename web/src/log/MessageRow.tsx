@@ -32,6 +32,7 @@ import { EditBox } from "./EditBox";
 import { Attached, FileCard } from "./Files";
 import type { FileRef } from "./opened";
 import { Poll } from "./Poll";
+import { markOf } from "../shared/names";
 
 /// What a member may do with a message, as bits.
 export const MAY = { react: 1, reply: 2, thread: 4, edit: 8, pin: 16, report: 32, remove: 64, person: 128, own: 256, here: 512, block: 1024 } as const;
@@ -86,9 +87,8 @@ export interface RowProps {
   shown: Shown;
   /// The sender's name as shown.
   name: string;
-  /// The sender's address, whose profile picture shows.
-  address?: string;
-  /// Another member's name looks like the sender's: the address shows.
+  /// Another member's name looks like the sender's: the start of
+  /// their account's id shows.
   alike?: boolean;
   /// Marks a message a bot sent, or one from someone
   /// no longer here.
@@ -235,10 +235,10 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
         <span className="gutter">{when}</span>
       ) : who ? (
         <button type="button" tabIndex={-1} className="plain-button" onClick={who} aria-hidden="true">
-          <Avatar name={name} of={props.address} />
+          <Avatar name={name} of={message.sender} />
         </button>
       ) : (
-        <Avatar name={name} of={props.address} />
+        <Avatar name={name} of={message.sender} />
       )}
       <div className="body">
         {shown.replied !== undefined && <RepliedTo replied={shown.replied} name={props.repliedName ?? ""} onGo={actions.jump} />}
@@ -257,7 +257,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
                 {name}
               </strong>
             )}
-            {props.alike && <small className="muted author-address">{props.address}</small>}
+            {props.alike && <small className="muted author-mark">{markOf(message.sender)}</small>}
             {mark === "bot" && <span className="badge">Bot</span>}
             {mark === "former" && <small className="muted">no longer here</small>}
             {when}
@@ -441,7 +441,7 @@ export function NotSent({
 
 /// What can be done with a message: shown on the row pointed at, tapped or
 /// reached with the keyboard, and made only then.
-function RowTools({ k, shown, name, address, may, pinned, actions, open }: RowProps & { open?: "react" | "delete" }) {
+function RowTools({ k, shown, name, may, pinned, actions, open }: RowProps & { open?: "react" | "delete" }) {
   const message = shown.message;
   const [picking, setPicking] = useState(open === "react");
   const [deleting, setDeleting] = useState(open === "delete");
@@ -514,7 +514,7 @@ function RowTools({ k, shown, name, address, may, pinned, actions, open }: RowPr
         <BlockButton
           className="icon-button small message-action"
           tabIndex={-1}
-          person={{ identity: message.sender, name, address }}
+          person={{ identity: message.sender, name }}
         />
       )}
       {removal && (

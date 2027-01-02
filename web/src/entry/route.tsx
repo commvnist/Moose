@@ -2,14 +2,14 @@
 
 import { openedLink } from "../friendLinks";
 import { arrivedWith, openedAt } from "../arrive";
-import { behindDoor, parseFriendLink, serverName } from "../shared/links";
+import { behindDoor, parseFriendLink } from "../shared/links";
 
 export type Route =
   | { page: "claim"; token: string }
   | { page: "invite"; code: string }
   | { page: "link"; link: string }
   /// A friend link of somebody at home here.
-  | { page: "friend"; link: string; address: string }
+  | { page: "friend"; link: string; name: string }
   | { page: "home" };
 
 export function route(): Route {
@@ -22,7 +22,7 @@ export function route(): Route {
   if (friend) {
     const link = arrivedWith ? behindDoor(href, arrivedWith) : href;
     openedLink.text = link;
-    return { page: "friend", link, address: `${friend.name}@${serverName(friend.host)}` };
+    return { page: "friend", link, name: friend.name };
   }
   return { page: "home" };
 }

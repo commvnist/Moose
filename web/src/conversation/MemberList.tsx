@@ -9,7 +9,6 @@ import {
   useState,
 } from "react";
 import { useBlocked } from "../Blocking";
-import { shownName } from "../shared/names";
 import { profiles } from "../session";
 import { ErrorBoundary } from "../ErrorBoundary";
 import { Avatar } from "../ui/Avatar";
@@ -23,6 +22,7 @@ import { Grouped } from "../memberGroups";
 import { AT_FIRST, Run, useTogether } from "../ui/LongList";
 import type { Channel, Contacts, Member, Screen } from "../shared/protocol";
 import { label } from "../memberLabel";
+import { markOf } from "../shared/names";
 
 /// Whether styles.css shows the members beside the conversation, and the ref
 /// of where. Without room for them, their list isn't made: they may be
@@ -58,7 +58,7 @@ export const MemberList = memo(function MemberList({
   onPick: (id: string) => void;
 }) {
   const own = ownState(useOwnStatus());
-  const { members, roles } = community;
+  const { members, roles, deputy } = community;
   const viewers = channel?.viewers;
   // Another channel with viewers of its own is another list, begun anew.
   const list = viewers ? channel.id : null;
@@ -77,11 +77,11 @@ export const MemberList = memo(function MemberList({
   const together = useTogether(list);
   const row = useCallback(
     (m: Member, near: boolean) => (
-      <ErrorBoundary what="a member" reset={m} fallback={() => <p className="fine">{String(shownName(m))}</p>}>
-        <MemberRow member={m} far={!near} here={here(m)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
+      <ErrorBoundary what="a member" reset={m} fallback={() => <p className="fine">{String(m.name)}</p>}>
+        <MemberRow member={m} far={!near} here={here(m)} me={me} contacts={contacts} blocked={blocked.has(m.id)} deputy={m.id === deputy} onPick={onPick} />
       </ErrorBoundary>
     ),
-    [here, me, contacts, blocked, onPick],
+    [here, me, contacts, blocked, deputy, onPick],
   );
   let before = 0;
   return (
@@ -120,6 +120,7 @@ const MemberRow = memo(function MemberRow({
   me,
   contacts,
   blocked,
+  deputy,
   onPick,
 }: {
   member: Member;
@@ -128,12 +129,13 @@ const MemberRow = memo(function MemberRow({
   me: string | undefined;
   contacts: Contacts;
   blocked: boolean;
+  deputy: boolean;
   onPick: (id: string) => void;
 }) {
   return (
-    <button data-member={m.id} className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
+    <button data-member={m.id} className={here ? "member" : "member offline"} title={markOf(m.id)} onClick={() => onPick(m.id)}>
       {far ? (
-        inWords(m, contacts.verified.includes(m.id), blocked)
+        inWords(m, contacts.verified.includes(m.id), blocked, deputy)
       ) : (
         <>
           <MemberName member={m} me={me} />
@@ -144,6 +146,11 @@ const MemberRow = memo(function MemberRow({
               owner
             </span>
           )}
+          {deputy && (
+            <span className="badge" title="The owner's deputy">
+              deputy
+            </span>
+          )}
         </>
       )}
     </button>
@@ -151,10 +158,10 @@ const MemberRow = memo(function MemberRow({
 });
 
 /// A member as a screen reader says them.
-function inWords(m: Member, verified: boolean, blocked: boolean): string {
+function inWords(m: Member, verified: boolean, blocked: boolean, deputy: boolean): string {
   const state = stateOf(m);
   const away = (state === "away" || state === "dnd") && STATE_NAMES[state];
-  return [shownName(m), away, m.alike && m.address, verified && "verified", blocked && "blocked", m.owner && "owner"].filter(Boolean).join(", ");
+  return [m.name, away, m.alike && markOf(m.id), verified && "verified", blocked && "blocked", m.owner && "owner", deputy && "deputy"].filter(Boolean).join(", ");
 }
 
 /// A member's picture with their state, and their name, with their status
@@ -164,11 +171,11 @@ function MemberName({ member, me }: { member: Member; me: string | undefined }) 
   const line = useLine(member);
   return (
     <>
-      <Avatar name={shownName(member)} of={member.address} mark={state} />
+      <Avatar name={member.name} of={member.id} mark={state} />
       <span className="member-text">
-        <span className="member-name">{shownName(member)}</span>
+        <span className="member-name">{member.name}</span>
         {(state === "away" || state === "dnd") && <span className="visually-hidden">, {STATE_NAMES[state]}</span>}
-        {member.alike && <small className="member-status">{member.address}</small>}
+        {member.alike && <small className="member-status">{markOf(member.id)}</small>}
         <StatusLine line={line} />
       </span>
     </>
@@ -177,18 +184,16 @@ function MemberName({ member, me }: { member: Member; me: string | undefined }) 
 
 export function Me({ screen, members }: { screen: Screen; members: Map<string, Member> }) {
   const me = screen.view ? members.get(screen.view.me) : undefined;
-  // The address this device goes by: a log can name another, which the
-  // person is asked about first.
-  return me ? <Foot name={label(me)} address={screen.home?.address ?? me.address} /> : null;
+  return me ? <Foot name={label(me)} id={me.id} /> : null;
 }
 
 /// A member's picture, status line and description, atop their card.
 export function MemberProfile({ member, me }: { member: Member; me: string | undefined }) {
-  const shown = useProfile(profiles, member.address);
+  const shown = useProfile(profiles, member.id);
   const line = useLine(member);
   return (
     <div className="profile-head">
-      <Avatar name={label(member)} of={member.address} size="large" mark={useStateOf(member, me)} />
+      <Avatar name={label(member)} of={member.id} size="large" mark={useStateOf(member, me)} />
       <ProfileDetails shown={shown} line={line && <StatusWords line={line} />} />
     </div>
   );

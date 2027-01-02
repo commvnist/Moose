@@ -8,7 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::unanswered::{Unanswered, told, ways};
 use common::*;
-use moose_core::inbox::{Kind, open_item, sign_item};
+use moose_core::inbox::{Kind, SEALED_BYTES, open_item, sign_item};
 use serde_json::{Value, json};
 
 struct Http {
@@ -62,14 +62,22 @@ impl Http {
         account_of_chain(&self.pool, &item.sender).await;
     }
 
+    /// Where items are posted for whoever signs in as `name`.
+    async fn inbox_of(&self, name: &str) -> String {
+        let id: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await
+                .unwrap();
+        let id = id.map_or_else(|| name.to_owned(), |id| B64.encode(id));
+        self.url(&format!("/v1/inbox/{id}"))
+    }
+
     async fn post_as_it_is(&self, name: &str, item: &Signed) -> Reply {
         let body = json!({ "item": B64.encode(item.encode_to_vec()) });
-        self.send(
-            self.client
-                .post(self.url(&format!("/v1/inbox/{name}")))
-                .json(&body),
-        )
-        .await
+        self.send(self.client.post(self.inbox_of(name).await).json(&body))
+            .await
     }
 
     /// As [`Http::post_item`], as a trusted proxy forwards it for `from`.
@@ -78,7 +86,7 @@ impl Http {
         let body = json!({ "item": B64.encode(item.encode_to_vec()) });
         self.send(
             self.client
-                .post(self.url(&format!("/v1/inbox/{name}")))
+                .post(self.inbox_of(name).await)
                 .header("x-forwarded-for", from)
                 .json(&body),
         )
@@ -145,6 +153,11 @@ impl std::ops::Deref for Item {
     }
 }
 
+/// What an item tells its recipient alone, which the server can't open.
+fn sealed() -> Vec<u8> {
+    vec![7; SEALED_BYTES]
+}
+
 /// An item from `sender` to `recipient`, sent at `sent_at`.
 /// Item `id` of `sender`: as the apps' random ids, no two senders'
 /// items share an id.
@@ -152,7 +165,14 @@ fn item_at(sender: &Person, recipient: &Person, id: u8, sent_at: u64, kind: Kind
     let mut item_id = [id; 16];
     item_id[..8].copy_from_slice(&sender.id().as_bytes()[..8]);
     Item {
-        signed: sign_item(sender.signer(), item_id, recipient.id(), sent_at, kind),
+        signed: sign_item(
+            sender.signer(),
+            item_id,
+            recipient.id(),
+            sent_at,
+            kind,
+            sealed(),
+        ),
         sender: sender.state.clone(),
     }
 }
@@ -171,7 +191,6 @@ fn invite(sender: &Person, recipient: &Person, id: u8) -> Item {
         root: [1; 32],
         invite_code: vec![2; 16],
         kind: pb::SpaceKind::Direct,
-        name: "Alice".into(),
     };
     item_at(sender, recipient, id, now(), kind)
 }
@@ -228,10 +247,9 @@ async fn a_request_is_kept_once_however_often_retried_and_its_recipient_told() {
     assert_eq!(again.status, 204);
     told(&mut bob_client, changed, "the item that still waits").await;
 
-    // A retry, signed again later, is the same item. The name's case is
-    // not significant.
+    // A retry, signed again later, is the same item.
     let retry = item_at(&alice, &bob, 1, now() + 1, Kind::FriendRequest);
-    assert_eq!(http.post_item("Bob", &retry).await.status, 204);
+    assert_eq!(http.post_item("bob", &retry).await.status, 204);
     assert_eq!(http.inbox(&bob_token).await.len(), 1);
 
     let path = format!("/v1/inbox/{}", waiting[0].0);
@@ -268,7 +286,7 @@ async fn an_item_of_a_device_its_account_took_off_is_refused() {
     let phone = alice.another_device();
     let item = |id: u8, by: &Person| {
         let kind = Kind::FriendRequest;
-        sign_item(by.signer(), [id; 16], bob.id(), now(), kind)
+        sign_item(by.signer(), [id; 16], bob.id(), now(), kind, sealed())
     };
     Client::login(&server, &alice).await;
     let taken = http.post_as_it_is("bob", &item(1, &phone)).await;
@@ -320,7 +338,7 @@ async fn an_item_is_refused_unless_signed_by_its_sender_for_this_account_and_rec
     let reply = http.post_item("nobody", &request(&alice, &bob, 3)).await;
     assert_eq!((reply.status, reply.code()), (404, "NOT_FOUND"));
     let reply = http
-        .post_item("not a name!", &request(&alice, &bob, 3))
+        .post_item(&B64.encode(carol.id().to_vec()), &request(&alice, &bob, 3))
         .await;
     assert_eq!((reply.status, reply.code()), (404, "NOT_FOUND"));
 

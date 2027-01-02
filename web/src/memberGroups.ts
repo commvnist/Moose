@@ -7,7 +7,6 @@ import { useMemo } from "react";
 import { same } from "./shared/changes";
 import type { Channel, Member, Role } from "./shared/protocol";
 import { newStood, put, putIn, runAt, runsOf, type RunOf, type Stood } from "./ui/runs";
-import { shownName } from "./shared/names";
 
 export interface MemberGroup {
   key: string;
@@ -30,7 +29,7 @@ const FEW = 40;
 
 /// By name, as people read names; one for all, since making one takes long.
 const names = new Intl.Collator();
-const byName = (a: Member, b: Member) => Number(b.owner) - Number(a.owner) || names.compare(shownName(a), shownName(b));
+const byName = (a: Member, b: Member) => Number(b.owner) - Number(a.owner) || names.compare(a.name, b.name);
 const idOf = (m: Member) => m.id;
 
 export class Grouped {

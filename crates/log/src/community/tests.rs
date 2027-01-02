@@ -3,11 +3,14 @@ use moose_proto::encoding::{WireType, encode_key, encode_varint};
 
 mod accounts;
 mod beginning;
+mod grave;
 mod parted;
 mod shadows;
 mod signers;
 
+use crate::names::MAX_AUTOMOD_BYTES;
 use crate::testing::*;
+use moose_identity::recovery::RecoveryKey;
 
 fn role(name: &str, permissions: Permissions) -> PbChange {
     PbChange::CreateRole(pb::CreateRole {
@@ -37,10 +40,9 @@ fn account(who: &Person, steps: Vec<Signed>) -> PbChange {
 
 /// `person` as they sign by `device`.
 fn on(person: &Person, device: &SigningKey) -> Person {
-    Person {
-        device: SigningKey::from_seed(&device.to_seed()),
-        ..person.clone()
-    }
+    let mut them = person.clone();
+    them.device = SigningKey::from_seed(&device.to_seed());
+    them
 }
 
 fn category(name: &str) -> PbChange {
@@ -195,7 +197,7 @@ fn an_entry_signed_by_someone_other_than_its_author_is_refused() {
 }
 
 #[test]
-fn an_entry_with_a_second_signature_is_refused() {
+fn an_entry_whose_second_signature_nobody_answers_for_is_refused() {
     let owner = Person::new();
     let mut log = Log::found(&owner);
     let signed = log.next(owner.signer(), channel("general", 0));
@@ -477,6 +479,7 @@ fn a_join_must_carry_the_joiners_own_chain() {
         PbChange::Join(pb::Join {
             invite_code: b"code".to_vec(),
             steps,
+            sealed_name: sealed_name(),
             ..Default::default()
         })
     };
@@ -953,18 +956,83 @@ fn entries_that_change_nothing_are_refused() {
         log.try_by(&owner, set_roles(&alice, &[])),
         Err(EntryError::Invalid(_))
     ));
-    let nickname = || {
-        PbChange::SetNickname(pb::SetNickname {
-            sealed_nickname: Default::default(),
-            member: alice.id().to_vec(),
-            nickname: "Al".into(),
-        })
-    };
-    log.by(&owner, nickname());
+    log.by(&owner, called(&alice, PLACEHOLDER, 1));
     assert!(matches!(
-        log.try_by(&owner, nickname()),
+        log.try_by(&owner, called(&alice, PLACEHOLDER, 1)),
         Err(EntryError::Invalid(_))
     ));
+    // Another name, or the same beside the other placeholder.
+    log.by(&owner, called(&alice, PLACEHOLDER, 2));
+    log.by(&owner, called(&alice, OTHER_PLACEHOLDER, 2));
+}
+
+/// Gives `who` another name, sealed as so many bytes `n`.
+fn called(who: &Person, placeholder: &str, n: u8) -> PbChange {
+    PbChange::SetNickname(pb::SetNickname {
+        member: who.id().to_vec(),
+        nickname: placeholder.into(),
+        sealed_nickname: vec![n; SEALED_OWN_NAME],
+    })
+}
+
+#[test]
+fn join_without_sealed_name_is_refused() {
+    let (owner, alice) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.by(&owner, invite(b"open", 0, 0));
+    let joins = |sealed: Vec<u8>| {
+        let PbChange::Join(join) = join(&alice, b"open") else {
+            unreachable!()
+        };
+        PbChange::Join(pb::Join {
+            sealed_name: sealed,
+            ..join
+        })
+    };
+    for (length, taken) in [
+        (0, false),
+        (SEALED_OWN_NAME - 1, false),
+        (SEALED_OWN_NAME, true),
+        (SEALED_OWN_NAME + 1, false),
+    ] {
+        let entry = log.next(alice.signer(), joins(vec![3; length]));
+        assert_eq!(log.state.check_new(&entry).is_ok(), taken, "{length}");
+    }
+    log.by(&alice, joins(vec![3; SEALED_OWN_NAME]));
+    let called_now = |log: &Log| log.state.members[&alice.id()].sealed_nickname.clone();
+    assert_eq!(called_now(&log), [3; SEALED_OWN_NAME]);
+
+    // Nor is it taken away later, or put beside one in clear.
+    for (plain, sealed, taken) in [
+        (PLACEHOLDER, vec![], false),
+        ("Alice", vec![], false),
+        ("Alice", vec![4; SEALED_OWN_NAME], false),
+        (PLACEHOLDER, vec![4; SEALED_OWN_NAME], true),
+    ] {
+        let change = PbChange::SetNickname(pb::SetNickname {
+            member: alice.id().to_vec(),
+            nickname: plain.into(),
+            sealed_nickname: sealed,
+        });
+        let entry = log.next(alice.signer(), change);
+        assert_eq!(log.state.check_new(&entry).is_ok(), taken, "{plain}");
+        // An app judges what it is about to seal all the same.
+        assert_eq!(log.state.check_meant(&entry), Ok(()));
+    }
+    log.by(&owner, called(&alice, PLACEHOLDER, 4));
+    assert_eq!(called_now(&log), [4; SEALED_OWN_NAME]);
+
+    // Whoever founds a community has one too.
+    for (sealed, taken) in [(vec![], false), (sealed_name(), true)] {
+        let found = PbChange::Found(pb::Found {
+            name: "New".into(),
+            steps: owner.state.signed(),
+            sealed_own_name: sealed,
+            ..Default::default()
+        });
+        let entry = sign_entry(owner.signer(), 0, None, 1000, found);
+        assert_eq!(Community::check_founding(&entry).is_ok(), taken);
+    }
 }
 
 /// Every entry a non-owner can sign that changes roles or overwrites, tried
@@ -1199,8 +1267,6 @@ fn a_communitys_owner_still_cannot_leave() {
     );
 }
 
-/// The offer of the community as `log` stands to `to`, by the recovery key
-/// of `owner`.
 fn take_back() -> PbChange {
     PbChange::SetCommunity(pb::SetCommunity {
         offer_to: Some(vec![]),
@@ -1218,7 +1284,7 @@ fn a_community_changes_hands_once_the_member_offered_it_accepts() {
         .by(&owner, role("Helper", Permissions::KICK_MEMBERS))
         .sequence;
     log.by(&owner, set_roles(&owner, &[helper]));
-    log.by(&owner, offer(&log, &owner, bob.id()));
+    log.by(&owner, offer(bob.id()));
     assert_eq!(log.state.owner, owner.id(), "an offer alone moves nothing");
     log.try_by(&carol, take_over(&owner)).unwrap_err();
     log.by(&bob, take_over(&owner));
@@ -1237,7 +1303,7 @@ fn a_community_changes_hands_once_the_member_offered_it_accepts() {
     // Bob alone can give it back.
     log.try_by(&owner, take_over(&bob)).unwrap_err();
     let mut back = log.clone();
-    back.by(&bob, offer(&back, &bob, owner.id()));
+    back.by(&bob, offer(owner.id()));
     back.by(&owner, take_over(&bob));
     assert_eq!(back.state.owner, owner.id());
     log.by(&owner, PbChange::Leave(pb::Leave {}));
@@ -1250,7 +1316,7 @@ fn an_offer_of_the_community_ends_with_what_it_rested_on() {
     let mut log = Log::found(&owner);
     log.admit(&owner, &bob);
     log.by(&owner, invite(b"again", 0, 0));
-    log.by(&owner, offer(&log, &owner, bob.id()));
+    log.by(&owner, offer(bob.id()));
     let accepts = |mut log: Log| log.try_by(&bob, take_over(&owner)).is_ok();
     assert!(accepts(log.clone()));
 
@@ -1272,39 +1338,30 @@ fn an_offer_of_the_community_ends_with_what_it_rested_on() {
     let mut gone = log.clone();
     gone.by(&owner, kick(&bob));
     assert_eq!(gone.state.offered_to, None);
-    // One made by a recovery key that the owner has replaced since is none,
-    // nor is one by a key that still waits for its day.
+    // It stands as long as what approved it is the owner's password or recovery
+    // key, and a new one that waits for its day replaces none yet.
     let (old, new) = (owner.clone(), RecoveryKey::generate());
-    for way in [
-        old.recovery.signing_key(),
-        SigningKey::from_seed(&owner.password.to_seed()),
+    let recovery = old.recovery.signing_key();
+    for (approved_by, renewed_by, stands) in [
+        (&old.password, &old.password, false),
+        (&old.password, &recovery, false),
+        (&recovery, &old.password, true),
+        (&recovery, &recovery, false),
     ] {
         let mut log = log.clone();
         log.by(&owner, take_back());
-        let early = offer(&log, &old, bob.id());
-        let waits = owner.state.which_way(&way.public(), 1) == Some(WayKind::Password);
+        log.try_with(&owner, Some(approved_by), offer(bob.id()))
+            .unwrap();
         let mut later = owner.clone();
         later.at = log.time;
-        let step = later.renew_by(&way, |draft| draft.recovery(&new.signing_key()));
-        let mut open = log.clone();
-        open.by(&owner, early.clone());
-        open.by(&owner, account(&later, vec![step.clone()]));
-        // One that is open ends with the key that signed it.
-        assert_eq!(open.state.offered_to, waits.then(|| bob.id()));
+        let step = later.renew_by(renewed_by, |draft| draft.recovery(&new.signing_key()));
         log.by(&owner, account(&later, vec![step]));
-        later.recovery = RecoveryKey::parse(&new.to_display()).unwrap();
-        let counts = |log: &Log, who: &Person| {
-            log.state
-                .offer(&who.recovery, &bob.id(), log.time)
-                .is_some()
-        };
-        assert_eq!((counts(&log, &old), counts(&log, &later)), (waits, !waits));
-        let entry = log.next(later.signer(), early.clone());
-        assert_eq!(log.state.check_new(&entry).is_ok(), waits);
+        assert_eq!(log.state.offered_to, stands.then(|| bob.id()));
+        assert_eq!(accepts(log.clone()), stands);
         log.time += moose_identity::chain::WAIT;
-        assert_eq!((counts(&log, &old), counts(&log, &later)), (false, true));
-        let late = log.next(later.signer(), early);
-        assert!(log.state.check_new(&late).is_err());
+        assert!(!accepts(log.clone()), "the new recovery key counts now");
+        let again = log.try_with(&later, Some(approved_by), offer(bob.id()));
+        assert_eq!(again.map(|_| ()), Err(EntryError::NotAWay));
     }
 }
 
@@ -1323,62 +1380,25 @@ fn only_the_owner_offers_the_community_and_only_to_someone_who_could_act_as_its_
     log.by(&owner, time_out(&bob, log.time + 1000));
 
     let stranger = Person::new().id();
-    let to_admin = offer(&log, &owner, admin.id());
-    let to = |who| offer(&log, &owner, who);
+    let to_admin = offer(admin.id());
     let refused = [
         (admin.signer(), to_admin.clone()),
-        (owner.signer(), to(bob.id())),
-        (owner.signer(), to(bot.person.id())),
-        (owner.signer(), to(owner.id())),
-        (owner.signer(), to(stranger)),
+        (owner.signer(), offer(bob.id())),
+        (owner.signer(), offer(bot.person.id())),
+        (owner.signer(), offer(owner.id())),
+        (owner.signer(), offer(stranger)),
     ];
     for (author, change) in refused {
         let entry = log.next(author, change);
         assert!(log.state.check_new(&entry).is_err());
-        // Releases before offers take such an entry, so replay does too,
-        // and offers nothing by it.
+        // Replay passes over it, and offers nothing by it.
         let mut state = log.state.clone();
         state.apply(&entry).unwrap();
         assert_eq!(state.offered_to, None);
     }
-    let entry = log.next(owner.signer(), to_admin);
+    let entry = log.next_with(owner.signer(), Some(&owner.password), to_admin);
     log.state.check_new(&entry).unwrap();
-}
-
-/// A device and the password alone don't do it: else what the recovery key
-/// gives the owner back would lack their community.
-#[test]
-fn whoever_only_got_at_the_owners_sign_in_gives_the_community_to_nobody() {
-    let (owner, thief) = (Person::new(), Person::new());
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &thief);
-    let offers = |who: &Person| log.state.offer(&who.recovery, &thief.id(), log.time);
-    let real = offers(&owner).unwrap();
-    assert!(offers(&thief).is_none());
-    let mut unsigned = real.clone();
-    unsigned.offer_order = None;
-    let body = real.offer_order.as_ref().unwrap().body.clone();
-    let signed_by = |key: &SigningKey| pb::SetCommunity {
-        offer_order: Some(key.sign(Purpose::HandOver, body.clone())),
-        ..real.clone()
-    };
-    let (by_device, by_password) = (signed_by(&owner.device), signed_by(&owner.password));
-    // One made and taken back serves no more.
-    let mut used = log.clone();
-    used.by(&owner, PbChange::SetCommunity(real.clone()));
-    used.by(&owner, take_back());
-    for (mut log, offer) in [
-        (log.clone(), unsigned),
-        (log.clone(), by_device),
-        (log, by_password),
-        (used, real),
-    ] {
-        let entry = log.next(owner.signer(), PbChange::SetCommunity(offer));
-        assert!(log.state.check_new(&entry).is_err());
-        let mut state = log.state.clone();
-        state.apply(&entry).unwrap();
-        assert_eq!(state.offered_to, None);
-    }
+    log.state.apply(&entry).unwrap();
 }
 
 /// `cargo test --release -p moose-log replay_benchmark -- --ignored --nocapture`
@@ -1672,23 +1692,25 @@ fn moderation_fields_past_their_limits_are_refused_when_made_and_skipped_on_repl
         ..Default::default()
     };
     let good = PbChange::SetCommunity(pb::SetCommunity {
-        automod: Some(pb::AutomodRules {
-            rules: vec![rule.clone()],
-        }),
+        sealed_automod: Some(vec![5; 99]),
         ..Default::default()
     });
     log.by(&owner, good);
+    let plain = |count| {
+        let rules = vec![rule.clone(); count];
+        PbChange::SetCommunity(pb::SetCommunity {
+            automod: Some(pb::AutomodRules { rules }),
+            ..Default::default()
+        })
+    };
+    // What its app is about to seal, and what nobody seals.
+    for (count, good) in [(1, true), (11, false)] {
+        let signed = log.next(owner.signer(), plain(count));
+        assert_eq!(log.state.check_meant(&signed).is_ok(), good);
+    }
     // Each change, and whether it is refused when made.
     let breaking = [
-        (
-            true,
-            PbChange::SetCommunity(pb::SetCommunity {
-                automod: Some(pb::AutomodRules {
-                    rules: vec![rule.clone(); 11],
-                }),
-                ..Default::default()
-            }),
-        ),
+        (true, plain(1)),
         (
             true,
             PbChange::SetCommunity(pb::SetCommunity {
@@ -1725,7 +1747,8 @@ fn moderation_fields_past_their_limits_are_refused_when_made_and_skipped_on_repl
     }
     let replayed = Community::replay(&log.entries).unwrap();
     assert_eq!(replayed.head_hash, log.state.head_hash);
-    assert_eq!(replayed.automod, vec![rule]);
+    assert_eq!(replayed.sealed_automod, [5; 99]);
+    assert_eq!(replayed.automod, None);
     assert_eq!(replayed.verification, Verification::Approval);
     assert_eq!(replayed.channels[&room].slowmode_seconds, 0);
     let alice_now = &replayed.members[&alice.id()];
@@ -1788,6 +1811,10 @@ fn a_conversation_takes_a_name_and_no_other_setting() {
             automod: Some(pb::AutomodRules { rules: vec![rule] }),
             ..Default::default()
         },
+        pb::SetCommunity {
+            sealed_automod: Some(vec![5; 99]),
+            ..Default::default()
+        },
         // One beside a name too.
         pb::SetCommunity {
             name: Some("Hike".into()),
@@ -1826,10 +1853,13 @@ fn a_conversation_takes_a_name_and_no_other_setting() {
         assert_eq!(replayed.head_hash, log.state.head_hash);
         assert_eq!(replayed.retention_days, 1);
     }
-    // A community's settings are taken as before.
+    // A community's settings are taken, but rules that the server could read.
     let owner = Person::new();
     let mut log = Log::found(&owner);
     for setting in settings {
+        if setting.automod.is_some() {
+            continue;
+        }
         let signed = log.next(owner.signer(), PbChange::SetCommunity(setting));
         assert_eq!(log.state.check_new(&signed), Ok(()));
     }
@@ -2112,12 +2142,12 @@ fn a_bot_signs_only_its_own_leaving_and_steps() {
         EntryError::NotPermitted
     );
     // Any person may bring another member's steps; a bot may not.
-    owner.rename("Ada");
+    owner.step();
     assert_eq!(
         log.try_by(&bot.person, steps(&owner, 1)).unwrap_err(),
         EntryError::NotPermitted
     );
-    bot.person.rename("Rain");
+    bot.person.step();
     log.by(&bot.person, steps(&bot.person, 1));
     assert!(
         log.state
@@ -2226,7 +2256,7 @@ fn the_rights_sequence_moves_only_with_entries_that_may_narrow_sending() {
     assert_eq!(log.state.rights, kicked);
     // Steps that take nothing away leave it where it is...
     let phone = alice.add_device();
-    alice.rename("Alice");
+    alice.step();
     alice.renew(&[]);
     log.by(&alice, steps(&alice, 1));
     assert_eq!(log.state.rights, kicked);
@@ -2259,7 +2289,7 @@ fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
         check_lengths(&entry, body.len())
     };
     type Make = fn(Vec<u8>) -> PbChange;
-    let sealed: [(Field, usize, Make); 12] = [
+    let sealed: [(Field, usize, Make); 15] = [
         (Field::CommunityName, 100, |v| {
             PbChange::Found(pb::Found {
                 sealed_name: v,
@@ -2334,6 +2364,24 @@ fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
         (Field::Nickname, 32, |v| {
             PbChange::SetNickname(pb::SetNickname {
                 sealed_nickname: v,
+                ..Default::default()
+            })
+        }),
+        (Field::Nickname, 32, |v| {
+            PbChange::Found(pb::Found {
+                sealed_own_name: v,
+                ..Default::default()
+            })
+        }),
+        (Field::Nickname, 32, |v| {
+            PbChange::Join(pb::Join {
+                sealed_name: v,
+                ..Default::default()
+            })
+        }),
+        (Field::Automod, MAX_AUTOMOD_BYTES / 4, |v| {
+            PbChange::SetCommunity(pb::SetCommunity {
+                sealed_automod: Some(v),
                 ..Default::default()
             })
         }),
@@ -2829,11 +2877,7 @@ fn a_later_field_that_does_not_decode_counts_as_absent_in_replay_and_is_refused_
     let (owner, bob) = (Person::new(), Person::new());
     let mut log = Log::found(&owner);
     log.admit(&owner, &bob);
-    let named = PbChange::SetNickname(pb::SetNickname {
-        member: bob.id().to_vec(),
-        nickname: "Bobby".into(),
-        ..Default::default()
-    });
+    let named = called(&bob, PLACEHOLDER, 1);
     let settings = pb::SetCommunity {
         retention_days: Some(7),
         ..Default::default()
@@ -3169,6 +3213,7 @@ fn measure_hidden_channels_with_10_000_members() {
             device: owner.device.public(),
             sequence,
             time: state.head_time,
+            approver: None,
             brings: None,
         };
         state.change(&by, change).unwrap();
@@ -3524,5 +3569,17 @@ fn no_new_entry_asks_who_sends() {
                 Err(EntryError::Invalid(_))
             ));
         }
+    }
+}
+
+/// A large community's log, replayed.
+#[test]
+#[ignore = "a measurement: run it with --release --nocapture"]
+fn measure_replay_with_10_000_members() {
+    let from = std::time::Instant::now();
+    let now = || from.elapsed().as_secs_f64() * 1000.0;
+    for _ in 0..2 {
+        let took = benchmark::benchmark_replay(9_990, 40_000, &now).unwrap();
+        println!("{took:?}");
     }
 }

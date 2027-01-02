@@ -8,7 +8,7 @@ use moose_core::encryption::Head;
 
 use crate::engine::tests::{engine, engine_of};
 use crate::names::telling;
-use crate::signing::{goes_to, lets_in, me_of, sign_entry, sign_entry_with, steps_for};
+use crate::signing::{goes_to, lets_in, me_of, sign_entry, sign_on, steps_for};
 use crate::*;
 use moose_core::names::{self, NamesKey, NamesKeys};
 use moose_core::testing::Person;
@@ -68,6 +68,7 @@ impl Read {
             name: "Friends".into(),
             steps: owner.state.signed(),
             names_key_id: id.to_vec(),
+            sealed_own_name: names::seal_own_name(&first, &owner.name),
             ..Default::default()
         });
         e.take_entry(&sign_entry(&owner, 0, None, T0, found));
@@ -112,9 +113,8 @@ impl Read {
         change: Change,
         step: Option<pb::NamesKeyStep>,
     ) -> Signed {
-        let c = self.log();
-        let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-        sign_entry_with(author, next, head, self.e.now().max(T0), change, step)
+        let at = self.e.now().max(T0);
+        sign_on(&mut self.log().clone(), author, at, change, step)
     }
 
     pub(crate) fn write(
@@ -142,12 +142,18 @@ impl Read {
 
     /// `who` comes in by the invite [`Read::admit`] made for them.
     pub(crate) fn join(&mut self, who: &Person) {
-        let join = pb::Join {
-            invite_code: who.id().to_vec(),
+        let join = self.join_of(who, who.id().as_bytes());
+        self.write(who, join, None);
+    }
+
+    /// How `who` comes in by the invite of `code`, called what they are.
+    pub(crate) fn join_of(&self, who: &Person, code: &[u8]) -> Change {
+        Change::Join(pb::Join {
+            invite_code: code.to_vec(),
             steps: who.state.signed(),
+            sealed_name: names::seal_own_name(&self.first, &who.name),
             ..Default::default()
-        };
-        self.write(who, Change::Join(join), None);
+        })
     }
 
     /// The owner names a new key with a channel's name.
@@ -197,7 +203,7 @@ impl Read {
 
     fn names(&self) -> BTreeSet<String> {
         let shown = self.e.shown_community().unwrap();
-        shown.channels.into_values().map(|c| c.name).collect()
+        shown.channels.values().map(|c| c.name.clone()).collect()
     }
 
     /// Forms the channel's group at log head `sequence` and sends what is
@@ -836,7 +842,7 @@ fn after_the_wait(r: &mut Read) -> Option<Signed> {
 }
 
 #[test]
-fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key() {
+fn once_someone_left_an_app_writes_its_own_name_again_with_a_new_names_key() {
     let mut r = Read::owned();
     let people: [Person; 6] = std::array::from_fn(|_| Person::new());
     for who in &people {
@@ -857,7 +863,7 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
     r.e.after_entry(vec![]);
     assert_eq!(r.e.names_key_due_at(), None, "nobody left");
 
-    // One with no nickname stays without.
+    // The name they came with stays.
     leave(&mut r, &people[0]);
     let wait = r.e.names_key_due_at().unwrap() - r.e.now_ms();
     assert!((5_000..35_000).contains(&wait), "{wait}");
@@ -866,10 +872,10 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
     accept(&mut r);
     assert!(!r.log().names_key_due);
     assert_ne!(r.e.names_key(), Some(r.first));
-    assert_eq!(nickname(&r), "");
+    assert_eq!(nickname(&r), "Someone");
     assert_eq!(r.e.names_key_due_at(), None);
 
-    // One with a nickname keeps it, and the next key comes no sooner than
+    // So does one they took since, and the next key comes no sooner than
     // ten minutes after this one.
     let named = Change::SetNickname(pb::SetNickname {
         member: me.to_vec(),
@@ -916,9 +922,9 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
     assert!(r.e.names_key_due_at().is_some());
     let held = NamesKeys::of(r.log(), [r.e.names_key().unwrap()]);
     let (_, step) = names::next_step(people[3].secrets.newest(), r.log(), &held);
-    let theirs = names::nickname_again(r.log(), &held, &people[3].id()).unwrap();
+    let theirs = names::nickname_again(r.log(), &held, &people[3].id(), None).unwrap();
     r.write(&people[3], theirs.clone(), Some(step));
-    let own = names::nickname_again(r.log(), r.e.names_keys(), &me).unwrap();
+    let own = names::nickname_again(r.log(), r.e.names_keys(), &me, None).unwrap();
     assert!(r.e.renews_names_key(&own) && !r.e.renews_names_key(&theirs));
     // Even one already queued.
     r.e.changes_mut().push_back(own.into());
@@ -990,7 +996,7 @@ fn keys_that_open_no_other_are_joined_after_a_wait_though_nobody_changes_anythin
     // no more, though it doesn't hold it yet.
     let held = NamesKeys::of(r.log(), r.e.names_keys().roots().to_vec());
     let (key, step) = names::next_step(carol.secrets.newest(), r.log(), &held);
-    let again = names::nickname_again(r.log(), &held, &carol.id()).unwrap();
+    let again = names::nickname_again(r.log(), &held, &carol.id(), None).unwrap();
     r.write(&carol, again, Some(step));
     r.e.after_entry(vec![]);
     assert_eq!(r.e.names_keys().roots().len(), 2);
@@ -1022,7 +1028,7 @@ fn apps_join_keys_no_more_than_once_in_ten_minutes() {
             // Another app's, just as this one's turn comes nearer.
             let held = NamesKeys::of(r.log(), r.e.names_keys().roots().to_vec());
             let (key, step) = names::next_step(carol.secrets.newest(), r.log(), &held);
-            let again = names::nickname_again(r.log(), &held, &carol.id()).unwrap();
+            let again = names::nickname_again(r.log(), &held, &carol.id(), None).unwrap();
             r.write(&carol, again, Some(step));
             r.e.after_entry(vec![]);
             r.e.offer_names_key(key);
@@ -1719,7 +1725,7 @@ fn nickname(of: &Person, nickname: &str) -> Change {
     })
 }
 
-/// `who` names a key with their nickname.
+/// `who` names a key with their name.
 fn names_a_key(r: &mut Read, who: &Person) {
     let held = NamesKeys::of(r.log(), [r.first]);
     let (key, step) = names::next_step(who.secrets.newest(), r.log(), &held);
@@ -1801,7 +1807,7 @@ fn a_key_that_comes_in_time_ends_the_wait_to_name_anew() {
 }
 
 #[test]
-fn the_wait_to_name_anew_outlasts_the_app_and_is_for_those_who_may_change_their_nickname() {
+fn the_wait_to_name_anew_outlasts_the_app_and_is_for_those_who_may_change_their_name() {
     let (mut r, _) = lost_in_a_group();
     let since = r.e.names_lacked_since();
     let again = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();

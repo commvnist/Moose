@@ -9,7 +9,7 @@ import { Notice, orSay } from "../ui/Notice";
 import { ShieldCheckIcon, TrashIcon } from "../icons/index";
 import { StatusLine, useLine } from "../Status";
 import { stateOf, type MemberStatus } from "../shared/status";
-import { useBefriend } from "../Befriend";
+import { markOf } from "../shared/names";
 import { YourFriendLink, openedLink } from "../friendLinks";
 import { VerifiedBadge, VerifyDialog } from "../Verify";
 import type { Contacts, HomeScreen } from "../shared/protocol";
@@ -22,7 +22,7 @@ function presenceOf(home: HomeScreen, f: HomeScreen["friends"][number]) {
   return other && stateOf(other);
 }
 
-/// A friend's name and address, with their status line where they have
+/// A friend's name and the start of their account's id, with their status line where they have
 /// one, and what is still waited for; `children` (a verified mark, say)
 /// follow the name.
 function FriendName({
@@ -30,20 +30,18 @@ function FriendName({
   waiting,
   children,
 }: {
-  friend: { hex: string; name: string; address: string; status?: MemberStatus };
+  friend: { hex: string; name: string; status?: MemberStatus };
   waiting?: string;
   children?: React.ReactNode;
 }) {
-  const line = useLine({ id: friend.hex, address: friend.address, status: friend.status });
+  const line = useLine({ id: friend.hex, status: friend.status });
   return (
     <span className="who">
       <strong>
         {friend.name}
         {children}
       </strong>
-      <small className="muted address" title={friend.address}>
-        {friend.address}
-      </small>
+      <small className="muted">{markOf(friend.hex)}</small>
       <StatusLine line={line} />
       {waiting && <small className="muted">{waiting}</small>}
     </span>
@@ -62,10 +60,9 @@ export function Friends({
   contacts: Contacts;
 }) {
   const [verifying, setVerifying] = useState<{ identity: string; name: string } | null>(null);
-  const [address, setAddress] = useState(openedLink.text ?? "");
+  const [link, setLink] = useState(openedLink.text ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const { befriend, asking } = useBefriend();
   // The request being accepted goes as its friend comes, not once the server
   // has forgotten it too: what stands below would move under a press.
   const [accepting, setAccepting] = useState<number | null>(null);
@@ -96,23 +93,23 @@ export function Friends({
           onSubmit={(e: FormEvent) => {
             e.preventDefault();
             void run(async () => {
-              if (!(await befriend({ op: "addFriend", address }))) return;
+              await client.request({ op: "addFriend", link });
               openedLink.text = null;
-              setAddress("");
+              setLink("");
             });
           }}
         >
           <label>
-            Add a friend by their address or friend link
+            Add a friend by their friend link
             <input
-              value={address}
-              onChange={(e) => setAddress(e.target.value)}
-              placeholder="name@chat.example"
+              value={link}
+              onChange={(e) => setLink(e.target.value)}
+              placeholder={`${location.origin}/friend#…`}
               autoComplete="off"
               spellCheck={false}
             />
           </label>
-          <button className="primary" type="submit" disabled={busy || !address.trim()}>
+          <button className="primary" type="submit" disabled={busy || !link.trim()}>
             Send request
           </button>
         </form>
@@ -120,20 +117,19 @@ export function Friends({
           <Notice kind="error">{error ?? home.notice}</Notice>
         )}
         <YourFriendLink />
-        {asking}
         {requests.length > 0 && (
           <section aria-label="Friend requests">
             <h3>Friend requests</h3>
             <ul className="people">
               {requests.map((r) => (
                 <li key={r.id} className="asks">
-                  <Avatar name={r.name} of={r.address} />
+                  <Avatar name={r.name} of={r.hex} />
                   <span className="who">
                     <strong>{r.name}</strong>
-                    <small className="muted">{r.address}</small>
+                    <small className="muted">{markOf(r.hex)}</small>
                   </span>
                   <span className="row">
-                    <BlockButton person={{ identity: r.hex, name: r.name, address: r.address }} />
+                    <BlockButton person={{ identity: r.hex, name: r.name }} />
                     <button
                       disabled={busy}
                       onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, identity: r.hex, accept: false }))}
@@ -144,7 +140,7 @@ export function Friends({
                       disabled={busy}
                       onClick={() => {
                         setAccepting(r.id);
-                        void run(() => befriend({ op: "answerRequest", id: r.id, identity: r.hex, accept: true })).then(() => setAccepting(null));
+                        void run(() => client.request({ op: "answerRequest", id: r.id, identity: r.hex, accept: true })).then(() => setAccepting(null));
                       }}
                     >
                       Accept
@@ -161,10 +157,10 @@ export function Friends({
             <ul className="people">
               {home.asked.map((a) => (
                 <li key={a.identity}>
-                  <Avatar name={a.name} of={a.address} />
+                  <Avatar name={a.name} of={a.hex} />
                   <span className="who">
                     <strong>{a.name}</strong>
-                    <small className="muted">{a.address}</small>
+                    <small className="muted">{markOf(a.hex)}</small>
                     <small className="muted">{a.waiting ? "Waiting to deliver" : "Waiting for them to accept"}</small>
                   </span>
                   <button
@@ -182,12 +178,12 @@ export function Friends({
         <section aria-label="Your friends">
           <h3>Your friends</h3>
           {home.friends.length === 0 ? (
-            <p className="muted">No friends yet. Ask someone for their address, then add them above.</p>
+            <p className="muted">No friends yet. Ask someone for their friend link, then add them above, or open the card of somebody in your community.</p>
           ) : (
             <ul className="people">
               {home.friends.map((f) => (
                 <li key={f.identity}>
-                  <Avatar name={f.name} of={f.address} mark={presenceOf(home, f)} />
+                  <Avatar name={f.name} of={f.hex} mark={presenceOf(home, f)} />
                   <FriendName
                     friend={{ ...f, status: tabOf(home, f)?.other?.status }}
                     waiting={f.conversation ? undefined : f.waiting ? "Waiting to deliver" : "Setting up messages…"}
@@ -207,7 +203,7 @@ export function Friends({
                   >
                     <ShieldCheckIcon size={16} />
                   </button>
-                  <BlockButton person={{ identity: f.hex, name: f.name, address: f.address }} />
+                  <BlockButton person={{ identity: f.hex, name: f.name }} />
                   <button
                     className="icon-button small"
                     aria-label={`Remove ${f.name} from friends`}

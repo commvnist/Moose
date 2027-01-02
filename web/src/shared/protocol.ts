@@ -10,6 +10,7 @@ import type { CleanCall } from "./cleaning";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { NewChannel } from "./privateChannel";
 import type { Choice, MemberStatus, OwnStatus, Presence } from "./status";
+import type { NewKey } from "./newKey";
 import type { Strict, StrictChoice } from "./strict";
 import type { FileInfo, PendingMessage, UploadChip, FilesRequest } from "./protocol/files";
 import type { SearchRequest } from "./protocol/search";
@@ -140,11 +141,9 @@ export type Request =
   | { op: "callNames"; where: string }
   /// The community of an invite of this server's.
   | { op: "preview"; inviteCode: string }
-  /// The user name that `typed`, what a person is called, gives them here.
-  | { op: "userName"; typed: string }
-  /// `name`, here and below: the user name the person chose; without it, the
-  /// one their display name gives. Both ways answer the one they got.
-  | { op: "passwordRegister"; displayName: string; name?: string; admission: Admission; communityName?: string; password: string }
+  /// `name`: what others see; `loginName`: what the person signs in with.
+  /// Fails where somebody has that one already.
+  | { op: "passwordRegister"; name: string; loginName: string; admission: Admission; communityName?: string; password: string }
   /// Sends in a community's channel, or in a conversation's. `community`,
   /// here and below: the host of the one the page showed.
   /// `files`: uploads (ids `attach` answered) sent with the text, which
@@ -262,7 +261,8 @@ export type Request =
   /// The emoji last used here, the newest first, to keep with the account.
   | { op: "keepEmoji"; used: string[] }
   /// Answers whether this device found nothing against it; the server may
-  /// still refuse it.
+  /// still refuse it. One that gives power has the worker ask for the password
+  /// first (worker/grave.ts); false too where the person won't.
   /// With `anew` a change that writes a name may have it read under a new
   /// key while others may hold the older one (`mayNameAnew`): only where the
   /// person said so (NamesAnew.tsx).
@@ -270,8 +270,11 @@ export type Request =
   | WhoSendsRequest
   /// The person starts over from the state of a server that went back to an
   /// older one (`wentOn`), and wants done again, or undone, what the lines
-  /// `done` say: `where` is a server or a conversation.
+  /// `done` say: `where` is a server or a conversation. Answers whether it
+  /// does, or null where they don't give their password.
   | { op: "startOver"; where: string; id: string; done: string[] }
+  /// Answers what the worker asked by a `way` push; null: the person won't.
+  | { op: "way"; id: string; way: WayIn | null }
   /// Sends what waits in a channel of the shown community, and what is
   /// written there from now on, though it was opened to those
   /// `entry` stands for (`Channel.opened`).
@@ -316,8 +319,6 @@ export type Request =
   /// Answers the recovery key this device keeps, by the account's password.
   /// Where it is here plain, this makes the copy that stays after it.
   | { op: "recoveryOpen"; password: string }
-  /// The notice that the account got another name was read.
-  | { op: "renamedRead" }
   /// Takes this server's door from a link; with `wait`, answers whether it
   /// lets this device in, and whether the server itself turned it down.
   | { op: "door"; door: string; wait?: boolean }
@@ -332,19 +333,16 @@ export type Request =
   /// The person has the recovery key: it is the account's, and opens what the
   /// home keeps for it.
   | { op: "checkRecovery"; recovery: string }
-  /// Offers the community shown, its owner's, to `member`. `recovery` is the
-  /// account's recovery key, which signs the offer; empty uses the one this
-  /// device still holds.
-  | { op: "offerCommunity"; member: string; recovery: string }
   /// Whether this server takes accounts without an invite.
   | { op: "signupOpen" }
   /// Whether the setup link with `token` may still set this server up.
   | { op: "setupLinkWorks"; token: string }
   /// Saves this account's profile (shared, sealed, with whoever reads its
-  /// messages) and its display name (a step of the account).
+  /// messages) and what its person is called, which every place they are in
+  /// hears too.
   | {
       op: "saveProfile";
-      displayName: string;
+      name: string;
       status: string;
       about: string;
       picture: Uint8Array | null;
@@ -368,13 +366,9 @@ export type Request =
   /// Makes this device's account again at a home that went back to before it
   /// was made.
   | { op: "signUpAgain" }
-  /// The name of the account this home has under what was typed, or null for
-  /// none, asked before a locked device, which can't say whose it is, is
-  /// erased.
-  | { op: "hasAccount"; name: string }
   /** Links this browser from a signed-in device: `linkStart` answers the
    * link and its QR code (SVG), `linkCode` the code to type there once
-   * that device opened the link, `linkFinish` the address of the account
+   * that device opened the link, `linkFinish` what the account is signed in to by, as
    * it offers. `linkUse` signs in to that account once the person confirmed
    * it by its `address`, `linkDecline` refuses it, and `linkKept` answers the address of
    * one still kept (a sign-in whose answer was lost), or null. */
@@ -439,18 +433,15 @@ export type Request =
   | { op: "statusAnyway"; place: string; on: boolean }
   /// Whether this device is unused (activity.ts).
   | { op: "idle"; idle: boolean }
-  /// Sends a friend request to an address such as `bo@chat.example`, only
-  /// if it is that of `identity` (hex) where that is given.
-  /// By an address or a friend link. Refused with the code `OTHER_ACCOUNT`,
-  /// unless `anyway`, where that is another account than the one known here by
-  /// that address.
-  | { op: "addFriend"; address: string; identity?: string; anyway?: boolean }
+  /// Sends a friend request, by a friend link, or to somebody in a place with
+  /// this account: their account, hex, and what they are called there.
+  | { op: "addFriend"; link: string }
+  | { op: "addFriend"; identity: string; name: string }
   /// This account's own friend link, to send somebody: a string.
   | { op: "friendLink" }
   /// Accepts or declines a friend request waiting in the inbox.
-  /// Refused as `addFriend` is, and where the request isn't by `identity`
-  /// (hex).
-  | { op: "answerRequest"; id: number; identity: string; accept: boolean; anyway?: boolean }
+  /// Refused where the request isn't by `identity` (hex).
+  | { op: "answerRequest"; id: number; identity: string; accept: boolean }
   | { op: "removeFriend"; identity: string }
   /// Withdraws a friend request not yet answered.
   | { op: "cancelRequest"; identity: string }
@@ -508,12 +499,13 @@ export type Request =
   | { op: "setVerified"; identity: string; verified: boolean }
   /// Blocks someone, or takes it back, on every device of the account;
   /// `identity` is their account, hex. They aren't told.
-  | { op: "block"; identity: string; name: string; address?: string }
+  | { op: "block"; identity: string; name: string }
   | { op: "unblock"; identity: string }
   /// Renews the account: new keys, for the devices that stay. One that was
   /// taken off, and whoever has the password from before with its code, gets
   /// nothing of what comes after. Fails with `DEVICES_CHANGED` where the
-  /// devices aren't those in `seen` any more.
+  /// devices aren't those in `seen` any more. Answers from when a new recovery
+  /// key counts (Unix seconds), or null: at once, or there is none.
   | { op: "renew"; ask: NewAccess }
   /// The person wrote down the account code that a renewal made.
   | { op: "newCodeSeen" }
@@ -533,6 +525,8 @@ export type Request =
   /// far as the account has them: string[], for a renewal to take off where
   /// that wasn't the person. The notices stay.
   | { op: "notMine"; ids: number[] }
+  /// `device` with all that it let in, in the same way.
+  | { op: "goesWith"; device: string }
   /// The person read that the last copy of the recovery key ended.
   | { op: "copyEndSeen" }
   /// Leaves what it can, then deletes the account by its password or recovery
@@ -592,18 +586,22 @@ export type Action =
   | { kind: "revokeInvite"; invite: string }
   /// Nobody may join without an invite any more.
   | { kind: "closeJoining" }
-  | { kind: "setNickname"; member: string; nickname: string }
+  | { kind: "setName"; member: string; name: string }
   | { kind: "rename"; name: string }
   | { kind: "setVerification"; level: Verification }
   | { kind: "setMessageTimer"; seconds: number }
   | { kind: "setAutomod"; rules: AutomodRule[] }
   /// Lets a member held back by the approval level take part.
   | { kind: "approve"; member: string }
-  /// The owner takes back the offer to hand the community over that
-  /// `offerCommunity` made.
+  /// The owner offers the community to `member`.
+  | { kind: "offerCommunity"; member: string }
+  /// And takes that back.
   | { kind: "withdrawOffer" }
   /// Accepts it, from `member`, the owner.
   | { kind: "takeOver"; member: string }
+  /// The owner names who may start over in their place; without `member`,
+  /// nobody.
+  | { kind: "nameDeputy"; member?: string }
   | { kind: "addBot"; card: string; channels: ChannelGrant[] }
   | { kind: "editBot"; member: string; channels: ChannelGrant[] }
   | { kind: "removeBot"; member: string };
@@ -884,10 +882,12 @@ export interface Category {
 export interface Member {
   /// Their account, hex: it never changes.
   id: string;
+  /// What they are called here.
   name: string;
-  address: string;
-  nickname: string;
-  /// Another member's name looks like this one's, so both show their address.
+  /// Whether `name` is theirs: false where this device can't read it yet.
+  named: boolean;
+  /// Another member's name looks like this one's, so both show the start of
+  /// their account's id.
   alike?: boolean;
   owner: boolean;
   roles: number[];
@@ -899,7 +899,7 @@ export interface Member {
   joinedAt: number;
   /// Held back by the verification level: they may read but not send.
   unverified: boolean;
-  /// No longer here, and known only by name and address, to name what they
+  /// No longer here, and known only by name, to name what they
   /// wrote.
   former?: boolean;
   /// Set for a bot: its commands, and what it may do in each channel.
@@ -908,7 +908,7 @@ export interface Member {
 }
 
 /// What is known of someone who left a community.
-export type Former = Pick<Member, "address" | "name" | "nickname">;
+export type Former = Pick<Member, "name">;
 
 /// A conversation's text channel, as far as this account reads it: one
 /// taken out of it may view no channel, but reads what its devices kept.
@@ -1035,13 +1035,16 @@ export interface View {
     /// Hex identities the log holds an invite bound to.
     invited: string[];
     verification: Verification;
-    automod: AutomodRule[];
+    /// Null while this device lacks the key they are sealed under.
+    automod: AutomodRule[] | null;
     /// Seconds until the wait level stops holding this member back (0: it doesn't).
     verifyWait: number;
     /// This member holds Manage Messages in some channel: reports reach them.
     moderates: boolean;
     /// The member the owner offers the community to, hex.
     offeredTo: string | null;
+    /// Who may start over in the owner's place, hex.
+    deputy: string | null;
     /// How long messages stay that are sent from now on, in seconds; 0: for
     /// good.
     messageTimer: number;
@@ -1371,9 +1374,6 @@ export interface Screen {
   wrote: boolean;
   /// The last copy of it here came to its end, and nobody was told yet.
   recoveryLost?: boolean;
-  /// Where the account couldn't have the name it was to have: that name, and
-  /// its address now.
-  renamed: { from: string; address: string } | null;
   /// A standing problem with the account (not the server), shown until it
   /// clears.
   warning: string | null;
@@ -1433,7 +1433,7 @@ export interface Contacts {
 export interface Blocked {
   /// Their accounts, hex, as members are named.
   keys: string[];
-  people: { identity: string; name: string; address?: string; since: number }[];
+  people: { identity: string; name: string; since: number }[];
 }
 
 /// What a server's machine says of itself. Times in Unix seconds, 0 or ""
@@ -1510,7 +1510,6 @@ export interface Friend {
   identity: string;
   /// `identity` in hex, as members are named.
   hex: string;
-  address: string;
   name: string;
   /// The direct conversation, once there is one.
   conversation: string | null;
@@ -1524,7 +1523,6 @@ export interface FriendRequest {
   identity: string;
   /// `identity` in hex, as members are named.
   hex: string;
-  address: string;
   name: string;
   sentAt: number;
 }
@@ -1554,9 +1552,9 @@ export interface ConversationCall {
   /// The text channel the call belongs to.
   channel: number;
   /// Who is in it, other than this account, by name, and the first one's
-  /// address.
+  /// account, hex.
   names: string[];
-  address?: string;
+  first?: string;
   /// This account is in it, on any device.
   mine: boolean;
   /// As Channel.callStarted.
@@ -1600,7 +1598,7 @@ export interface ConversationScreen {
   /// Names for whoever wrote here, by hex identity, as this device last
   /// knew them: who it saw in it, this account, and every friend of this
   /// account, who may never have been in it.
-  people: Record<string, { name: string; address?: string }>;
+  people: Record<string, { name: string }>;
   /// The server it is on, by name.
   host: string;
 }
@@ -1636,8 +1634,9 @@ export interface NewAccess {
   way: WayIn;
   /// The account's new password. Absent, the one in `way` stays.
   next?: string;
-  /// A new recovery key, which the person has saved, and the one it replaces.
-  recovery?: { current: string; fresh: string };
+  /// A new recovery key, which the person has saved. It counts at once with the
+  /// `current` one, or with that as the `way`; else after seven days.
+  recovery?: { current?: string; fresh: string };
   /// The devices it takes off, of those the person was shown.
   off: string[];
   seen: string[];
@@ -1649,6 +1648,10 @@ export type WayIn =
   | { password: string }
   | { recovery: string };
 
+/// What takes such a way beside a signed-in device: giving rights that lead to
+/// more, and what `offerCommunity`, `nameDeputy` and `startOver` do.
+export type GraveKind = "power" | "offer" | "deputy" | "noDeputy" | "startOver";
+
 /// When a device of the account was last used, as its home says, in seconds.
 export interface LastUse {
   device: string;
@@ -1659,16 +1662,18 @@ export interface HomeScreen {
   friends: Friend[];
   requests: FriendRequest[];
   /// Friend requests sent and not yet answered.
-  asked: { identity: string; address: string; name: string; waiting: boolean }[];
+  asked: { identity: string; hex: string; name: string; waiting: boolean }[];
   conversations: ConversationTab[];
   conversation: ConversationScreen | null;
   /// The account's devices, oldest first: when each came, in seconds, and the
   /// one that let it in, null where it came by the password or the recovery
-  /// key.
-  devices: { device: string; label: string; addedAt: number; letInBy: string | null; current: boolean }[];
-  /// This account's address, which names its home, and its display name.
+  /// key. `newKeyDue`: it brought a new recovery key that waits until then.
+  devices: { device: string; label: string; addedAt: number; letInBy: string | null; current: boolean; newKeyDue?: number }[];
+  /// This account: its id, hex, what its person signs in with, followed by its
+  /// home (nobody else is told), and what they are called.
+  hex: string;
   address: string;
-  displayName: string;
+  name: string;
   /// The password changes another device made that this one hasn't
   /// answered.
   passwordChanged: AccountChange | null;
@@ -1677,6 +1682,9 @@ export interface HomeScreen {
   /// A device left the account by itself since its last renewal: it is to be
   /// renewed.
   renewalDue: boolean;
+  /// A new recovery key that the password alone brought, while the account's
+  /// devices tell of it.
+  newKey?: NewKey;
   /// A renewal made here gave the account another code, which the person
   /// hasn't said they wrote down.
   newCode: boolean;
@@ -1767,7 +1775,7 @@ export type Push =
   | { type: "running" }
   /// What changed of the screen (changes.ts).
   | { type: "screen"; change: Change }
-  /// Every profile this device could open, by address, whenever one changes.
+  /// Every profile this device could open, by account (hex), whenever one changes.
   | { type: "profiles"; profiles: Record<string, Profile> }
   /// The drafts this device kept, by key, before any screen.
   | { type: "drafts"; drafts: Record<string, Draft> }
@@ -1804,6 +1812,9 @@ export type Push =
   /// Asks the page to call the system's key store, and answer by
   /// `systemAnswer`.
   | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array }
+  /// Asks the person for a way into the account, answered by `way`; again, with
+  /// what is `wrong`, where that one won't do. Null: it isn't asked any more.
+  | { type: "way"; id: string; asks: { kind: GraveKind; wrong: string | null } | null }
   /// Has the page start or end a worker that cleans a file (cleaning.ts),
   /// and answer by `cleanAnswer`.
   | CleanCall;

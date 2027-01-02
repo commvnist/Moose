@@ -115,11 +115,8 @@ pub fn engine() -> Seeds {
             device: people()[0].device.public().to_vec(),
         }],
     }));
-    let renamed_by = |who: usize, name: &str| AccountStep {
-        display_name: name.into(),
-        ..people()[who].next_step(&people()[who].device)
-    };
-    let updated = steps(0, STEPS, &[renamed_by(0, "Else")]);
+    let goes_on = |who: usize, n| people()[who].another_step(&people()[who].device, n);
+    let updated = steps(0, STEPS, &[goes_on(0, 0)]);
     let adds = |who: usize, device: usize| AccountStep {
         add: vec![adding(&people()[device].device.public(), DeviceKind::App)],
         ..people()[who].next_step(&people()[who].device)
@@ -506,14 +503,14 @@ pub fn engine() -> Seeds {
                     message(2, LIVE, text("gone")),
                     settle(),
                     // The app hands in the person's own steps, for the log.
-                    steps(0, OWN, &[renamed_by(1, "More")]),
+                    steps(0, OWN, &[goes_on(1, 0)]),
                     // The server is given them as it signs in again.
                     (AGAIN, vec![]),
                     (WRITE, b"hello".to_vec()),
                     settle(),
                     later(3),
                     settle(),
-                    steps(0, UNTOLD, &[renamed_by(1, "Most")]),
+                    steps(0, UNTOLD, &[goes_on(1, 1)]),
                     (AGAIN, vec![]),
                     later(3),
                     settle(),

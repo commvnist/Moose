@@ -54,7 +54,7 @@ async fn what_opens_the_vault_changes_only_with_the_step_that_names_it() {
 
 /// What a recovery key that waits is to open is given out only from its day.
 #[tokio::test]
-async fn the_vault_s_key_for_a_waiting_recovery_key_is_given_out_from_its_day() {
+async fn recovery_waiting_wrap_is_neither_shown_nor_left_out() {
     let server = server().await;
     let (http, owner, token) = owner_at(&server).await;
     let new = RecoveryKey::generate();
@@ -77,9 +77,9 @@ async fn the_vault_s_key_for_a_waiting_recovery_key_is_given_out_from_its_day() 
     assert_eq!(wraps["recovery"], renewing.wraps["recovery"]);
     assert!(!wraps.to_string().contains(waiting.as_str().unwrap()));
     // Nor does it sign in.
-    let early = recovery_login(&http, "owner", &owner.id(), &new).await;
+    let early = recovery_login(&http, "owner", &new).await;
     assert_eq!(early.status, 401, "{early:?}");
-    let old = recovery_login(&http, "owner", &owner.id(), &owner.recovery).await;
+    let old = recovery_login(&http, "owner", &owner.recovery).await;
     assert_eq!(old.status, 200, "{old:?}");
 }
 
@@ -277,12 +277,13 @@ async fn put_profile(http: &Http, token: &str, sealed: Vec<u8>) -> u16 {
 #[tokio::test]
 async fn a_sealed_profile_is_stored_by_its_account_and_served_to_anyone() {
     let server = server().await;
-    let (http, _, token) = owner_at(&server).await;
-    let get = |name: &str| {
-        let url = http.url(&format!("/.well-known/moose/profile/{name}"));
+    let (http, owner, token) = owner_at(&server).await;
+    let get = |id: &PublicKey| {
+        let id = b64(id.to_vec());
+        let url = http.url(&format!("/.well-known/moose/profile/{id}"));
         http.client.get(url).send()
     };
-    let none = get("owner").await.unwrap();
+    let none = get(&owner.id()).await.unwrap();
     assert_eq!(none.status(), 404);
     assert!(!none.bytes().await.unwrap().is_empty());
     assert_eq!(put_profile(&http, "AAAA", vec![1; 10]).await, 401);
@@ -292,8 +293,8 @@ async fn a_sealed_profile_is_stored_by_its_account_and_served_to_anyone() {
 
     assert_eq!(put_profile(&http, &token, vec![1; 64 * 1024]).await, 204);
     assert_eq!(put_profile(&http, &token, vec![2; 100]).await, 204);
-    let served = get("OWNER").await.unwrap();
+    let served = get(&owner.id()).await.unwrap();
     assert_eq!(served.status(), 200);
     assert_eq!(served.bytes().await.unwrap().as_ref(), &[2; 100]);
-    assert_eq!(get("nobody").await.unwrap().status(), 404);
+    assert_eq!(get(&Person::new().id()).await.unwrap().status(), 404);
 }

@@ -158,6 +158,7 @@ impl Engine {
         }
         self.outbox.sealing_reached();
         self.tokens_ended(ready.tokens_ended);
+        self.lines_ended(ready.lines_ended);
         self.compare_heads(ready.head.as_ref());
         if ready.lost_given {
             self.lost_was_given();
@@ -242,12 +243,15 @@ impl Engine {
     /// `kind`.
     fn found(&mut self, name: String, kind: Option<i32>, claim_token: String) {
         let kind = kind.unwrap_or_default();
-        let community = kind == pb::SpaceKind::Community as i32;
+        let everyone = match kind == pb::SpaceKind::Community as i32 {
+            true => Permissions::EVERYONE_FOUNDED,
+            false => Permissions::EVERYONE_IN_CONVERSATION,
+        };
         let found = self.found_change(pb::Found {
             name,
             steps: self.keys.account.signed(),
             kind,
-            everyone: community.then_some(Permissions::EVERYONE_FOUNDED.0),
+            everyone: Some(everyone.0),
             ..Default::default()
         });
         let found = self.sign_founding(found);

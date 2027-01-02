@@ -15,6 +15,7 @@
 import { Problem } from "../problem";
 import type { NewAccess, WayIn } from "../shared/protocol";
 import type { AccountInfo, LastRenewal, OpenedVault, Piece, Vault, Wraps } from "../shared/pieces";
+import { dayOf } from "../shared/dates";
 import { refusalOf } from "../shared/refusal";
 import type { Saved } from "../shared/store";
 import { highest, listingOf, olderIn, wholeVault, type Listing } from "../shared/vault";
@@ -34,6 +35,7 @@ import {
 import { heard, homeName, infoOf, isLastRenewal, isListed, keysOf, lastRenewalIn, lookAtHome, NOT_REACHED, ownDevice, ownInfo, put, signed, type Made } from "./account";
 import { account, refusal } from "./friends";
 import { hub } from "./hub";
+import { notTheKey } from "./newKey";
 import { noteCode, type PasswordMade } from "./password";
 import { allSpaces, conn, saved } from "./state";
 import { isOpenedBy, isVaultKeyOf, keyOf, openVault, ownWrap, sealItems, vaultOf, type OwnWrap } from "./vault";
@@ -51,8 +53,8 @@ interface Hands {
   lost: (listing: Listing) => string | null;
   /// What a device that has nothing of its own is told of `older` items.
   missing: (older: string[]) => string;
-  /// Keeps an unsaved recovery key for the password `made`, before the home
-  /// has it: the one typed, or the copy that `exportKey` opens.
+  /// Keeps an unsaved recovery key that stays for the password `made`, before
+  /// the home has it: the one typed, or the copy that `exportKey` opens.
   keepCopy: (made: PasswordMade, typed: string | null, exportKey: string | null) => Promise<void>;
   /// The next save has the other tabs of this browser start again.
   anew: () => void;
@@ -74,7 +76,9 @@ export const LISTS_OLDER = "LISTS_OLDER";
 const CHANGED_SAYS = "Your account was changed on another device meanwhile. Look at your devices again.";
 const UNKNOWN_SAYS = "Your server took the change, but this device couldn't read it back yet. Look again in a moment.";
 const NOT_OPENED = "Your server didn't give what opens your account. Try again in a moment.";
-const NOT_RECOVERY = "That isn't your recovery key.";
+
+const waitsAlready = (due: number) =>
+  `A new recovery key waits already, and counts from ${dayOf(due)}. Type your current one to make another now, or tick the device that asked for the one that waits.`;
 
 // -- What an account has that is renewed ---------------------------------------
 
@@ -351,9 +355,11 @@ async function renewOnce({ way, next, recovery, off, seen, anyway }: NewAccess) 
       const lost = anyway ? null : hands.lost(listing);
       if (lost) throw new Problem(lost, LISTS_OLDER);
 
-      const typed = recovery?.fresh ?? ("recovery" in way ? way.recovery.trim() : null);
-      const key = recovery?.current ?? ("recovery" in way ? way.recovery.trim() : null);
-      if (key && !isRecoveryOf(of, key)) throw new Problem(NOT_RECOVERY, "WRONG");
+      const typed = "recovery" in way ? way.recovery.trim() : null;
+      const key = recovery?.current ?? typed;
+      if (key && !isRecoveryOf(of, key)) throw new Problem(notTheKey(of, key), "WRONG");
+      const waiting = recovery && !key ? of.waiting : null;
+      if (waiting && !off.includes(waiting.by)) throw new Problem(waitsAlready(waiting.due));
       const exportKey = "password" in way ? await exportKeyOf(way.password, homeName(s), vault.wraps, opens) : null;
       return send({
         ...{ token: s.token!, account, deviceSeed, secrets, pastKeys: s.pastKeys ?? {}, vault, vaultKey: opens, listing, password },
@@ -361,7 +367,7 @@ async function renewOnce({ way, next, recovery, off, seen, anyway }: NewAccess) 
         approve: key ? { approveRecovery: key } : { approveExportKey: exportKey! },
         remove: off.filter((device) => isListed(of, device)),
         newRecovery: recovery?.fresh,
-        before: (made) => (recovery ? Promise.resolve() : hands.keepCopy(made, typed, exportKey)),
+        before: (made) => (recovery && key ? Promise.resolve() : hands.keepCopy(made, typed, exportKey)),
       });
     },
     (account) => !sees(infoOf(account)),
@@ -505,6 +511,7 @@ export async function makeAgain(admission: object): Promise<{ token: string; nam
   const { account, deviceSeed } = keysOf(s);
   const { pieces, devices } = await wholeAgain(s, last, null, null);
   const response = await hub.unsigned("/v1/account/again", {
+    name: homeName(s),
     record: last.record,
     made: { steps: account, vault: pieces, wraps: last.wraps, ...(Object.keys(devices).length > 1 ? { devices } : {}) },
     ...admission,

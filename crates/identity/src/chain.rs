@@ -7,7 +7,7 @@
 //!
 //! | What a step does | Who signs |
 //! |---|---|
-//! | adds a device, signs its own device out, changes the name | a listed device |
+//! | adds a device, signs its own device out | a listed device |
 //! | adds its own device | that device, and a way |
 //! | takes off another device, brings a new password or recovery key | a listed device or one that adds itself, and a way |
 //!
@@ -52,10 +52,6 @@ pub const WAIT: u64 = 7 * 24 * 60 * 60;
 pub const CLOCK_SLACK: u64 = 5 * 60;
 /// What is sealed for the account's own devices beside each.
 const MAX_SEALED: usize = 128;
-/// In characters.
-const MAX_DISPLAY_NAME: usize = 64;
-/// In bytes.
-const MAX_LOGIN_NAME: usize = 64;
 
 pub type StepHash = [u8; 32];
 
@@ -131,6 +127,14 @@ impl Waiting {
     }
 }
 
+/// The recovery keys that the account's vault key is sealed for since its last
+/// renewal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealedFor {
+    pub counts: PublicKey,
+    pub waits: Option<PublicKey>,
+}
+
 /// The public traces of the account's newest secrets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Secrets {
@@ -181,13 +185,14 @@ pub struct AccountState {
     used_vault_ids: BTreeSet<[u8; 16]>,
     password: Option<PublicKey>,
     recovery: Option<PublicKey>,
-    waiting: Option<Waiting>,
+    /// The newest recovery key where the password alone brought it, whether it
+    /// waits or counts by now.
+    by_password: Option<Waiting>,
+    sealed_for: Option<SealedFor>,
     secrets: Option<Secrets>,
     /// The number of the last renewal; 0 where there was none.
     renewal: usize,
     owes_renewal: bool,
-    display_name: String,
-    login_name: String,
 }
 
 pub fn step_hash(body: &[u8]) -> StepHash {
@@ -203,13 +208,6 @@ fn open(signed: &Signed) -> Result<AccountStep, StepError> {
         return Err(StepError::TooLong);
     }
     AccountStep::decode(signed.body.as_slice()).map_err(|_| StepError::Malformed)
-}
-
-fn short_text(text: &str, most: usize) -> Result<(), StepError> {
-    if text.chars().count() > most || text.chars().any(char::is_control) {
-        return Err(StepError::Malformed);
-    }
-    Ok(())
 }
 
 fn consent_body(account: &PublicKey, device: &PublicKey) -> Vec<u8> {
@@ -277,7 +275,6 @@ impl Brought {
         account: &PublicKey,
         let_in_by: Option<PublicKey>,
     ) -> Result<Self, StepError> {
-        short_text(&step.display_name, MAX_DISPLAY_NAME)?;
         let device = match step.add.as_slice() {
             [] => None,
             [add] => {
@@ -363,10 +360,6 @@ impl AccountState {
         if !step.approver.is_empty() || !step.remove.is_empty() {
             return Err(StepError::Contradiction);
         }
-        if step.login_name.len() > MAX_LOGIN_NAME {
-            return Err(StepError::TooLong);
-        }
-        short_text(&step.login_name, MAX_LOGIN_NAME)?;
         let brought = Brought::read(&step, &account, None)?;
         let Some((_, device)) = &brought.device else {
             return Err(StepError::Contradiction);
@@ -396,12 +389,14 @@ impl AccountState {
             used_vault_ids: BTreeSet::new(),
             password: None,
             recovery: brought.recovery,
-            waiting: None,
+            by_password: None,
+            sealed_for: brought.recovery.map(|counts| SealedFor {
+                counts,
+                waits: None,
+            }),
             secrets: None,
             renewal: 0,
             owes_renewal: false,
-            display_name: String::new(),
-            login_name: step.login_name.clone(),
         };
         state.used.extend(brought.recovery);
         state.keep(signed, &step, brought);
@@ -445,9 +440,6 @@ impl AccountState {
         if step.made_at < self.made_at || step.made_at > MAX_NUMBER {
             return Err(StepError::Date);
         }
-        if !step.login_name.is_empty() {
-            return Err(StepError::Contradiction);
-        }
         let signer = key(&step.signer)?;
         let approver = match step.approver.as_slice() {
             [] => None,
@@ -485,7 +477,7 @@ impl AccountState {
         let renews = new_keys || brought.recovery.is_some();
         if removed.contains(&signer) {
             // Signing out is all that such a step does.
-            let more = renews || brought.device.is_some() || !step.display_name.is_empty();
+            let more = renews || brought.device.is_some();
             if more || removed.len() > 1 {
                 return Err(StepError::Contradiction);
             }
@@ -496,7 +488,7 @@ impl AccountState {
             if brought.password.is_none() || brought.secrets.is_none() {
                 return Err(StepError::NeedsRenewal);
             }
-        } else if brought.device.is_none() && step.display_name.is_empty() {
+        } else if brought.device.is_none() {
             return Err(StepError::Contradiction);
         }
 
@@ -520,19 +512,20 @@ impl AccountState {
             return Err(StepError::UsedBefore);
         }
 
-        let (mut recovery, mut waiting) = (
-            self.way(WayKind::Recovery, step.made_at),
-            self.waiting(step.made_at).copied(),
-        );
-        waiting = waiting.filter(|w| !removed.contains(&w.by));
+        let mut recovery = self.way(WayKind::Recovery, step.made_at);
+        // What still waits goes with the device that brought it.
+        let waits = |w: &Waiting| step.made_at < w.due();
+        let mut by_password = (self.by_password).filter(|w| !(waits(w) && removed.contains(&w.by)));
         match (brought.recovery, approver) {
             (Some(new), Some((_, WayKind::Recovery))) => {
                 recovery = Some(new);
-                waiting = None;
+                by_password = None;
             }
-            (Some(_), _) if waiting.is_some() => return Err(StepError::Waits),
+            (Some(_), _) if by_password.as_ref().is_some_and(waits) => {
+                return Err(StepError::Waits);
+            }
             (Some(key), _) => {
-                waiting = Some(Waiting {
+                by_password = Some(Waiting {
                     key,
                     since: step.made_at,
                     by: signer,
@@ -560,9 +553,13 @@ impl AccountState {
         if removed.contains(&signer) {
             self.owes_renewal = !self.bot;
         }
-        (self.recovery, self.waiting) = (recovery, waiting);
+        (self.recovery, self.by_password) = (recovery, by_password);
         self.used.extend(brought.recovery);
         if brought.secrets.is_some() {
+            self.sealed_for = self.recovery.map(|counts| SealedFor {
+                counts,
+                waits: self.waiting(step.made_at).map(|w| w.key),
+            });
             self.renewal = number;
             self.owes_renewal = false;
         }
@@ -584,9 +581,6 @@ impl AccountState {
             self.used_seal_keys.insert(secrets.seal_key);
             self.used_vault_ids.insert(secrets.vault_id);
             self.secrets = Some(secrets);
-        }
-        if !step.display_name.is_empty() {
-            self.display_name.clone_from(&step.display_name);
         }
         self.made_at = step.made_at;
         self.hashes.push(step_hash(&signed.body));
@@ -777,7 +771,7 @@ impl AccountState {
     /// The way's key that counts for what is signed at `at`, which isn't
     /// before the newest step. A bot has none.
     pub fn way(&self, kind: WayKind, at: u64) -> Option<PublicKey> {
-        match (kind, &self.waiting) {
+        match (kind, &self.by_password) {
             (WayKind::Password, _) => self.password,
             (WayKind::Recovery, Some(waiting)) if at >= waiting.due() => Some(waiting.key),
             (WayKind::Recovery, _) => self.recovery,
@@ -793,7 +787,19 @@ impl AccountState {
 
     /// The recovery key that still waits at `at`.
     pub fn waiting(&self, at: u64) -> Option<&Waiting> {
-        self.waiting.as_ref().filter(|w| at < w.due())
+        self.by_password.as_ref().filter(|w| at < w.due())
+    }
+
+    /// The account's newest recovery key where the password alone brought it,
+    /// whether it waits or counts by now.
+    pub fn recovery_by_password(&self) -> Option<&Waiting> {
+        self.by_password.as_ref()
+    }
+
+    /// The recovery keys that the newest renewal sealed the vault key for.
+    /// Which of them counts is for [`Self::way`] to say. None for a bot.
+    pub fn sealed_for(&self) -> Option<&SealedFor> {
+        self.sealed_for.as_ref()
     }
 
     /// None for a bot that named none.
@@ -808,14 +814,6 @@ impl AccountState {
 
     pub fn is_bot(&self) -> bool {
         self.bot
-    }
-
-    pub fn display_name(&self) -> &str {
-        &self.display_name
-    }
-
-    pub fn login_name(&self) -> &str {
-        &self.login_name
     }
 }
 
@@ -914,16 +912,6 @@ impl StepDraft {
             vault_id: secrets.vault_id.to_vec(),
             kept: secrets.kept.to_vec(),
         });
-        self
-    }
-
-    pub fn display_name(mut self, name: &str) -> Self {
-        self.step.display_name = name.to_owned();
-        self
-    }
-
-    pub fn login_name(mut self, name: &str) -> Self {
-        self.step.login_name = name.to_owned();
         self
     }
 

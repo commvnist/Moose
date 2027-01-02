@@ -1131,7 +1131,7 @@ impl World {
                 None
             }
             _ => {
-                who.rename(&format!("The {sequence}th"));
+                who.step();
                 same
             }
         };

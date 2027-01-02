@@ -15,8 +15,7 @@ import { useTypedName } from "../typedName";
 /// name and password. From an invite page, `inviteCode`
 /// joins that invite's community once signed in. `second` when the screen
 /// has another main button.
-/// `own` is the name of the account this device kept, to sign in to again;
-/// empty where the account has another name now, which is asked for.
+/// `own` is the name of the account this device kept, to sign in to again.
 export function SignIn({
   onDone,
   inviteCode,
@@ -97,11 +96,12 @@ export function SignIn({
   return (
     <form onSubmit={withPassword} className="stack sign-in">
       <label>
-        <span>Your name here</span>
+        <span>Sign-in name</span>
         <input
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder={`you@${location.hostname}`}
+          autoCapitalize="none"
+          spellCheck={false}
           autoComplete="username"
           readOnly={!!own}
           disabled={busy !== null}

@@ -3,7 +3,6 @@
 
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
-use crate::names::called::Last;
 use crate::names::lost::Refused;
 use crate::names::telling::{Left, Look, PAGES_COME_MS, Taker, Tells, text_channels};
 use crate::names::{Around, Came, Names, Standing, ToSubmit};
@@ -144,6 +143,36 @@ impl Engine {
         let standing = self.names_standing();
         let (names, around, out) = self.names_parts();
         names.refresh_for_take(&around, out, standing);
+        self.name_closed_again();
+    }
+
+    /// Writes this person's own name again where nobody who came with the
+    /// newest names key can read it ([`Names::own_name_is_closed`]), once a
+    /// connection.
+    fn name_closed_again(&mut self) {
+        let me = self.identity();
+        let name = self.session.own_name().filter(|name| !name.is_empty());
+        let (Some(name), Some(c)) = (name, &self.replay.community) else {
+            return;
+        };
+        let closed = self.log_is_settled()
+            && self.names.own_name_is_closed(c, &me)
+            && self.appears_offline() != Some(true)
+            && c.base_permissions(&me)
+                .contains(Permissions::CHANGE_NICKNAME);
+        if !closed || self.out.requests.submitting() || !self.changes().is_empty() {
+            return;
+        }
+        let change = Change::SetNickname(pb::SetNickname {
+            member: me.to_vec(),
+            nickname: name.to_owned(),
+            ..Default::default()
+        });
+        if self.names.writes_own_name() {
+            self.changes_mut().push_back(change.into());
+            self.submit_next();
+            self.pump();
+        }
     }
 
     /// Whether the log's newest names key is here, with since when it isn't.
@@ -273,7 +302,7 @@ impl Engine {
     /// writes a name names one. Where it holds one by the time the change
     /// goes out, that seals the name as ever.
     pub fn change_anew(&mut self, change: Change, now_ms: u64) -> bool {
-        self.queue_change(change, now_ms, true)
+        self.queue_change(change, None, now_ms, true)
     }
 
     pub(crate) fn no_names_key(&self) -> &'static str {
@@ -619,8 +648,8 @@ impl Engine {
         self.plan_names_key();
     }
 
-    /// What `member` is called, wherever they are: here, gone, or under another
-    /// key since. None where nothing here gives them a name.
+    /// What `member` is called, here or gone. None where nothing here gives
+    /// them a name, or none that this device reads.
     pub fn called(&self, member: &PublicKey) -> Option<String> {
         self.names.called(&self.names_around(), member)
     }
@@ -628,12 +657,6 @@ impl Engine {
     /// The same, by the record `c` of who is here.
     pub(crate) fn called_in(&self, c: Option<&Community>, member: &PublicKey) -> Option<String> {
         self.names.called_in(&self.names_around(), c, member)
-    }
-
-    /// What the log last said of `member`, also once they left, or one that lost
-    /// to it where it never knew them.
-    pub fn last_said(&self, member: &PublicKey) -> Option<Last> {
-        self.names.last_said(&self.names_around(), member)
     }
 
     /// Entries that this log doesn't hold: whom only they know has a name all

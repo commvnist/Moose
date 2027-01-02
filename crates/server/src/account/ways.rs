@@ -347,7 +347,7 @@ async fn give_ticket(
 // -- The recovery key ------------------------------------------------------
 
 /// The recovery key's order to sign in (`moose_identity::ways::WayOrder`), in
-/// answer to a challenge.
+/// answer to a challenge. In the account's place it names the key.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct RecoveryLogin {
     pub name: String,
@@ -386,15 +386,14 @@ pub async fn recovery_login(
         return Err(wrong());
     }
     let chain = steps::named(&mut tx, &name).await?;
-    let ways = [WayKind::Recovery];
-    if !ordered(
-        &app,
-        &chain,
-        WayOrder::SignIn,
-        &ways,
-        &signature,
-        &challenge,
-    ) {
+    // It names the key itself and no account: nobody is told here whose id goes
+    // with a login name.
+    let way = chain.way(WayKind::Recovery, now_seconds());
+    let here = &app.config.domain;
+    if !way.is_some_and(|way| {
+        let by = WayOrder::SignIn.verify(&way, &signature, here, &way, &challenge);
+        by.is_ok()
+    }) {
         return Err(wrong());
     }
     let ticket = give_ticket(tx, &name, &chain).await?;
@@ -402,19 +401,19 @@ pub async fn recovery_login(
     Ok(ticket)
 }
 
-/// Whether one of the `ways` into the account that count now signed `order`.
-pub(super) fn ordered(
+/// Whether one of the ways into the account that count now ordered that it is
+/// deleted.
+pub(super) fn orders_deletion(
     app: &App,
     chain: &AccountState,
-    order: WayOrder,
-    ways: &[WayKind],
     signature: &[u8],
     challenge: &[u8; 32],
 ) -> bool {
     let (here, now) = (&app.config.domain, now_seconds());
+    let ways = [WayKind::Password, WayKind::Recovery];
     let mut keys = ways.iter().filter_map(|way| chain.way(*way, now));
     keys.any(|way| {
-        let by = order.verify(&way, signature, here, chain.account(), challenge);
+        let by = WayOrder::Delete.verify(&way, signature, here, chain.account(), challenge);
         by.is_ok()
     })
 }

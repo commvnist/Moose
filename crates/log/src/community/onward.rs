@@ -39,6 +39,8 @@ pub enum Undue {
     Devices(PublicKey),
     Owner,
     Offered(PublicKey),
+    /// Somebody is the owner's deputy there, and not here.
+    Deputy(PublicKey),
     Role(PublicKey, Id),
     RoleTaken(PublicKey, Id),
     /// What a role may do.
@@ -104,9 +106,6 @@ pub struct Onward {
     base: Community,
     there: Community,
     here: Community,
-    /// The offers of the community that this record held since the two part,
-    /// each by its signature: one that is made again there is no new one.
-    orders: BTreeSet<Vec<u8>>,
     /// Who came in there by right, and the invites made there by right.
     came: BTreeSet<PublicKey>,
     opened: BTreeSet<Hash>,
@@ -126,19 +125,11 @@ pub(super) fn is_open(invite: &Invite, now: u64) -> bool {
 }
 
 impl Onward {
-    /// `base` is the last state both hold, `ours` this record, and `since`
-    /// its entries after `base`.
-    pub fn new(base: Community, ours: Community, since: &[Signed]) -> Self {
-        let orders = since
-            .iter()
-            .filter_map(|signed| match open_entry(signed).ok()?.0.change? {
-                PbChange::SetCommunity(c) => Some(c.offer_order?.signature),
-                _ => None,
-            });
+    /// `base` is the last state both hold, and `ours` this record.
+    pub fn new(base: Community, ours: Community) -> Self {
         Self {
             after: base.head_sequence,
             shift: ours.head_sequence.saturating_sub(base.head_sequence),
-            orders: orders.collect(),
             base: base.clone(),
             there: base,
             here: ours,
@@ -151,6 +142,11 @@ impl Onward {
     /// The server's record.
     pub fn there(&self) -> &Community {
         &self.there
+    }
+
+    /// [`Community::needs_second`] there.
+    pub fn needs_second(&mut self, author: &PublicKey, change: &PbChange, time: u64) -> bool {
+        self.there.would_need_second(author, change, time)
     }
 
     /// The number here of what the server gave `id`.
@@ -178,8 +174,8 @@ impl Onward {
     /// The server's next entry. Err where it doesn't follow there.
     pub fn take(&mut self, signed: &Signed) -> Result<(), EntryError> {
         let (entry, author) = open_entry(signed)?;
-        let change = entry.change.ok_or(EntryError::Malformed)?;
-        let by_right = self.by_their_device(&author, &entry.device, &change, entry.created_at)
+        let change = entry.change.clone().ok_or(EntryError::Malformed)?;
+        let by_right = self.by_their_keys(&author, &entry, &change)
             && self.by_right(&author, &change, entry.created_at);
         let does = self.does(&author, entry.sequence, &change);
         self.there.apply(signed)?;
@@ -237,22 +233,20 @@ impl Onward {
         may.minus(mine).is_empty() && (!there.acts_as_owner(author) || here.acts_as_owner(author))
     }
 
-    /// Whether the device that signed `change`, next there, is `author`'s by
-    /// this record: one they took off here does nothing by right.
-    fn by_their_device(
-        &self,
-        author: &PublicKey,
-        device: &[u8],
-        change: &PbChange,
-        at: u64,
-    ) -> bool {
+    /// Whether the device that signed `change`, next there in `entry`, is
+    /// `author`'s by this record, and so what approved it, if anything did: a
+    /// device they took off here, or a password they changed, does nothing by
+    /// right.
+    fn by_their_keys(&self, author: &PublicKey, entry: &CommunityEntry, change: &PbChange) -> bool {
+        let at = entry.created_at;
         let brings = self.there.brings(author, change, at).ok().flatten();
         let brings = brings.filter(|account| account.account() == author);
         let there = brings.as_ref().or_else(|| self.there.account(author));
-        key(device).is_ok_and(|device| {
-            let there = there.map(|account| &**account);
-            self.here.takes_device(author, &device, there)
-        })
+        let there = there.map(|account| &**account);
+        let here = &self.here;
+        key(&entry.device).is_ok_and(|device| here.takes_device(author, &device, there))
+            && (entry.approver.is_empty()
+                || key(&entry.approver).is_ok_and(|way| here.takes_way(author, &way, at, there)))
     }
 
     /// Whether `author` may make `change`, next there, by this record.
@@ -286,11 +280,7 @@ impl Onward {
                 key(&c.account).is_ok_and(|who| goes_on(&who, account.as_deref()))
             }
             PbChange::SetCommunity(c) if c.offer_to.as_ref().is_some_and(|to| !to.is_empty()) => {
-                let order = c.offer_order.as_ref();
-                self.is_entitled(author, at)
-                    && here.acts_as_owner(author)
-                    && order.is_some_and(|order| !self.orders.contains(&order.signature))
-                    && goes_on(author, None)
+                self.is_entitled(author, at) && here.acts_as_owner(author) && goes_on(author, None)
             }
             PbChange::Leave(_) => here.is_member(author) || self.came.contains(author),
             // Who owns it was known here to be somebody else.
@@ -346,6 +336,7 @@ impl Onward {
                 all(vec![member.map(Undue::TimedOut), approved])
             }
             PbChange::TakeOver(_) => all(vec![Some(Undue::Owner)]),
+            PbChange::Deputy(c) => all(vec![who(&c.member).map(Undue::Deputy)]),
             PbChange::SetCommunity(c) => self.sets(c),
             PbChange::AddBot(c) => {
                 let bot = c.card.as_ref().and_then(|card| open_card(card).ok());
@@ -442,9 +433,9 @@ impl Onward {
                 Undue::Timer,
             ),
             (
-                c.automod
+                c.sealed_automod
                     .as_ref()
-                    .is_some_and(|to| to.rules != there.automod),
+                    .is_some_and(|to| *to != there.sealed_automod),
                 Undue::Automod,
             ),
         ];
@@ -452,15 +443,6 @@ impl Onward {
         does.chain(to.map(Undue::Offered))
             .map(|what| (what, u64::MAX))
             .collect()
-    }
-
-    fn rules(&self, rules: &[pb::AutomodRule]) -> Vec<pb::AutomodRule> {
-        let mut rules = rules.to_vec();
-        for rule in &mut rules {
-            let ids = { rule.exempt_roles.iter_mut() }.chain(&mut rule.exempt_channels);
-            ids.for_each(|id| *id = self.id(*id));
-        }
-        rules
     }
 
     /// What was done there since and is so there at `now`, but for what `lacks`
@@ -541,6 +523,7 @@ impl Onward {
             Undue::Devices(who) => both(who).is_some_and(|(a, b)| !follows(&b.account, &a.account)),
             Undue::Owner => there.owner != here.owner,
             Undue::Offered(to) => there.offered_to == Some(*to) && here.offered_to != Some(*to),
+            Undue::Deputy(who) => there.deputy == Some(*who) && here.deputy != Some(*who),
             Undue::Role(who, id) => {
                 let mine = both(who).map(|(_, b)| &b.roles);
                 let theirs = there.members.get(who).map(|a| &a.roles);
@@ -598,7 +581,7 @@ impl Onward {
             }
             Undue::Joining => there.join_policy != here.join_policy,
             Undue::Verification => there.verification != here.verification,
-            Undue::Automod => self.rules(&there.automod) != here.automod,
+            Undue::Automod => !there.same_automod(here),
             Undue::Retention => there.retention_days != here.retention_days,
             Undue::Timer => there.message_timer != here.message_timer,
             Undue::Messages(_) | Undue::Else(_) => true,
@@ -687,6 +670,7 @@ impl Onward {
         all.extend(there.channels.keys().map(|id| Undue::ChannelMade(*id)));
         all.push(Undue::Owner);
         all.extend(there.offered_to.map(Undue::Offered));
+        all.extend(there.deputy.map(Undue::Deputy));
         all.retain(|what| self.is_so(what, u64::MAX, now));
         all
     }
@@ -720,6 +704,11 @@ impl Onward {
                     offer_to: Some(Vec::new()),
                     ..Default::default()
                 });
+            }
+            // Whom this record knows as the deputy, or nobody.
+            Undue::Deputy(who) => {
+                (next.deputy == Some(*who)).then_some(())?;
+                PbChange::Deputy(self.here.deputy_there(next))
             }
             Undue::Role(who, id) => {
                 let roles = &next.members.get(who)?.roles;
@@ -881,6 +870,7 @@ fn named(what: &Undue, lacks: &[Lack]) -> bool {
         }),
         Undue::Devices(who) => of(who, |what| matches!(what, Lacked::Devices(_))),
         Undue::Offered(who) => of(who, |what| matches!(what, Lacked::Offer(_))),
+        Undue::Deputy(who) => of(who, |what| matches!(what, Lacked::Deputy(_))),
         Undue::Joining => is(&Lacked::Joining),
         Undue::Verification => is(&Lacked::Verification),
         Undue::Automod => is(&Lacked::Automod),

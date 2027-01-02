@@ -13,6 +13,7 @@ import { fold } from "../src/shared/rich";
 import { watchConsole } from "./console";
 import { CHROMIUM } from "./engine";
 import { accountCode, signInCode } from "./settings";
+import { signInName } from "./people";
 
 watchConsole();
 
@@ -249,6 +250,7 @@ async function enters(page: Page, link: string, name: string, password = "correc
   const founds = link.includes("/claim#");
   if (founds) await page.getByLabel("Community name").fill("Book club");
   await page.getByLabel("What should people call you?").fill(name);
+  await page.getByLabel("Choose a sign-in name").fill(signInName(name));
   await page.getByLabel("Choose a password").fill(password);
   await page.getByRole("button", { name: founds ? "Create community" : "Join Book club" }).click();
   await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
@@ -363,7 +365,7 @@ test.describe.serial("a library's pages", () => {
     await ada.getByLabel("New role name").fill("Makers");
     await ada.getByRole("button", { name: "Create", exact: true }).click();
     await ada.getByRole("button", { name: "Close" }).click();
-    await ada.getByRole("complementary", { name: "Members" }).locator('button[title="erin@localhost"]').click();
+    await ada.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /^Erin/ }).click();
     await ada.getByRole("checkbox", { name: "Makers" }).check();
     await ada.getByRole("button", { name: "Close" }).click();
     await createLibrary(ada, "downloads", ["Makers"]);
@@ -539,7 +541,7 @@ test.describe.serial("a library's pages", () => {
     const other = await browser.newContext();
     const laptop = await other.newPage();
     await laptop.goto(ORIGIN);
-    await laptop.getByLabel("Your name here").fill("erin");
+    await laptop.getByLabel("Sign-in name", { exact: true }).fill("erin");
     await laptop.getByRole("textbox", { name: "Password" }).fill(PASSWORD);
     await signInCode(laptop, code);
     await laptop.getByRole("button", { name: "Sign in", exact: true }).click();

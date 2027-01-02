@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { AppFailed, ErrorBoundary } from "./ErrorBoundary";
 import { sweepCopies } from "./log/save";
+import { Grave } from "./Grave";
 import { finishOffline, startOffline } from "./offline";
 import { client } from "./session";
 import { Questions } from "./ui/ask";
@@ -47,6 +48,7 @@ createRoot(document.getElementById("root")!).render(
     </ErrorBoundary>
     <ErrorBoundary what="a question" fallback={() => null}>
       <Questions />
+      <Grave />
     </ErrorBoundary>
     <ErrorBoundary what="what was said" fallback={() => null}>
       <Sayings />

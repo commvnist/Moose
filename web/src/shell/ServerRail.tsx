@@ -106,7 +106,7 @@ export function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => voi
       </button>
       {/* Where the sidebar, with its foot, gives way to a conversation. */}
       {screen.home ? (
-        <RailFoot name={screen.home.displayName} address={screen.home.address} />
+        <RailFoot name={screen.home.name} id={screen.home.hex} />
       ) : (
         <button className="server own" onClick={() => openSettings()} aria-label="Settings" title="Settings">
           <SettingsIcon size={20} />

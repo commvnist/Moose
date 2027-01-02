@@ -61,6 +61,8 @@ pub(crate) struct Session {
     hands_in: HandsIn,
     /// This account's profile key, sent with each text; empty for none.
     profile_key: Vec<u8>,
+    /// What this person is called here, as the app last said.
+    own_name: Option<String>,
     /// When the person is told that what they wrote waits for the log to list
     /// this device; 0 once they were.
     unlisted_at: Option<u64>,
@@ -101,6 +103,7 @@ impl Default for Session {
             old_packages: false,
             hands_in: HandsIn::Nothing,
             profile_key: Vec::new(),
+            own_name: None,
             unlisted_at: None,
             server_clock: ServerClock::default(),
         }
@@ -441,6 +444,14 @@ impl Session {
 
     pub(crate) fn set_profile_key(&mut self, key: Vec<u8>) {
         self.profile_key = key;
+    }
+
+    pub(crate) fn own_name(&self) -> Option<&str> {
+        self.own_name.as_deref()
+    }
+
+    pub(crate) fn set_own_name(&mut self, name: Option<String>) {
+        self.own_name = name;
     }
 
     /// The profile key, which the session then no longer holds.

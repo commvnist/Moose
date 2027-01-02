@@ -11,6 +11,7 @@
 //! The web app runs it in a worker; tests run it against a real server.
 
 mod accounts;
+mod approval;
 use accounts::{Accounts, Whose};
 pub use accounts::{Took, take as offered};
 #[cfg(test)]
@@ -24,11 +25,11 @@ use group_names::RETRY_MAX_MS as NAMES_RETRY_MAX_MS;
 mod groups;
 mod history;
 mod layout;
+mod line;
 use layout::{Layout, Seen};
 mod messages;
 mod names;
 mod out;
-pub use names::called::Last;
 use out::Out;
 mod outbox;
 mod presence;
@@ -38,6 +39,7 @@ mod session;
 
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
+pub use line::{LineSaid, LineSeat};
 pub use messages::timer::{Lasting, ServerClock};
 pub use messages::{library, mentions, rich};
 use messages::{moderation, polls, timer};
@@ -67,7 +69,8 @@ pub use restoring::lacking::{Again, Decides, MissingChange, WentOn};
 
 use moose_core::chain::AccountState;
 use moose_core::community::{
-    Community, Effect as LogEffect, EntryError, Id, entry_hash, sign_entry, sign_entry_with,
+    Community, Effect as LogEffect, EntryError, Id, entry_hash, sign_approved, sign_entry,
+    sign_entry_with,
 };
 use moose_core::deletion::{self, MAX_DELETIONS};
 use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
@@ -276,6 +279,10 @@ fn change_refused(e: &EntryError) -> String {
         }
         EntryError::Hierarchy => {
             "Your highest role has to be above theirs (and above any role you give or take).".into()
+        }
+        EntryError::NeedsSecond => "That takes your password or recovery key.".into(),
+        EntryError::NotAWay => {
+            "That isn't the password or recovery key that your account has now.".into()
         }
         EntryError::NotFound(what) => format!("That {what} no longer exists."),
         EntryError::Limit(what) => format!("A limit was reached: {what}."),
@@ -976,6 +983,8 @@ enum Pending {
     /// Asked after tokens (at this time, Unix ms) that are long in coming:
     /// once it is answered, they aren't waited for.
     TokensOverdue(u64),
+    /// Passes and tokens for the line ([`line`]).
+    LineTokens,
     Head,
     Entries,
     Submit(Signed),

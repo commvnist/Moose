@@ -268,6 +268,8 @@ pub struct App {
     pub signing_in: Arc<gateway::SigningIn>,
     /// Signed-in gateway sockets per identity, client network and site.
     pub sockets: gateway::SocketPlaces,
+    /// Connections that say no account.
+    pub line: Arc<gateway::Lines>,
     /// Set once the server stops, so that what waits for that hears of it.
     pub stopping: tokio::sync::watch::Sender<bool>,
     /// Set once the hourly upkeep, which starts with the process, has run:
@@ -397,6 +399,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         allowances: Arc::default(),
         signing_in: Arc::default(),
         sockets: gateway::SocketPlaces::default(),
+        line: Arc::default(),
         stopping: tokio::sync::watch::channel(false).0,
         swept: tokio::sync::watch::channel(false).0,
         accounts,
@@ -424,6 +427,7 @@ pub fn router(app: Arc<App>) -> Router {
     );
     let api = Router::new()
         .route("/v1/gateway", get(gateway::upgrade))
+        .route("/v1/line", get(gateway::upgrade_line))
         .route("/healthz", get(health))
         .route(
             "/v1/account/password/register/start",
@@ -507,8 +511,7 @@ pub fn router(app: Arc<App>) -> Router {
                 profile::MAX_PROFILE_BYTES,
             )),
         )
-        .route("/.well-known/moose/profile/{name}", get(profile::get))
-        .route("/.well-known/moose/id/{name}", get(changes::by_name))
+        .route("/.well-known/moose/profile/{id}", get(profile::get))
         .route("/v1/invite", post(making::invite_preview))
         // Sealed files: uploads by a one-time token, fetches by the file's
         // read secret.

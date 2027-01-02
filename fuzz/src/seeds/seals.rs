@@ -67,6 +67,7 @@ pub fn sealed() -> Seeds {
         ("channel name", one(NAME + 2 * KINDS, name("general"))),
         ("nickname", one(NAME + 5 * KINDS, name("Ada"))),
         ("other names", all(&[0, 1, 3, 4])),
+        ("automod", all(&[11])),
         ("reasons and keys", all(&[6, 7, 8])),
         ("status", one(STATUS + KINDS, status.encode_to_vec())),
         (

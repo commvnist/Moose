@@ -85,7 +85,6 @@ export function useCallSounds() {
 /// A person in the call, as the place it belongs to names them.
 export interface Named {
   name: string;
-  address: string;
 }
 
 /// The names of the people in the call, asked of the worker once for each

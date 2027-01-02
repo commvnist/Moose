@@ -202,28 +202,17 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
         }),
     );
     let channel = log.state.head_sequence;
-    sealed(
-        &mut log,
-        PbChange::SetNickname(pb::SetNickname {
-            member: bob.id().to_vec(),
-            nickname: "B".into(),
-            ..Default::default()
-        }),
-    );
-    // As in replays from before sealed names, the plain value alone decides
-    // whether a nickname changes: the same placeholder sealed again is
-    // refused (writers use the other placeholder).
-    let mut again = PbChange::SetNickname(pb::SetNickname {
+    let mut named = PbChange::SetNickname(pb::SetNickname {
         member: bob.id().to_vec(),
-        nickname: "C".into(),
+        nickname: "B".into(),
         ..Default::default()
     });
-    seal_change(&mut again, &key, false);
+    seal_change(&mut named, &key, false);
+    log.by(&owner, named.clone());
     assert!(matches!(
-        log.try_by(&owner, again),
-        Err(EntryError::Invalid("the nickname changes nothing"))
+        log.try_by(&owner, named),
+        Err(EntryError::Invalid("the name changes nothing"))
     ));
-    // A plain rename by an app without the key drops the sealed name.
     log.by(
         &owner,
         PbChange::CreateRole(pb::CreateRole {
@@ -299,7 +288,10 @@ impl Named {
             (self.key, step) = (key, Some(next));
         }
         seal_change(&mut change, &self.key, false);
-        let entry = self.log.next(author.signer(), change);
+        let at = self.log.time + 10;
+        let asks = self.log.state.needs_second(&author.id(), &change, at);
+        let way = asks.then_some(&author.password);
+        let entry = self.log.next_with(author.signer(), way, change);
         match step {
             Some(step) => with_step(author, &entry, step),
             None => entry,
@@ -322,7 +314,7 @@ impl Named {
     /// The channel names, as whoever was given `key` reads them.
     fn read(&self, key: NamesKey) -> Vec<String> {
         let shown = shown(&self.log.state, &self.keys(key));
-        shown.channels.into_values().map(|c| c.name).collect()
+        shown.channels.values().map(|c| c.name.clone()).collect()
     }
 }
 
@@ -524,7 +516,7 @@ fn a_new_names_key_is_due_for_every_device_removed_however_many_went_before() {
         assert!(!n.log.state.names_key_due);
     }
     // Steps that take no device off.
-    owner.rename("Else");
+    owner.step();
     bring(&mut n, &owner, false);
     owner.renew(&[]);
     bring(&mut n, &owner, false);
@@ -535,8 +527,7 @@ fn a_new_names_key_is_judged_as_at_its_entrys_own_time() {
     let (owner, bob) = (Person::new(), Person::new());
     let mut n = Named::found(&owner);
     n.log.admit(&owner, &bob);
-    let offered = offer(&n.log, &owner, bob.id());
-    n.log.by(&owner, offered);
+    n.log.by(&owner, offer(bob.id()));
     let until = n.log.time + 100;
     n.log.by(&owner, time_out(&bob, until));
     let step = next_step(bob.secrets.newest(), &n.log.state, &n.keys(n.key)).1;
@@ -665,7 +656,8 @@ fn tag_names_are_sealed_and_open_again() {
         assert_eq!(open_text(&KEY, Field::ChannelName, &tag.sealed_name), None);
     }
     log.by(&owner, change);
-    assert_eq!(names_under(&log.state).len(), 2);
+    // Those of both tags, and the owner's own.
+    assert_eq!(names_under(&log.state).len(), 3);
     let names = |keys: &NamesKeys| {
         let channel = &shown(&log.state, keys).channels[&forum];
         channel
@@ -676,4 +668,58 @@ fn tag_names_are_sealed_and_open_again() {
     };
     assert_eq!(names(&held(KEY)), ["bug", "question"]);
     assert_eq!(names(&NamesKeys::default()), [PLACEHOLDER; 2]);
+}
+
+/// The server holds the rules and reads none of them, not how many there are
+/// nor that there are none any more.
+#[test]
+fn automod_rules_are_sealed() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut n = Named::found(&owner);
+    n.log.admit(&owner, &bob);
+    let rule = |term: &str| pb::AutomodRule {
+        name: "Quokka talk".into(),
+        trigger: Some(pb::automod_rule::Trigger::Keywords(pb::Keywords {
+            terms: vec![term.into()],
+            allow: vec![],
+        })),
+        ..Default::default()
+    };
+    let set = |rules: Vec<pb::AutomodRule>| {
+        PbChange::SetCommunity(pb::SetCommunity {
+            automod: Some(pb::AutomodRules { rules }),
+            ..Default::default()
+        })
+    };
+    let mut lengths = BTreeSet::new();
+    for rules in [vec![rule("zyzzyva")], vec![rule("other"); 10], vec![]] {
+        assert!(writes_name(&set(rules.clone()), true));
+        n.write(&owner, set(rules.clone()));
+        let entry = n.log.entries.last().unwrap();
+        for word in ["zyzzyva", "Quokka"] {
+            let mut bytes = entry.body.windows(word.len());
+            assert!(!bytes.any(|held| held == word.as_bytes()), "{word}");
+        }
+        lengths.insert(entry.body.len());
+        let c = &n.log.state;
+        assert_eq!(c.automod, None, "the replay opens nothing");
+        let opened = shown(c, &n.keys(n.key));
+        assert_eq!(opened.automod, Some(rules.clone()));
+        let of = |text| {
+            let matched = c.automod_match(&rules, &bob.id(), 1, text);
+            matched.map(str::to_owned)
+        };
+        let hits = rules.first().is_some_and(|r| *r == rule("zyzzyva"));
+        assert_eq!(of("a zyzzyva!"), hits.then(|| "Quokka talk".to_owned()));
+        // Nobody who holds another key reads them.
+        assert_eq!(shown(c, &NamesKeys::default()).automod, None);
+    }
+    assert_eq!(lengths.len(), 1, "their length tells nothing");
+
+    // Whoever seals more than may be is passed over by every app.
+    let many = pb::AutomodRules {
+        rules: vec![rule("other"); 11],
+    };
+    let sealed = seal(&n.key, Field::Automod, &many.encode_to_vec());
+    assert_eq!(open_automod(&n.keys(n.key), &sealed), None);
 }

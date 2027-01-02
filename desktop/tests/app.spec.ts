@@ -96,7 +96,6 @@ test.describe.serial("the desktop app", () => {
   /// To the community of the second server.
   let inviteB: string;
   /// The name Erin signs in with.
-  let erinsName: string;
 
   test.afterAll(async () => {
     await owner?.app.close();
@@ -135,6 +134,7 @@ test.describe.serial("the desktop app", () => {
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByLabel("Community name").fill("Book club");
     await page.getByLabel("What should people call you?").fill("Ada");
+    await page.getByLabel("Choose a sign-in name").fill("ada");
     // The app's own build asks for a password straight away: these pages
     // came from the app's files, not the server's.
     await page.getByLabel("Choose a password").fill("correct horse battery");
@@ -223,10 +223,8 @@ test.describe.serial("the desktop app", () => {
     await page.getByLabel("Server address or link").fill(invite);
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByLabel("What should people call you?").fill("Erin");
+    await page.getByLabel("Choose a sign-in name").fill("erin");
     await page.getByLabel("Choose a password").fill("battery staple horse");
-    const name = page.getByLabel("You'll sign in as");
-    await expect(name).toHaveValue(/^erin/);
-    erinsName = await name.inputValue();
     await page.getByRole("button", { name: "Join Book club" }).click();
     await send(page, "hello from the desktop");
     await expect(log(owner.page).getByText("hello from the desktop")).toBeVisible({ timeout: 60_000 });
@@ -244,7 +242,7 @@ test.describe.serial("the desktop app", () => {
       await expect(page.getByRole("heading", { name: "Your servers" })).toBeHidden();
       await page.getByLabel("Server address or link").fill(ORIGIN);
       await page.getByRole("button", { name: "Continue" }).click();
-      await page.getByLabel("Your name here").fill(erinsName);
+      await page.getByLabel("Sign-in name", { exact: true }).fill("erin");
       await page.getByLabel("Password", { exact: true }).fill("battery staple horse");
       await page.getByLabel("Account code", { exact: true }).fill(code);
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -400,6 +398,7 @@ test.describe.serial("the desktop app", () => {
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByLabel("Community name").fill("Chess club");
     await page.getByLabel("What should people call you?").fill("Ada");
+    await page.getByLabel("Choose a sign-in name").fill("ada");
     await page.getByLabel("Choose a password").fill("correct horse battery");
     await page.getByRole("button", { name: "Create community" }).click();
     await expect(page.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });

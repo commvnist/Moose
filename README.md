@@ -53,8 +53,8 @@ Caddy (for HTTPS).
   encrypted messages only in the channels they are granted; a script or a
   monitoring tool posts through one with `moose-bot post`. See
   [docs/bots.md](docs/bots.md).
-- **Friends.** Add a friend by their address (`name@chat.example`), on your
-  server or on one your app is signed in to, then message them and call them. Group
+- **Friends.** Add a friend by their friend link, or from a community or group
+  you are both in, then message them and call them. Group
   conversations hold up to 10 people, who can each rename the group, add
   friends and leave; a friend added can read what was written before.
   Verify a contact by a safety number you both see the same.
@@ -82,7 +82,8 @@ Caddy (for HTTPS).
 - **Profiles and statuses.** A picture and a description, end-to-end
   encrypted: only people who read your messages can see them. Be online,
   away, not to be disturbed or offline on all your devices at once, with a
-  message that clears by itself. Your display name can change too.
+  message that clears by itself. The name you
+  go by can change too; the server can't read it.
 - **Devices and recovery.** Sign in on another device with your
   password and account code, or link one by QR code from a signed-in device.
   Take a lost device off with your password or your recovery key: your account
@@ -147,7 +148,7 @@ is wrong, and every setting.
     own, with a password of its own.
   - Rather use the desktop or Android app? The invite page offers the one for
     your system, from this project's releases, and opens the invite in it.
-  - Add a friend by their address under **Home**. Both of you need an account on
+  - Add a friend by their friend link under **Home**. Both of you need an account on
     the same server. **Add a server** takes an invite; one of another server
     opens that server's page, where you make an account.
 - **Desktop.** On first start, type your server's name (`chat.example`) to
@@ -175,8 +176,9 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 
 **Your account**
 
-- **Nobody can make you another recovery key,** whoever runs your server
-  included. If you forgot your password or didn't keep its account code, have
+- **Nobody else can make you a recovery key,** whoever runs your server
+  included. You can: with your old one it counts at once, with your password
+  alone after 7 days, and until then all your devices tell you so. If you forgot your password or didn't keep its account code, have
   no signed-in device and no recovery key, the account is lost.
   Keep the password, its account code and the recovery key outside your
   devices. The account code changes with each new password or recovery key and

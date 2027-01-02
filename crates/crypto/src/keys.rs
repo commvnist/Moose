@@ -26,7 +26,6 @@ pub enum Purpose {
     ReportKey,
     BotCard,
     NoticeAnswer,
-    HandOver,
     MemberStatus,
     DeviceSignIn,
     AccountStep,
@@ -36,6 +35,7 @@ pub enum Purpose {
     WayProof,
     WayOrder,
     VaultRenewed,
+    LineSpace,
 }
 
 impl Purpose {
@@ -56,7 +56,6 @@ impl Purpose {
             Purpose::ReportKey => b"moose.v1 report-key",
             Purpose::BotCard => b"moose.v1 bot-card",
             Purpose::NoticeAnswer => b"moose.v1 notice-answer",
-            Purpose::HandOver => b"moose.v1 hand-over",
             Purpose::MemberStatus => b"moose.v1 member-status",
             Purpose::DeviceSignIn => b"moose.v1 device-sign-in",
             Purpose::AccountStep => b"moose.v1 account-step",
@@ -66,6 +65,7 @@ impl Purpose {
             Purpose::WayProof => b"moose.v1 way-proof",
             Purpose::WayOrder => b"moose.v1 way-order",
             Purpose::VaultRenewed => b"moose.v1 vault-renewed",
+            Purpose::LineSpace => b"moose.v1 line-space",
         }
     }
 

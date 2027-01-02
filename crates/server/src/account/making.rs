@@ -317,10 +317,10 @@ async fn create_account(
         ));
     }
     let chain = taken.chain().clone();
-    if chain.is_bot() || chain.login_name() != name {
-        return Err(Failure::bad_request(&format!(
-            "The account's first step must name {name}."
-        )));
+    if chain.is_bot() {
+        return Err(Failure::bad_request(
+            "A bot has no account of its own here.",
+        ));
     }
     let device = match device {
         Some(device) => device,
@@ -333,7 +333,7 @@ async fn create_account(
     if chain.device(&device).is_none() {
         return Err(Failure::not_signed_in());
     }
-    whole.fits(&chain, record, now)?;
+    whole.fits(&chain, record)?;
     // The one device of a new account has the key.
     if chain.devices().len() > 1 {
         vault::check_sealed(&chain, &sealed)?;
@@ -417,9 +417,12 @@ async fn create_account(
 /// An account that this server lost when it was put back to a backup, as one
 /// of its devices gives it back: the whole chain, and what the last renewal
 /// put here. `record` is the password's OPAQUE record. Nobody types anything,
-/// as the chain says that all of it is the account's.
+/// as the chain says that all of it is the account's, and the device knows the
+/// login name, which only this server and the account's devices are told.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct Again {
+    /// The login name, as at the sign-up.
+    pub name: String,
     pub record: String,
     pub made: NewAccount,
     /// Where the log here doesn't list the person: how they came.
@@ -447,7 +450,7 @@ pub async fn again(
     if *chain.account() != id || !steps::signed_by(&chain, &device, &signature, here, &challenge) {
         return Err(Failure::not_signed_in());
     }
-    let name = check_name(chain.login_name())?;
+    let name = check_name(&body.name)?;
     let admitted = match app.community.is_member(&id).await {
         true => Admitted::Member,
         false => match admit(&app, &body.admission).await? {

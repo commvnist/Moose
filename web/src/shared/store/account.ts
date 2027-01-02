@@ -1,5 +1,6 @@
 // This browser's saved account (store.ts).
 
+import type { NewKeySeen } from "../newKey";
 import type { KeptCopies } from "../recoveryCopy";
 import type { PlaceEntry } from "../levels";
 import type { LastRenewal } from "../pieces";
@@ -10,6 +11,7 @@ import type { QueuedText } from "../saver";
 import type { SignInKept } from "../signins";
 import type { StatusEntry } from "../status";
 import type { KeyAskEntry } from "../keyAsk";
+import type { CalledEntry } from "../ownName";
 import type { StrictEntry } from "../strict";
 import type { VaultSeen } from "../vault";
 import { begun, turnOn } from "../turns";
@@ -136,7 +138,6 @@ export interface ListEntry {
 export interface FriendEntry {
   /// The friend's account, base64url.
   identity: string;
-  address: string;
   name: string;
   addedAt: number;
   removedAt?: number;
@@ -164,7 +165,6 @@ export interface BlockedEntry {
   /// Their account, hex.
   identity: string;
   name: string;
-  address?: string;
   addedAt: number;
   removedAt?: number;
 }
@@ -193,15 +193,14 @@ export interface SavedSpace {
   snapshot: string | null;
   intent: string | null;
   /// Invites still to send once the conversation is founded.
-  invites: { identity: string; address: string; code: string }[];
+  invites: { identity: string; name: string; code: string }[];
   /// People this device added to the group after it began, by hex
   /// identity: how far its log went then, so an earlier join of theirs
   /// isn't taken for the one this invite waits for.
   added?: Record<string, number>;
-  /// Who was ever seen in it, by hex identity, by their last name and
-  /// address (none where only its log named them): the messages of those
-  /// no longer in it go on showing who wrote them.
-  people?: Record<string, { name: string; address?: string }>;
+  /// Who was ever seen in it, by hex identity, by their last name: the
+  /// messages of those no longer in it go on showing who wrote them.
+  people?: Record<string, { name: string }>;
   /// As in `SavedServer`.
   inherit?: string;
   inheritNames?: string;
@@ -211,13 +210,17 @@ export interface SavedSpace {
 }
 
 /// An item waiting to reach another account's inbox. It is signed
-/// afresh at each try, keeping its id, so the inbox stores it once.
+/// and sealed afresh at each try, keeping its id, so the inbox stores it once.
 export interface OutboxItem {
   id: string;
-  address: string;
+  /// What the recipient is called here.
+  name: string;
   /// The recipient's account, base64url.
   recipient: string;
   kind: Record<string, unknown>;
+  /// What the recipient alone reads of a conversation: the key of its names,
+  /// and what it is called.
+  told?: { namesKey?: string; title?: string };
   firstAt: number;
   nextAt: number;
   tries: number;
@@ -228,6 +231,13 @@ export interface OutboxItem {
 export interface Saved {
   /// The server this account lives on, which serves this app.
   home: string;
+  /// The name its person signs in with, as chosen at sign-up.
+  loginName: string;
+  /// What they are called, as all its devices have it.
+  called?: CalledEntry[];
+  /// The places (the community by its host, conversations by their key) that
+  /// are still to hear the name last chosen here.
+  nameOwed?: string[];
   /// The account's steps as far as this device knows them, its secrets, and
   /// this device's own key: what the engine starts from (JSON, `Keys`).
   identity: string;
@@ -277,18 +287,17 @@ export interface Saved {
   conversations: ConversationEntry[];
   spaces: Record<string, SavedSpace>;
   /// People this account sent a friend request to, by their account.
-  asked: Record<string, { address: string; name: string; at: number }>;
+  asked: Record<string, { name: string; at: number }>;
   outbox: OutboxItem[];
   /// Friends whose direct conversation this side is to start and hasn't.
   dmsToStart: string[];
-  /// On the device a new account was made on: the user name it was to have,
-  /// which was taken, until the person has read which it got.
-  nameTaken?: string;
   /// What is known of the recovery key whose public half is `of`:
   /// "unsaved" since it was made here, "held" once the person said that they
   /// saved it, or typed it where this device couldn't show it, "typed" where
   /// it could.
   recoverySaid?: { of: string; is: "unsaved" | "held" | "typed" };
+  /// A new recovery key that the password alone brought (newKey.ts).
+  newKey?: NewKeySeen;
   /// The last copy of the recovery key whose public half is `of` came to its
   /// end here, and whether the person was told.
   copyEnded?: { of: string; told: boolean };
@@ -306,7 +315,7 @@ export interface Saved {
   hidden?: string[];
   /// Deletions whose messages this device has not seen (`deletionKey`).
   unmatched?: string[];
-  /// Profile keys others' messages carried, by their address.
+  /// Profile keys others' messages carried, by their account, hex.
   profileKeys?: Record<string, string>;
   /// The highest counters this device saw in the vault (vault.ts).
   vaultSeen?: VaultSeen;

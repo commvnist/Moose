@@ -35,6 +35,21 @@ pub(crate) fn sign_entry_with(
     community::sign_entry_with(who.signer(), sequence, previous, at, change, step)
 }
 
+/// `change` by `who` at `at`, next in `c`, approved by their password where the
+/// log asks for that.
+pub(crate) fn sign_on(
+    c: &mut Community,
+    who: &Person,
+    at: u64,
+    change: Change,
+    step: Option<NamesKeyStep>,
+) -> Signed {
+    let asks = c.would_need_second(&who.id(), &change, at);
+    let way = asks.then_some((&who.password, &c.root_hash));
+    let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
+    community::sign_approved(who.signer(), way, next, head, at, change, step)
+}
+
 pub(crate) fn sign_card(bot: &Person) -> Signed {
     let steps = bot.state.signed();
     community::sign_card(&bot.device, steps, "Weather", [7; 32], &[])
@@ -107,6 +122,29 @@ fn submitted(r: &mut Read) -> Option<pb::CommunityEntry> {
         Reply::EntryAccepted(pb::EntryAccepted::default()),
     );
     entry
+}
+
+/// The password was changed a moment ago and the log doesn't know it yet: the
+/// steps go there before what it approves.
+#[test]
+fn a_new_password_hands_the_community_over_at_once() {
+    let mut r = Read::owned();
+    let (mut me, eve, now) = (r.owner_key(), Person::new(), r.e.now_ms());
+    r.admit(&eve);
+    r.requests();
+    me.renew(&[]);
+    goes_to(&mut r.e, &me);
+    let offer = moose_core::community::offer_to(&eve.id());
+    assert!(r.e.takes_approval(&offer));
+    let way = SigningKey::from_seed(&me.password.to_seed());
+    assert!(r.e.change_approved(offer.clone(), way, now, false));
+    let first = submitted(&mut r).expect("its steps go");
+    assert!(matches!(first.change, Some(Change::Account(_))));
+    assert!(first.approver.is_empty());
+    let then = submitted(&mut r).expect("the offer goes");
+    assert_eq!(then.change, Some(offer));
+    assert_eq!(then.approver, me.password.public().to_vec());
+    assert_eq!(r.log().offered_to, Some(eve.id()));
 }
 
 /// What a device signs counts from where the log lists it. A phone let it in,

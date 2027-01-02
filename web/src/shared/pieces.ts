@@ -131,6 +131,16 @@ export interface AccountDevice {
 
 /// What an account's steps say, as `read_account` has it. Shared by all who
 /// ask, so nobody changes it.
+export interface BroughtKey {
+  /// Its public half.
+  readonly key: string;
+  /// The device that brought it.
+  readonly by: string;
+  /// When it came, and from when it counts (Unix seconds).
+  readonly since: number;
+  readonly due: number;
+}
+
 export interface AccountInfo {
   /// Who it is: this never changes.
   readonly id: string;
@@ -138,14 +148,16 @@ export interface AccountInfo {
   /// How many steps it has, and the hash of the last.
   readonly number: number;
   readonly head: string;
-  readonly loginName: string;
-  readonly displayName: string;
   /// Every device it ever had.
   readonly all: readonly AccountDevice[];
   /// Those on it now, the oldest first.
   readonly devices: readonly AccountDevice[];
   /// The public keys of its password and its recovery key.
   readonly ways: { readonly password: string | null; readonly recovery: string | null };
+  /// A new recovery key that the password alone brought and that doesn't count
+  /// yet; and the same also once it counts, until another takes its place.
+  readonly waiting: BroughtKey | null;
+  readonly byPassword: BroughtKey | null;
   /// A device left it that knows its keys.
   readonly owesRenewal: boolean;
   /// What its last renewal says of the vault's key and of what the home keeps.

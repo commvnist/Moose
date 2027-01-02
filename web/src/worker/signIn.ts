@@ -7,13 +7,14 @@ import { Problem } from "../problem";
 import { passwordProblem } from "../password";
 import type { AccountInfo, Vault, Wraps } from "../shared/pieces";
 import type { HomeScreen } from "../shared/protocol";
+import type { CalledEntry } from "../shared/ownName";
 import { present } from "../shared/standing";
 import { SignIns } from "../shared/signins";
 import { socialDefaults, type ListEntry, type Saved } from "../shared/store";
 import { indexOf, lacksAll, listingOf, olderIn, type Listing, type VaultSeen } from "../shared/vault";
 import { ShutOut, fetch } from "../shared/ways";
-import { come_in_step, names_meant, new_device, public_key_of, seal_to_device, secrets_number, unwrap_for_password, unwrap_for_recovery, way_order, way_public } from "../wasm/moose_wasm.js";
-import { atHome, deviceLabel, enter, heard, infoOf, isListed, keysOf, lastRenewalIn, lookAtHome, named, NOT_REACHED, offered, ownDevice, ownInfo, put, type Entered, type Made } from "./account";
+import { come_in_step, login_name, new_device, public_key_of, seal_to_device, secrets_number, unwrap_for_password, unwrap_for_recovery, way_order, way_public } from "../wasm/moose_wasm.js";
+import { atHome, deviceLabel, enter, heard, infoOf, isListed, keysOf, lastRenewalIn, lookAtHome, NOT_REACHED, offered, ownDevice, ownInfo, put, shownDevices, type Entered, type Made } from "./account";
 import { begun, limitOf } from "./friends";
 import { hub } from "./hub";
 import { NO_MATCH, ticketByPassword, type Ticket } from "./password";
@@ -304,7 +305,7 @@ export function signInStop() {
 /// Signs in with the account's password and its account code, and answers what
 /// that password opens things by.
 export async function signInPassword(asTyped: string, password: string, typed: string, inviteCode?: string): Promise<string> {
-  const { at: first, exportKey } = await underItsName(asTyped, (name) => ticketByPassword(name, password, typed));
+  const { at: first, exportKey } = await ticketByPassword(nameTyped(asTyped), password, typed);
   const at: Entry = { ...first, again: async () => (await ticketByPassword(first.name, password, typed)).at };
   const way = { password: way_public(exportKey) };
   const account = await stepsOf(at, way);
@@ -456,6 +457,8 @@ export async function signInNew(device: PendingDevice, of: { account: string; va
   const state: Saved = {
     ...(profileKey ? { profileKey } : {}),
     home: host,
+    loginName: entered.name,
+    called: (held<CalledEntry[]>("called") ?? []).filter((e) => e.id),
     identity: JSON.stringify({ account: of.account, secrets: renewed.secrets, deviceSeed: device.deviceSeed }),
     pastKeys: renewed.keys,
     ...(last ? { lastRenewal: last } : {}),
@@ -499,7 +502,7 @@ export async function signInRecovery(asTyped: string, typed: string, inviteCode?
   } catch {
     throw new Problem("That isn't a recovery key. Check it for a missing or mistyped character.");
   }
-  const first = await underItsName(asTyped, (name) => ticketByRecovery(name, recovery));
+  const first = await ticketByRecovery(nameTyped(asTyped), recovery);
   const at: Entry = { ...first, again: () => ticketByRecovery(first.name, recovery) };
   const account = await stepsOf(at, way);
   if (saved && ownInfo(saved).id !== at.account) throw new Problem(ANOTHER);
@@ -508,7 +511,7 @@ export async function signInRecovery(asTyped: string, typed: string, inviteCode?
   // The names of its devices open with the account's secrets alone.
   const { secrets } = await read();
   const own = saved && ownDevice(saved);
-  const listed = infoOf(account, secrets).devices.map(({ device, label, addedAt, letInBy }) => ({ device, label, addedAt, letInBy, current: device === own }));
+  const listed = shownDevices(infoOf(account, secrets), own);
   const device = saved ? null : await pendingFor(at.account);
   signInStop();
   arriving = { at, recovery, device, read, seen: listed.map((d) => d.device), inviteCode };
@@ -541,12 +544,9 @@ export async function signInRenew(password: string, keep: string[], anyway?: boo
 
 /// Shows the home that the person has the recovery key of the account `name`.
 async function ticketByRecovery(name: string, recovery: string): Promise<Ticket> {
-  const wrong = () => new Problem("That name and recovery key don't match an account here.", NO_MATCH);
-  const account = await named(name);
-  if (!account) throw wrong();
-  const { id } = infoOf(account);
+  const wrong = () => new Problem("That name and recovery key don't match an account here. A new key that you made with your password alone counts only after 7 days.", NO_MATCH);
   const { ceremony, challenge } = await hub.api<{ ceremony: string; challenge: string }>("/v1/account/challenge", {});
-  const signature = way_order(undefined, recovery, location.hostname, "sign-in", id, challenge);
+  const signature = way_order(undefined, recovery, location.hostname, "sign-in", way_public(undefined, recovery), challenge);
   return hub.api<Ticket>("/v1/account/recovery/login", { name, ceremony, signature }).catch((e: unknown) => {
     throw e instanceof Problem && e.status === 401 ? wrong() : e;
   });
@@ -554,38 +554,12 @@ async function ticketByRecovery(name: string, recovery: string): Promise<Ticket>
 
 // -- Under which name --------------------------------------------------------------------
 
-/// The names the account may have here of what someone typed to sign in with,
-/// which may be what they are called: the likeliest first.
-export function namesHere(asTyped: string): string[] {
+/// The sign-in name in what someone typed: that alone, or with this server's.
+export function nameTyped(asTyped: string): string {
   const typed = asTyped.trim().toLowerCase();
   const at = typed.lastIndexOf("@");
   if (at >= 0 && typed.slice(at + 1) !== location.hostname) throw new Problem(`That account is on ${typed.slice(at + 1)}. Sign in there.`);
-  return JSON.parse(names_meant(at < 0 ? typed : typed.slice(0, at))) as string[];
-}
-
-/// The longest wait, in seconds, for the server to take the next name.
-const NEXT_NAME_WAIT_S = 10;
-
-/// Signs in by `signIn` under what was typed, and only where that is no
-/// account's, under the next name it may mean. Each is a try of its own to
-/// the server, which is waited for where it asks for that.
-export async function underItsName<T>(asTyped: string, signIn: (name: string) => Promise<T>): Promise<T> {
-  let refused: Problem | null = null;
-  for (const name of namesHere(asTyped)) {
-    const again = async (error: unknown) => {
-      if (!refused || !(error instanceof Problem) || !error.wait || error.wait > NEXT_NAME_WAIT_S) throw error;
-      await new Promise((done) => setTimeout(done, error.wait! * 1000));
-      return signIn(name);
-    };
-    try {
-      return await signIn(name).catch(again);
-    } catch (error) {
-      if (!(error instanceof Problem) || error.code !== NO_MATCH) throw error;
-      refused = error;
-    }
-  }
-  throw new Problem(
-    `${refused!.message} If your name was taken when you joined, yours has a number at its end. Someone in your community can look it up under your name there.`,
-    NO_MATCH,
-  );
+  const name = login_name(at < 0 ? typed : typed.slice(0, at));
+  if (!name) throw new Problem("That isn't a sign-in name. It isn't the name others see, but the one you chose to sign in with.", NO_MATCH);
+  return name;
 }

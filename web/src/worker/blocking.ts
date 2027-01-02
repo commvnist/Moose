@@ -26,7 +26,7 @@ export function blockedIn(entry: ConversationEntry): string | null {
   return people.find((id) => blocked().has(id)) ?? null;
 }
 
-type BlockedFields = Pick<BlockedEntry, "name" | "address">;
+type BlockedFields = Pick<BlockedEntry, "name">;
 
 function markBlocked(identity: string, on: boolean, fields: BlockedFields | null) {
   if (!saved) return;
@@ -48,13 +48,13 @@ export function blockedChanged(before: Set<string>) {
   }
 }
 
-export async function block(identity: string, name: string, address?: string) {
+export async function block(identity: string, name: string) {
   if (!saved || !me) throw new Problem("Make an account first.");
   if (!/^[0-9a-f]{64}$/.test(identity)) throw new Problem("That person can't be blocked.");
   const own = [me.hex, conn?.screen.view?.me];
   if (own.includes(identity)) throw new Problem("That's you.");
   const before = blocked();
-  markBlocked(identity, true, { name, address });
+  markBlocked(identity, true, { name });
   blockedChanged(before);
   // What was asked of them, or by them, is over: an answer of theirs that
   // comes later finds nothing asked.

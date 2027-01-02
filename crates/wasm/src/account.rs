@@ -14,7 +14,7 @@ use moose_client::{Took, offered};
 use moose_core::account::{self, VaultKey};
 use moose_core::address::Host;
 use moose_core::chain::{
-    self, AccountState, Device, StepDraft, StepError, WayKind, consent as consent_of,
+    self, AccountState, Device, StepDraft, StepError, Waiting, WayKind, consent as consent_of,
 };
 use moose_core::details::Details;
 use moose_core::keys::{PublicKey, SigningKey};
@@ -60,7 +60,10 @@ fn said<'a>(given: &'a Value, name: &str) -> Result<&'a str, JsError> {
 }
 
 /// The one of both ways that is given.
-fn way_of(export_key: Option<&str>, recovery: Option<&str>) -> Result<SigningKey, JsError> {
+pub(crate) fn way_of(
+    export_key: Option<&str>,
+    recovery: Option<&str>,
+) -> Result<SigningKey, JsError> {
     match (export_key, recovery) {
         (Some(key), None) => Ok(ways::password_way(&unb64(key)?)),
         (None, Some(key)) => {
@@ -130,9 +133,8 @@ fn taken(state: &AccountState, step: Signed) -> Result<Value, JsError> {
 
 // -- A new account ------------------------------------------------------------
 
-/// A new account with this device as its first. `given` is JSON `{loginName,
-/// displayName, label, browser, vaultKey, exportKey, upload, wrapped}`: the
-/// last three from [`crate::PasswordRegistration::finish`], which took
+/// A new account with this device as its first. `given` is JSON `{label,
+/// browser, vaultKey, exportKey, upload, wrapped}`: the last three from [`crate::PasswordRegistration::finish`], which took
 /// `vaultKey`. Returns JSON: `account`, `id`, `secrets`, `deviceSeed`,
 /// `recovery` (the recovery key to show for saving) and `wraps: {password,
 /// recovery}`, for the server.
@@ -147,7 +149,6 @@ pub fn new_account(given: &str, now_ms: f64) -> Result<String, JsError> {
     let wrapped = unb64(said(&given, "wrapped")?)?;
     let sealed = sealed_to(&vault, &recovery.signing_key().public())?;
     let kept = account::kept(&unb64(said(&given, "upload")?)?, &wrapped, &sealed, &[]);
-    let (login, display) = (said(&given, "loginName")?, said(&given, "displayName")?);
     let mut added = Added::new(device.public(), Vec::new(), &secrets, &given, now)?;
     let first = StepDraft::begin(now, |draft| {
         added.consent = consent_of(draft.account(), &device);
@@ -156,8 +157,6 @@ pub fn new_account(given: &str, now_ms: f64) -> Result<String, JsError> {
             .password(&password)
             .recovery(&recovery.signing_key())
             .secrets(&traces(&secrets, &vault, kept))
-            .login_name(login)
-            .display_name(display)
     });
     let state = AccountState::begin(&first).map_err(err)?;
     Ok(json!({
@@ -248,24 +247,6 @@ pub fn sign_out_step(account: &str, device_seed: &str, now_ms: f64) -> Result<St
     let (state, device) = (state_of(account)?, signing_key(device_seed)?);
     let step = StepDraft::after(&state, seconds(now_ms)).remove(&device.public());
     Ok(taken(&state, step.sign(&device))?.to_string())
-}
-
-/// The step that shows the account as `name`, 1 to 64 characters, trimmed.
-/// Returns as [`let_in_step`].
-#[wasm_bindgen]
-pub fn name_step(
-    account: &str,
-    device_seed: &str,
-    name: &str,
-    now_ms: f64,
-) -> Result<String, JsError> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 64 {
-        return Err(JsError::new("A display name has 1 to 64 characters."));
-    }
-    let state = state_of(account)?;
-    let step = StepDraft::after(&state, seconds(now_ms)).display_name(name);
-    Ok(taken(&state, step.sign(&signing_key(device_seed)?))?.to_string())
 }
 
 /// A renewal by this device: a new password and new secrets, without the
@@ -422,8 +403,7 @@ fn devices_json(state: &AccountState, secrets: Option<&Secrets>) -> Vec<Value> {
 /// What an account says, as JSON:
 ///
 /// - `id`, `hex` (the id as members are named in a [`crate::Session`]),
-///   `number` and `head` (of its newest step), `madeAt`, `loginName`,
-///   `displayName`, `bot`.
+///   `number` and `head` (of its newest step), `madeAt`, `bot`.
 /// - `devices`: every one it ever had, `[{device, label, startedFrom, kind:
 ///   "app" | "browser" | "bot", addedAt, letInBy, gone}]`. `gone` is null for
 ///   one it lists, else `{at, by}`; `letInBy` null for the first, for one that
@@ -433,6 +413,8 @@ fn devices_json(state: &AccountState, secrets: Option<&Secrets>) -> Vec<Value> {
 ///   `now_ms`.
 /// - `waiting`: a recovery key that doesn't count yet, `{key, by, since, due}`,
 ///   or null.
+/// - `byPassword`: the same of the newest recovery key where the password alone
+///   brought it, also once it counts.
 /// - `owesRenewal`: a device that knows the secrets signed out.
 /// - `vaultId`, `kept`: of the vault key that is right and what the server keeps
 ///   beside it ([`vault_id`], [`kept`]), null for a bot.
@@ -448,6 +430,14 @@ pub fn read_account(
     let (state, now) = (state_of(account)?, seconds(now_ms));
     let secrets = secrets.map(|s| secrets_of(&s)).transpose()?;
     let way = |kind| state.way(kind, now).map(|key| b64(key.as_bytes()));
+    let brought = |w: &Waiting| {
+        json!({
+            "key": b64(w.key.as_bytes()),
+            "by": b64(w.by.as_bytes()),
+            "since": w.since,
+            "due": w.due(),
+        })
+    };
     let traces = state.secrets();
     Ok(json!({
         "id": b64(state.account().as_bytes()),
@@ -455,20 +445,14 @@ pub fn read_account(
         "number": state.number(),
         "head": b64(state.head()),
         "madeAt": state.made_at(),
-        "loginName": state.login_name(),
-        "displayName": state.display_name(),
         "bot": state.is_bot(),
         "devices": devices_json(&state, secrets.as_ref()),
         "ways": {
             "password": way(WayKind::Password),
             "recovery": way(WayKind::Recovery),
         },
-        "waiting": state.waiting(now).map(|w| json!({
-            "key": b64(w.key.as_bytes()),
-            "by": b64(w.by.as_bytes()),
-            "since": w.since,
-            "due": w.due(),
-        })),
+        "waiting": state.waiting(now).map(brought),
+        "byPassword": state.recovery_by_password().map(brought),
         "owesRenewal": state.owes_renewal(),
         "vaultId": traces.map(|s| b64(&s.vault_id)),
         "kept": traces.map(|s| b64(&s.kept)),
@@ -555,7 +539,8 @@ pub fn sign_in(
 
 /// The order `order` of a way for the account `id` at `host`, in answer to
 /// `challenge`: `"sign-in"`, which lets a new device read what it needs to add
-/// itself, or `"delete"`, which deletes the account.
+/// itself and has the way's own public key for `id`, or `"delete"`, which
+/// deletes the account.
 #[wasm_bindgen]
 pub fn way_order(
     export_key: Option<String>,

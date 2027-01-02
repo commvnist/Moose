@@ -330,6 +330,14 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
         EntryError::NotAMember => ApiError::not_a_member(),
         EntryError::NotPermitted | EntryError::Hierarchy => ApiError::not_permitted(),
         EntryError::UnlistedDevice => unlisted_device(),
+        EntryError::NeedsSecond => ApiError::new(
+            ErrorCode::NotPermitted,
+            "That takes your password or recovery key.",
+        ),
+        EntryError::NotAWay => ApiError::new(
+            ErrorCode::NotPermitted,
+            "That isn't the password or recovery key that this account has now.",
+        ),
         EntryError::OpensChannel => ApiError::new(
             ErrorCode::NotPermitted,
             "That would change who can see the channel, which needs the “Manage roles” permission.",
@@ -1772,17 +1780,23 @@ impl CommunityService {
                 .offer_to
                 .as_deref()
                 .and_then(|to| PublicKey::from_bytes(to).ok()),
+            Some(Change::Deputy(c)) => PublicKey::from_bytes(&c.member).ok(),
             _ => None,
         };
         if let Some(key) = concerned
             && let Some(why) = crate::operator::shut_out(&self.pool, &key).await?
         {
+            let names = matches!(entry.change, Some(Change::Deputy(_)));
             let offers = matches!(entry.change, Some(Change::SetCommunity(_)));
             let refusal = match relay {
                 Some(_) => self.put_off(signed, now).await,
                 None if offers => ApiError::new(
                     ErrorCode::NotPermitted,
                     "Their account on this server is suspended or was deleted, so you can't offer them the community.",
+                ),
+                None if names => ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "Their account on this server is suspended or was deleted, so they can't be your deputy.",
                 ),
                 None => ApiError::new(ErrorCode::NotPermitted, why.message),
             };
@@ -2213,6 +2227,7 @@ impl CommunityService {
     ) -> Result<pb::EntryAccepted, Failure> {
         let (community, applied) =
             Community::found(signed).map_err(|e| Failure::from(refused(&e)))?;
+        Community::check_founding(signed).map_err(|e| Failure::from(refused(&e)))?;
         match self.creator {
             // A conversation is founded by the home account that made its
             // space, as the kind it was made for.
@@ -2253,6 +2268,7 @@ impl CommunityService {
             backed: false,
             author: &applied.author,
             device: submitted.map(|(device, _)| device),
+            approver: None,
         };
         let steps = append::take_brought(&mut tx, brought).await?;
         let stamp: String = sqlx::query_scalar(
