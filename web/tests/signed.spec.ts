@@ -59,19 +59,22 @@ const field = (page: Page) => page.getByRole("textbox", { name: "Message #genera
 const line = (page: Page) => page.getByText(/Signed sending is on until .+\. This server sees who writes here\./);
 const required = (page: Page) => page.getByRole("button", { name: "Require signed sending…" });
 
-/// Signed sending is on in #general for an hour.
+/// Signed sending is on in #general for an hour. Each of these changes a view
+/// made anew, as the worker's are: what was sent is compared with.
 const turnedOn = (page: Page) =>
   tell(page, (fake) => {
+    fake.screen.view = structuredClone(fake.screen.view);
     const c = fake.screen.view!.community!.channels[0];
     c.signedUntil = Math.floor(Date.now() / 1000) + 3600;
-    fake.set({ view: structuredClone(fake.screen.view) });
+    fake.set({});
   });
 
 /// This member moderates nothing.
 const plain = (page: Page) =>
   tell(page, (fake) => {
+    fake.screen.view = structuredClone(fake.screen.view);
     fake.screen.view!.community!.channels[0].canManageMessages = false;
-    fake.set({ view: structuredClone(fake.screen.view) });
+    fake.set({});
   });
 
 test("a moderator turns it on for an hour and everyone sees it", async ({ page }) => {
@@ -106,9 +109,11 @@ test("a text waiting as it comes on asks first", async ({ page }) => {
   await open(page);
   await turnedOn(page);
   await tell(page, (fake) => {
+    fake.screen.view = structuredClone(fake.screen.view);
     fake.screen.view!.community!.channels[0].signedAsks = true;
     fake.set({ pending: [{ key: "k1", channel: 1, text: "written before", at: Math.floor(Date.now() / 1000), files: [], failed: false }] });
-    fake.answer({ answerSigned: { keys: ["k1"] } });
+    // Sending gives nothing back.
+    fake.answer({ answerSigned: null });
   });
   const ask = page.getByRole("status").filter({ hasText: "What you wrote here waits." });
   await expect(ask).toBeVisible();
@@ -116,6 +121,7 @@ test("a text waiting as it comes on asks first", async ({ page }) => {
   await expect.poll(async () => (await asked(page, "answerSigned")).map((r) => r.send)).toEqual([true]);
   await expect.poll(() => asked(page, "takeBack")).toEqual([]);
 
+  await tell(page, (fake) => fake.answer({ answerSigned: { keys: ["k1"] } }));
   await ask.getByRole("button", { name: "Keep as draft" }).click();
   await expect.poll(async () => (await asked(page, "takeBack")).map((r) => r.key)).toEqual(["k1"]);
   await expect(field(page)).toHaveValue("written before");
@@ -124,8 +130,9 @@ test("a text waiting as it comes on asks first", async ({ page }) => {
 test("it goes away when its time is over", async ({ page }) => {
   await open(page);
   await tell(page, (fake) => {
+    fake.screen.view = structuredClone(fake.screen.view);
     fake.screen.view!.community!.channels[0].signedUntil = Math.floor(Date.now() / 1000) + 3;
-    fake.set({ view: structuredClone(fake.screen.view) });
+    fake.set({});
   });
   await expect(line(page)).toBeVisible();
   await expect(line(page)).toHaveCount(0, { timeout: 15_000 });
@@ -194,8 +201,9 @@ test("by keyboard and at 360 px", async ({ page }) => {
   await expect(dialog).toHaveCount(0);
 
   await tell(page, (fake) => {
+    fake.screen.view = structuredClone(fake.screen.view);
     fake.screen.view!.community!.channels[0].signedUntil = 0;
-    fake.set({ view: structuredClone(fake.screen.view) });
+    fake.set({});
   });
   await page.getByRole("button", { name: "Require signed sending…" }).press("Enter");
   const require = page.getByRole("dialog", { name: "Require signed sending" });

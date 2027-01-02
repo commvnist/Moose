@@ -253,7 +253,8 @@ pub fn is_headline(content: &pb::Content, thread: Option<u64>, library: bool) ->
         return false;
     };
     match &content.kind {
-        Some(pb::content::Kind::Edit(e)) => library || e.target == root,
+        // A deletion is never one: the server tells of it in its own way.
+        Some(pb::content::Kind::Edit(e)) => !e.deleted && (library || e.target == root),
         Some(pb::content::Kind::PostState(s)) => s.target == root,
         Some(pb::content::Kind::Text(t)) => {
             t.library_version.is_some() || t.library_addition.is_some()

@@ -258,7 +258,8 @@ async function enters(page: Page, link: string, name: string, password?: string)
 
 const agree = (page: Page) => page.getByRole("alertdialog").locator(".actions > button").last().click();
 
-const channelButton = (page: Page, name: string) => page.getByRole("button", { name: new RegExp(`^${name} \\(library\\)(\\W+unread)?$`) });
+/// Whatever it says is unread there.
+const channelButton = (page: Page, name: string) => page.getByRole("button", { name: new RegExp(`^${name} \\(library\\)(\\W.*)?$`) });
 const library = (page: Page, name = "downloads") => page.getByRole("region", { name: `Library ${name}` });
 
 /// Shows the list of the library `name`, from wherever the page is.
@@ -553,7 +554,7 @@ test.describe.serial("a library's pages", () => {
     erin = await again();
     await openItem(erin, "Field kit");
     const here = erin.getByRole("region", { name: "Unfinished: Field kit" });
-    await expect(here).toContainText("of 2 files are up.", { timeout: 60_000 });
+    await expect(here).toContainText("1 of 2 files up.", { timeout: 60_000 });
     const chooser = erin.waitForEvent("filechooser");
     await here.getByRole("button", { name: "Continue" }).click();
     await (await chooser).setFiles(paths);
@@ -583,8 +584,12 @@ test.describe.serial("a library's pages", () => {
     await openItem(erin, "Tools");
     await erin.getByRole("button", { name: "Follow this item" }).click();
     const follow = erin.getByRole("checkbox", { name: /^Follow/ });
+    // She published there, and so follows it until she says otherwise.
+    await expect(follow).toBeChecked();
+    await follow.uncheck();
     await expect(follow).not.toBeChecked();
     await follow.check();
+    await expect(follow).toBeChecked();
     await erin.keyboard.press("Escape");
     // The browser's Notification, recorded, with permission given.
     await erin.evaluate(() => {
@@ -652,7 +657,7 @@ test.describe.serial("a library's pages", () => {
     await erin.getByRole("button", { name: "Search messages" }).click();
     await erin.getByRole("searchbox", { name: "Search messages" }).fill("nightly");
     await expect(erin.getByRole("list", { name: "Matches" })).toContainText("Nightly builds", { timeout: 60_000 });
-    await erin.keyboard.press("Escape");
+    await erin.getByRole("dialog", { name: /^Search/ }).getByRole("button", { name: "Close" }).click();
 
     await openItem(erin, "Nightly builds");
     await expect(erin.getByText("built each night")).toBeVisible();
@@ -809,7 +814,8 @@ test.describe.serial("a library's pages", () => {
     await expect(version.getByText(createHash("sha256").update(file.buffer).digest("hex"))).toBeVisible();
     await fits();
     const saved = ada.waitForEvent("download");
-    await press(version.getByRole("button", { name: `Download ${file.name}` }));
+    // A long name is shown by its start and its end.
+    await press(version.getByRole("button", { name: /^Download a-very-long-.*….*-\.txt$/ }));
     expect(readFileSync((await (await saved).path())!).equals(file.buffer)).toBe(true);
     await ada.setViewportSize({ width: 1280, height: 720 });
   });
