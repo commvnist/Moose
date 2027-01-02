@@ -174,7 +174,7 @@ function Flood({
           <span>{count} messages here can't be opened.</span>
           {!on ? (
             <>
-              <span>Nobody can tell who sent them.</span>
+              <span>As a rule, nobody can tell who sent them.</span>
               <button type="button" onClick={() => askSignedSending(channel.id)}>
                 Require signed sending…
               </button>

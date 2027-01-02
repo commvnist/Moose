@@ -233,7 +233,7 @@ Until 1.0.0 every device is assumed to run the newest version, so nothing here c
 - Bots can't publish to a library.
 - With the app closed, the server can't tell a reaction, an edit or a vote from a message, so in a followed thread, or a channel set to all messages, one can wake the device.
 - Saving 2 GB isn't tried in Safari itself, or on Windows, macOS or Android.
-- What a takeover by another server does to a version published while the two were apart is not tested. Files written then are lost, as other files are.
+- A version published just before its server failed, which the one that takes over doesn't have, has to be published again: its files went with that server.
 
 ## Checked
 

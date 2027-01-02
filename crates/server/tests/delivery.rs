@@ -2968,7 +2968,7 @@ fn libraries_full(err: &pb::Error) {
         (code(err), err.message.as_str()),
         (
             ErrorCode::Unavailable,
-            "The libraries here are full. Delete old versions, or ask this server's owner for more room."
+            "There is no room for more in the libraries here. Delete old versions, or ask this server's owner for more room."
         )
     );
 }

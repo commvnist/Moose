@@ -4024,7 +4024,9 @@ impl Divergence {
                 }
                 // Its files went with the server.
                 let files = !body.attachments.is_empty();
-                if body.body.is_empty() && files {
+                // So did a version's, which is nothing without them.
+                let version = body.library_version.is_some() || body.library_addition.is_some();
+                if version || body.body.is_empty() && files {
                     host.unsent(self, channel, &text, LOST);
                     continue;
                 }
@@ -4918,7 +4920,9 @@ impl Queued {
         let Some(pb::content::Kind::Text(t)) = &self.content.kind else {
             return false;
         };
-        t.body.is_empty() && t.attachments.is_empty() && t.command.is_none()
+        let of_library =
+            t.library_item.is_some() || t.library_version.is_some() || t.library_addition.is_some();
+        t.body.is_empty() && t.attachments.is_empty() && t.command.is_none() && !of_library
     }
 
     /// When the time it stays began, taken by a server at `taken_at`; 0 where
@@ -9615,6 +9619,32 @@ mod tests {
             let events = hub.read(&mut r);
             assert!(waiting(&r).is_empty());
             assert_eq!(given_back(&events), ["lost"]);
+        }
+    }
+
+    #[test]
+    fn a_lost_version_is_given_back_and_a_lost_item_goes_again() {
+        for mut hub in both() {
+            let mut r = with_copies();
+            let now = r.e.now();
+            // Neither has notes, and the version names its files.
+            let (mut item, mut version) = (Queued::text(""), Queued::text(""));
+            if let Some(pb::content::Kind::Text(t)) = &mut item.content.kind {
+                t.title = "Kit".into();
+                t.library_item = Some(Default::default());
+            }
+            if let Some(pb::content::Kind::Text(t)) = &mut version.content.kind {
+                t.title = "1.0".into();
+                t.library_version = Some(Default::default());
+            }
+            note(&mut r, 96, item, now - 60);
+            note(&mut r, 97, version, now - 60);
+            fails_over(&mut r, HOME);
+            hub.takes(&mut r, 90, text("there"), now - HOUR);
+            let events = hub.read(&mut r);
+            assert_eq!(given_back(&events), [""]);
+            let again = waiting(&r);
+            assert_eq!(again.len(), 1);
         }
     }
 

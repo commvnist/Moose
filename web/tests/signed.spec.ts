@@ -152,7 +152,7 @@ test("ten messages that can't be opened are told to moderators alone", async ({ 
   await expect(notice).toHaveCount(0);
   await unopened(page, 10, null);
   await expect(page.getByText("10 messages here can't be opened.")).toBeVisible();
-  await expect(page.getByText("Nobody can tell who sent them.")).toBeVisible();
+  await expect(page.getByText("As a rule, nobody can tell who sent them.")).toBeVisible();
   await expect(required(page)).toBeVisible();
 
   await plain(page);

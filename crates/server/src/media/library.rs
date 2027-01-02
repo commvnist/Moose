@@ -8,8 +8,7 @@ use sqlx::PgConnection;
 use crate::App;
 use crate::error::ServerError;
 
-pub(super) const FULL: &str =
-    "The libraries here are full. Delete old versions, or ask this server's owner for more room.";
+pub(super) const FULL: &str = "There is no room for more in the libraries here. Delete old versions, or ask this server's owner for more room.";
 /// Files of the largest size each member may upload to libraries an hour.
 pub(super) const FILES_PER_HOUR: f64 = 4.0;
 
