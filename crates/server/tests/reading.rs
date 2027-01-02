@@ -8,6 +8,7 @@ mod common;
 use base64::Engine as _;
 use common::tokens::*;
 use common::*;
+use moose_core::encryption::GroupMode;
 use moose_core::permissions::Permissions as P;
 use pb::set_overwrite::{Subject, Target};
 
@@ -372,7 +373,8 @@ async fn links(
 /// place at each step, and nobody puts one where the channel never was.
 #[tokio::test]
 async fn links_go_with_the_commit() {
-    let mut scene = scene(2).await;
+    let each_its_own = |c: &mut Config| c.group_mode = GroupMode::PerChannel;
+    let mut scene = scene_on(2, each_its_own).await;
     let [general, hides] = scene.channels[..] else {
         unreachable!()
     };

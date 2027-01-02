@@ -124,6 +124,7 @@ pub fn lies() -> Seeds {
         let wanted = pb::KeysWanted { texts: vec![text] };
         control(0, Kind::KeysWanted(wanted))
     };
+    let wants_names = control(0, Kind::NamesKeyWanted(pb::NamesKeyWanted {}));
     let tells_keys = Kind::KeysTold(pb::KeysTold {
         keys: vec![pb::EpochKey {
             epoch: 1,
@@ -323,7 +324,13 @@ pub fn lies() -> Seeds {
             input(
                 &[MEMBER],
                 &[
-                    &[settle(), wants_keys(1), wants_keys(2), settle()][..],
+                    &[
+                        settle(),
+                        wants_names,
+                        wants_keys(1),
+                        wants_keys(2),
+                        settle(),
+                    ][..],
                     &(3..14).map(wants_keys).collect::<Vec<_>>(),
                     &[
                         settle(),
