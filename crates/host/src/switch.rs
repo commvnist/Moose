@@ -360,6 +360,11 @@ fn finish(machine: &Machine, store: &mut Store) -> Done {
 /// Back to the set before, in an order in which the old server never finds
 /// another's database, and no two run at once.
 fn go_back(machine: &Machine, store: &mut Store, broke: Option<&Fault>) -> Done {
+    if open(store)?.step == Step::Opened {
+        // Whoever finds it half way back goes on back, and doesn't wait for the
+        // new one any more: its database may have changed names already.
+        step(store, Step::Started)?;
+    }
     let change = open(store)?;
     let places = &machine.places;
     let Some(from) = change.from else {
