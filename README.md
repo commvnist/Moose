@@ -84,8 +84,8 @@ and Caddy (for HTTPS).
   encrypted: only people who read your messages can see them. Be online,
   away, not to be disturbed or offline on all your devices at once, with a
   message that clears by itself. Your display name can change too.
-- **Devices and recovery.** Sign in on another device with your passkey or
-  password, or link one by QR code from a signed-in device. Remove a lost
+- **Devices and recovery.** Sign in on another device with your passkey, or
+  your password and account code, or link one by QR code from a signed-in device. Remove a lost
   device, change your account's keys with your recovery key, replace the
   recovery key itself, and move your account to another server you belong
   to. The app asks now and then whether you still have your recovery key.
@@ -164,7 +164,7 @@ is wrong, and every setting.
   app icon for **Servers and invites**, where you also take a server off the
   list. See [android/README.md](android/README.md).
 
-The desktop app signs in with a password, or with your passkey through the
+The desktop app signs in with a password and account code, or with your passkey through the
 browser: choose "Use your passkey in the browser" there. The Android app takes
 passkeys from Android 14 on, and through the browser before that. On Android, on
 Windows and as an AppImage the app can get its own updates, if you let it
@@ -180,8 +180,8 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 **Your account**
 
 - **Nobody can make you another recovery key,** whoever runs your server
-  included. If you forgot your password, have no signed-in device and no
-  recovery key, the account is lost. A
+  included. If you forgot your password or didn't keep its account code, have
+  no signed-in device and no recovery key, the account is lost. A
   device that is still signed in, and has been on your account for 30 days,
   can set a new password, which counts after three days. It can't for 30 days
   after a device was removed, and a lost recovery key it can't bring back.
@@ -261,8 +261,8 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 
 - **Whoever runs a server sees who is there and when,** though not what is
   said ([Security model](#security-model)). They can keep the encrypted
-  messages, hold them back or switch the server off. They can also try to
-  guess your password, as often as they like: a long one holds.
+  messages, hold them back or switch the server off. What they keep can't be
+  used to guess your password, as your account code goes into it too.
 - **A server's name can't change.** Accounts and invites carry it.
 - **A ban doesn't keep a person out for good:** a new account costs them
   little.

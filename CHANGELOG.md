@@ -17,6 +17,11 @@ can't open the community's files with the new server.
   is. The box is ticked when you ban somebody. Unbanning lets them in again.
 - **Ban who they brought:** when you ban somebody, the app offers to ban
   everybody who joined by their invites.
+- **An account code** belongs to your password. Without it nobody can try
+  passwords against a copy of the server's data, however weak yours is. You
+  need it where you sign in with your password and none of your devices lets
+  the new one in: a signed-in device shows it under **Settings › Privacy and
+  security**. It changes with the password. The recovery key works without it.
 - [What the server knows](docs/what-the-server-knows.md) lists everything the
   server stores, what it tells of whom, and for how long.
 - **The app asks now and then whether you still have your recovery key:** 30

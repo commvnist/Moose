@@ -23,6 +23,7 @@ import { Devices, LinkDevice } from "./devices";
 import { DeviceLock, KeptByBrowser } from "./deviceLock";
 import { LOCK_CHANGED, useRun, type Part } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
+import { AccountCodeSetting } from "./AccountCode";
 import { ChangePassword } from "./SignIn";
 import { StricterDialog, StrictToggle, useLockState } from "./Stricter";
 import { NewRecoveryKey } from "./profiles";
@@ -134,7 +135,7 @@ function Standing({ screen, onFix }: { screen: Screen; onFix: (fix: Fix) => void
   );
 }
 
-function GettingBackIn({ home, screen, onOpen }: { home: HomeScreen; screen: Screen; onOpen: (open: Open) => void }) {
+function GettingBackIn({ home, screen, covered, onOpen }: { home: HomeScreen; screen: Screen; covered: boolean; onOpen: (open: Open) => void }) {
   return (
     <>
       <Setting
@@ -149,6 +150,8 @@ function GettingBackIn({ home, screen, onOpen }: { home: HomeScreen; screen: Scr
           {home.noPassword ? "Set…" : "Change…"}
         </button>
       </Setting>
+      {/* Hidden again after a dialog over it, which may change it. */}
+      {!home.noPassword && <AccountCodeSetting key={String(covered)} />}
       <Setting name="Passkeys" about="Sign in with your phone, computer or security key.">
         <button type="button" aria-label="Manage your passkeys…" onClick={() => onOpen("passkeys")}>
           Manage…
@@ -233,7 +236,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
     <>
       <Standing screen={screen} onFix={fix} />
       {heading("keys", "Getting back in")}
-      {home ? <GettingBackIn home={home} screen={screen} onOpen={setOpen} /> : waits}
+      {home ? <GettingBackIn home={home} screen={screen} covered={open !== null} onOpen={setOpen} /> : waits}
       <section className="stack" id="privacy-device">
         <DeviceLock />
         <KeptByBrowser />

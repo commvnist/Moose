@@ -1133,6 +1133,8 @@ for (const [where, init, button] of [
     await page.getByRole("button", { name: "Use your account password instead" }).click();
     await page.getByLabel("Your name here").fill("ada");
     await page.getByLabel("Account password").fill("correct horse battery");
+    await expect(page.getByRole("button", { name: "Open", exact: true })).toBeDisabled();
+    await page.getByLabel("Account code", { exact: true }).fill("0000-0000-0000-0000");
     await page.getByRole("button", { name: "Open", exact: true }).click();
     await page.getByLabel("New PIN or password").fill("482913");
     await page.getByLabel("Again").fill("482913");

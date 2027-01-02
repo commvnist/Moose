@@ -7,6 +7,7 @@ import { noteAccount, notingFirst } from "./keep";
 import { clearBrowser } from "./notify";
 import { useNoPasskeys } from "./noPasskeys";
 import { passwordProblem } from "./password";
+import { ShowAccountCode } from "./AccountCode";
 import { NewPassword } from "./NewPassword";
 import { full } from "./shared/dates";
 import { lockPasskeyPrf } from "./passkey";
@@ -82,8 +83,9 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
         )}
         <p>
           Your account, friends and servers stay. To come back, sign in as <strong>{home.address}</strong> with your
-          password or passkey: no one can reset it for you.
+          password{home.noPassword ? " or passkey: no" : " and account code, or with your recovery key: no"} one can reset them for you.
         </p>
+        {!home.noPassword && <ShowAccountCode />}
         {noPasskeys && home.noPassword && (
           <Notice kind="warning" still>
             You have no password, and this app can't use your passkey. To come back here without another signed-in device, set a
@@ -101,7 +103,7 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
             }
           >
             {alone
-              ? "You haven't saved your recovery key, and it is only on this device. If you lose your password or passkey too, your account is lost."
+              ? "You haven't saved your recovery key, and it is only on this device. If you lose your passkey, or your password or its account code, too, your account is lost."
               : "You haven't saved your recovery key, and it is only on this device. Without it you can't lock out a lost device."}
           </Notice>
         )}
@@ -168,7 +170,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
       onChanged?.();
       onClose();
       if (left) showLast({ key: left, after: "Your new password works" });
-      say(first ? "You can sign in with your password now." : "Your password was changed.");
+      say(first ? "You can sign in with your password now." : "Your password was changed. Your account code changed with it.");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
@@ -343,7 +345,7 @@ function AskPassword({ home, names, onDone, onClose }: { home: HomeScreen; names
     <Dialog title="Set a new password" onClose={onClose}>
       <form className="stack" onSubmit={(e) => void submit(e)}>
         <p>
-          It counts after three days, unless someone signs in with your {home.noPassword ? "passkey" : "old password"} before that.
+          It counts after three days, unless someone signs in with your {home.noPassword ? "passkey" : "old password"} before that. Your account code changes with it.
           {others(home) > 0 && " Your other devices are told and can cancel it, so you can stop someone who has only one of them."}
         </p>
         <p className="fine">This doesn't bring back a lost recovery key.</p>
@@ -389,7 +391,8 @@ export function ForgotPassword({ passkey, onPasskey, onRecovery, onBack }: { pas
     <div className="stack sign-in">
       <p>
         <strong>Are you still signed in anywhere?</strong> On that phone or computer, open Settings › Privacy and security › Password, and choose "Set a new
-        one with this device". It can also sign this one in at once: choose "Use a signed-in device" here.
+        one with this device". It can also sign this one in at once: choose "Use a signed-in device" here. Missing only your account code? It is
+        shown there, under Account code.
       </p>
       {passkey && (
         <button type="button" className="wide" onClick={onPasskey}>

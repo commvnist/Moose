@@ -290,7 +290,7 @@ function KeptDevice({ state, kind: told, damaged, onChanged }: { state: LockStat
           : state.asks
             ? `What's stored here opens only with your PIN, and only while ${keeper} has its part of the key`
             : `${upper(keeper)} keeps the key to what's stored here`}
-        {alone && state.account ? " or your account password" : ""}.{state.short === undefined && damaged.none && ` ${COPY_OPENS_NOTHING.now}`}
+        {alone && state.account ? " or your account password with its account code" : ""}.{state.short === undefined && damaged.none && ` ${COPY_OPENS_NOTHING.now}`}
       </p>
       {state.short === undefined && <Traces />}
       <CopyHere damaged={damaged} />
@@ -298,7 +298,7 @@ function KeptDevice({ state, kind: told, damaged, onChanged }: { state: LockStat
         name={state.asks ? `If you forget your ${own}` : `If ${keeper} can't open it`}
         about={
           state.account
-            ? "Your account password can open this device, while your server is reachable."
+            ? "Your account password and account code can open this device, while your server is reachable."
             : `Signing in to your account can't open this device.${state.pin ? "" : " Set a device password."}`
         }
       />
@@ -377,7 +377,8 @@ function KeyStoreOffer({ system, locked, copied, onChanged }: { system: SystemSt
         }}
       >
         <p className="muted">
-          {own ? "Your device password" : "Your account password"} is the way back in if {keeper} can't open this device one day.
+          {own ? "Your device password is" : "Your account password and account code are"} the way back in if {keeper} can't open this device one
+          day.{own ? "" : " Write the code down: Account code, under Privacy and security, shows it."}
         </p>
         <label>
           <span>{own ? "Device password" : "Account password"}</span>

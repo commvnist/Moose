@@ -1,5 +1,6 @@
 // Opening a locked device, erasing it, and waiting for its key storage.
 
+import { AccountCodeField } from "../AccountCode";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { seedSteps } from "../steps";
 import { onceLeft, useOnceLeft } from "../Leaving";
@@ -174,6 +175,7 @@ function OpenByAccount(props: { main: boolean; onOpen: (opened: OpenedByAccount)
   const { main, onOpen, onGone } = props;
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
   const { busy, error, run } = useRun();
   return (
     <form
@@ -181,7 +183,7 @@ function OpenByAccount(props: { main: boolean; onOpen: (opened: OpenedByAccount)
       onSubmit={(e) => {
         e.preventDefault();
         void run(() =>
-          client.request<OpenedByAccount>({ op: "unlockByAccount", name: name.trim(), password }).then(onOpen, (err: unknown) => {
+          client.request<OpenedByAccount>({ op: "unlockByAccount", name: name.trim(), password, code }).then(onOpen, (err: unknown) => {
             if (err instanceof WorkerError && err.code === "GONE") onGone(err.message);
             else throw err;
           }),
@@ -211,8 +213,9 @@ function OpenByAccount(props: { main: boolean; onOpen: (opened: OpenedByAccount)
           disabled={busy}
         />
       </label>
+      <AccountCodeField value={code} onChange={setCode} disabled={busy} />
       {error && <Notice kind="error">{error}</Notice>}
-      <button className="primary" type="submit" disabled={busy || !name.trim() || !password}>
+      <button className="primary" type="submit" disabled={busy || !name.trim() || !password || !code.trim()}>
         {busy ? "Opening…" : "Open"}
       </button>
     </form>
@@ -535,7 +538,7 @@ export function Unlock({
   }
   if (askNew) return <NewPin tries={askNew.wrongTries} total={askNew.totalTries} onDone={() => onOpen(askNew.account)} />;
   if (forgot || gone) {
-    const without = locked.account ? `your account password${pinOpens ? ` or your ${noun}` : ""}` : `your ${noun}`;
+    const without = locked.account ? `your account password and account code${pinOpens ? ` or your ${noun}` : ""}` : `your ${noun}`;
     return (
       <EraseDevice
         why={gone ?? `Without ${without}, nothing kept on this device can be opened.`}
@@ -582,8 +585,8 @@ export function Unlock({
         )}
         {store && locked.account && (
           <p className="muted">
-            Forgot your account password? Go to {location.host} in a browser and set a new one with your recovery key.
-            Then open this device with it.
+            Forgot your account password, or have no account code? Go to {location.host} in a browser and set a new password with your
+            recovery key. Then open this device with it and the new account code, which Settings there shows.
           </p>
         )}
         {pinOpens && withPin && !byAccount && (

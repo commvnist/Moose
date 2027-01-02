@@ -13,7 +13,7 @@ import init, {
   lock_pin_secret,
   open_community_name,
   bot_card,
-  PasswordLogin,
+  account_code,
   PasswordRegistration,
   Session,
   add_this_device,
@@ -77,7 +77,6 @@ import init, {
   unwrap_for_passkey,
   unwrap_for_password,
   wrap_for_passkey,
-  wrap_for_password,
 } from "./wasm/moose_wasm.js";
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { paddedSize } from "./files";
@@ -298,6 +297,7 @@ import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfi
 import { block, blockedChanged, blockedIn, unblock } from "./worker/blocking";
 import { calledIn, memberName, nameOf, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey, follow, heldBack, keysShown } from "./worker/verifying";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
+import { NO_MATCH, noteCode, ownCode, ownLogin, signInByPassword, type PasswordMade } from "./worker/password";
 import { devices, homeName, info, keysOf, movedTo, type DocumentInfo, type Keys } from "./worker/document";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
@@ -417,8 +417,8 @@ const triesOf = async (document: string) => b64(await sha256(new TextEncoder().e
 /// may be there. So may it where the server no longer knows the sign-up it is
 /// to finish: a browser sends a request again by itself whose answer was lost,
 /// and the first one used the sign-up up.
-async function maybeMade<T>(move: Pick<MoveTry, "name" | "by"> | null, make: () => Promise<T>): Promise<T> {
-  const id = move && (await noteTry(await triesOf(movingHandover().document), move.name, move.by));
+async function maybeMade<T>(move: Pick<MoveTry, "name" | "by" | "code"> | null, make: () => Promise<T>): Promise<T> {
+  const id = move && (await noteTry(await triesOf(movingHandover().document), move.name, move.by, move.code));
   if (id) postMessage({ type: "making" } satisfies Push);
   try {
     return await make();
@@ -1188,11 +1188,11 @@ async function unlockWith(proof: Proof) {
 
 /// Opens this device by its account: signs in without naming a device, so
 /// that none is added, for the secret the vault keeps for this one.
-async function unlockByAccount(asTyped: string, password: string): Promise<OpenedByAccount> {
+async function unlockByAccount(asTyped: string, password: string, code: string): Promise<OpenedByAccount> {
   const at = globalStore();
   const way = at.way("account");
   if (!at.locked() || !way) throw new Problem("This device isn't locked.");
-  const { session, exportKey } = await underItsName(asTyped, (name) => signInByPassword(name, password));
+  const { session, exportKey } = await underItsName(asTyped, (name) => signInByPassword(name, password, code));
   let secret: Uint8Array<ArrayBuffer>;
   let signedInAt: number | null;
   try {
@@ -1552,19 +1552,18 @@ async function systemState(): Promise<SystemState | null> {
 async function provePassword(password: string): Promise<SignInKey> {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device first.");
   const wrong = "That isn't your account password.";
-  const login = new PasswordLogin(password);
+  const { login, wrapped } = await ownLogin(password, vaultItems);
   try {
     const started = await api<{ response: string }>("/v1/account/password/login/start", { name: homeName(saved), request: login.request });
     let exportKey: string;
     try {
-      exportKey = (JSON.parse(login.finish(password, started.response)) as { exportKey: string }).exportKey;
+      exportKey = (JSON.parse(login.finish(started.response)) as { exportKey: string }).exportKey;
     } catch {
       throw new Problem(wrong, "WRONG");
     }
-    const wrapped = (await vaultItems(saved.token)).find((i) => i.item === "wrap/password");
     let vaultKey = "";
     try {
-      vaultKey = unwrap_for_password(wrapped?.ciphertext ?? "", exportKey);
+      vaultKey = unwrap_for_password(wrapped, exportKey);
     } catch {
       // As another one.
     }
@@ -9872,6 +9871,7 @@ function noteVault(items: VaultItem[]): VaultItem[] {
     passwordKnown = has;
     push();
   }
+  noteCode(items.find((i) => i.item === "wrap/password")?.ciphertext);
   return items;
 }
 
@@ -10474,8 +10474,11 @@ async function signUpAgain(password: string): Promise<string | null> {
           ...(open ? { open: true } : memberProof(held, name)),
         }),
     );
-    const finished = JSON.parse(registration.finish(password, started.response)) as { upload: string; exportKey: string };
+    const finished = JSON.parse(registration.finish(started.response, vaultKey)) as PasswordMade;
     const document = with_address(keys.identitySeed, keys.document, `${name}@${location.hostname}`);
+    // Kept before the home can have it: should its answer be lost, this
+    // device still signs in.
+    noteCode(finished.wrapped);
     const session = await api<{ token: string }>("/v1/account/password/register/finish", {
       ceremony: started.ceremony,
       upload: finished.upload,
@@ -10483,7 +10486,7 @@ async function signUpAgain(password: string): Promise<string | null> {
         identity_document: document,
         vault: [
           ...sealedLists(vaultKey, { ...held, document, changedAt: state.keysChangedAt }, keys.deviceSeed, await vaultSeen()),
-          { item: "wrap/password", ciphertext: wrap_for_password(vaultKey, finished.exportKey) },
+          { item: "wrap/password", ciphertext: finished.wrapped },
         ],
         device_key: public_key_of(keys.deviceSeed),
       },
@@ -11513,7 +11516,7 @@ async function changePassword(
     await setPassword(token, vaultKey, next, () => ({ passkey: { ceremony, credential } }), kept);
     return lastSight(kept);
   }
-  const login = new PasswordLogin(current);
+  const { login } = await ownLogin(current, vaultItems);
   try {
     const proof = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
       name: homeName(saved),
@@ -11521,7 +11524,7 @@ async function changePassword(
     });
     let proved: { finalization: string; exportKey: string };
     try {
-      proved = JSON.parse(login.finish(current, proof.response)) as typeof proved;
+      proved = JSON.parse(login.finish(proof.response)) as typeof proved;
     } catch {
       throw new Problem("That isn't your current password.");
     }
@@ -11557,8 +11560,8 @@ async function setPassword(token: string, vaultKey: string, next: string, proof:
     const response = await inTurn(() => authed(token, "POST", "/v1/account/password/change/start", { request: registration.request }));
     await refusal(response);
     const started = (await response.json()) as { ceremony: string; response: string };
-    const made = JSON.parse(registration.finish(next, started.response)) as { upload: string; exportKey: string };
-    const wrapped = wrap_for_password(vaultKey, made.exportKey);
+    const made = JSON.parse(registration.finish(started.response, vaultKey)) as PasswordMade;
+    const { wrapped } = made;
     if (saved?.token === token) await tookSignIn({ exportKey: made.exportKey }, { key: kept, wrapped });
     try {
       await refusal(
@@ -11576,6 +11579,7 @@ async function setPassword(token: string, vaultKey: string, next: string, proof:
     }
     passwordKnown = true;
     if (saved?.token === token) {
+      noteCode(wrapped);
       holdSignIn({ exportKey: made.exportKey });
       const by = await passwordOf(wrapped);
       await changeCopies((was) => (was.some((c) => c.by === by) ? was.filter((c) => c.by === by) : was)).catch(copyFailed);
@@ -11931,14 +11935,14 @@ async function wayShown(way: WayIn, order: "move" | "add-passkey" | "remove-pass
     if (!isRecoveryKey(way.recovery.trim())) throw new Problem("That isn't your recovery key.");
     return { recovery: recovery_order(way.recovery.trim(), location.hostname, order, subject, saved.token) };
   }
-  const login = new PasswordLogin(way.password);
+  const { login } = await ownLogin(way.password, vaultItems);
   try {
     const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
       name: homeName(saved),
       request: login.request,
     });
     try {
-      const { finalization } = JSON.parse(login.finish(way.password, started.response)) as { finalization: string };
+      const { finalization } = JSON.parse(login.finish(started.response)) as { finalization: string };
       return { password: { ceremony: started.ceremony, finalization } };
     } catch {
       throw new Problem("That isn't your account password.");
@@ -12002,8 +12006,7 @@ async function askPassword(next: string, current?: { pin: string } | { prf: stri
     const response = await account("POST", "/v1/account/password/change/start", { request: registration.request });
     await refusal(response);
     const started = (await response.json()) as { ceremony: string; response: string };
-    const { upload, exportKey } = JSON.parse(registration.finish(next, started.response)) as { upload: string; exportKey: string };
-    const wrapped = wrap_for_password(saved.vaultKey, exportKey);
+    const { upload, exportKey, wrapped } = JSON.parse(registration.finish(started.response, saved.vaultKey)) as PasswordMade;
     const ordered = await signInsHere.order("password", upload, wrapped);
     // An unsaved recovery key kept here opens with that one too, once it
     // counts. Before the home has it, whose answer may be lost.
@@ -12145,7 +12148,7 @@ let keyChange: {
   copied: string | undefined;
   /// The recovery key that signed the change.
   recovery: string;
-  password: { registration: PasswordRegistration; password: string; response: string } | null;
+  password: { registration: PasswordRegistration; response: string } | null;
 } | null = null;
 
 /// Whether the home took a change of keys whose answer didn't come.
@@ -12253,11 +12256,11 @@ async function finishKeyChange(
     let signIn: SignInKey | null = passkey;
     let by = passkey && (await passkeyWrapItem(passkey.credentialId));
     if (change.password) {
-      const { registration, password, response } = change.password;
-      const finished = JSON.parse(registration.finish(password, response)) as { upload: string; exportKey: string };
+      const { registration, response } = change.password;
+      const finished = JSON.parse(registration.finish(response, vaultKey)) as PasswordMade;
       upload = finished.upload;
       signIn = { exportKey: finished.exportKey };
-      const wrapped = wrap_for_password(vaultKey, finished.exportKey);
+      const { wrapped } = finished;
       by = await passwordOf(wrapped);
       sealed.push({ item: "wrap/password", ciphertext: wrapped });
     }
@@ -13136,30 +13139,6 @@ async function signingIn(): Promise<{ deviceKey: string; pending: PendingDevice 
   return { deviceKey: pending.deviceKey, pending };
 }
 
-/// Signs in to the account `name` here by its password, for the device `of`
-/// gives, asked once the password is known to be right, or for none.
-async function signInByPassword(name: string, password: string, of?: (name: string) => ReturnType<typeof signingIn>) {
-  const login = new PasswordLogin(password);
-  try {
-    const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", { name, request: login.request });
-    let finished: { finalization: string; exportKey: string };
-    try {
-      finished = JSON.parse(login.finish(password, started.response)) as typeof finished;
-    } catch {
-      throw new Problem("That name and password don't match an account here.", NO_MATCH);
-    }
-    const device = await of?.(name);
-    const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {
-      ceremony: started.ceremony,
-      finalization: finished.finalization,
-      ...(device ? { device_key: device.deviceKey } : {}),
-    });
-    return { session, exportKey: finished.exportKey, device };
-  } finally {
-    login.free();
-  }
-}
-
 /// Ends a sign-in for `device`, once its session and vault key are at hand.
 async function signedInBy(
   session: { token: string; name: string },
@@ -13380,9 +13359,6 @@ function namesHere(asTyped: string): string[] {
   return JSON.parse(names_meant(at < 0 ? typed : typed.slice(0, at))) as string[];
 }
 
-/// The code of a problem with a name and what was given with it: together
-/// they are no account's here, whichever of the two is wrong.
-const NO_MATCH = "NO_MATCH";
 /// The longest wait, in seconds, for the server to take the next name.
 const NEXT_NAME_WAIT_S = 10;
 
@@ -15370,7 +15346,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       dontWait?.();
       return null;
     case "unlockByAccount":
-      return opening(() => unlockByAccount(request.name, request.password));
+      return opening(() => unlockByAccount(request.name, request.password, request.code));
     case "unlockedAsIs":
       accountProof = null;
       return null;
@@ -15652,25 +15628,29 @@ async function serve(request: Request, on?: string): Promise<unknown> {
             }),
           request.name !== undefined,
         );
-        const finished = JSON.parse(registration.finish(request.password, started.response)) as {
-          upload: string;
-          exportKey: string;
-        };
         const made = accountFor(request.displayName, name, admission, request.communityName, user_name(wanted));
-        made.items.push({
-          item: "wrap/password",
-          ciphertext: wrap_for_password(made.vaultKey, finished.exportKey),
-        });
+        const finished = JSON.parse(registration.finish(started.response, made.vaultKey)) as PasswordMade;
+        made.items.push({ item: "wrap/password", ciphertext: finished.wrapped });
         made.state.keyStore = true;
         await readyForAccount();
-        await maybeMade("move" in admission ? { name, by: "password" } : null, async () => {
+        // Nobody has seen the code yet: where no answer says whether the
+        // account was made, it is told with that.
+        const code = account_code(finished.wrapped, made.vaultKey);
+        await maybeMade("move" in admission ? { name, by: "password", code } : null, async () => {
           const signedIn = await api<{ token: string }>("/v1/account/password/register/finish", {
             ceremony: started.ceremony,
             upload: finished.upload,
             account: { identity_document: made.document, vault: made.items },
           });
           await finishAccount(made.state, signedIn);
+        }).catch((error: unknown) => {
+          if ("move" in admission || !(error instanceof Problem) || error.code !== "MAYBE_MADE") throw error;
+          throw new Problem(
+            `${error.message} If your account was made all the same, sign in as ${name} with your password and the account code ${code}.`,
+            "MAYBE_MADE",
+          );
         });
+        noteCode(finished.wrapped);
         void tookSignIn({ exportKey: finished.exportKey });
         accountMade(admission);
         return name;
@@ -16733,6 +16713,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       void tookSignIn({ prfOutput: request.prfOutput!, credentialId: request.credentialId });
       return null;
     }
+    case "accountCode":
+      return (await ownCode(vaultItems)).code;
     case "signUpAgain":
       return signUpAgain(request.password);
     case "signInRecovery":
@@ -16740,7 +16722,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "signInPassword": {
       const { session, exportKey, device } = await underItsName(request.name, (name) =>
-        signInByPassword(name, request.password, async (name) => {
+        signInByPassword(name, request.password, request.code, async (name) => {
           await dropPendingUnlessFor(name);
           return signingIn();
         }),
@@ -16890,7 +16872,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           recovery: typed,
           password:
             registration && request.password !== null
-              ? { registration, password: request.password, response: started.password_response ?? "" }
+              ? { registration, response: started.password_response ?? "" }
               : null,
         };
         return started.passkey ?? null;

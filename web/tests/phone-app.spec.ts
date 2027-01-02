@@ -155,9 +155,12 @@ test("an invite that doesn't work still lets someone with an account sign in", a
   await expect(page.getByRole("heading", { name: "Already have an account at" })).toBeVisible();
   await page.getByLabel("Your name here").fill("ada");
   await page.getByLabel("Password", { exact: true }).fill("a long secret of hers");
+  // Not without an account code.
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeDisabled();
+  await page.getByLabel("Account code", { exact: true }).fill("0000-0000-0000-0000");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect.poll(() => told(page)).toEqual(["signed in"]);
-  expect(await asked(page, "signInPassword")).toEqual([{ op: "signInPassword", name: "ada", password: "a long secret of hers" }]);
+  expect(await asked(page, "signInPassword")).toEqual([{ op: "signInPassword", name: "ada", password: "a long secret of hers", code: "0000-0000-0000-0000" }]);
   expect(new URL(page.url()).pathname + new URL(page.url()).hash).toBe("/");
 });
 
