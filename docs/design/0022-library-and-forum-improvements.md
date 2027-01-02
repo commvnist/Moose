@@ -1,6 +1,6 @@
 # Library channels, better forums, and what communities still lack
 
-- Status: approved 2027-01-01, being built
+- Status: built (approved 2027-01-01); not yet released. [What came out otherwise](#what-came-out-otherwise) and [what it can't do](#what-it-cant-do) are at the end
 - Approvers: project owner
 - Builds on: [0010](0010-pins-threads-and-forum-channels.md) (threads, forums, pins), "Attachments" in [0001](0001-architecture-services-and-ux.md), record [0006](../adr/0006-reducing-what-servers-can-see.md)
 
@@ -161,7 +161,7 @@ So the server must be told, and that sentence goes. Library items can be followe
 
 Who writes in a community is hidden from its server (record 0006). That stays the default. It also means that the server can't help where somebody misuses a channel, so two things are added.
 
-**Limits by number.** A member may send 600 texts an hour in a community, and a new member 200: one who joined less than a day ago and has no role. A long text counts as several, and one that changes how a post is listed as five. New members may mention fewer people. The limits are counted as the app fetches its sending tokens, which it does signed in already, so **the server learns nothing new**. A text over the limit waits and goes by itself.
+**Limits by number.** A member may send 600 texts an hour in a community, and a new member 200: one who joined less than a day ago and has no role. A long text counts as several, and one that changes how a post or item is listed as five. New members may mention fewer people. The limits are counted as the app fetches its sending tokens, which it does signed in already, so **counting tells the server nothing new**. A text over the limit waits and goes by itself. It goes signed in, so the server sees who sent that one.
 
 **Signed sending for a while.** Somebody with Manage messages can require it in one channel for 1, 8 or 24 hours. Texts there then go over the signed-in connection, as in slow mode. Messages that can't be opened then have a sender the moderators can act on.
 
@@ -169,7 +169,9 @@ Who writes in a community is hidden from its server (record 0006). That stays th
 - The same 7 days holds for every other text an app sends signed in to a channel with neither slow mode nor a library: one over the limit, or one the server gave no token for. Before, the server kept that sender for good. Slow mode, libraries, pins, bots and webhook posts keep it as before.
 - While it is on the server takes sealed only deletions of one's own, and gives out no tokens for texts there. A text sent sealed and refused goes signed in, and is stored once.
 - A takeover, or a server that goes onward, doesn't turn it on again: it is off until somebody asks.
-- Everybody in the channel sees that it is on, until when, and who turned it on. A message already waiting asks before it goes: **Send**, or **Keep as draft**. An edit or reaction kept back so is given up.
+- Everybody in the channel sees that it is on and until when; the list of changes says who turned it on. A message already waiting asks before it goes: **Send**, or **Keep as draft**. An edit or reaction kept back so is given up.
+- Files chosen while it is on are uploaded signed in at once, so the server sees who chose them, also where the message is then not sent.
+- Whoever moderates is told once 10 messages of the last 10 minutes can't be opened, and can then remove them, and time out whom the server says sent them.
 - Only a member's signed entry turns it on. A server can't, and an app that is asked for it without one says so.
 - What the server says about a sender is its word alone, and the app puts it that way.
 
@@ -204,14 +206,38 @@ Each step is one reviewable change with its tests.
 
 Releases fall naturally after steps 4, 8, 10, 11, 12 and 13. Steps 9 and 10 touch little that 2 to 8 do and can go alongside them.
 
-Steps 6, 7, 10, 12 and 13 change what reads other people's data, so they also need the `fuzz` check; 3 needs `desktop` and `android`, and 2 and 6 need `install` if settings or the installer change. With step 7 a decision record is written for approach 1, for publishing signed in and for release sets.
+Steps 6, 7, 10, 12 and 13 change what reads other people's data, so they also need the `fuzz` check; 3 needs `desktop` and `android`, and 2 and 6 need `install` if settings or the installer change. Decision records [0022](../adr/0022-libraries-are-channels-published-to-signed-in.md) and [0023](../adr/0023-signed-sending-for-a-while.md) record what was settled.
 
 Until 1.0.0 every device is assumed to run the newest version, so nothing here carries compatibility code. Fields are still only added, and migrations only new ones.
 
-## To check while building
+## What came out otherwise
 
-- What erasing an account does to versions that person published, now that the server knows who did.
-- Whether a library's messages survive a takeover by another server as a forum's do.
+- **Making a library takes Manage roles** as well as Manage channels. Without it nobody could be kept from publishing there.
+- **An item is deleted only once it has no versions.** Versions are deleted one by one.
+- **Added while building:** an item's name and description can be changed by its maker, a withdrawal can be undone, and versions and items can be reported.
+- **Closed and notifications:** a thread followed only because somebody wrote in it is not told to the server, outside libraries (part 4).
+- **A text over the sending limit goes signed in** once it goes, and the server keeps its sender for 7 days. So it does for every ordinary text sent signed in where neither slow mode nor a library asks who sent it ([record 0023](../adr/0023-signed-sending-for-a-while.md)).
+- **Release files don't count toward the 20 uploads** someone may have waiting to be sent. Their set has limits of its own.
+- **Large files between servers take turns:** a server that sends slowly gives up its place to others and goes on later from where it stood.
+- **Library files are published byte for byte** as chosen, so that their SHA-256 is the publisher's. Hidden data in a photo or document stays in it.
+- **A poll can't be edited,** and a new forum post can't be one. Polls work in its thread.
+
+## What it can't do
+
+- The list of an item's versions comes from the server. A device doesn't rebuild it from what it kept, so versions show once the server has answered.
+- A vote on a message of older pages that a device hasn't loaded can be missing from its count. The app says so where it can tell.
+- A change of tags made while editing a post is lost if the editor is left before saving. Text and title are kept.
+- "Keep as draft" gives a waiting message's words back, not its files.
+- A publication that broke off goes on only on the device that began it.
+- A report of a version doesn't hold files added later, or those listed in a file of their own.
+- Bots can't publish to a library.
+- With the app closed, the server can't tell a reaction, an edit or a vote from a message, so in a followed thread, or a channel set to all messages, one can wake the device.
+- Saving 2 GB isn't tried in Safari itself, or on Windows, macOS or Android.
+- What a takeover by another server does to a version published while the two were apart is not tested. Files written then are lost, as other files are.
+
+## Checked
+
+- Deleting an account leaves what it published, and the server keeps who published it.
 
 ## Decisions of the owner (2027-01-01: as recommended)
 

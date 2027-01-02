@@ -147,7 +147,10 @@ Some settings people look for (all are [below](#every-setting)):
   backups and other servers' copies hold their files too. Libraries may fill
   half of `MOOSE_MEDIA_MAX_GB`, and take nothing once all files fill three
   quarters of it, so that chat goes on. One library file is at most
-  `MOOSE_MAX_LIBRARY_FILE_MB`, or what that half holds if that is less.
+  `MOOSE_MAX_LIBRARY_FILE_MB`, or what that half holds if that is less, and
+  one person may upload four files of that size an hour. A release has up to
+  `MOOSE_MAX_RELEASE_FILES` files. One that someone didn't finish is cleared
+  a day after its last upload, and after a week at most.
   **Settings › Your server** shows what libraries use.
 
 **Handing the community over.** To make someone else its owner, open them in
@@ -1226,7 +1229,17 @@ friends, and for 44 days those it asked. Only by that can it refuse them from
 strangers while the person's apps are closed. For a week it keeps whose device
 sent each change to a channel's encryption, which happens as people and devices
 come and go, for its log, and for the apps of everybody who reads the channel.
-Moose names nobody to them, as that can point at the wrong person. Backups
+Moose names nobody to them, as that can point at the wrong person.
+
+Who wrote a community's message it normally doesn't know (README.md, "Who
+wrote a message"). It keeps the sender of a pin list, of a webhook's or bot's
+post, and of a text in a channel with slow mode. In a library it knows and
+keeps who published every message and file, also after their account here is
+deleted, and which files form one release. Of any other text sent signed in,
+while a moderator requires signed sending or over the sending limit, say, it
+keeps the sender for 7 days and then forgets it. It also keeps which messages
+change how a post or item is listed, and, for each device with notifications
+for the closed app on, which channels and threads it chose. Backups
 hold what the server held when they were taken: up to 4 weeks of it here
 (`MOOSE_BACKUP_WEEKS`), and as long as you keep the copies you make.
 
@@ -1372,7 +1385,8 @@ mention that comes with neither.
 Each member may also send 600 texts an hour in a community, and a new member
 200: one who joined less than 24 hours ago and has no role. A text counts as
 one for each 4 KiB begun, and one that changes how a post is listed as four
-more. One over the limit waits in the app and goes by itself. Bots, webhooks,
+more. One over the limit waits in the app and goes by itself, signed in, so the
+server keeps its sender for 7 days. Bots, webhooks,
 deletions and conversations are not counted. Like the other allowances, this
 is counted in memory: a restart gives it anew, and a server of several
 processes counts in each. After a community has moved to another server,
