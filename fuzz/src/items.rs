@@ -245,7 +245,7 @@ fn proof(choice: u8, bytes: &[u8]) {
             let orders = |subject| match rest.len() % 4 {
                 0 => RecoveryOrder::Erase(&device),
                 1 => RecoveryOrder::SignIn(&challenge),
-                2 => RecoveryOrder::Password(subject),
+                2 => RecoveryOrder::Wrap(subject),
                 _ => RecoveryOrder::Delete(&key),
             };
             let recovery = me.recovery.signing_key();
