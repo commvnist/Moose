@@ -284,7 +284,7 @@ function wrongTries(tries: number, total: number, reset: string): string {
       : "";
   const near =
     total >= WARN_TRIES
-      ? `Your home server has counted ${total} wrong tries in all; at ${MAX_TRIES}, this device's data can't be opened. If they were yours, ${reset} to start the count again.`
+      ? `Your server has counted ${total} wrong tries in all; at ${MAX_TRIES}, this device's data can't be opened. If they were yours, ${reset} to start the count again.`
       : "";
   return since + near;
 }
@@ -526,7 +526,7 @@ export function Unlock({
       <h1>{store ? storeFailure(store).title : "This device is locked"}</h1>
       {store && <p className="muted">{storeFailure(store).about}</p>}
       {locked.remote && (
-        <p className="muted">Remote wipe is on: unlocking asks your home server, {locked.remote}.</p>
+        <p className="muted">Remote wipe is on: unlocking asks your server, {locked.remote}.</p>
       )}
       {back && (
         <p className="muted">

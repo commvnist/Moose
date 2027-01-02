@@ -7,7 +7,7 @@ import { client } from "./session";
 import { full, time } from "./shared/dates";
 import { act, can, memberWith, type Community } from "./community";
 import { P } from "./shared/permissions";
-import { nameOf } from "./unnamed";
+import { shownName } from "./shared/names";
 import { ReportedLibrary, reportedName } from "./library/Reported";
 import { mayDeleteReported } from "./shared/library";
 import { visible } from "./shared/clean";
@@ -107,7 +107,7 @@ const refOf = (r: Report, screen: Screen) =>
 /// Who a report is about, as they are named now, or were.
 function senderOf(r: Report, community: Community): string {
   const m = memberWith(community, r.sender);
-  return m ? nameOf(m) : (r.senderName ?? "Someone");
+  return m ? shownName(m) : (r.senderName ?? "Someone");
 }
 
 /// The reports this moderator holds: those open, with what can be done
@@ -180,7 +180,7 @@ export function ReportsDialog({
                       <span dir="auto">{r.library ? `${reportedName(r)}${reportedName(r) === "item" ? `: ${r.title}` : ""}` : r.text || r.title || "(files only)"}</span>
                     </p>
                     <small className="muted">
-                      {reasonOf(r)} in #{channelOf(r)} · closed by {by ? nameOf(by) : (r.closedByName ?? "a moderator")},{" "}
+                      {reasonOf(r)} in #{channelOf(r)} · closed by {by ? shownName(by) : (r.closedByName ?? "a moderator")},{" "}
                       <time title={full(r.closedAt!)}>{time(r.closedAt!)}</time>
                     </small>
                   </li>

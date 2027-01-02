@@ -145,7 +145,7 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
     let entry = client.entry(owner.signer(), add).await;
     client.submit(entry).await.unwrap();
     let counts = async |server: &TestServer| checked(server).await[..3].join(", ");
-    let outside = "devices: 2, elsewhere: 1, invites: 1";
+    let outside = "devices: 2, bots: 1, invites: 1";
     assert_eq!(counts(&server).await, outside);
 
     // The app's word counts for this device alone, and for this door.
@@ -165,13 +165,13 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
     // The bot's program connects, and then through the door.
     let (_, ready) = Client::login_without_account(&server, &bot, listed.clone()).await;
     ready.unwrap();
-    let one = "devices: 1, elsewhere: 1, invites: 1";
+    let one = "devices: 1, bots: 1, invites: 1";
     assert_eq!(counts(&server).await, one);
     let (mut came, challenge) = Client::open_through(&server, FIRST).await;
     let ready = came.sign_in(&bot, listed, challenge).await.unwrap();
     assert_eq!(ready.door, FIRST);
     until("the bot's program is counted in", async || {
-        counts(&server).await == "devices: 1, elsewhere: 0, invites: 1"
+        counts(&server).await == "devices: 1, bots: 0, invites: 1"
     })
     .await;
 
@@ -183,10 +183,10 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
     let (mut client, _) = Client::login_with(&server, &owner, owner.document_at(&home, 2)).await;
     let entry = client.entry(owner.signer(), invite(b"with the door")).await;
     client.submit(entry).await.unwrap();
-    let one = "devices: 1, elsewhere: 0, invites: 1";
+    let one = "devices: 1, bots: 0, invites: 1";
     assert_eq!(counts(&server).await, one);
     let server = server.restart_with(private(SECOND)).await;
-    let all = "devices: 2, elsewhere: 1, invites: 2";
+    let all = "devices: 2, bots: 1, invites: 2";
     assert_eq!(counts(&server).await, all);
 }
 

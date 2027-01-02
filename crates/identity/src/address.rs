@@ -78,7 +78,7 @@ impl fmt::Display for Host {
     }
 }
 
-/// A user's address: their name at their home server.
+/// A user's address: their name at their server.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Address {
     name: String,

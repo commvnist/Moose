@@ -19,7 +19,7 @@ Record 0011 has the home send each wake as Web Push. On Android that needs a sec
 
 ## Considered Options
 
-1. The app keeps a connection of its own to its home server.
+1. The app keeps a connection of its own to its server.
 2. A distributor app stays needed.
 3. FCM through a gateway the project runs.
 4. The app asks its server every quarter of an hour.

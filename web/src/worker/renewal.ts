@@ -54,7 +54,7 @@ interface Hands {
   lost: (listing: Listing) => string | null;
   /// What a device that has nothing of its own is told of `older` items.
   missing: (older: string[]) => string;
-  /// The member keys `members`, for the recovery key that `document` names.
+  /// The recovery key that `document` names.
   adopt: (document: string, from?: "own") => Promise<void>;
   homeDocument: (name: string) => Promise<string | null>;
   proveSession: () => Promise<boolean>;

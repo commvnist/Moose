@@ -458,10 +458,6 @@ pub struct VerifiedSealed {
     pub names_key: Option<[u8; 32]>,
     /// Its newest one, where that isn't the first.
     pub newest_names_key: Option<[u8; 32]>,
-    /// The sender's member profile; empty for none.
-    pub profile: Vec<u8>,
-    /// The same as texts before 0.18 have it, sealed under the names key.
-    pub sealed_profile: Vec<u8>,
     /// The token key the sender's server gave it, if 32 bytes.
     pub token_key: Option<[u8; 32]>,
     /// The number that ends tokens, as the sender's server told it.
@@ -513,8 +509,6 @@ pub fn verify_sealed_by(
         nonce: body.nonce,
         names_key: body.names_key.as_slice().try_into().ok(),
         newest_names_key: body.newest_names_key.as_slice().try_into().ok(),
-        profile: moose_identity::member::out_of_room(&body.profile).to_vec(),
-        sealed_profile: body.sealed_profile,
         token_key: body.token_key.as_slice().try_into().ok(),
         tokens_ended: body.tokens_ended,
         secret: body.secret,

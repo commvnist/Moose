@@ -151,11 +151,9 @@
 		redir * / 303
 	}
 	handle_path /{args[0]}/* {
-		# The app asks for this at each start. Other servers' pages may read
-		# the answer, which holds nothing.
+		# The app asks for this at each start.
 		handle /enter {
 			import way {args[0]}
-			header Access-Control-Allow-Origin *
 			respond 204
 		}
 		# A page goes on at its plain address. The browser adds what follows

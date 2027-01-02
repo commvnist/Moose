@@ -4,7 +4,7 @@
 
 > **Servers stand alone since 0.19.0.** No conversation or community moves to another server, is copied there or goes on there ([record 0024](../adr/0024-a-server-stands-alone.md)). What follows on that is how it was.
 
-> **An account belongs to one server since 0.19.0.** Nobody signs in to a server without an account there, other than its bots, and no account moves ([record 0025](../adr/0025-an-account-belongs-to-one-server.md)). The app keeps one connection, and a server's invite opens that server's own page. Moving home, member keys, friends on other servers, a private server's door in their items and wakes from other servers are gone. What follows on these is how it was.
+> **An account belongs to one server since 0.19.0.** Nobody signs in to a server without an account there, other than its bots, and no account moves ([record 0025](../adr/0025-an-account-belongs-to-one-server.md)). The app keeps one connection, and a server's invite opens that server's own page. Moving home, member keys ([record 0028](../adr/0028-a-member-is-who-the-log-names.md)), friends on other servers, a private server's door in their items and wakes from other servers are gone. Pages of other origins can read the server's card and nothing else. What follows on these is how it was.
 
 - **Status:** approved (2026-12-13, by the owner's standing delegation: build it autonomously, open questions settled by recommendation, then merge and release)
 - **Owner:** Nick (project owner)

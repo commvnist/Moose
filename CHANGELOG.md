@@ -65,6 +65,12 @@ or before isn't carried over by it: install anew.
 - **Friends on other servers.** Two people write to each other where both have an
   account. Your friends from elsewhere, and the communities you joined there,
   are no longer in the app: ask for an invite of their server.
+- **Members known by a key of their own.** Who joined a community from another
+  server before this version isn't in it any more, and no name has "(may be
+  someone else)" or "(not confirmed yet)" beside it: a name is always the
+  account's own. Somebody without one shows as "someone unnamed".
+- **Other websites can't read from the server,** but for its public card with its
+  name and version, which the apps ask for when you add a server.
 - **Moving an account** to another server, and following a friend who moved.
 - **What only served several servers at once:** the page `/join`, "Keep direct
   messages on my server", and `MOOSE_RELAY`, which does nothing any more. The

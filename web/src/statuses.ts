@@ -101,7 +101,7 @@ export class Statuses {
     this.since.delete(session);
     this.given.delete(session);
     session.use_statuses();
-    // Only the home is told, no other server.
+    // Only where the account itself is.
     if (session === this.hands.home()) session.set_idle(this.idle, Date.now());
     const at = this.hands.places().find((p) => p.session === session);
     this.give(session, this.wishIn(at ?? null), "kept");
@@ -170,7 +170,7 @@ export class Statuses {
     const of = [...blocked].join();
     const known = this.met.get(view);
     if (known?.of === of) return known.found;
-    const found = view.community.members.some((m) => m.id !== view.me && (blocked.has(m.id) || blocked.has(m.identity)));
+    const found = view.community.members.some((m) => m.id !== view.me && blocked.has(m.id));
     this.met.set(view, { of, found });
     return found;
   }

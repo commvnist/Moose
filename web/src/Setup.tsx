@@ -22,7 +22,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { ADMIN_SEEN, DATA_SEEN, SETUP } from "./shared/storageNames";
 import { Notice, Told, say } from "./ui/Notice";
 import { PersonChoice } from "./ui/PersonChoice";
-import { nameInList } from "./unnamed";
+import { shownName } from "./shared/names";
 
 type Step = "call" | "data" | "invite" | "admin";
 
@@ -218,7 +218,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
   const sent = useRef({ steps: new Set<string>(), seen: false });
   const everybody = useNamed(community.members);
   const people = useMemo(() => everybody.filter((m) => !m.bot && !m.former && !m.owner), [everybody]);
-  const choices = useMemo(() => people.map((m) => ({ id: m.id, name: `${nameInList(m)} (${m.address})` })), [people]);
+  const choices = useMemo(() => people.map((m) => ({ id: m.id, name: `${shownName(m)} (${m.address})` })), [people]);
   const role = community.roles.find(administers);
   const above = role ? community.roles.indexOf(role) : 0;
   // One that people have already stands where someone put it.

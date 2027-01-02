@@ -257,12 +257,6 @@ impl Engine {
                     return;
                 }
                 self.offer_carried_names_keys(channel, &CarriedNamesKeys::of(&opened));
-                let written = names::behind::Written {
-                    server_time: m.server_time,
-                    head: opened.gossip.as_ref(),
-                };
-                let (plain, sealed) = (&opened.profile, &opened.sealed_profile);
-                self.offer_profile(&opened.identity, plain, sealed, &written);
                 if opened.identity == self.identity() {
                     let of = (&opened.identity, &opened.nonce);
                     let reference = moose_e2ee::encryption::message_ref(of.0, of.1);
@@ -292,7 +286,6 @@ impl Engine {
                     let words = polls::judged(&message.text, message.poll.as_ref());
                     message.held =
                         self.automod_hold_post(&message.sender, channel, &message.title, &words);
-                    self.seen_from(&message.sender);
                     self.out.tell(Event::Message(Box::new(message)));
                 }
             }

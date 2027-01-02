@@ -37,6 +37,8 @@ message Sealed {
 }
 
 message SealedBody {
+  reserved 31, 103;
+  reserved "sealed_profile", "profile";
   bytes group_id = 1; // must equal the envelope's
   uint64 epoch = 2;   // must equal the envelope's
   uint64 sent_at = 3; // Unix seconds, as the sender's clock says
@@ -49,9 +51,6 @@ message SealedBody {
   // reader, or a member who joined without it, learns it. Taken only when
   // the log names its id.
   bytes names_key = 30;
-  // The sender's member profile as texts before 0.18 carried it, sealed under
-  // the names key: read in history, never written.
-  bytes sealed_profile = 31;
   // The token key (gateway SendTokens.key) the sender's server gave it, for
   // a sealed message: readers given another key are told the server may be
   // telling members apart. Empty when sent signed in.
@@ -72,14 +71,6 @@ message SealedBody {
   // readers' devices delete it then. 0, or outside 86,400 to 31,536,000:
   // it stays. An edit or reaction carries that of its message.
   uint32 disappears_after = 102;
-  // Room for who stands behind the sender, in every message of everybody:
-  // the length of an encoded MemberProfile (2 bytes, big-endian), the profile
-  // and zero bytes, as many as make it, the device certificate beside the body,
-  // `secret` and a text's `profile_key` 1,132 bytes together, with the lengths
-  // before them. A member who takes part under a member key says it in every text, so whoever opens one of them knows who they are,
-  // whatever else is lost or deleted; where nothing is said the length is 0.
-  // So a message's size doesn't tell which kind of member wrote it.
-  bytes profile = 103;
   // The number that ends send tokens (gateway TokensEnded) as the sender's
   // server told it: readers told another one for long are told the server may
   // be telling members apart.
@@ -88,6 +79,11 @@ message SealedBody {
   // delete_tag was made from, so that its devices can delete it later. Counts
   // from 1; 0 where nothing says it.
   uint64 secret = 105;
+  // Zero bytes in every message of everybody: as many as make it, the device
+  // certificate beside the body, `secret` and a text's `profile_key` the same
+  // length together, with the lengths before them. So a message's size doesn't
+  // tell who wrote it. Readers ignore it.
+  bytes room = 106;
 }
 
 message Content {
@@ -494,7 +490,7 @@ message CallKeyMessage {
 message CallAsk {
   bytes community = 1;       // the hash of the log's first entry
   uint64 channel = 2;
-  bytes listener = 3;        // member key
+  bytes listener = 3;        // the member's key
   bytes listener_device = 4;
   bytes stay = 5;            // 16 random bytes made as the listener joined the call
   bytes giver = 6;

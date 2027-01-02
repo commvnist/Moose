@@ -144,6 +144,12 @@ pub const MAX_CIPHERTEXT_BYTES: usize = 64 * 1024;
 const TAG_BYTES: usize = 16;
 /// The smallest ciphertext a message seals to: short messages all look alike.
 pub const MIN_CIPHERTEXT_BYTES: usize = 512;
+/// What every sealed body and its certificate hold of who the sender is: the
+/// certificate, the key of their picture and description, the number of their
+/// secret, and room that makes up for what one's are shorter by than
+/// another's. At least 128 bytes of it are room, so that its own length always
+/// takes two.
+pub const SENDER_BYTES: usize = 480;
 
 /// The ciphertext length a message of `len` plaintext bytes is padded to:
 /// the next power of two of at least [`MIN_CIPHERTEXT_BYTES`], at most
@@ -323,8 +329,6 @@ pub struct Device {
     newest_names_key: Option<crate::names::NamesKey>,
     /// Seconds the message of the next sealed body stays.
     disappears_after: u32,
-    /// The member profile the next sealed body carries, once set.
-    profile: Vec<u8>,
     /// The token key the server gave for sealed sending, carried in every
     /// body once set, so readers can see a server giving out different
     /// keys (decision record 0006).
@@ -362,7 +366,6 @@ impl Device {
             names_key: None,
             newest_names_key: None,
             disappears_after: 0,
-            profile: Vec::new(),
             token_key: None,
             tokens_ended: None,
             secret: 0,
@@ -398,12 +401,6 @@ impl Device {
     /// `seconds`; 0: for good.
     pub fn disappear_after(&mut self, seconds: u32) {
         self.disappears_after = seconds;
-    }
-
-    /// Carries `profile`, a member profile, in
-    /// bodies sealed from now on; empty carries none.
-    pub fn carry_profile(&mut self, profile: Vec<u8>) {
-        self.profile = profile;
     }
 
     /// Carries `key`, the server's token key, in every body sealed from
@@ -1220,8 +1217,6 @@ impl Device {
             gossip,
             nonce: nonce.to_vec(),
             names_key: self.names_key.map(|k| k.to_vec()).unwrap_or_default(),
-            profile: moose_identity::member::in_room(&self.profile, beside),
-            sealed_profile: Vec::new(),
             token_key: self.token_key.map(|k| k.to_vec()).unwrap_or_default(),
             key_commitment: key_commitment(key).to_vec(),
             newest_names_key: self
@@ -1231,6 +1226,7 @@ impl Device {
             disappears_after: self.disappears_after,
             tokens_ended: self.tokens_ended,
             secret: self.secret,
+            room: vec![0; SENDER_BYTES.saturating_sub(beside).max(128)],
         };
         let mut sealed = pb::Sealed {
             body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
@@ -2153,10 +2149,6 @@ pub struct Opened {
     pub names_key: Option<crate::names::NamesKey>,
     /// The log's newest names key where that isn't the first, likewise.
     pub newest_names_key: Option<crate::names::NamesKey>,
-    /// The sender's member profile; empty for none.
-    pub profile: Vec<u8>,
-    /// The same as texts before 0.18 have it, sealed under the names key.
-    pub sealed_profile: Vec<u8>,
     /// The token key the sender's server gave it, if 32 bytes.
     pub token_key: Option<[u8; 32]>,
     /// The number that ends tokens, as the sender's server told it.
@@ -2772,8 +2764,6 @@ impl Group {
             nonce: checked.nonce,
             names_key: checked.names_key,
             newest_names_key: checked.newest_names_key,
-            profile: checked.profile,
-            sealed_profile: checked.sealed_profile,
             token_key: checked.token_key,
             tokens_ended: checked.tokens_ended,
             secret: checked.secret,

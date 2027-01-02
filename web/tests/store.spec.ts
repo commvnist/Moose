@@ -2226,7 +2226,7 @@ test("remote wipe takes the account's secret as its second proof", async ({ tab 
     shares.clear();
     return [...said, await opens("account", home), await opens("system-pin", home)];
   });
-  expect(said).toEqual([[2], "opened", "opened", "This lock needs its home server.", "no share", "no share"]);
+  expect(said).toEqual([[2], "opened", "opened", "This lock needs its server.", "no share", "no share"]);
 });
 
 test("a finger opens beside the PIN, whatever becomes of the PIN, and goes with it", async ({ tab }) => {
@@ -2314,7 +2314,7 @@ test("a finger has a proof of its own for remote wipe, and opens nothing once th
     shares.clear();
     return [...said, await opens(home)];
   });
-  expect(said).toEqual([[3], "opened", "This lock needs its home server.", "no share"]);
+  expect(said).toEqual([[3], "opened", "This lock needs its server.", "no share"]);
 });
 
 test("a tab that opened before another set a lock writes nothing under the old key", async ({ tab }) => {

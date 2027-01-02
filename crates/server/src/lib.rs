@@ -502,9 +502,7 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/inbox/{key}",
             delete(inbox::delete).merge(
                 post(inbox::post)
-                    .layer(axum::extract::DefaultBodyLimit::max(inbox::MAX_POST_BYTES))
-                    .options(account::invite_preflight)
-                    .layer(axum::middleware::map_response(account::any_origin)),
+                    .layer(axum::extract::DefaultBodyLimit::max(inbox::MAX_POST_BYTES)),
             ),
         )
         .route(
@@ -513,12 +511,11 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route(
             "/.well-known/moose/rotation/{key}",
-            get(account::rotation_statement)
-                .layer(axum::middleware::map_response(account::any_origin)),
+            get(account::rotation_statement),
         )
         .route(
             "/.well-known/moose/word/{identity}/{device}",
-            get(account::account_word).layer(axum::middleware::map_response(account::any_origin)),
+            get(account::account_word),
         )
         .route(
             "/v1/account/profile",
@@ -526,44 +523,25 @@ pub fn router(app: Arc<App>) -> Router {
                 profile::MAX_PROFILE_BYTES,
             )),
         )
-        .route(
-            "/.well-known/moose/profile/{name}",
-            get(profile::get).layer(axum::middleware::map_response(account::any_origin)),
-        )
+        .route("/.well-known/moose/profile/{name}", get(profile::get))
         .route(
             "/.well-known/moose/id/{name}",
-            get(account::identity_document)
-                .layer(axum::middleware::map_response(account::any_origin)),
+            get(account::identity_document),
         )
-        // Apps served by other servers preview invites to this one.
-        .route(
-            "/v1/invite",
-            post(account::invite_preview)
-                .options(account::invite_preflight)
-                .layer(axum::middleware::map_response(account::any_origin)),
-        )
+        .route("/v1/invite", post(account::invite_preview))
         // Sealed files: uploads by a one-time token, fetches by the file's
-        // read secret, from the app at any origin.
+        // read secret.
         .route(
             "/v1/media/{blob}",
             put(media::put)
                 .get(media::get)
-                .options(media::preflight)
-                .layer(axum::extract::DefaultBodyLimit::disable())
-                .layer(axum::middleware::map_response(media::any_origin)),
+                .layer(axum::extract::DefaultBodyLimit::disable()),
         )
-        .route(
-            "/.well-known/moose/server",
-            get(card::card).layer(axum::middleware::map_response(account::any_origin)),
-        )
-        // Sealed sending: community requests paid with tokens, no session,
-        // from the app at any origin.
+        .route("/.well-known/moose/server", get(card::card))
+        // Sealed sending: community requests paid with tokens, no session.
         .route(
             "/v1/sealed",
-            post(sealed::post)
-                .options(account::invite_preflight)
-                .layer(axum::extract::DefaultBodyLimit::max(sealed::MAX_BODY_BYTES))
-                .layer(axum::middleware::map_response(account::any_origin)),
+            post(sealed::post).layer(axum::extract::DefaultBodyLimit::max(sealed::MAX_BODY_BYTES)),
         )
         // Push: devices' subscriptions and tokens (account session).
         .route("/v1/push/key", get(push::key))

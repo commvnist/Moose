@@ -58,7 +58,6 @@ impl Log {
             self.time,
             change,
             names_key,
-            Vec::new(),
         )
     }
 

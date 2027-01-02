@@ -99,9 +99,8 @@ also holds who was a member once.
 Each entry says who made the change, on which of their devices, when, and what
 it was. Readable in it
 are: founding, joining and leaving, kicks, bans and time-outs; each member's
-signed document, with their address and display name unless they joined under a
-key made for that community, as apps before 0.19 did; members' roles, and what each role may do; each channel's kind,
-place and settings; invites, as hashes, with their limits; the numbers of
+signed document, with their address and display name; members' roles, and what
+each role may do; each channel's kind, place and settings; invites, as hashes, with their limits; the numbers of
 messages that moderators deleted; bots with their names and commands; the rules of automatic moderation, with their words and links; and the
 name of the server's own community. Other names, topics and reasons are sealed.
 

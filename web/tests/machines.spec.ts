@@ -170,7 +170,7 @@ test("the page of a server says how each thing stands, with its command, and not
 
 const me = "01".repeat(32);
 const ada: Member = {
-  ...{ id: me, identity: me, memberKey: false, name: "Ada", address: "ada@here.example", nickname: "", owner: true, roles: [] },
+  ...{ id: me, name: "Ada", address: "ada@here.example", nickname: "", owner: true, roles: [] },
   ...{ timeoutUntil: 0, online: true, joinedAt: 0, unverified: false, bot: null },
 };
 const general: Channel = {
@@ -391,7 +391,7 @@ test("a channel says whom it waits for, also once something is written there", a
 test("a channel says who lists this device too, and what ends that", async ({ page }) => {
   const kept =
     "This device is also on the device list of Bob, so the apps of others here may not let it in. That ends once whoever manages this community removes Bob.";
-  const bob: Member = { ...ada, id: "0b".repeat(32), identity: "0b".repeat(32), name: "Bob", address: "bob@here.example", owner: false };
+  const bob: Member = { ...ada, id: "0b".repeat(32), name: "Bob", address: "bob@here.example", owner: false };
   const first = screen(undefined, { ready: [], waiting: [1] });
   first.view!.community!.members.push(bob);
   await open(page, first);
@@ -467,7 +467,7 @@ test("one thing at a time stands over a phone's messages", async ({ page }) => {
 
 test("making someone an administrator sends each step once, and says what comes of it when the owner is gone", async ({ page }) => {
   const role = (id: number, name: string, permissions = 0): Role => ({ id, name, color: 0, permissions, everyone: id === 1, hoist: false, mentionable: false });
-  const person = (n: string, name: string, roles: number[] = []): Member => ({ ...ada, id: n.repeat(32), identity: n.repeat(32), name, address: `${name.toLowerCase()}@here.example`, owner: false, roles });
+  const person = (n: string, name: string, roles: number[] = []): Member => ({ ...ada, id: n.repeat(32), name, address: `${name.toLowerCase()}@here.example`, owner: false, roles });
   const [bea, cem] = [person("02", "Bea"), person("03", "Cem")];
   const first = screen();
   const now = (members: Member[], roles: Role[]) => ({ view: { ...first.view!, community: { ...first.view!.community!, members: [ada, ...members], roles } } });

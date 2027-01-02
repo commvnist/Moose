@@ -1084,34 +1084,6 @@ fn no_pass() -> Response {
     )
 }
 
-pub async fn preflight() -> impl IntoResponse {
-    (
-        StatusCode::NO_CONTENT,
-        [
-            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, PUT"),
-            (
-                header::ACCESS_CONTROL_ALLOW_HEADERS,
-                "authorization, range, content-type, content-range, moose-pass",
-            ),
-            (header::ACCESS_CONTROL_MAX_AGE, "86400"),
-        ],
-    )
-}
-
-/// Lets the app at any origin read the answer, and its range.
-pub async fn any_origin(mut response: Response) -> Response {
-    let h = response.headers_mut();
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    h.insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("content-range, content-length"),
-    );
-    response
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

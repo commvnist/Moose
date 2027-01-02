@@ -205,16 +205,6 @@ pub struct Channel {
     pub slowmode_seconds: u32,
 }
 
-/// Where the log bound a member key to one identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BoundAt {
-    pub sequence: u64,
-    /// As its entry says, Unix seconds.
-    pub time: u64,
-    /// The key took part unbound before.
-    pub was_here: bool,
-}
-
 /// What stays of a member who is gone.
 #[derive(Clone, Debug)]
 pub struct Gone {
@@ -338,12 +328,6 @@ pub struct Community {
     /// The id of the first key that sealed this log's names (crate::names),
     /// once an entry names one; it never changes after.
     pub names_key_id: Option<KeyId>,
-    /// What binds each member key to one identity (`member::commitment`): the
-    /// first that an entry of its own brought. A key that left keeps it, so
-    /// whoever comes back with it is still the same.
-    pub bound: BTreeMap<PublicKey, [u8; 32]>,
-    /// Where the entry stands that did, for each of them.
-    pub bound_at: BTreeMap<PublicKey, BoundAt>,
     /// The id of the key that seals the names written from here on:
     /// `names_key_id` until a step names a newer one.
     pub names_key_newest: Option<KeyId>,
@@ -606,19 +590,10 @@ pub fn sign_entry(
     created_at: u64,
     change: PbChange,
 ) -> Signed {
-    sign_entry_with(
-        author,
-        sequence,
-        previous_hash,
-        created_at,
-        change,
-        None,
-        Vec::new(),
-    )
+    sign_entry_with(author, sequence, previous_hash, created_at, change, None)
 }
 
-/// As [`sign_entry`], naming a new names key where there is one, and binding
-/// the member key that makes it by `identity_commitment`; empty for none.
+/// As [`sign_entry`], naming a new names key where there is one.
 pub fn sign_entry_with(
     author: Signer<'_>,
     sequence: u64,
@@ -626,7 +601,6 @@ pub fn sign_entry_with(
     created_at: u64,
     change: PbChange,
     names_key: Option<pb::NamesKeyStep>,
-    identity_commitment: Vec<u8>,
 ) -> Signed {
     let entry = CommunityEntry {
         sequence,
@@ -636,7 +610,6 @@ pub fn sign_entry_with(
         created_at,
         change: Some(change),
         names_key,
-        identity_commitment,
     };
     author
         .device
@@ -717,8 +690,6 @@ impl Community {
             head_time: entry.created_at,
             name: found.name,
             sealed_name: found.sealed_name,
-            bound: BTreeMap::new(),
-            bound_at: BTreeMap::new(),
             names_key_id: found.names_key_id.as_slice().try_into().ok(),
             names_key_newest: found.names_key_id.as_slice().try_into().ok(),
             names_steps: BTreeMap::new(),
@@ -757,12 +728,6 @@ impl Community {
             begun: Arc::default(),
         };
         community.note_listings(&author, 0);
-        let at = BoundAt {
-            sequence: entry.sequence,
-            time: entry.created_at,
-            was_here: false,
-        };
-        community.bind(&author, &entry.identity_commitment, at);
         let applied = Applied {
             sequence: 0,
             hash,
@@ -814,7 +779,6 @@ impl Community {
         let before = self.devices_before(&change);
         let narrows = narrows_rights(&change);
         let was_member = self.is_member(&author);
-        let was_here = was_member || self.gone.contains_key(&author);
         let effect = self.change(&context, change)?;
         match &effect {
             Effect::MemberJoined(m)
@@ -846,12 +810,6 @@ impl Community {
         {
             self.take_step(&author, step, entry.created_at);
         }
-        let at = BoundAt {
-            sequence: entry.sequence,
-            time: entry.created_at,
-            was_here,
-        };
-        self.bind(&author, &entry.identity_commitment, at);
         let hash = entry_hash(signed);
         self.head_sequence = entry.sequence;
         self.head_hash = hash;
@@ -863,19 +821,6 @@ impl Community {
             created_at: entry.created_at,
             effect,
         })
-    }
-
-    /// Binds the member key `author` to what `commitment` names, once.
-    fn bind(&mut self, author: &PublicKey, commitment: &[u8], at: BoundAt) {
-        let Ok(commitment) = <[u8; 32]>::try_from(commitment) else {
-            return;
-        };
-        let member = self.members.get(author);
-        let member = member.map(|m| &m.identity.document().address);
-        if member.is_some_and(moose_identity::member::is_member_address) {
-            self.bound.entry(*author).or_insert(commitment);
-            self.bound_at.entry(*author).or_insert(at);
-        }
     }
 
     /// The steps from the newest names key back to the one that seals the
@@ -1342,22 +1287,7 @@ impl Community {
             return Err(EntryError::Invalid("there are no webhooks"));
         }
         self.check_settings(signed)?;
-        self.check_commitment(signed)?;
         self.check_step(signed)
-    }
-
-    /// Refuses a new entry whose commitment is none, and one that is there for
-    /// nothing else where the member key is bound: it would only make the log
-    /// longer.
-    fn check_commitment(&self, signed: &Signed) -> Result<(), EntryError> {
-        let (entry, author) = open_entry(signed)?;
-        let binds = matches!(entry.change, Some(PbChange::BindIdentity(_)));
-        match entry.identity_commitment.len() {
-            0 if !binds => Ok(()),
-            32 if !binds || !self.bound.contains_key(&author) => Ok(()),
-            32 => Err(EntryError::Invalid("the key is bound already")),
-            _ => Err(EntryError::Invalid("a commitment has 32 bytes")),
-        }
     }
 
     /// Refuses a new entry whose names key replay would pass over.
@@ -1511,7 +1441,6 @@ impl Community {
             Some(
                 PbChange::Leave(_)
                 | PbChange::UpdateIdentity(_)
-                | PbChange::BindIdentity(_)
                 | PbChange::RotateIdentity(_)
                 | PbChange::ChangeRecovery(_)
                 // Judged by the permissions in its channel.
@@ -2767,11 +2696,6 @@ impl Community {
                     }
                     _ => Err(EntryError::Invalid("the document changes nothing")),
                 }
-            }
-            // Only its commitment counts (`bind`).
-            PbChange::BindIdentity(_) => {
-                self.require_member(&author)?;
-                Ok(Effect::None)
             }
             PbChange::HubMove(_) | PbChange::LostBranch(_) | PbChange::ReplicaSet(_) => Err(
                 EntryError::Invalid("a log stays on its server, which keeps no copies elsewhere"),

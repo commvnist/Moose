@@ -20,10 +20,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use moose_core::community::{ChannelKind, Community, Id};
-use moose_core::member::SENDER_BYTES;
 use moose_core::permissions::Permissions;
 use moose_core::tokens::{self, Blinded, Class, Token};
-use moose_e2ee::encryption::{MAX_CIPHERTEXT_BYTES, padded_len};
+use moose_e2ee::encryption::{MAX_CIPHERTEXT_BYTES, SENDER_BYTES, padded_len};
 use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 
 #[cfg(doc)]

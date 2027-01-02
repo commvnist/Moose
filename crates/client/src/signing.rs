@@ -2,13 +2,12 @@
 //! from theirs, and their documents list it.
 
 use moose_core::community::{self, Hash, first_device};
-use moose_core::identity::{Document, DocumentContent, issue_device_certificate, sign_document};
+use moose_core::identity::issue_device_certificate;
 use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
-use moose_core::member;
 use moose_proto::Message as _;
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::community_entry::Change;
-use moose_proto::v1::{self as pb, NamesKeyStep, RecoveryPublic, Signed};
+use moose_proto::v1::{self as pb, NamesKeyStep, Signed};
 
 use crate::names::names_keys::{Read, channel};
 use crate::{Engine, Pending, Reply, decode_entry};
@@ -25,7 +24,7 @@ pub(crate) fn sign_entry(
     at: u64,
     change: Change,
 ) -> Signed {
-    sign_entry_with(who, sequence, previous, at, change, None, Vec::new())
+    sign_entry_with(who, sequence, previous, at, change, None)
 }
 
 pub(crate) fn sign_entry_with(
@@ -35,34 +34,16 @@ pub(crate) fn sign_entry_with(
     at: u64,
     change: Change,
     step: Option<NamesKeyStep>,
-    bound: Vec<u8>,
 ) -> Signed {
     let signer = Signer {
         account: who.public(),
         device: &first_device(who),
     };
-    community::sign_entry_with(signer, sequence, previous, at, change, step, bound)
+    community::sign_entry_with(signer, sequence, previous, at, change, step)
 }
 
 pub(crate) fn sign_card(bot: &SigningKey, document: Signed) -> Signed {
     community::sign_card(&first_device(bot), document, "Weather", [7; 32], &[])
-}
-
-/// The document of the member key `member`, for somebody whose own is `of`.
-pub(crate) fn member_document(
-    member: &SigningKey,
-    recovery: RecoveryPublic,
-    of: &Document,
-) -> Signed {
-    let content = DocumentContent {
-        recovery,
-        address: member::address(&member.public()),
-        display_name: String::new(),
-        devices: vec![first_certificate(member)],
-        revoked: vec![],
-        version: of.version,
-    };
-    sign_document(member, &content)
 }
 
 /// The document of `e`'s person at `version`, listing `devices` and with

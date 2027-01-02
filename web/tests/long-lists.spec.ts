@@ -5,7 +5,7 @@ import { expect, test } from "@playwright/test";
 import { Grouped, Named, type Listed } from "../src/memberGroups";
 import type { Member, Role } from "../src/shared/protocol";
 import { LONGEST, newStood, put, putIn, runAt, runsOf, type RunOf } from "../src/ui/runs";
-import { nameOf } from "../src/unnamed";
+import { shownName } from "../src/shared/names";
 import { chance } from "./nasty";
 
 const who = (n: number) => n.toString(16).padStart(64, "0");
@@ -24,7 +24,7 @@ function plainly({ members, roles, viewers }: Listed): Record<string, string[]> 
     const top = roles.find((r) => r.hoist && m.roles.includes(r.id));
     (out[!m.online ? "offline" : top ? `r${top.id}` : "online"] ??= []).push(m);
   }
-  return Object.fromEntries(Object.entries(out).map(([key, list]) => [key, list.sort((a, b) => Number(b.owner) - Number(a.owner) || nameOf(a).localeCompare(nameOf(b))).map(nameOf)]));
+  return Object.fromEntries(Object.entries(out).map(([key, list]) => [key, list.sort((a, b) => Number(b.owner) - Number(a.owner) || shownName(a).localeCompare(shownName(b))).map(shownName)]));
 }
 
 /// Whether the runs follow one another, each with a key of its own, and hold
@@ -58,7 +58,7 @@ test("after any change the member list says the same as one made anew", () => {
         }
       const listed: Listed = { members, roles: ROLES, viewers, here };
       const groups = grouped.of(listed);
-      const said = Object.fromEntries(groups.map((g) => [g.key, g.runs.flatMap((r) => r.items.map(nameOf))]));
+      const said = Object.fromEntries(groups.map((g) => [g.key, g.runs.flatMap((r) => r.items.map(shownName))]));
       expect(said, `seed ${seed}, round ${round}, step ${step}`).toEqual(plainly(listed));
       const now = new Set(members);
       expect(groups.every((g) => sound(g.runs, g.count) && g.runs.every((r) => r.items.every((m) => now.has(m))))).toBe(true);

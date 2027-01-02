@@ -182,11 +182,6 @@ impl Engine {
         let settled = self.openings_after(&decoded, &effect, opened);
         self.telling_after(&blind);
         self.statuses_after(&decoded);
-        if !decoded.identity_commitment.is_empty()
-            && let Ok(author) = PublicKey::from_bytes(&decoded.author)
-        {
-            self.bound_now(&author);
-        }
         self.groups.all_moved_on(self.out.clock.now_ms);
         self.learn_names_keys();
         self.replay.log_moved = true;

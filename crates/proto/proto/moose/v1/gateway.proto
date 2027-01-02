@@ -1266,7 +1266,7 @@ message Report {
   // check the report's copy. A report whose envelope would pass 4 MiB of
   // them in one listing comes without it.
   bytes envelope = 30;
-  // Once closed: when (Unix seconds), and by whom (their member key).
+  // Once closed: when (Unix seconds), and by whom (their key).
   uint64 closed_at = 31;
   bytes closed_by = 32;
 }

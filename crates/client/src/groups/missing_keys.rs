@@ -584,7 +584,7 @@ impl Groups {
         }
     }
 
-    /// The hub answered a request for the messages `ids` with those that
+    /// The server answered a request for the messages `ids` with those that
     /// `came`: no key is waited for to open one it no longer has.
     pub(crate) fn no_longer_there(&mut self, channel: Id, ids: &[u64], came: &pb::Messages) {
         let Some(ch) = self.channels.get_mut(&channel) else {

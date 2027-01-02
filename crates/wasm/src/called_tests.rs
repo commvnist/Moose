@@ -2,12 +2,9 @@
 //! a name.
 
 use moose_client::{Engine, Intent, Keys};
-use moose_core::community::{Community, first_device, invite_code_hash, sign_entry_with};
-use moose_core::identity::{
-    DocumentContent, RecoveryKey, issue_device_certificate, sign_document, verify_document,
-};
+use moose_core::community::{Community, first_device, invite_code_hash, sign_entry};
+use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
 use moose_core::keys::{Signer, SigningKey};
-use moose_core::member;
 use moose_core::secrets::Secrets;
 use moose_proto::v1::community_entry::Change;
 
@@ -28,13 +25,6 @@ fn document(key: &SigningKey, name: &str, address: &str) -> Signed {
     sign_document(key, &content)
 }
 
-/// What a text of `member`'s says where `who`, called `name`, is behind it.
-fn says(name: &str, who: &SigningKey, member: &SigningKey) -> Vec<u8> {
-    let address = format!("{}@home.example", name.to_lowercase());
-    let document = verify_document(&document(who, name, &address)).unwrap();
-    member::bound_profile(who, &document, member)
-}
-
 struct Log {
     owner: SigningKey,
     entries: Vec<Signed>,
@@ -51,35 +41,34 @@ impl Log {
         let entries = Vec::new();
         let mut log = Self { owner, entries };
         let by = SigningKey::from_seed(&log.owner.to_seed());
-        log.write(&by, found, Vec::new());
+        log.write(&by, found);
         log
     }
 
-    fn signed(&self, by: &SigningKey, change: Change, bound: Vec<u8>) -> Signed {
+    fn signed(&self, by: &SigningKey, change: Change) -> Signed {
         let head = self.entries.last().map(moose_core::community::entry_hash);
         let next = self.entries.len() as u64;
         let signer = Signer {
             account: by.public(),
             device: &first_device(by),
         };
-        sign_entry_with(signer, next, head, NOW, change, None, bound)
+        sign_entry(signer, next, head, NOW, change)
     }
 
-    fn write(&mut self, by: &SigningKey, change: Change, bound: Vec<u8>) {
-        let entry = self.signed(by, change, bound);
+    fn write(&mut self, by: &SigningKey, change: Change) {
+        let entry = self.signed(by, change);
         self.entries.push(entry);
         Community::replay(&self.entries).unwrap();
     }
 
     fn by_owner(&mut self, change: Change) {
         let by = SigningKey::from_seed(&self.owner.to_seed());
-        self.write(&by, change, Vec::new());
+        self.write(&by, change);
     }
 }
 
-/// What the page is given by an app that holds `log`, and read
-/// `profiles`, the first of each key the one that stands for it.
-fn session(log: &Log, read: &[(&SigningKey, Vec<Vec<u8>>)]) -> Session {
+/// What the page is given by an app that holds `log`.
+fn session(log: &Log) -> Session {
     let (identity, device) = (SigningKey::generate(), SigningKey::generate());
     let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
     let keys = Keys {
@@ -102,18 +91,6 @@ fn session(log: &Log, read: &[(&SigningKey, Vec<Vec<u8>>)]) -> Session {
     let e = Engine::new(keys, "chat.example", Intent::SignIn).unwrap();
     let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
     state.log = log.entries.clone();
-    for (key, profiles) in read {
-        let Some((first, others)) = profiles.split_first() else {
-            continue;
-        };
-        state.member_profiles.push(first.clone());
-        state.behind_keys.push(pb::BehindKey {
-            member_key: key.public().to_vec(),
-            uncounted: true,
-            others: others.to_vec(),
-            ..Default::default()
-        });
-    }
     Session::restore(&state.encode_to_vec(), "chat.example")
         .ok()
         .unwrap()
@@ -131,113 +108,61 @@ fn everybody_is_called_the_same_at_every_place_that_names_them() {
         Left,
         Banned,
     }
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Known {
-        Unbound,
-        Bound,
-        Doubted,
-    }
     for is in [Is::Here, Is::Left, Is::Banned] {
-        for member_key in [false, true] {
-            for wrote in [false, true] {
-                for known in [Known::Unbound, Known::Bound, Known::Doubted] {
-                    let what = format!("{is:?}, member key {member_key}, wrote {wrote}, {known:?}");
-                    let mut log = Log::founded();
-                    let [key, ada, eve] = std::array::from_fn(|_| SigningKey::generate());
-                    let made = member::address(&key.public()).to_string();
-                    let address = if member_key { &made } else { "al@a.example" };
-                    let join = Change::Join(pb::Join {
-                        invite_code: key.public().to_vec(),
-                        identity_document: Some(document(&key, "Alice", address)),
-                        ..Default::default()
-                    });
-                    log.by_owner(Change::CreateInvite(pb::CreateInvite {
-                        code_hash: invite_code_hash(&key.public().to_vec()).to_vec(),
-                        ..Default::default()
-                    }));
-                    let salt = member::salt(&key);
-                    let to = member::commitment(&salt, &key.public(), &ada.public());
-                    let bound = if known == Known::Unbound {
-                        Vec::new()
-                    } else {
-                        to.to_vec()
-                    };
-                    log.write(&key, join, bound);
-                    match is {
-                        Is::Left => log.write(&key, Change::Leave(pb::Leave {}), Vec::new()),
-                        Is::Banned => log.by_owner(Change::Ban(pb::Ban {
-                            member: key.public().to_vec(),
-                            ..Default::default()
-                        })),
-                        _ => {}
-                    }
-                    let mut texts = Vec::new();
-                    if wrote {
-                        texts.push(says("Ada", &ada, &key));
-                    }
-                    if known == Known::Doubted {
-                        texts.push(says("Eve", &eve, &key));
-                    }
-                    let session = session(&log, &[(&key, texts)]);
-
-                    let (name, unsure) = match (member_key, wrote, known) {
-                        (false, ..) => (Some("Alice"), None),
-                        (true, true, Known::Bound) => (Some("Ada"), None),
-                        (true, true, Known::Unbound) => (Some("Ada"), Some("unconfirmed")),
-                        (true, true, Known::Doubted) => (Some("Ada"), Some("doubted")),
-                        (true, _, Known::Doubted) => (None, Some("doubted")),
-                        (true, false, _) => (None, None),
-                    };
-                    let instead = match unsure {
-                        Some(_) => "Someone",
-                        None => UNNAMED,
-                    };
-                    let id = hex(&key.public());
-
-                    let said = session.name_of(&id).map(|said| read(&said));
-                    let given = name.is_some() || unsure.is_some();
-                    let whole = json!({"name": name.unwrap_or(instead), "keysChanged": unsure});
-                    assert_eq!(said, given.then_some(whole), "{what}");
-
-                    let view = read(&session.view(NOW as f64 * 1000.0));
-                    let community = &view["community"];
-                    let of = |list: &str| {
-                        let all = community[list].as_array().unwrap();
-                        all.iter().find(|m| m["id"] == json!(id)).cloned()
-                    };
-                    let member = of("members");
-                    assert_eq!(member.is_some(), is == Is::Here, "{what}");
-                    if let Some(m) = member {
-                        assert_eq!(m["name"], json!(name.unwrap_or(instead)), "{what}");
-                        assert_eq!(m["keysChanged"], json!(unsure), "{what}");
-                        assert_eq!(m["memberKey"], json!(member_key), "{what}");
-                        let mark = (member_key && name.is_none()).then(|| mark_of(&made));
-                        assert_eq!(m["unnamed"], json!(mark), "{what}");
-                    }
-                    let ban = of("bans");
-                    assert_eq!(ban.is_some(), is == Is::Banned, "{what}");
-                    if let Some(b) = ban {
-                        assert_eq!(b["name"], json!(name), "{what}");
-                        assert_eq!(b["keysChanged"], json!(unsure), "{what}");
-                    }
-
-                    let former = session.former(&json!([id]).to_string()).ok().unwrap();
-                    let former = &read(&former)[&id];
-                    assert_eq!(former["name"], json!(name.unwrap_or(instead)), "{what}");
-                    assert_eq!(former["keysChanged"], json!(unsure), "{what}");
-
-                    let claims = read(&session.claims(&json!([id]).to_string()).ok().unwrap());
-                    // Only of whom it is certain who they are.
-                    let certain =
-                        is == Is::Here && (!member_key || known != Known::Unbound && wrote);
-                    let claimed = claims
-                        .as_array()
-                        .unwrap()
-                        .first()
-                        .map(|c| c["name"].clone());
-                    assert_eq!(claimed, certain.then(|| json!(name)), "{what}");
-                }
+        for name in ["Alice", ""] {
+            let what = format!("{is:?}, called {name:?}");
+            let (mut log, key) = (Log::founded(), SigningKey::generate());
+            let code = key.public().to_vec();
+            log.by_owner(Change::CreateInvite(pb::CreateInvite {
+                code_hash: invite_code_hash(&code).to_vec(),
+                ..Default::default()
+            }));
+            let join = Change::Join(pb::Join {
+                invite_code: code,
+                identity_document: Some(document(&key, name, "al@home.example")),
+                ..Default::default()
+            });
+            log.write(&key, join);
+            match is {
+                Is::Here => {}
+                Is::Left => log.write(&key, Change::Leave(pb::Leave {})),
+                Is::Banned => log.by_owner(Change::Ban(pb::Ban {
+                    member: key.public().to_vec(),
+                    ..Default::default()
+                })),
             }
+            let session = session(&log);
+            let id = hex(&key.public());
+            let known = (!name.is_empty()).then_some(name);
+            let shown = known.unwrap_or(UNNAMED);
+            assert_eq!(session.name_of(&id).as_deref(), known, "{what}");
+
+            let view = read(&session.view(NOW as f64 * 1000.0));
+            let of = |list: &str| {
+                let all = view["community"][list].as_array().unwrap();
+                all.iter().find(|m| m["id"] == json!(id)).cloned()
+            };
+            let member = of("members");
+            assert_eq!(member.is_some(), is == Is::Here, "{what}");
+            if let Some(m) = member {
+                assert_eq!(m["name"], json!(shown), "{what}");
+                assert_eq!(m["address"], json!("al@home.example"), "{what}");
+            }
+            let ban = of("bans");
+            assert_eq!(ban.is_some(), is == Is::Banned, "{what}");
+            if let Some(b) = ban {
+                assert_eq!(b["name"], json!(known), "{what}");
+            }
+
+            let former = session.former(&json!([id]).to_string()).ok().unwrap();
+            let former = &read(&former)[&id];
+            assert_eq!(former["name"], json!(shown), "{what}");
+            assert_eq!(former["address"], json!("al@home.example"), "{what}");
+
+            let claims = read(&session.claims(&json!([id]).to_string()).ok().unwrap());
+            let claimed = claims.as_array().unwrap().first();
+            let claimed = claimed.map(|c| c["name"].clone());
+            assert_eq!(claimed, (is == Is::Here).then(|| json!(name)), "{what}");
         }
     }
 }

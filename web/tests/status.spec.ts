@@ -34,7 +34,7 @@ function account(list: StatusEntry[] = [], others: string[] = ["bea"]) {
       set_status: (wish: string, from: string) => void (told.get(place) ?? told.set(place, []).get(place)!).push([JSON.parse(wish), from]),
       status_kept: () => JSON.stringify({ served: place !== "old", hidden: false }),
     }) as unknown as Place["session"];
-  const view = { me: "me", member: true, community: { members: ["me", ...others].map((id) => ({ id, identity: id })) } } as unknown as View;
+  const view = { me: "me", member: true, community: { members: ["me", ...others].map((id) => ({ id })) } } as unknown as View;
   const places: Place[] = (["community", "group", "direct"] as const).map((kind) => ({
     ...{ place: kind, name: kind, host: "here.example", kind, view, copy: false },
     session: engine(kind),
@@ -338,7 +338,7 @@ test("only one emoji counts as someone's emoji, and offline outdoes what they ch
 
 const me = "01".repeat(32);
 const person = (n: number, name: string, more: Partial<Member> = {}): Member => ({
-  ...{ id: String(n).padStart(2, "0").repeat(32), identity: String(n).padStart(2, "0").repeat(32), memberKey: false, name },
+  ...{ id: String(n).padStart(2, "0").repeat(32), name },
   ...{ address: `${name.toLowerCase().split(" ")[0]}@here.example`, nickname: "", owner: n === 1, roles: [], timeoutUntil: 0 },
   ...{ online: true, joinedAt: 0, unverified: false, bot: null, ...more },
 });

@@ -9,7 +9,7 @@ import { Dialog } from "./ui/Dialog";
 import { LongList } from "./ui/LongList";
 import { Told } from "./ui/Notice";
 import type { Member, Screen } from "./shared/protocol";
-import { nameInList, NameInList } from "./unnamed";
+import { shownName } from "./shared/names";
 
 /// Those a moderator must still approve, who waited longest first.
 export function waitingIn(verification: Community["verification"], members: Member[]): Member[] {
@@ -17,17 +17,17 @@ export function waitingIn(verification: Community["verification"], members: Memb
   return members.filter((m) => m.unverified && !m.bot).sort((a, b) => a.joinedAt - b.joinedAt);
 }
 
-const about = (m: Member) => `${!m.memberKey && m.address ? `${m.address} · ` : ""}joined ${time(m.joinedAt)}`;
-const inWords = (m: Member) => `${nameInList(m)}, ${about(m)}`;
+const about = (m: Member) => `${m.address ? `${m.address} · ` : ""}joined ${time(m.joinedAt)}`;
+const inWords = (m: Member) => `${shownName(m)}, ${about(m)}`;
 
 function Waits({ member: m, onOpen }: { member: Member; onOpen: () => void }) {
-  const name = nameInList(m);
+  const name = shownName(m);
   return (
     <>
       <span>
         <button type="button" className="link start" aria-label={`Open profile of ${name}`} onClick={onOpen}>
           <strong dir="auto">
-            <NameInList of={m} />
+            {shownName(m)}
           </strong>
         </button>
         <small className="muted line">{about(m)}</small>

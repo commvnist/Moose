@@ -171,7 +171,7 @@ static SERVER: LazyLock<MadeUp> = LazyLock::new(|| {
         image_says(w, NEW);
         for (args, said) in [
             ("check-config", ""),
-            ("private-check", "devices: 2\nelsewhere: 0\ninvites: 0\n"),
+            ("private-check", "devices: 2\nbots: 0\ninvites: 0\n"),
         ] {
             w.docker.answers.push(Arc::new(move |given, _| {
                 (given.last() == Some(&args)).then(|| Ok(said.to_string()))

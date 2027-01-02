@@ -1,7 +1,6 @@
 //! A connection's frames: what comes in, what each answers, and what goes
 //! when the connection ends.
 
-use crate::names::Names;
 use crate::*;
 
 impl Engine {
@@ -39,7 +38,6 @@ impl Engine {
         }
         self.out.requests.capture_unanswered(self.member());
         self.out.requests.changes_outlast_the_connection();
-        Names::binding_disconnected(&mut self.out);
         self.out.requests.clear_request_connection();
         // The next connection takes nothing before it signed in.
         self.out.drop_frames();

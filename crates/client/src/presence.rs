@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::community::Community;
 use moose_core::keys::{PublicKey, SigningKey};
-use moose_core::member::is_member_address;
 use moose_core::names;
 use moose_core::status::{self, SEALED_BYTES, Status};
 use moose_proto::v1::client_frame::Request;
@@ -209,8 +208,6 @@ pub(crate) struct Statuses {
     hidden: Option<bool>,
     /// Since when this connection is signed in (ms).
     since: Option<u64>,
-    /// A text of this member's own was seen here.
-    introduced: bool,
     idle: bool,
     idle_told: bool,
 }
@@ -291,15 +288,6 @@ impl Statuses {
 
     pub(crate) fn reopen(&mut self) {
         self.reopen = true;
-    }
-
-    /// Whether a text of this member's own was seen here.
-    pub(crate) fn introduced(&self) -> bool {
-        self.introduced
-    }
-
-    pub(crate) fn restore_introduced(&mut self, introduced: bool) {
-        self.introduced = introduced;
     }
 
     #[cfg(test)]
@@ -454,11 +442,6 @@ impl Statuses {
             Some(true) => pb::Hidden::Yes,
             Some(false) => pb::Hidden::No,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seem_offline(&mut self) {
-        self.hidden = Some(true);
     }
 
     /// As right after signing in, before the app said whether they do.
@@ -916,11 +899,6 @@ impl Statuses {
         if !wanted.fits() {
             return None;
         }
-        // The members don't know yet who this one is.
-        let own = c.members.get(&me)?.identity.document();
-        if is_member_address(&own.address) && !self.introduced {
-            return None;
-        }
         around.names.names_keys().newest(c)?;
         if self
             .waits_for_key(around)
@@ -1071,13 +1049,6 @@ impl Statuses {
         self.again_at = now_ms + wait;
     }
 
-    /// A text of this member's own was seen here.
-    pub(crate) fn seen_from(&mut self, me: PublicKey, sender: &PublicKey) {
-        if !self.introduced && *sender == me {
-            self.introduced = true;
-        }
-    }
-
     /// When there is something to do next (ms).
     pub(crate) fn statuses_wakeup(&self, around: &Around<'_>) -> Option<u64> {
         if !around.session.signed_in() || !around.session.member() || !self.used {
@@ -1133,7 +1104,6 @@ mod tests {
         add_device, issue_device_certificate, next_document, revoke_device,
     };
     use moose_core::keys::SigningKey;
-    use moose_core::member;
     use moose_core::secrets::Secrets;
     use moose_proto::Message as _;
     use moose_proto::v1::event::Event as E;
@@ -2273,42 +2243,6 @@ mod tests {
         pass(&mut r, wait);
         assert_eq!(r.e.status_of(&me).unwrap().state, State::Online);
         assert!(r.e.take().1.contains(&Event::StatusesChanged));
-    }
-
-    #[test]
-    fn nothing_is_said_where_the_others_do_not_know_who_it_is() {
-        let (mut r, mut server) = (Read::owned(), Server::default());
-        // Its place in the log is held by a member key.
-        let me = r.e.identity();
-        let document = r.e.keys().document.clone();
-        let next = next_document(&r.owner_key(), &document, |content| {
-            content.address = member::address(&me);
-        });
-        let change = Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(next.unwrap()),
-        });
-        let by = r.owner_key();
-        r.write(&by, change, None);
-        connect(&mut r, false);
-        give(&mut r, wish(State::Away, "lunch"), true);
-        server.serve(&mut [&mut r]);
-        assert_eq!(server.asked, 0);
-        r.e.seen_from(&SigningKey::generate().public());
-        server.serve(&mut [&mut r]);
-        assert_eq!(server.asked, 0);
-        r.e.seen_from(&me);
-        server.serve(&mut [&mut r]);
-        assert_eq!(server.asked, 1);
-        assert!(twin(&r).e.presence().statuses.introduced);
-        // Someone they blocked came: it goes, and stays gone.
-        give(&mut r, Wish::default(), false);
-        pass(&mut r, TURN_MS);
-        server.serve(&mut [&mut r]);
-        assert!(server.rows.is_empty());
-        assert_eq!(r.e.status_of(&me), None);
-        pass(&mut r, 60_000);
-        server.serve(&mut [&mut r]);
-        assert_eq!(server.asked, 2);
     }
 
     #[test]

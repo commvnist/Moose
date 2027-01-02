@@ -156,7 +156,7 @@ pub(crate) fn read_posted(body: &Posted, now: u64) -> Result<(Signed, Item), Fai
     Ok((signed, item))
 }
 
-/// `POST /v1/inbox/{name}`, from any origin: stores a signed item for
+/// `POST /v1/inbox/{name}`: stores a signed item for
 /// the account `name`, once per (sender, item id).
 pub async fn post(
     State(app): State<Arc<App>>,

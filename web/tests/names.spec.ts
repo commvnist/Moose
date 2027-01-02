@@ -22,7 +22,7 @@ const channel = (id: number, name: string, kind: "text" | "voice" = "text"): Cha
   ...{ slowmode: 0, slowmodeExempt: true, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
 });
 const member = (id: string, name: string): Member => ({
-  ...{ id, identity: id, memberKey: false, name, address: `${name.toLowerCase()}@here.example`, nickname: "", owner: false, roles: [] },
+  ...{ id, name, address: `${name.toLowerCase()}@here.example`, nickname: "", owner: false, roles: [] },
   ...{ timeoutUntil: 0, online: true, joinedAt: 0, unverified: false, bot: null },
 });
 const role = (id: number, name: string): Role => ({ id, name, color: 0, permissions: 0, everyone: id === 0, hoist: false, mentionable: false }) as Role;
@@ -293,7 +293,7 @@ test("a channel opened against the rules says who did it, and sends only once as
   await page.keyboard.press("Escape");
 
   // Also once they left.
-  await open(page, { channels: [wide], members: [members[0]], permissions: 0 }, { former: { [sam]: { identity: sam, address: "sam@home.example", name: "Sam", nickname: "" } } });
+  await open(page, { channels: [wide], members: [members[0]], permissions: 0 }, { former: { [sam]: { address: "sam@home.example", name: "Sam", nickname: "" } } });
   await expect(page.getByText("Sam let people into #plans, a channel Sam couldn't see.")).toBeVisible();
 });
 

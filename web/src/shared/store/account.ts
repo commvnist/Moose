@@ -268,7 +268,7 @@ export interface Saved {
   token: string | null;
   /// When that was given, and when the person last signed in here.
   signIn?: SignInKept;
-  /// The home server's own key (base64url), as read when this device was
+  /// The server's own key (base64url), as read when this device was
   /// last signed in to the account there. Another one later: the server was
   /// set up anew. Absent until read.
   homeKey?: string;
@@ -355,9 +355,6 @@ export interface Saved {
   hidden?: string[];
   /// Deletions whose messages this device has not seen (`deletionKey`).
   unmatched?: string[];
-  /// The member keys (hex) beside whose name the list said that they are new
-  /// and nobody read who has them, newest last.
-  keysTold?: string[];
   /// Profile keys others' messages carried, by their address.
   profileKeys?: Record<string, string>;
   /// The highest counters this device saw in the vault (vault.ts).
@@ -985,7 +982,7 @@ export class Store {
     let share: Uint8Array<ArrayBuffer> | null = null;
     let failures = 0;
     if (this.lock?.server && way.kind !== "system" && way.shared) {
-      if (!remote) throw new Error("This lock needs its home server.");
+      if (!remote) throw new Error("This lock needs its server.");
       try {
         ({ share, failures } = await remote.open(this.lock.server.id, await authOf(proof.secret)));
       } catch (error) {

@@ -58,9 +58,9 @@ function LockAgain({ idle, onIdle }: { idle: number | null; onIdle: (idle: numbe
 
 const REMOTE_ABOUT = "Once a device you've had as long as this one, or longer, removes it from your account, it can't be unlocked.";
 const REMOTE_ON =
-  "If you lose this device, remove it on another one that you've had at least as long. It then can't be unlocked any more, and neither can a copy of its files. The same goes after 10 wrong tries. But this device can't be unlocked while your home server is down.";
+  "If you lose this device, remove it on another one that you've had at least as long. It then can't be unlocked any more, and neither can a copy of its files. The same goes after 10 wrong tries. But this device can't be unlocked while your server is down.";
 const REMOTE_OFF =
-  "This device then unlocks without asking your home server. A copy of its files can be guessed at without limit, at the cost of the PIN's slow check.";
+  "This device then unlocks without asking your server. A copy of its files can be guessed at without limit, at the cost of the PIN's slow check.";
 
 /// Saves an idle time and has the idle lock read it.
 const saveIdle = (idle: number | null) =>

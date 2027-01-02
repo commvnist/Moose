@@ -69,14 +69,16 @@ impl ServerIdentity {
     }
 }
 
-/// `GET /.well-known/moose/server`: this server's signed card. Any site
-/// may read it.
+/// `GET /.well-known/moose/server`: this server's signed card. A page at
+/// any origin may read it: the apps' first page, and another server's page that
+/// is given this one's name, ask whether a server is here before they open it.
 pub async fn card(State(app): State<Arc<App>>) -> Response {
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/x-protobuf"),
             (header::CACHE_CONTROL, "max-age=3600"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
         ],
         app.server.card.clone(),
     )

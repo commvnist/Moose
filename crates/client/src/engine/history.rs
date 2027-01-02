@@ -489,18 +489,6 @@ impl Engine {
                     self.submit_next();
                     return Ok(());
                 }
-                if submitted.as_ref().is_some_and(|a| only_binds(&a.change)) {
-                    self.set_retried(false);
-                    if code == ErrorCode::StaleHead {
-                        // Another entry landed first.
-                        self.plan_binding();
-                        self.fetch_entries();
-                    } else {
-                        self.names.binding_refused(self.out.clock.now_ms);
-                        self.submit_next();
-                    }
-                    return Ok(());
-                }
                 let renews = |a: &Asked| self.renews_names_key(&a.change);
                 if submitted.as_ref().is_some_and(renews) {
                     if self.names.holds_no_key() {

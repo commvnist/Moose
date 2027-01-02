@@ -1044,14 +1044,6 @@ fn a_certificate_says_which_saved_lists_its_device_started_from() {
     assert_eq!(read(&next, &vault), said[..1]);
     let body: IdentityDocument = decode(&next.body).unwrap();
     assert_eq!(body.devices, certificates[..4]);
-    // A member key's document says nothing of it.
-    let member = SigningKey::generate();
-    let as_member = crate::member::document(
-        &member,
-        RecoveryKey::generate().public(),
-        &verify_document(&next).unwrap(),
-    );
-    assert_eq!(device_starts(&as_member).unwrap(), []);
 }
 
 #[test]

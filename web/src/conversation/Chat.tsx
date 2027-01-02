@@ -32,7 +32,6 @@ import { WaitingDialog, waitingIn } from "../Waiting";
 import { P } from "../shared/permissions";
 import { useNamed } from "../memberGroups";
 import { SearchDialog } from "../SearchDialog";
-import { nameExactly } from "../unnamed";
 import type { Badge, ChatMessage, Member, Screen } from "../shared/protocol";
 import { label, former } from "../memberLabel";
 import { Count, plural } from "../counts";
@@ -176,7 +175,7 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
   );
   const remove =
     can(community.permissions, P.kickMembers) || can(community.permissions, P.banMembers)
-      ? (id: string) => setOpen({ dialog: "remove", id, name: exactly(everyone.get(id)) })
+      ? (id: string) => setOpen({ dialog: "remove", id, name: label(everyone.get(id)) })
       : undefined;
   const around: Around = {
     where: screen.host,
@@ -511,7 +510,7 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
                 screen={screen}
                 community={community}
                 member={m}
-                onRemove={() => setOpen({ dialog: "remove", id: m.id, name: nameExactly(m), card: true })}
+                onRemove={() => setOpen({ dialog: "remove", id: m.id, name: label(m), card: true })}
                 onClose={close}
                 profile={<MemberProfile member={m} me={screen.view?.me} />}
                 first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
@@ -536,5 +535,3 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
 }
 
 const NOBODY: Member[] = [];
-
-const exactly = (m: Member | undefined) => (m ? nameExactly(m) : "Someone");

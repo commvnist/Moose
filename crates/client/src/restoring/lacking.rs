@@ -1137,9 +1137,6 @@ impl Restoring {
         let channel = |id: &Id| Some(here.channels.get(id)?.name.clone());
         let person = |bytes: &[u8]| Some(self.name(view, both, &key(bytes)?));
         let did = match change {
-            _ if both.another_has_the_key(&entry.author) => {
-                "is somebody else by the server's state".to_owned()
-            }
             Change::CreateChannel(_) => format!("made the channel {}", channel(at)?),
             Change::CreateCategory(_) => {
                 format!("made the category {}", here.categories.get(at)?.name)
@@ -1271,10 +1268,6 @@ impl Both<'_> {
             return false;
         };
         let (ours, theirs) = (self.ours, self.theirs);
-        // Whose key it is there isn't who it was here.
-        if self.another_has_the_key(&entry.author) {
-            return false;
-        }
         // Of a member both have; gone from either is for the people compared.
         let member = |bytes: &[u8], same: &dyn Fn(&Member, &Member) -> bool| {
             let Some(key) = key(bytes) else {
@@ -1322,8 +1315,6 @@ impl Both<'_> {
             | Change::ChangeRecovery(_)
             // A device added is listed again by its own app.
             | Change::UpdateIdentity(_)
-            // So does it bind its key again.
-            | Change::BindIdentity(_)
             // By the ways in.
             | Change::RevokeInvite(_)
             // Only in older logs, and taking nothing.
@@ -1419,13 +1410,6 @@ impl Both<'_> {
             Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => true,
             Change::SetCommunity(s) => self.set_there(s, lacks),
         }
-    }
-
-    /// Whether the log there bound the member key `who` to another person than
-    /// the one here did.
-    fn another_has_the_key(&self, who: &PublicKey) -> bool {
-        let there = self.theirs.bound.get(who);
-        there.is_some_and(|there| self.ours.bound.get(who).is_some_and(|here| here != there))
     }
 
     fn now(&self) -> u64 {
@@ -2805,95 +2789,6 @@ mod tests {
         there.write(&mallory, Change::Leave(pb::Leave::default()));
         let (told, _) = undue(&mut there, &mut r);
         assert_eq!(told.len(), 1, "{told:?}");
-    }
-
-    /// A lost note of who a member key belongs to is made again by their app;
-    /// a server that has the key for somebody else is followed by nobody unasked.
-    #[test]
-    fn a_member_key_is_nobody_elses_unasked_on_a_server_put_back() {
-        use crate::names::behind::tests::{binding, binds, comes, people};
-        let [key, ada, eve] = people();
-        for (theirs, follows) in [(None, true), (Some(&ada), true), (Some(&eve), false)] {
-            let mut r = Read::owned();
-            comes(&mut r, &key);
-            let mut there = There::at(&r);
-            there.write(&r.owner_key(), channel("meanwhile"));
-            if let Some(who) = theirs {
-                let c = std::mem::replace(&mut there.state, r.log().clone());
-                r.e.set_community(Some(c));
-                let entry = binding(&r, &key, who);
-                let c = r.e.community_mut().replace(there.state).unwrap();
-                there.state = c;
-                there.state.apply(&entry).unwrap();
-                there.entries.push(entry);
-            }
-            binds(&mut r, &key, &ada);
-            assert_eq!(there.is_read(&mut r), follows, "{}", theirs.is_some());
-            if !follows {
-                let is = lacks(&r);
-                assert!(is.missing.is_empty(), "{is:?}");
-                assert!(
-                    is.also[0].ends_with("is somebody else by the server's state"),
-                    "{is:?}"
-                );
-            }
-        }
-    }
-
-    /// The log has no name for whoever takes part under a member key: they are
-    /// named by what they wrote, or by their key, whether they did it or it was
-    /// done to them.
-    #[test]
-    fn members_of_other_servers_are_named_by_what_they_wrote() {
-        use crate::names::behind::tests::{binds, comes, people, reads, says_as};
-        let mut r = Read::owned();
-        let owner = r.owner_key();
-        let [ada, dee, one] = people();
-        for key in [&ada, &dee] {
-            comes(&mut r, key);
-        }
-        binds(&mut r, &ada, &one);
-        reads(&mut r.e, &ada, &says_as("Ada", &one, &ada));
-        let address = r.log().members[&dee.public()].identity.document();
-        let mark = address.address.name()[2..8].to_owned();
-        let mut there = There::at(&r);
-        there.write(&owner, channel("meanwhile"));
-        r.write(&owner, kick(ada.public()), None);
-        r.write(&owner, kick(dee.public()), None);
-        assert!(!there.is_read(&mut r));
-        let is = lacks(&r);
-        let [line] = &is.missing[..] else {
-            panic!("{is:?}");
-        };
-        let named = ["Ada".to_owned(), format!("someone unnamed ({mark})")];
-        let [a, b] = &named;
-        let either = [(a, b), (b, a)];
-        let either = either.map(|(a, b)| format!("You removed {a} and {b}"));
-        assert!(either.contains(&line.text), "{line:?}");
-
-        let mut r = Read::owned();
-        for key in [&ada, &dee] {
-            comes(&mut r, key);
-        }
-        binds(&mut r, &ada, &one);
-        reads(&mut r.e, &ada, &says_as("Ada", &one, &ada));
-        let address = r.log().members[&dee.public()].identity.document();
-        let mark = address.address.name()[2..8].to_owned();
-        let mut there = There::at(&r);
-        there.write(&r.owner_key(), channel("meanwhile"));
-        for key in [&ada, &dee] {
-            r.write(key, Change::Leave(pb::Leave::default()), None);
-        }
-        assert!(!there.is_read(&mut r));
-        let is = lacks(&r);
-        let texts: Vec<_> = is.missing.iter().map(|m| m.text.to_lowercase()).collect();
-        let [text] = &texts[..] else {
-            panic!("{is:?}");
-        };
-        assert!(text.ends_with(" left"), "{is:?}");
-        for name in ["ada".to_owned(), format!("someone unnamed ({mark})")] {
-            assert!(text.contains(&name), "{is:?}");
-        }
     }
 
     /// The next entry of a server that went on without what is known here is

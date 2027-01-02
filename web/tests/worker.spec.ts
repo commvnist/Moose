@@ -8132,7 +8132,7 @@ test("what a server has due in more than 24 days isn't looked at all the time un
 test("what a person confirms is what they were shown, or nothing is done", async ({ context }) => {
   const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
   const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
-  const doubt = { address: "bea@there.example", name: "Bea", held: { key: key(1), recovery: "" }, seen: { key: key(2), recovery: "" }, from: { kind: "home" }, at: 1, shown: true };
+  const doubt = { address: "bea@there.example", name: "Bea", held: { key: key(1), recovery: "", changes: [] }, seen: { key: key(2), recovery: "", changes: [] }, from: { kind: "home" }, at: 1, shown: true };
   await device(context, false, { keyDoubts: [doubt] });
   const app = await tab(context);
   const look = <T>(of: string): Promise<T> => app.worker.evaluate((of) => (0, eval)(`(${of})`)((globalThis as any).inside), of);
@@ -8180,7 +8180,7 @@ test("what a person confirms as they were shown it is done", async ({ context })
       const own = { recovery: "public of K1", devices: [{ device: "device", label: "", issuedAt: 1 }] };
       // By a name of its own: what "" says is read already.
       g.documents = { own };
-      g.people = { eve: { identity: key, hex, name: "Eve", address: "eve@here.example", version: 1, held: { key, recovery: "" } } };
+      g.people = { eve: { identity: key, hex, name: "Eve", address: "eve@here.example", version: 1, held: { key, recovery: "", changes: [] } } };
       g.marks = true;
       g.asked = [];
       g.fetch = async (path: string, how: RequestInit = {}) => {
@@ -8480,111 +8480,7 @@ test("a picture kept of a message goes along as the message comes again", async 
   expect(await has(2)).toEqual([]);
 });
 
-test("somebody is doubted aloud once their home has answered, or gave no answer for 15 seconds, and not before", async ({ context }) => {
-  const hex = (n: number) => n.toString(16).padStart(2, "0").repeat(32);
-  const key = (n: number) => Buffer.from(hex(n), "hex").toString("base64url");
-  await device(context, false, { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null } });
-  const app = await tab(context);
-  await app.worker.evaluate(([slow, never]) => {
-    const g = globalThis as any;
-    const none = () => new Response(null, { status: 404 });
-    // Of one the home answers when it is let, of the other it never does.
-    g.fetch = (url: unknown) => new Promise((resolve) => {
-      if (String(url).endsWith(`/rotation/${never}`)) return;
-      if (String(url).endsWith(`/rotation/${slow}`)) g.answers = () => resolve(none());
-      else resolve(none());
-    });
-    g.compares = (held: any, _seen: any, _statements: string[], no: string[]) => (no.includes(held.key) ? { is: "differs" } : { is: "unsettled", keys: [held.key] });
-  }, [key(1), key(4)] as const);
-  const names = (n: number) => ({ key: key(n), recovery: key(9), address: "ada@here.example" });
-  const person = (id: string, held: number, seen: number, fresh = true) => ({
-    ...{ id, identity: id, memberKey: true, name: "Ada", nickname: "", address: `${id}@member.invalid`, roles: [] },
-    ...{ keysChanged: "doubted", doubt: { held: names(held), seen: [names(seen)], fresh } },
-  });
-  const give = (seen: number) =>
-    says(app, HOME, { space: "", community: { members: [person("m1", 1, seen), person("m2", 4, seen), person("m3", 4, seen, false)] }, events: [{ type: "signedIn", member: true }] });
-  const from = Date.now();
-  await give(2);
-  const shown = () => app.worker.evaluate(() => (globalThis as any).inside.conn.screen.view?.community?.members.map((m: any) => m.keysChanged));
-  // A doubt from before this start stands as it did, however long the home takes.
-  await expect.poll(shown).toEqual(["checking", "checking", "doubted"]);
-  await expect.poll(() => app.worker.evaluate(() => typeof (globalThis as any).answers)).toBe("function");
-  await app.worker.evaluate(() => (globalThis as any).answers());
-  await expect.poll(shown).toEqual(["doubted", "checking", "doubted"]);
-  // Another name under the same key begins no new wait.
-  await give(3);
-  await expect.poll(shown).toEqual(["doubted", "checking", "doubted"]);
-  await expect.poll(shown, { timeout: 20_000 }).toEqual(["doubted", "doubted", "doubted"]);
-  expect(Date.now() - from).toBeGreaterThan(14_000);
-});
-
-test("of two changes of keys asked about at once the newest counts, whichever answer comes first", async ({ context }) => {
-  const hex = (n: number) => n.toString(16).padStart(2, "0").repeat(32);
-  const key = (n: number) => Buffer.from(hex(n), "hex").toString("base64url");
-  const [ada, second, third] = [1, 2, 3];
-  await device(context, false, { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null } });
-  const app = await tab(context);
-  await app.worker.evaluate(
-    ([first, ...later]) => {
-      const g = globalThis as any;
-      const all = [first, ...later];
-      g.held = [];
-      // Her home's answer about the first key is asked for twice, once for each of
-      // the two, and comes when it is let.
-      g.fetch = (url: unknown) => {
-        const nothing = () => new Response(null, { status: 404 });
-        if (!String(url).endsWith(`/rotation/${first}`)) return Promise.resolve(nothing());
-        return new Promise((resolve) => g.held.push(() => resolve(nothing())));
-      };
-      g.compares = (held: any, seen: any, _statements: string[], none: string[]) => {
-        if (held.key === first && !none.includes(first)) return { is: "unsettled", keys: [first] };
-        return { is: all.indexOf(seen.key) > all.indexOf(held.key) ? "moved" : "same" };
-      };
-    },
-    [key(ada), key(second), key(third)] as const,
-  );
-  const names = (n: number) => ({ key: key(n), recovery: key(9), address: "ada@here.example" });
-  const person = (id: string) => ({
-    ...{ id, identity: hex(ada), memberKey: true, name: "Ada", nickname: "", address: `${id}@member.invalid`, roles: [] },
-    ...{ keysChanged: "doubted", doubt: { held: names(ada), seen: [names(second), names(third)], fresh: true } },
-  });
-  const held = () => app.worker.evaluate(() => (globalThis as any).held.length);
-  const shown = () =>
-    app.worker.evaluate(() => (globalThis as any).inside.conn.screen.view?.community?.members.map((m: any) => [m.id, m.identity.slice(0, 2), m.keysChanged ?? null]));
-  for (const [id, order] of [["m1", [0, 1]], ["m2", [1, 0]]] as const) {
-    const before = await held();
-    await says(app, HOME, { space: "", community: { members: [person(id)] }, events: [{ type: "signedIn", member: true }] });
-    await expect.poll(held).toBe(before + 2);
-    await app.worker.evaluate((at) => (globalThis as any).held[at](), before + order[0]);
-    // The first settles one of them, before the other's answer is there.
-    await expect.poll(async () => (await shown())[0][1]).not.toBe("01");
-    await app.worker.evaluate((at) => (globalThis as any).held[at](), before + order[1]);
-    await expect.poll(shown).toEqual([[id, "03", null]]);
-  }
-});
-
-test("a member whose name isn't confirmed is blocked by their key here, and as the same person once it is", async ({ context }) => {
-  const [m1, ada] = ["01".repeat(32), "02".repeat(32)];
-  await device(context, false, { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null } });
-  const app = await tab(context);
-  await app.worker.evaluate(() => void ((globalThis as any).marks = true));
-  const person = (more: object) => ({ id: m1, identity: m1, memberKey: true, name: "Ada", nickname: "", address: "m1@member.invalid", roles: [], keysChanged: "unconfirmed", ...more });
-  const comes = (more: object) => says(app, HOME, { space: "", community: { members: [person(more)] }, events: [{ type: "changed" }] });
-  const keys = () => app.worker.evaluate(() => (globalThis as any).inside.saved().blocked.filter((e: any) => e.addedAt).flatMap((e: any) => [e.identity, ...(e.also ?? [])]).sort());
-  await comes({});
-  // Blocked by who they are alone, they aren't found.
-  await ask(app, { op: "block", identity: ada, name: "Ada" });
-  await comes({});
-  expect(await keys()).toEqual([ada]);
-  await ask(app, { op: "unblock", identity: ada });
-  await ask(app, { op: "block", identity: m1, name: "Ada" });
-  await comes({});
-  expect(await keys()).toContain(m1);
-  await comes({ identity: ada, keysChanged: null });
-  await expect.poll(keys).toEqual(expect.arrayContaining([m1, ada]));
-});
-
-test("what a member writes who is blocked by their key here isn't counted, notified of or found, while nothing confirms who they are", async ({ context }) => {
+test("what a member writes who is blocked isn't counted, notified of or found, also as they change their keys", async ({ context }) => {
   const [m1, m2] = ["01".repeat(32), "02".repeat(32)];
   await device(context, false, { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null }, read: { [HOME]: { since: ago(60), channels: {} } }, notify: { on: true, text: true, levels: { [HOME]: "all" }, push: null, tokens: {} } });
   const app = await tab(context);
@@ -8594,7 +8490,7 @@ test("what a member writes who is blocked by their key here isn't counted, notif
     [g.marks, g.notified] = [true, []];
     globalThis.postMessage = ((m: any, ...more: []) => (m?.type === "notify" && g.notified.push(m.body), tell(m, ...more))) as typeof tell;
   });
-  const person = (id: string, name: string) => ({ id, identity: id, memberKey: true, name, nickname: "", address: `${id.slice(0, 2)}@member.invalid`, roles: [], keysChanged: "unconfirmed" });
+  const person = (id: string, name: string) => ({ id, name, nickname: "", address: `${id.slice(0, 2)}@here.example`, roles: [] });
   const channels = [{ id: 1, kind: "text", name: "general", topic: "", canView: true, voice: [] }];
   await says(app, HOME, { space: "", community: { name: "Quilting", members: [person(m1, "Ada"), person(m2, "Bea")], channels }, events: [{ type: "signedIn", member: true }] });
   const writes = (first: number, words: string) => {
@@ -8625,77 +8521,28 @@ test("what a member writes who is blocked by their key here isn't counted, notif
   await expect.poll(counted).toBe(6);
 });
 
-test("where a text under a member's key names somebody else, their home settles whether they changed keys, and only what is signed counts", async ({ context }) => {
+test("whoever this account verified or has as a friend is followed as their community's log moves them to a new key", async ({ context }) => {
   const hex = (n: number) => n.toString(16).padStart(2, "0").repeat(32);
   const key = (n: number) => Buffer.from(hex(n), "hex").toString("base64url");
-  const [ada, later, eve, zed, since] = [1, 2, 3, 4, 5];
+  const [zed, since, eve, later] = [1, 2, 3, 4];
   await device(context, false, {
     server: { snapshot: snapshotOf(""), intent: null, inviteLink: null },
-    verified: [
-      { identity: key(ada), addedAt: 1 },
-      { identity: key(zed), addedAt: 1 },
-    ],
+    verified: [{ identity: key(zed), addedAt: 1 }],
   });
   const app = await tab(context);
-  await app.worker.evaluate(
-    ([from, to]) => {
-      const g = globalThis as any;
-      g.marks = true;
-      g.asked = [];
-      // Ada's home has one statement, which her recovery key signed.
-      g.fetch = (url: unknown) => {
-        g.asked.push(String(url).split("/.well-known/moose/")[1] ?? String(url));
-        return Promise.resolve(String(url).endsWith(`/rotation/${from}`) ? new Response(Uint8Array.from([7])) : new Response(null, { status: 404 }));
-      };
-      g.compares = (held: any, seen: any, statements: string[], none: string[]) => {
-        if (held.key === from && seen.key === to && statements.includes("Bw")) return { is: "moved" };
-        return none.includes(held.key) || statements.length > 0 ? { is: "differs" } : { is: "unsettled", keys: [held.key] };
-      };
-    },
-    [key(ada), key(later)] as const,
-  );
-  const names = (n: number) => ({ key: key(n), recovery: key(9), address: "ada@here.example" });
-  const person = (id: string, more: object) => ({ id, identity: id, memberKey: true, name: "Ada", nickname: "", address: `${id}@member.invalid`, roles: [], ...more });
-  const members = [
-    person("m1", { identity: hex(ada), keysChanged: "doubted", doubt: { held: names(ada), seen: [names(later)], fresh: true } }),
-    person("m2", { name: "Cy", keysChanged: "unread" }),
-    person("m3", { keysChanged: "doubted", doubt: { held: names(ada), seen: [names(eve), names(later)], fresh: true } }),
-  ];
-  await says(app, HOME, { space: "", community: { members }, events: [{ type: "signedIn", member: true }] });
-  const at = (one: Tab) =>
-    one.worker.evaluate(() => {
-      const { inside } = globalThis as any;
-      const { screen } = inside.conn;
-      return {
-        shown: screen.view?.community?.members.map((m: any) => [m.id, m.identity.slice(0, 2), m.keysChanged ?? null, !!m.keysTold]),
-        changed: inside.saved().keyNotices.map((n: any) => n.next),
-      };
+  await app.worker.evaluate(() => void ((globalThis as any).marks = true));
+  const person = (n: number, name: string, before: number) => ({ id: hex(n), name, nickname: "", address: `${name}@here.example`, roles: [], earlier: [hex(before)] });
+  const told = () =>
+    app.worker.evaluate(() => {
+      const { keyNotices, follows, verified } = (globalThis as any).inside.saved();
+      return { notices: keyNotices.map((n: any) => n.next), follows: (follows ?? []).map((f: any) => f.next), verified: verified.map((v: any) => v.identity) };
     });
-  const unread = ["m2", "m2", "unread", false];
-  // One of the two is them by keys they changed to: the other is still somebody else.
-  const doubted = ["m3", "02", "doubted", false];
-  // Whom they verified is another now: that is a change of keys, asked about.
-  await expect.poll(() => at(app)).toEqual({ shown: [["m1", "02", null, false], unread, doubted], changed: [key(later)] });
-  // Not again and again, however often its view is read.
-  const asked = () => app.worker.evaluate(() => (globalThis as any).asked.filter((url: string) => url.includes("rotation/")).length);
-  const times = await asked();
-  for (let i = 0; i < 3; i++) await says(app, HOME, { space: "", community: {} });
-  expect(await asked()).toBe(times);
-  await ask(app, { op: "keysShown", member: "m2" });
-
-  // Somebody verified whose key another had changes keys: the doubt stays with the
-  // old one, and they are asked about as whoever they verified is.
-  const zeds = person("m5", { identity: hex(since), name: "Zed", was: [hex(zed)] });
-  await says(app, HOME, { space: "", community: { members: [members[1], zeds] }, events: [{ type: "changed" }] });
-  await expect.poll(() => at(app)).toEqual({ shown: [unread, ["m5", "05", null, false]], changed: [key(later), key(since)] });
-  expect(await app.worker.evaluate(() => (globalThis as any).inside.saved().verified.map((v: any) => v.identity))).toEqual([key(ada), key(zed)]);
-
-  // In the next run only the card says that somebody's keys changed.
-  await app.worker.evaluate(() => (globalThis as any).inside.saver.settled());
-  await app.page.close();
-  const next = await tab(context);
-  await says(next, HOME, { space: "", community: { members: members.slice(1, 2) }, events: [{ type: "signedIn", member: true }] });
-  await expect.poll(async () => (await at(next)).shown).toEqual([["m2", "m2", "unread", true]]);
+  // Nobody is told of the other, whom this account doesn't know.
+  const members = [person(since, "zed", zed), person(later, "eve", eve)];
+  for (let i = 0; i < 3; i++) {
+    await says(app, HOME, { space: "", community: { members }, events: [{ type: i ? "changed" : "signedIn", member: true }] });
+    await expect.poll(told).toEqual({ notices: [key(since)], follows: [key(since)], verified: [key(zed)] });
+  }
 });
 
 /// An account whose home can wake this device, signed in there, and what its

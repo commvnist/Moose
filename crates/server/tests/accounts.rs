@@ -823,7 +823,6 @@ async fn identity_documents_are_public_for_home_accounts_only() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["access-control-allow-origin"], "*");
     let bytes = response.bytes().await.unwrap();
     let signed = pb::Signed::decode(bytes.as_ref()).unwrap();
     let document = moose_core::identity::verify_document(&signed).unwrap();
@@ -1432,44 +1431,23 @@ async fn an_invite_shows_its_community_before_sign_up_and_a_wrong_one_is_refused
     assert_eq!(malformed.status, 400, "{:?}", malformed.body);
 }
 
+/// The apps' first page asks whether a server is there before it opens it.
 #[tokio::test]
-async fn an_app_on_another_server_may_preview_an_invite_and_read_a_refusal() {
+async fn a_page_at_another_origin_reads_the_servers_card_and_nothing_else() {
     let (server, _owner, _client) = founded_with_invite(b"preview code", 0).await;
     let http = Http::new(&server);
-    let url = format!("{}/v1/invite", http.base);
-    let elsewhere = "https://a.example";
-
-    let preflight = http
-        .client
-        .request(reqwest::Method::OPTIONS, &url)
-        .header("origin", elsewhere)
-        .header("access-control-request-method", "POST")
-        .header("access-control-request-headers", "content-type")
-        .send()
-        .await
-        .unwrap();
-    assert!(preflight.status().is_success(), "{}", preflight.status());
-    let allowed = |name: &str| {
-        preflight.headers()[name]
-            .to_str()
-            .unwrap()
-            .to_ascii_lowercase()
-    };
-    assert_eq!(allowed("access-control-allow-origin"), "*");
-    assert!(allowed("access-control-allow-methods").contains("post"));
-    assert!(allowed("access-control-allow-headers").contains("content-type"));
-
-    for (code, status) in [(&b"preview code"[..], 200), (&b"another code"[..], 403)] {
-        let response = http
-            .client
-            .post(&url)
-            .header("origin", elsewhere)
-            .json(&json!({ "invite_code": B64.encode(code) }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status);
-        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+    for (path, open) in [
+        ("/.well-known/moose/server", true),
+        ("/.well-known/moose/id/owner", false),
+        ("/.well-known/moose/profile/owner", false),
+        ("/v1/signup", false),
+    ] {
+        let url = format!("{}{path}", http.base);
+        let asked = http.client.get(url).header("origin", "https://a.example");
+        let answer = asked.send().await.unwrap();
+        let allowed = answer.headers().get("access-control-allow-origin");
+        let allowed = allowed.map(|v| v.to_str().unwrap());
+        assert_eq!(allowed, open.then_some("*"), "{path}");
     }
 }
 
@@ -2379,7 +2357,6 @@ async fn word(
         .send()
         .await
         .unwrap();
-    assert_eq!(said.headers()["access-control-allow-origin"], "*");
     said.json().await.unwrap()
 }
 
@@ -2849,7 +2826,6 @@ async fn a_sealed_profile_is_stored_by_its_account_and_served_to_anyone() {
     assert_eq!(put_profile(&http, &token, vec![2; 100]).await, 204);
     let served = get("OWNER").await.unwrap();
     assert_eq!(served.status(), 200);
-    assert_eq!(served.headers()["access-control-allow-origin"], "*");
     assert_eq!(served.bytes().await.unwrap().as_ref(), &[2; 100]);
     assert_eq!(get("nobody").await.unwrap().status(), 404);
 }

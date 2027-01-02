@@ -1,13 +1,10 @@
 // Verifying contacts: who is marked as checked, the notices that somebody's
-// keys changed, following them to new ones, and asking about two names under
-// one member key.
+// keys changed, and following them to new ones.
 
 import { entriesOf } from "../blocked";
 import { b64OfHex, hexOf } from "../shared/bytes";
-import type { HeldKey } from "../shared/keyChecks";
 import { personName } from "../shared/clean";
-import { shownName } from "../shared/names";
-import type { Contacts, KeyChange, Member, View } from "../shared/protocol";
+import type { Contacts, KeyChange, View } from "../shared/protocol";
 import { present } from "../shared/standing";
 import type { Saved, VerifiedEntry } from "../shared/store";
 import { Problem } from "../problem";
@@ -17,9 +14,9 @@ import { mark_entry } from "../wasm/moose_wasm.js";
 import type { Session } from "../wasm/moose_wasm.js";
 import { blockedChanged, describeBlocked } from "./blocking";
 import { hub as up } from "./hub";
-import { checkKeysSoon, keyChecks } from "./keyDoubts";
+import { checkKeysSoon } from "./keyDoubts";
 import { blocked, FOLLOW_FOR_MS, strict } from "./people";
-import { conn, findSpace, me, saved } from "./state";
+import { findSpace, me, saved } from "./state";
 
 export function isVerified(identity: string): boolean {
   return present(saved?.verified ?? []).some((v) => v.identity === identity && !v.changedTo);
@@ -196,31 +193,14 @@ export function follow(old: string, next: string, name: string | null) {
   void up.syncInbox();
 }
 
-/// The member keys beside whose name the list says in this run of the app that
-/// they changed; `Saved.keysTold` has those of every run.
-const tellingKeys = new Set<string>();
-
-const KEYS_TOLD_KEPT = 1000;
-
-/// `view`, each member marked whose changed keys the list told of in an earlier
-/// run: somebody who never writes isn't to carry that for ever.
-export function withKeysTold(view: View): View {
-  const told = new Set(saved?.keysTold);
-  for (const m of view.community?.members ?? []) {
-    if (m.keysChanged === "unread" && told.has(m.id) && !tellingKeys.has(m.id)) m.keysTold = true;
-  }
-  return view;
-}
-
-/// Follows each member of `view` whose community moved them to a new key
-/// behind which another identity stands: a log tells only of the keys made for it, not of the identity a
-/// friend or a verified person is known by.
+/// Follows each friend or verified person in `view` whom its log moved to a new
+/// key.
 export function learnChanged(view: View) {
   checkKeysSoon();
   for (const m of view.community?.members ?? []) {
-    if (!saved || !m.was?.length) continue;
-    const next = b64OfHex(m.identity);
-    for (const old of m.was.map(b64OfHex)) {
+    if (!saved || !m.earlier?.length) continue;
+    const next = b64OfHex(m.id);
+    for (const old of m.earlier.map(b64OfHex)) {
       if (!old || !next) continue;
       const known = isVerified(old) || present(saved.friends).some((f) => f.identity === old) || unseen().some((n) => n.next === old);
       if (!known || saved.follows?.some((f) => f.old === old && f.next === next) || saved.keyNotices.some((n) => n.next === next)) continue;
@@ -230,99 +210,14 @@ export function learnChanged(view: View) {
   }
 }
 
-/// Until when each two names under one member key aren't asked about again: a
-/// home may have what tells later (Unix ms).
-const doubtsAsked = new Map<string, number>();
-
-const DOUBT_AGAIN_MS = 3_600_000;
-
-/// Until when a member, by their key, isn't doubted aloud, as their home may yet
-/// say that they changed their keys. Once for each until that is settled, so
-/// whoever names one identity after another can't keep it quiet; and only where
-/// the doubt arose since the app started: an old one is told at once.
-const doubtQuiet = new Map<string, number>();
-
-const DOUBT_QUIET_MS = 15_000;
-
-export const isQuiet = (id: string) => (doubtQuiet.get(id) ?? 0) > Date.now();
-
-/// Where something under a member's key named another identity than theirs, asks
-/// their home whether they changed their keys: only what their recovery key
-/// signed makes the two one person.
-export function settleDoubts(session: Session, view: View) {
-  for (const { id, doubt } of view.community?.members ?? []) {
-    if (!doubt) {
-      if (doubtQuiet.size > 0) doubtQuiet.delete(id);
-      continue;
-    }
-    const { held, fresh } = doubt;
-    const shows = () => {
-      // It may have closed, or been read again, while the home answered.
-      const c = conn;
-      if (c?.session !== session) return;
-      up.after(c);
-      // Nothing the engine tells of changed where only the wait is over.
-      if (c.session === session) c.screen.view = up.viewOf(session);
-      up.push();
-    };
-    const aloud = () => {
-      if (!isQuiet(id)) return;
-      doubtQuiet.set(id, 0);
-      shows();
-    };
-    if (!doubtQuiet.has(id)) {
-      doubtQuiet.set(id, fresh ? Date.now() + DOUBT_QUIET_MS : 0);
-      if (fresh) setTimeout(shows, DOUBT_QUIET_MS);
-    }
-    const named = ({ key, recovery }: typeof held): HeldKey => ({ key, recovery });
-    for (const seen of doubt.seen) {
-      const pair = `${id} ${held.key} ${seen.key}`;
-      if ((doubtsAsked.get(pair) ?? 0) > Date.now()) continue;
-      doubtsAsked.set(pair, Date.now() + DOUBT_AGAIN_MS);
-      void keyChecks
-        .judge(held.address, named(held), named(seen))
-        .then((verdict) => {
-          // It holds between these two. Where another counts by now, the engine
-          // takes nothing from it, and that one's view asks for itself.
-          if (verdict !== "same" && verdict !== "moved") return aloud();
-          // Freed with its connection, it would throw.
-          if (conn?.session !== session) return;
-          if (session.settle_doubt(id, held.key, seen.key, verdict === "moved")) shows();
-        })
-        .catch((e: unknown) => {
-          console.warn("moose: a member's keys weren't compared:", e);
-          aloud();
-        });
-    }
-  }
-  for (const m of view.community?.members ?? []) if (m.doubt && isQuiet(m.id)) m.keysChanged = "checking";
-}
-
 /// Whether nothing is sent to `identity` until the person answered what
 /// changed about their keys.
 export function heldBack(identity: string): boolean {
   return unseen().some((n) => holdsBack(n) && (n.next === identity || n.old === identity));
 }
 
-/// The page showed that `member`'s keys changed, which isn't said again in a
-/// later run.
-export function keysShown(member: string) {
-  if (!saved || saved.keysTold?.includes(member)) return;
-  tellingKeys.add(member);
-  saved.keysTold = [...(saved.keysTold ?? []), member].slice(-KEYS_TOLD_KEPT);
-  void up.persist();
-}
-
-/// What the engine calls someone, and how certain that is.
-export function calledIn(engine: Session | null | undefined, id: string): Pick<Member, "name" | "keysChanged"> | null {
-  const said = engine?.name_of(id);
-  return said == null ? null : (JSON.parse(said) as Pick<Member, "name" | "keysChanged">);
-}
-
 /// What someone in a log is called, members of before included.
 export function nameOf(engine: Session | null | undefined, id: string): string | null {
-  const called = calledIn(engine, id);
-  if (!called) return null;
-  const { name, keysChanged } = called;
-  return shownName({ name: personName(name), nickname: "", keysChanged: isQuiet(id) ? "checking" : keysChanged });
+  const name = engine?.name_of(id);
+  return name === undefined ? null : personName(name);
 }

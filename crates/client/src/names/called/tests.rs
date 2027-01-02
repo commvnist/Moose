@@ -7,14 +7,22 @@ use moose_e2ee::encryption::{GroupMode, ReaderTracker};
 use super::*;
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
-use crate::names::behind::tests::{binds, people, reads, says_as, shown};
 use crate::names::names_keys::Read;
 use crate::out::Clock;
 use crate::restoring::words::GONE;
 use crate::session::Session;
 use crate::signing::{first_certificate, sign_card};
 
-/// Whoever `key` is, as they sign it: any name goes, also under a member key.
+fn people<const N: usize>() -> [SigningKey; N] {
+    std::array::from_fn(|_| SigningKey::generate())
+}
+
+/// What `member` is called, as the page and the engine's own words have it.
+fn shown(e: &crate::Engine, member: &PublicKey) -> String {
+    e.called(member).unwrap_or_else(|| "nobody".into())
+}
+
+/// Whoever `key` is, as they sign it.
 fn document(key: &SigningKey, name: &str, address: &str, version: u64) -> Signed {
     let content = DocumentContent {
         recovery: RecoveryKey::from_seed([7; 32]).public(),
@@ -53,86 +61,46 @@ fn updates(r: &mut Read, key: &SigningKey, document: Signed) {
     r.write(key, Change::UpdateIdentity(update), None);
 }
 
-/// Every way somebody can be known, wherever they are: the log's name counts for
-/// an identity alone, and what they wrote for a member key alone.
 #[test]
-fn everybody_is_called_the_same_wherever_they_are_and_with_what_is_uncertain() {
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Is {
-        Here,
-        Left,
-        /// Only entries that the log lost knew them.
-        Lost,
+fn everybody_is_called_the_same_wherever_they_are() {
+    for name in ["Alice", ""] {
+        let (mut r, [key, other]) = (Read::owned(), people());
+        let id = key.public();
+        let own = |version| document(&key, name, "al@a.example", version);
+        let named = (!name.is_empty()).then(|| name.to_owned());
+        let called = |r: &Read, nobody: &str| {
+            assert_eq!(r.e.called(&id), named);
+            let who = named.clone().unwrap_or_else(|| nobody.to_owned());
+            assert_eq!(r.e.who(&id), who);
+        };
+        assert_eq!((r.e.called(&id), r.e.who(&id)), (None, GONE.to_owned()));
+        // Only entries that the log lost knew them.
+        let lost = r.signed(&key, joining(&[1; 32], own(1)), None);
+        r.e.names_in_lost([&lost]);
+        called(&r, GONE);
+        comes(&mut r, &key, own(1));
+        called(&r, "someone unnamed");
+        r.write(&key, Change::Leave(pb::Leave {}), None);
+        called(&r, GONE);
+        assert_eq!(r.e.called(&other.public()), None);
     }
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Known {
-        Unbound,
-        Bound,
-        Doubted,
-    }
-    for is in [Is::Here, Is::Left, Is::Lost] {
-        for member_key in [false, true] {
-            for wrote in [false, true] {
-                for known in [Known::Unbound, Known::Bound, Known::Doubted] {
-                    let what = format!("{is:?}, member key {member_key}, wrote {wrote}, {known:?}");
-                    let (mut r, [key, ada, eve]) = (Read::owned(), people());
-                    let made = moose_core::member::address(&key.public()).to_string();
-                    let address = if member_key { &made } else { "al@a.example" };
-                    let own = document(&key, "Alice", address, 1);
-                    match is {
-                        Is::Lost if known == Known::Bound => continue,
-                        Is::Lost => {
-                            let lost = r.signed(&key, joining(&[1; 32], own), None);
-                            r.e.names_in_lost([&lost]);
-                        }
-                        _ => comes(&mut r, &key, own),
-                    }
-                    if is != Is::Lost && known != Known::Unbound {
-                        binds(&mut r, &key, &ada);
-                    }
-                    if wrote {
-                        reads(&mut r.e, &key, &says_as("Ada", &ada, &key));
-                    }
-                    if known == Known::Doubted {
-                        reads(&mut r.e, &key, &says_as("Eve", &eve, &key));
-                    }
-                    if is == Is::Left {
-                        r.write(&key, Change::Leave(pb::Leave {}), None);
-                    }
-                    let mark = made[2..8].to_owned();
-                    let (called, who) = match (member_key, wrote, known) {
-                        (false, ..) => ("Alice".to_owned(), "Alice".to_owned()),
-                        (true, true, Known::Bound) => ("Ada".into(), "Ada".into()),
-                        (true, true, Known::Unbound) => {
-                            let name = "Ada (not confirmed yet)";
-                            (name.into(), name.into())
-                        }
-                        (true, true, Known::Doubted) if is != Is::Lost => {
-                            let name = "Ada (may be someone else)";
-                            (name.into(), name.into())
-                        }
-                        // The only one seen, and nothing binds the key.
-                        (true, false, Known::Doubted) if is == Is::Lost => {
-                            let name = "Eve (not confirmed yet)";
-                            (name.into(), name.into())
-                        }
-                        (true, _, Known::Doubted) => (
-                            "nobody (may be someone else)".into(),
-                            format!("someone ({mark}, may be someone else)"),
-                        ),
-                        (true, false, _) if is == Is::Here => {
-                            ("nobody".into(), format!("someone unnamed ({mark})"))
-                        }
-                        (true, false, _) => ("nobody".into(), GONE.into()),
-                    };
-                    let id = key.public();
-                    assert_eq!(shown(&r.e, &id), called, "{what}");
-                    assert_eq!(r.e.who(&id), who, "{what}");
-                    assert_eq!(r.e.is_member_key(&id), member_key, "{what}");
-                }
-            }
-        }
-    }
+}
+
+/// What they signed with the keys they had stays what those are called.
+#[test]
+fn a_change_of_keys_takes_the_name_along() {
+    let (mut r, [key, fresh]) = (Read::owned(), people());
+    comes(&mut r, &key, document(&key, "Ada", "ada@a.example", 1));
+    let recovery = RecoveryKey::from_seed([7; 32]);
+    let statement = sign_rotation(&recovery, key.public(), fresh.public(), 2);
+    let rotation = Change::RotateIdentity(pb::RotateIdentity {
+        statement: Some(statement),
+        new_document: Some(document(&fresh, "Ada L", "ada@a.example", 2)),
+    });
+    r.write(&fresh, rotation, None);
+    assert!(r.log().members.contains_key(&fresh.public()));
+    assert_eq!(shown(&r.e, &fresh.public()), "Ada L");
+    assert_eq!(shown(&r.e, &key.public()), "Ada");
 }
 
 /// Entries that the log lost are checked by nobody else: whoever gives them could
@@ -152,68 +120,6 @@ fn only_a_card_that_a_bot_signed_names_it_in_what_the_log_lost() {
         });
         r.e.names_in_lost([&r.signed(&r.owner_key(), add, None)]);
         assert_eq!(shown(&r.e, &bot.public()), name);
-    }
-}
-
-/// Whoever holds a member key could else make themselves an identity of any
-/// name, about which nothing would be uncertain.
-#[test]
-fn a_member_key_stays_one_whatever_address_it_names_later() {
-    let (mut r, [key, ada, eve]) = (Read::owned(), people());
-    let made = moose_core::member::address(&key.public()).to_string();
-    comes(&mut r, &key, document(&key, "", &made, 1));
-    reads(&mut r.e, &key, &says_as("Ada", &ada, &key));
-    reads(&mut r.e, &key, &says_as("Eve", &eve, &key));
-    let doubted = "nobody (may be someone else)";
-    let id = key.public();
-    assert_eq!(shown(&r.e, &id), doubted);
-    let posing = |version| document(&key, "Ada", "ada@a.example", version);
-    let who = r.e.who(&id);
-    updates(&mut r, &key, posing(2));
-    assert_eq!(r.e.who(&id), who);
-    assert_eq!(shown(&r.e, &id), doubted);
-    r.write(&key, Change::Leave(pb::Leave {}), None);
-    assert_eq!(shown(&r.e, &id), doubted);
-    comes(&mut r, &key, posing(3));
-    assert_eq!(shown(&r.e, &id), doubted);
-    assert!(r.e.is_member_key(&id));
-
-    // Nor by a change of keys, or by two; that ends the doubt alone. The name
-    // read under the key before stands with that word beside it.
-    let recovery = RecoveryKey::from_seed([7; 32]);
-    let mut before = key;
-    for (version, now) in [(4, "nobody"), (5, "Ada (keys changed)")] {
-        let [fresh] = people();
-        let rotation = Change::RotateIdentity(pb::RotateIdentity {
-            statement: Some(sign_rotation(
-                &recovery,
-                before.public(),
-                fresh.public(),
-                version,
-            )),
-            new_document: Some(document(&fresh, "Ada", "ada@a.example", version)),
-        });
-        let lost = r.signed(&fresh, rotation.clone(), None);
-        r.write(&fresh, rotation, None);
-        let id = fresh.public();
-        assert!(r.log().members.contains_key(&id));
-        let is_so = |r: &Read, called: &str| {
-            assert_eq!(shown(&r.e, &id), called);
-            assert!(r.e.is_member_key(&id));
-        };
-        is_so(&r, now);
-        assert_ne!(r.e.who(&id), "Ada");
-        // The same where only a log that lost knew of the change.
-        let log = r.e.log().to_vec();
-        r.e.log_mut().pop();
-        r.e.set_community(Some(Community::replay(r.e.log()).unwrap()));
-        r.e.names_in_lost([&lost]);
-        is_so(&r, "nobody");
-        r.e.set_log(log);
-        r.e.set_community(Some(Community::replay(r.e.log()).unwrap()));
-        reads(&mut r.e, &fresh, &says_as("Ada", &ada, &fresh));
-        assert_eq!(shown(&r.e, &id), "Ada (not confirmed yet)");
-        before = fresh;
     }
 }
 
@@ -278,17 +184,9 @@ fn what_a_member_is_called_takes_only_the_log_and_who_is_here() {
     let owner = built.owner.public();
     let here = &built.state.members[&owner];
     let name = here.identity.document().display_name.clone();
-    let certain = Called {
-        name: Some(name),
-        unsure: None,
-    };
-    assert_eq!(names.called(&around, &owner), certain);
+    assert_eq!(names.called(&around, &owner), Some(name.clone()));
     // By nobody's record of who is here, what the log last said.
-    assert_eq!(names.called_in(&around, None, &owner), certain);
+    assert_eq!(names.called_in(&around, None, &owner), Some(name));
     let stranger = SigningKey::generate().public();
-    let none = Called {
-        name: None,
-        unsure: None,
-    };
-    assert_eq!(names.called(&around, &stranger), none);
+    assert_eq!(names.called(&around, &stranger), None);
 }

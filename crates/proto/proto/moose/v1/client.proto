@@ -11,8 +11,9 @@ import "moose/v1/gateway.proto";
 // rest by the app, since it holds the device's secrets) so that a reload
 // keeps this device's place in every channel group. Never sent anywhere.
 message ClientState {
-  reserved 15, 69, 330, 332 to 334;
+  reserved 15, 31, 66, 69, 330, 332 to 334, 340;
   reserved "measurements", "unsettled", "sent_before", "times_read_anew", "stay_since";
+  reserved "member_profiles", "introduced", "behind_keys";
   bytes identity_seed = 1;
   bytes device_seed = 2;
   Signed document = 3;
@@ -51,9 +52,6 @@ message ClientState {
   // Of the first of those, which wait for the log to name them, the member
   // whose message brought each; empty where none did.
   repeated bytes names_keys_from = 81;
-  // Member profiles opened from messages (moose-core `MemberProfile`),
-  // checked again when restored: the newest of each member key.
-  repeated bytes member_profiles = 31;
   // The messages this device opened lately (the newest 4,096), so one the
   // server sends again under another id after a reload is still shown
   // once.
@@ -77,9 +75,6 @@ message ClientState {
   // Where the person chose to send although a channel is open against those
   // rules.
   repeated OpenedAnyway opened_anyway = 65;
-  // A text of this member's own was seen here, so the others know who they
-  // are and may be shown their status.
-  bool introduced = 66;
   // The names key being told to others.
   NamesKeyTelling names_key_telling = 67;
   // The log sequence up to which (exclusive) `opened_anyway` counts whoever
@@ -120,9 +115,6 @@ message ClientState {
   repeated GoneMessage gone = 335;
   // As the server said last (Ready).
   repeated NumbersLost numbers_lost = 336;
-  // What else is known of the member keys that `member_profiles` name, of those
-  // for which there is more than that.
-  repeated BehindKey behind_keys = 340;
   // When this person's last text in a channel was stored, where slow mode may
   // still count it.
   repeated LastSent last_sent = 341;
@@ -150,26 +142,6 @@ message LastSent {
   uint64 channel = 1;
   // By the server's clock, Unix seconds.
   uint64 at = 2;
-}
-
-// Who stands behind a member key, beside the profile that counts.
-message BehindKey {
-  bytes member_key = 1;
-  // The profile was never certain here: neither did the log bind the key to it,
-  // nor is it from before 0.18.
-  bool uncounted = 2;
-  // The identity keys of the same person before, oldest first.
-  repeated bytes before = 3;
-  // The profiles of others whom texts named, the last one last.
-  repeated bytes others = 4;
-  // A text named them, with nothing to check it by, that was written after the
-  // log had bound the key.
-  bool late = 5;
-  // Texts named more others than are kept.
-  bool more = 6;
-  // What logs that lost to another had bound the key to, where the one that
-  // counts doesn't say the same. The key may have no profile here.
-  repeated bytes lost = 7;
 }
 
 message GoneMessage {

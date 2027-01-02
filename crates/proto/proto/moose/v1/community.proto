@@ -48,7 +48,6 @@ message CommunityEntry {
     ReplicaSet replica_set = 38;
     LostBranch lost_branch = 39;
     TakeOver take_over = 40;
-    BindIdentity bind_identity = 41;
     NewBeginning new_beginning = 42;
     AddBot add_bot = 80;
     EditBot edit_bot = 81;
@@ -61,17 +60,9 @@ message CommunityEntry {
   // this key. A step that breaks its rules, or whose author isn't a member
   // before and after the entry, is refused when made and skipped in replay.
   NamesKeyStep names_key = 90;
-  // Binds the author's member key to the one identity behind it (moose-core
-  // `member`, `commitment`): 32 bytes, which tell nothing without a salt that
-  // only readers of the member's texts are given. The first that a key brings
-  // counts for good, also where its member leaves and joins again; any other
-  // is passed over. It changes no right and decides no entry.
-  bytes identity_commitment = 91;
+  reserved 41, 91;
+  reserved "bind_identity", "identity_commitment";
 }
-
-// Changes nothing: it brings the `identity_commitment` of a member who joined
-// before 0.18.
-message BindIdentity {}
 
 // A new names key (moose-core `names`), named with the first name written
 // after someone who holds the key before is gone. It changes no right and

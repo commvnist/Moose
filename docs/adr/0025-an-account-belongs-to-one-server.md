@@ -33,7 +33,7 @@ Option 3.
 - **A friend request, an answer and an invite need an account here on both sides.**
 - **An account doesn't move.** A server takes no document that names another server.
 - **The app knows one server:** the one its page is from. An invite of another server opens that server beside it, with an account of its own. The desktop and Android apps list such servers.
-- **Nobody joins under a member key.**
+- **Nobody joins under a member key.** What read them is gone too ([record 0028](0028-a-member-is-who-the-log-names.md)).
 
 ### Consequences
 

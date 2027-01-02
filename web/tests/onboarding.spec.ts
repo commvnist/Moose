@@ -5385,13 +5385,13 @@ test("a sign-in that the person says wasn't theirs is signed out, and new keys e
     await told.getByRole("button", { name: "No", exact: true }).click();
     const next = laptop.getByRole("dialog", { name: "Lock them out", exact: true });
     await expect(next).toBeVisible({ timeout: 30_000 });
-    expect(sql("SELECT count(*) FROM account_sessions")).toBe("1");
     // What signed in is ticked already.
     await expect(next.getByRole("checkbox")).toHaveCount(1);
     await expect(next.getByRole("checkbox")).toBeChecked();
     await screen(laptop, "90-not-me");
     await phones(laptop, next, "90-phone-not-me");
     await renews(laptop, "Lock them out", { next: "a battery of horses" });
+    expect(sql("SELECT count(*) FROM account_sessions")).toBe("1");
     await expect(told).toHaveCount(0, { timeout: 30_000 });
     expect(await keptCode(laptop)).not.toBe(code);
     await expect(devicesIn(await settingsOf(laptop, "Devices"))).toHaveCount(1, { timeout: 30_000 });
@@ -6835,13 +6835,13 @@ test("a new device whose server leaves out saved lists stops before it opens a c
   try {
     const vault = await vaultOf(laptop, sql);
     await vault.write("blocked", [blockedAs("Mallory"), { vault: { n: 1 } }]);
-    await vault.write("members", [{ root: "left long ago", addedAt: 1, removedAt: 2 }, { vault: { n: 1 } }]);
+    await vault.write("verified", [{ identity: "taken off long ago", addedAt: 1, removedAt: 2 }, { vault: { n: 1 } }]);
     await vault.write("profile", { key: Buffer.alloc(32, 7).toString("base64url"), n: 1 });
     await laptop.reload();
-    await expect.poll(async () => (await vault.index())?.items, { timeout: 30_000 }).toMatchObject({ blocked: 1, members: 1, profile: 1 });
+    await expect.poll(async () => (await vault.index())?.items, { timeout: 30_000 }).toMatchObject({ blocked: 1, verified: 1, profile: 1 });
     await laptop.goto("about:blank");
     const all = await vault.copy("every");
-    const hide = () => vault.remove("blocked", "members");
+    const hide = () => vault.remove("blocked", "verified");
     await hide();
 
     const signIn = async () => {
@@ -6857,8 +6857,8 @@ test("a new device whose server leaves out saved lists stops before it opens a c
     };
     const before = document();
     const phone = await signIn();
-    const said = phone.getByRole("status").filter({ hasText: "Your server didn't give all of your account's saved lists: blocked people, community keys." });
-    await expect(said).toContainText("people you blocked may reach you here, and communities may learn which account is yours.", { timeout: 30_000 });
+    const said = phone.getByRole("status").filter({ hasText: "Your server didn't give all of your account's saved lists: blocked people, verified people." });
+    await expect(said).toContainText("people you blocked may reach you here.", { timeout: 30_000 });
     // Nothing is connected, and the account doesn't list this device yet.
     const connected = () => gatewayOf(phone).evaluate(() => {
       const { __gateway: gateway } = self as unknown as { __gateway: { mark(): void; old: Set<unknown> } };
@@ -7173,7 +7173,7 @@ test("new keys seal the lists this device has, not the older ones its server giv
   const { page, sql, end } = await oneHome(browser, 69, "kl");
   try {
     const vault = await vaultOf(page, sql);
-    const extra = "device-key/00ff";
+    const extra = "later-app";
     await vault.write("blocked", [blockedAs("Mallory"), { vault: { n: 1 } }]);
     await vault.write(extra, { key: "of a later app", n: 3 });
     await page.reload();
@@ -8788,7 +8788,7 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     // Unlocking asks the home; it counts each wrong try and says how
     // many are left once few are.
     await locked();
-    await expect(page.getByText(`unlocking asks your home server, ${domain}:${port}`)).toBeVisible();
+    await expect(page.getByText(`unlocking asks your server, ${domain}:${port}`)).toBeVisible();
     for (let left = 9; left >= 5; left--) {
       await tryPin("111111");
       await expect(page.getByRole("alert")).toHaveText(
@@ -8808,7 +8808,7 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     // count is near its end each unlock offers to start it again.
     await locked();
     await tryPin("246810");
-    await expect(page.getByRole("alert")).toHaveText(/^Your home server has counted 5 wrong tries in all/, {
+    await expect(page.getByRole("alert")).toHaveText(/^Your server has counted 5 wrong tries in all/, {
       timeout: 30_000,
     });
     await page.getByRole("button", { name: "Set the lock again" }).click();
@@ -8835,7 +8835,7 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     expect(shares()).toBe(1);
     await context.unroute(dropping);
     await locked();
-    await expect(page.getByText(/unlocking asks your home server/)).toHaveCount(0);
+    await expect(page.getByText(/unlocking asks your server/)).toHaveCount(0);
     const before = asked.length;
     await tryPin("246810");
     await opened();
