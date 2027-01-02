@@ -6078,7 +6078,10 @@ test("who becomes an administrator is who the owner pressed for, whatever the co
       await gatewayOf(page).evaluate((how) => void ((globalThis as any).__gateway[how] = true), how);
       await give.click();
       // Making the role gives power; moving one that nobody has doesn't.
-      if (how === "mute") await approves(page);
+      if (how === "mute") {
+        await approves(page);
+        await expect(page.getByRole("dialog", { name: "Give these rights?" })).toHaveCount(0, { timeout: 30_000 });
+      }
       if (how === "deaf") await expect.poll(entries).toBe(before + 1);
       else await expect(choose.getByRole("button", { name: "Saving…" })).toBeVisible();
       await gatewayOf(page).evaluate(() => {
