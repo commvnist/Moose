@@ -120,9 +120,6 @@ impl Engine {
             self.publish_report_key();
         }
         self.fetch_reports(false);
-        if self.signed_in() && self.messages.posts.take_wait_for_log() {
-            self.ask_posts();
-        }
         self.names_caught_up(unnamed);
         if self.signed_in() && self.presence.ask_who_is_online() {
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));

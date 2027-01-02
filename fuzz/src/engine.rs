@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use moose_client::{
     Engine, Event as Told, Intent, Keys, Lasting, Sending, Source, Status, Wish, rich,
 };
-use moose_log::community::ChannelKind;
 use moose_crypto::keys::{Purpose, SigningKey};
+use moose_e2ee::encryption::{GroupMode, HeldKey};
 use moose_e2ee::names;
 use moose_e2ee::report;
-use moose_e2ee::encryption::{GroupMode, HeldKey};
+use moose_log::community::ChannelKind;
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::community_entry::Change;
@@ -802,7 +802,6 @@ fn answers(request: &Request, answer: &Answer) -> bool {
             )
             | (Request::GetReports(_), Answer::Reports(_))
             | (Request::GetReportKeys(_), Answer::ReportKeys(_))
-            | (Request::GetWebhookPosts(_), Answer::WebhookPosts(_))
             | (Request::GatherReports(_), Answer::GatheredReports(_))
             | (Request::GetSendTokens(_), Answer::SendTokens(_))
             | (Request::CreateUpload(_), Answer::UploadReady(_))

@@ -107,8 +107,6 @@ pub const fn of(request: &Request) -> Rule {
         Request::SendMessage(_) => MEMBERS.relayed(),
         Request::GetHistory(_) => MEMBERS.once_moved().relayed(),
         Request::GetSendTokens(_) => MEMBERS,
-        // By who may look after the webhook.
-        Request::GetWebhookPosts(_) => MEMBERS,
         Request::CreateUpload(_) => MEMBERS.relayed(),
         // By who uploaded it, who may have left since.
         Request::RemoveUpload(_) => ANYBODY.relayed(),

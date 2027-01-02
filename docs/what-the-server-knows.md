@@ -23,8 +23,8 @@ It does know a lot about who does what, and when:
 - who is friends with whom, for the accounts here;
 - who is in which call;
 - in readable text: the name of the server's own community, the names of its
-  bots and webhooks, a bot's commands, the words and links that its automatic
-  moderation looks for, and the text of a webhook's post until it is passed on.
+  bots, a bot's commands, and the words and links that its automatic
+  moderation looks for.
 
 Someone who controls the server while you use it can see more than is stored,
 such as your network address and who sends each message signed in.
@@ -108,8 +108,7 @@ signed document, with their address and display name unless they joined under a
 member key; members' roles, and what each role may do; each channel's kind,
 place and settings; invites, as hashes, with their limits; the numbers of
 messages that moderators deleted; which servers keep copies and where the
-conversation moved; bots with their names and commands, and webhooks with their
-names; the rules of automatic moderation, with their words and links; and the
+conversation moved; bots with their names and commands; the rules of automatic moderation, with their words and links; and the
 name of the server's own community. Other names, topics and reasons are sealed.
 
 | Table | Columns | What it tells | Until |
@@ -132,7 +131,7 @@ is stored apart from it, and only for some:
 - **Not stored:** messages in direct and group conversations, and texts in a
   community, also those the app sent signed in, as it does in slow mode or
   after very many messages.
-- **Stored as long as the message:** all messages in a library, what bots write or pass on for webhooks, lists of
+- **Stored as long as the message:** all messages in a library, what bots write, lists of
   pinned messages, and messages from an app that gives them no mark to delete
   them by.
 
@@ -200,15 +199,6 @@ is closed. What is pushed doesn't say who wrote or what.
 | `push_waiting` | `session`, `place`, `kind`, `id`, `at` | That a notification waits for an Android phone that connects to this server itself, of which kind, and since when. | The phone has it, or a day. |
 | `push_wakes` | `space`, `device`, `home`, `token`, `level`, `places`, `updated_at` | Which devices to wake for a space: the server their account is on, what they want to hear of, and which channels and threads they chose, muted or follow. | They turn it off, or 30 days after the device last connected. |
 | `push_vapid` | `id`, `secret` | The server's own key towards push services. | For ever. It names nobody. |
-
-## Webhooks
-
-Webhooks and who made them are in the log.
-
-| Table | Columns | What it tells | Until |
-|---|---|---|---|
-| `webhook_posts` | `space`, `id`, `webhook`, `channel`, `content`, `received_at`, `claimed_by`, `claimed_until` | What a service posted, in readable text, when, and which device is passing it on. | A member's app or a bot has encrypted it into the channel, the webhook is deleted, or 24 hours. |
-| `webhook_doors` | `webhook`, `door_known` | A hash of the private link that the webhook's service last used. | The webhook is deleted. |
 
 ## Reports
 

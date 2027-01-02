@@ -20,7 +20,7 @@ const KINDS: [AuditKind | "", string][] = [
   ["channels", "Channels"],
   ["roles", "Roles"],
   ["messages", "Messages"],
-  ["community", "Community, bots and webhooks"],
+  ["community", "Community and bots"],
   ["devices", "Devices and keys"],
 ];
 

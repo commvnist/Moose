@@ -97,8 +97,8 @@ export function TimeoutDialog({
   );
 }
 
-/// Removes or bans `member`, and what they leave: invite links, webhooks
-/// and recent messages, each said and chosen here. `ban` starts it at a
+/// Removes or bans `member`, and what they leave: invite links and
+/// recent messages, each said and chosen here. `ban` starts it at a
 /// ban, where this member may. For someone already out, what they left.
 export function RemoveDialog({
   client,
@@ -130,7 +130,6 @@ export function RemoveDialog({
   const mayBan = can(p, P.banMembers);
   const mayRemove = can(p, P.kickMembers);
   const mayCancel = can(p, P.manageServer);
-  const mayDelete = can(p, P.manageChannels);
   const [busy, setBusy] = useState(false);
   // Held still while what is asked for is being done.
   const now = memberWith(community, member.id);
@@ -149,11 +148,10 @@ export function RemoveDialog({
   const [reason, setReason] = useState(about);
   // What was picked against what each starts at: ticked for a ban, as
   // what could bring them back or go on for them.
-  const [picked, setPicked] = useState<{ made?: boolean; cameBy?: boolean; webhooks?: boolean; suspend?: boolean; brought?: boolean }>({});
+  const [picked, setPicked] = useState<{ made?: boolean; cameBy?: boolean; suspend?: boolean; brought?: boolean }>({});
   const on = {
     made: picked.made ?? false,
     cameBy: picked.cameBy ?? ban,
-    webhooks: picked.webhooks ?? ban,
     suspend: !!screen.view?.ownServer && (picked.suspend ?? true),
     brought: picked.brought ?? false,
   };
@@ -200,14 +198,12 @@ export function RemoveDialog({
   const stay = brought.filter((m) => !(bannable.includes(m) && on.brought));
   const named = (ids: string[]) => listed(ids.flatMap((m) => names.get(m) ?? []));
   const others = cameBy.reduce((n, i) => n + i.joined.length - 1, 0);
-  const webhooks = community.webhooks.filter((w) => w.maker === id);
-  const leaves = made.length > 0 || cameBy.length > 0 || webhooks.length > 0 || left.recent.week > 0;
+  const leaves = made.length > 0 || cameBy.length > 0 || left.recent.week > 0;
   const messages = (n: number) => `${n} ${n === 1 ? "message" : "messages"}`;
 
   const chosen = {
     invites: mayCancel && made.length > 0 && on.made,
     cameBy: mayCancel && cameBy.length > 0 && on.cameBy,
-    webhooks: mayDelete && webhooks.length > 0 && on.webhooks,
   };
 
   async function go() {
@@ -258,7 +254,7 @@ export function RemoveDialog({
           <p>
             {leaves
               ? `${name} is ${banned ? "banned" : "no longer a member"}. This is what they left here.`
-              : `${name} is ${banned ? "banned" : "no longer a member"}, and left no links or webhooks, and no messages from the last 7 days that this device has.`}
+              : `${name} is ${banned ? "banned" : "no longer a member"}, and left no links, and no messages from the last 7 days that this device has.`}
           </p>
         ) : mayBan && mayRemove ? (
           <fieldset className="choice stack">
@@ -311,7 +307,7 @@ export function RemoveDialog({
             <h3 id="leaves-title" className={out ? "visually-hidden" : "dialog-section"}>
               What they leave behind
             </h3>
-            {(made.length > 0 || cameBy.length > 0 || webhooks.length > 0) && (
+            {(made.length > 0 || cameBy.length > 0) && (
               <fieldset className="choice stack">
                 <legend className="visually-hidden">What else to do</legend>
                 {made.length > 0 && (
@@ -345,27 +341,6 @@ export function RemoveDialog({
                         They know it, so they could use it again{ban ? " with a new account" : ""}.
                         {others > 0 && ` ${people(others)} who joined by it ${others === 1 ? "stays" : "stay"}. To invite others, make a new link.`}
                         {!mayCancel && " Cancelling needs the “Manage community” permission."}
-                      </small>
-                    </span>
-                  </label>
-                )}
-                {webhooks.length > 0 && (
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={mayDelete && on.webhooks}
-                      disabled={!mayDelete}
-                      onChange={(e) => setPicked({ ...picked, webhooks: e.target.checked })}
-                    />
-                    <span>
-                      <strong>
-                        {webhooks.length === 1 ? `Delete their webhook ${webhooks[0].name}` : `Delete their webhooks ${listed(webhooks.map((w) => w.name))}`}
-                      </strong>
-                      <small className="muted">
-                        {ban
-                          ? `${webhooks.length === 1 ? "It stops" : "They stop"} posting while they are banned.${mayDelete ? " This keeps it so if they are unbanned." : ""}`
-                          : `They know ${webhooks.length === 1 ? "its URL" : "the URLs"}, so they could go on posting through ${webhooks.length === 1 ? "it" : "them"}.`}
-                        {!mayDelete && " Deleting needs the “Manage channels” permission."}
                       </small>
                     </span>
                   </label>

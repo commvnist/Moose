@@ -243,7 +243,6 @@ const screen: Screen = {
       revealingInvites: 0, messageTimer: 0, mayChangeTimer: false,
       offeredTo: null,
       permissions: 0x70060,
-      webhooks: [],
     },
   },
   messages: {

@@ -269,10 +269,9 @@ link there; in the desktop and Android apps, paste it where they ask for a
 server's address. The same goes for a browser whose data was cleared. An app put on an
 iPhone's home screen takes it along from the browser from iOS 17.2.
 
-Invite links made before stop working, so make new ones. So do the addresses
-of webhooks: give each service the new one, with what stands after the `/` in
-your link right after the server's name
-(`https://chat.example.org/<the 32 characters>/v1/…`). A bot needs the same.
+Invite links made before stop working, so make new ones. A bot needs the new
+address too: what stands after the `/` in your link goes right after the
+server's name (`https://chat.example.org/<the 32 characters>/v1/…`).
 
 **Other servers.** If your people share conversations with people on another
 server, that server has to get in too. The two tell each other by themselves,
@@ -302,13 +301,12 @@ link away, whoever has them as a friend must remove or block them first, and
 you make the new link after that.
 
 **If the link got out,** `sudo moose private new-link` makes another, and
-people's apps change over the next time they are open. Webhooks, bots and
-open invites don't: those with the old link in their address stop when it
-ends. So give webhooks and bots the new address and make new invites, give
-people's apps some days, then type `sudo moose private forget-old`. To do both
-at once, add `--now` to `new-link`: whoever's app isn't open at that moment
-then has to open the new link, and webhooks, bots and open invites stop until
-you have done the same for them.
+people's apps change over the next time they are open. Bots and open invites
+don't: those with the old link in their address stop when it ends. So give
+bots the new address and make new invites, give people's apps some days, then
+type `sudo moose private forget-old`. To do both at once, add `--now` to
+`new-link`: whoever's app isn't open at that moment then has to open the new
+link, and bots and open invites stop until you have done the same for them.
 
 If the server doesn't run with the new link, that change is undone: both links
 work, and the old one is still the one that counts. Each command says so. Type
@@ -1053,7 +1051,7 @@ backup is made. They are kept in `/opt/moose/.env`.
 | Setting | If not set | What it does |
 |---|---|---|
 | `MOOSE_OPEN_SIGNUP` | `false` | Whether anyone may make an account here without an invite |
-| `MOOSE_BOTS` | `false` | Whether admins may add bots and webhooks |
+| `MOOSE_BOTS` | `false` | Whether admins may add bots |
 | `MOOSE_MAX_FILE_MB` | `100` | The largest file a member may attach, in MB |
 | `MOOSE_MEDIA_MAX_GB` | half the free disk, when installed | All members' files together, in GB |
 | `MOOSE_MAX_LIBRARY_FILE_MB` | `2000` | The largest file in a library, in MB; no larger than libraries' [half of the room](#day-to-day) holds |
@@ -1229,7 +1227,7 @@ come and go, for its log, and for the apps of everybody who reads the channel.
 Moose names nobody to them, as that can point at the wrong person.
 
 Who wrote a community's message it normally doesn't know (README.md, "Who
-wrote a message"). It keeps the sender of a pin list and of a webhook's or bot's
+wrote a message"). It keeps the sender of a pin list and of a bot's
 post. In a library it knows and
 keeps who published every message and file, also after their account here is
 deleted, and which files form one release. Of any other text sent signed in,
@@ -1264,8 +1262,7 @@ on every device, within seconds, and keeps it from signing in here until
 `sudo moose accounts resume ada`. Nothing is deleted. It ends at this server:
 the account keeps its place in communities, on this server and others, and
 what its devices hold. It is also taken out of calls this server holds,
-sends no friend requests to people here, and webhooks it made take nothing
-meanwhile. A bot it added goes on, as an account of its own.
+sends no friend requests to people here. A bot it added goes on, as an account of its own.
 
 What a changed app prepared before, to send to this server's community without
 a name or to open its files, is refused from that moment too. Files of
@@ -1312,7 +1309,7 @@ others too:
   afterwards isn't taken, as while suspended;
 - friend requests it sent and reports about it, until whoever has them
   deletes them;
-- webhooks and bots it made in communities, until someone deletes them there;
+- bots it made in communities, until someone removes them there;
 - what its own devices keep. For a device with remote wipe on, the server
   goes on holding the part it needs to open that, without a name or a key,
   for good: nobody can tell when the device is done with it. Ten wrong PINs
@@ -1379,7 +1376,7 @@ Each member may also send 600 texts an hour in a community, and a new member
 200: one who joined less than 24 hours ago and has no role. A text counts as
 one for each 4 KiB begun, and one that changes how a post is listed as four
 more. One over the limit waits in the app and goes by itself, signed in, so the
-server sees its sender, and doesn't keep it. Bots, webhooks,
+server sees its sender, and doesn't keep it. Bots,
 deletions and conversations are not counted. This and the other hourly limits
 are counted in the database, so a restart gives nobody more. What is kept of
 each is only when it will be whole again, for an hour at most (a day for
@@ -1588,23 +1585,17 @@ members are online. Where Read Message History is off, a device that is away
 during the switch can't read what was written after somebody last joined or
 left while it was away, and nobody can give it those keys later.
 
-### Bots and webhooks
+### Bots
 
 A community's admins can add bots (members with keys of their own, run by
-whoever set them up with `moose-bot`) and incoming webhooks; see
-[bots.md](bots.md). Servers take neither until you turn them on:
-`sudo moose set MOOSE_BOTS=yes`.
+whoever set them up with `moose-bot`); see [bots.md](bots.md). Servers take
+none until you turn them on: `sudo moose set MOOSE_BOTS=yes`.
 
-While they are off, the server refuses adding a bot or making a webhook, and
-every webhook URL answers 404. Removing a bot and deleting a webhook always
-work, so turning the switch off again stops new ones without stranding the
-ones that exist.
+While they are off, the server refuses adding a bot. Removing a bot always
+works, so turning the switch off again stops new ones without stranding the
+ones that exist. The limit on bot messages (1 a second, bursts of 10) is
+counted per server process.
 
-Posts to a webhook reach the server unencrypted and wait in its database for
-a member's app, or the webhook's bot, to encrypt them into the channel: at
-most 100 per webhook, for at most a day. The server never logs a webhook
-URL, whose last part is its secret, and neither does the bundled Caddy. If
-you put another proxy in front, keep it from logging `/v1/hooks/` paths, and
-the `access_token` in `/livekit/` ones. The limits on webhook posts (30 a
-minute each, bursts of 10) and bot messages (1 a second, bursts of 10)
-are counted per server process.
+If you put another proxy in front of the server, keep it from logging the
+`access_token` in `/livekit/` paths.
+

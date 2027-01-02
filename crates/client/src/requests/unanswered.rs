@@ -206,7 +206,6 @@ enum Thing {
     /// The order of the roles.
     Roles,
     Invite(Vec<u8>),
-    Webhook(u64),
     Message(u64, Vec<u8>),
     /// Rights set for one channel alone: from then on it no longer follows
     /// its category, and keeps the category's other rights as they are then.
@@ -301,10 +300,10 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::DeleteMessage(d) => vec![Message(d.channel, d.message_id.clone())],
         Change::EditBot(b) => vec![member(&b.bot)],
         Change::RemoveBot(b) => vec![member(&b.bot)],
-        Change::CreateWebhook(w) => vec![Channel(w.channel)],
-        Change::RotateWebhook(w) => vec![Webhook(w.webhook)],
-        Change::DeleteWebhook(w) => vec![Webhook(w.webhook)],
-        Change::Found(_)
+        Change::CreateWebhook(_)
+        | Change::RotateWebhook(_)
+        | Change::DeleteWebhook(_)
+        | Change::Found(_)
         | Change::HubMove(_)
         | Change::ReplicaSet(_)
         | Change::LostBranch(_)

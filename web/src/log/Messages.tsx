@@ -27,7 +27,7 @@ import { ArrowDownIcon } from "../icons/index";
 import { plain } from "../shared/markdown";
 import { mentionNames } from "../mentions";
 import { editsLeftIn, leaveEdit, leftEdit, writeEdit } from "../drafts";
-import type { ChatMessage, Member, PendingMessage, Role, Span, StillThere, Webhook } from "../shared/protocol";
+import type { ChatMessage, Member, PendingMessage, Role, Span, StillThere } from "../shared/protocol";
 import type { Counts } from "../folding";
 import { repliesSaid } from "../shared/threads";
 import type { Shown } from "../shared/rich";
@@ -156,7 +156,6 @@ export function Foot({ is, ...props }: Omit<FetchesProps, "is"> & { is: Fetching
 export interface Common {
   members: Map<string, Member>;
   roles: Map<number, Role>;
-  webhooks: Webhook[];
   where: string;
   me: string | undefined;
   online: boolean;
@@ -194,25 +193,12 @@ const nameIn = (members: Map<string, Member>, id: string) => {
   return m ? nameOf(m) : "Someone";
 };
 
-type Relayed = Pick<ChatMessage, "webhook" | "webhookGone">;
-
-/// Whether `message` is its sender's own words, not what a webhook posted, or
-/// what they said one did.
-export const ownWords = (message: Relayed) => message.webhook == null && !message.webhookGone;
-
-/// Who a message that a webhook posted shows under; undefined for its sender.
-export function webhookName(message: Relayed | undefined, webhooks: Webhook[]): string | undefined {
-  if (!message || ownWords(message)) return undefined;
-  return webhooks.find((w) => w.id === message.webhook)?.name ?? "A webhook that was removed";
-}
-
 /// What a message's row shows of it, whatever list it is in.
 export function rowOf({ shown, state, waits, saving }: Entry, common: Common) {
   const message = shown.message;
-  const { members, webhooks } = common;
+  const { members } = common;
   const sender = members.get(message.sender);
   const name = nameIn(members, message.sender);
-  const hook = webhookName(message, webhooks);
   const bot = message.commandFor ? members.get(message.commandFor) : undefined;
   // One that stands for a call is no one's words to act on.
   const canAct = common.maySend && !!message.ref && !message.call;
@@ -224,15 +210,15 @@ export function rowOf({ shown, state, waits, saving }: Entry, common: Common) {
     if (common.threads && message.hash && !message.thread) may |= MAY.thread;
   } else if (!state) {
     if (canAct) may |= MAY.react | MAY.reply;
-    if (canAct && mine && ownWords(message) && shown.text && !message.poll) may |= MAY.edit;
+    if (canAct && mine && shown.text && !message.poll) may |= MAY.edit;
     if (common.threads && message.hash && !message.thread && !message.call) may |= MAY.thread;
     if (common.pins && message.hash && !message.call) may |= MAY.pin;
     if (common.reportAs !== undefined && !mine) may |= MAY.report;
     if (common.canDelete) may |= MAY.remove;
-    if (common.takesBack && message.ref) may |= mine && ownWords(message) ? MAY.own | MAY.here : MAY.here;
-    if (common.blocked && !mine && !hook && !common.blocked.has(message.sender)) may |= MAY.block;
+    if (common.takesBack && message.ref) may |= mine ? MAY.own | MAY.here : MAY.here;
+    if (common.blocked && !mine && !common.blocked.has(message.sender)) may |= MAY.block;
   }
-  if (!shown.gone && common.people && sender && !sender.former && !hook) may |= MAY.person;
+  if (!shown.gone && common.people && sender && !sender.former) may |= MAY.person;
   return {
     k: rowKey(message),
     shown,
@@ -240,13 +226,12 @@ export function rowOf({ shown, state, waits, saving }: Entry, common: Common) {
     waits,
     online: common.online,
     saving,
-    name: hook ?? name,
-    address: hook ? undefined : sender?.address,
-    alike: !hook && sender?.alike === true,
-    mark: hook ? ("webhook" as const) : sender?.bot ? ("bot" as const) : sender?.former ? ("former" as const) : undefined,
-    relayedBy: hook ? name : undefined,
+    name,
+    address: sender?.address,
+    alike: sender?.alike === true,
+    mark: sender?.bot ? ("bot" as const) : sender?.former ? ("former" as const) : undefined,
     commandFor: message.commandFor ? (bot ? nameIn(members, message.commandFor) : "a bot") : undefined,
-    repliedName: replied ? (webhookName(replied, webhooks) ?? nameIn(members, replied.sender)) : undefined,
+    repliedName: replied ? nameIn(members, replied.sender) : undefined,
     who: joined(shown.reactions.map((r) => reactors(r.who, members))),
     mentioned: joined(mentionNames(shown.text, members, common.roles)),
     voters: shown.votes ? joined(countVotes(message, shown.votes, common.me, 0).voters.map((who) => reactors(who, members))) : "",

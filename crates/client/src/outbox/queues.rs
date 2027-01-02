@@ -480,9 +480,7 @@ impl Outbox {
         let mut written = Vec::new();
         for (&id, queue) in &mut self.queues {
             for item in queue.drain(..) {
-                if let Outgoing::Text(text) = item
-                    && text.relay.is_none()
-                {
+                if let Outgoing::Text(text) = item {
                     written.push((id, text));
                 }
             }

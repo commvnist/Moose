@@ -365,7 +365,6 @@ impl Outbox {
         self.sealing.asked_who.contains(&channel)
             && !text.signed
             && !text.agreed
-            && text.relay.is_none()
             && text.deletes.is_empty()
             && self.sealing.on
             && around

@@ -404,7 +404,7 @@ is_door() { printf '%s\n' "$1" | grep -qx '[0-9a-f]\{32\}'; }
 settings_list() {
     cat <<'EOF'
 MOOSE_OPEN_SIGNUP|false|Whether anyone may make an account here without an invite
-MOOSE_BOTS|false|Whether admins may add bots and webhooks
+MOOSE_BOTS|false|Whether admins may add bots
 MOOSE_MAX_FILE_MB|100|The largest file a member may attach, in MB
 MOOSE_MEDIA_MAX_GB|20|All members' files together, in GB
 MOOSE_MAX_LIBRARY_FILE_MB|2000|The largest file in a library, in MB
@@ -4787,7 +4787,6 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             refuse_cut_off_servers "private on"
             say_who_is_out devices "Signed-in device%s that won't get in until the link is opened there"
             say_who_is_out elsewhere "Member%s whose app hasn't come through the link yet$(some_above)"
-            say_who_is_out webhooks "Webhook%s that stop until the services get the new address"
             say_who_is_out invites "Invite link%s made before now that stop working"
             say_who_is_not_told
             if shares "$DIR"; then
@@ -4892,8 +4891,8 @@ say_setup_link() {
 }
 
 say_what_stops() { # say_what_stops <old or other> <new or right>
-    say "Webhooks, bots and open invites that have the $1 link in their address stop"
-    say "with it. So first give webhooks and bots the $2 address, and make new invites."
+    say "Bots and open invites that have the $1 link in their address stop with"
+    say "it. So first give bots the $2 address, and make new invites."
 }
 
 # After a change of private mode: a restore of the newest backup brings back

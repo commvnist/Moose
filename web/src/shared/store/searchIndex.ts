@@ -25,10 +25,6 @@ export interface SearchHit {
   title: string;
   /// The names of the files it carries.
   files: string[];
-  /// The webhook it is a relayed post of, shown under that name.
-  webhook?: number | null;
-  /// Of a webhook that is none here (`ChatMessage.webhookGone`).
-  webhookGone?: boolean;
   /// One's own message still on its way, or not sent, by its key
   /// (`PendingMessage.key`): shown, and so found, though not kept yet.
   pending?: { key: string; failed: boolean };
@@ -107,8 +103,6 @@ export function hitOf(where: string, m: KeptMessage): SearchHit {
     text: shownText(m),
     title: shownTitle(m),
     files: m.attachments.map((a) => a.name),
-    ...(m.webhook != null ? { webhook: m.webhook } : {}),
-    ...(m.webhookGone ? { webhookGone: true } : {}),
   };
 }
 

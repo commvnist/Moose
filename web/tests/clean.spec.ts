@@ -26,7 +26,7 @@ test("members whose names look the same are marked, and only they", () => {
     expect(same, `${a} and ${b}`).toBe(a !== "Warren");
   }
   const member = (name: string, nickname = "") => ({ name, nickname });
-  const view = { community: { name: "c", channels: [], categories: [], roles: [], webhooks: [], bans: [], members: [member("Ana"), member("Zed", "Аna"), member("Ben")] } };
+  const view = { community: { name: "c", channels: [], categories: [], roles: [], bans: [], members: [member("Ana"), member("Zed", "Аna"), member("Ben")] } };
   const { members } = cleaned(view as unknown as View).community!;
   expect(members.map((m) => !!m.alike)).toEqual([true, true, false]);
   // Those without a name yet show a mark of their key instead.
@@ -38,7 +38,7 @@ test("members whose names look the same are marked, and only they", () => {
 test("the word that someone's keys changed stands outside their name, which is cleaned, cut and compared without it", () => {
   const changed = { name: `\u202E${"x".repeat(300)}`, nickname: "", keysChanged: "unread" };
   const members = [changed, { name: "Аna", nickname: "", keysChanged: "doubted" }, { name: "Ana", nickname: "" }];
-  const view = { community: { name: "c", channels: [], categories: [], roles: [], webhooks: [], bans: [], members } };
+  const view = { community: { name: "c", channels: [], categories: [], roles: [], bans: [], members } };
   const [long, doubted, plain] = cleaned(view as unknown as View).community!.members;
   expect(shownName(long)).toBe(`${"x".repeat(63)}… (keys changed)`);
   expect(shownName({ ...long, keysTold: true })).toBe(long.name);

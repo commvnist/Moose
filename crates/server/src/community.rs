@@ -589,9 +589,6 @@ impl CommunityService {
             Some(c) if landed => Collecting::load(&pool, space as i64, c.hub_moved_at).await?,
             _ => None,
         };
-        if let Some(c) = &state {
-            events.webhooks.learn(space, c);
-        }
         Ok(Arc::new_cyclic(|me| Self {
             me: me.clone(),
             pool,
@@ -982,7 +979,6 @@ impl CommunityService {
             self.statuses.removed(member);
         }
         self.rehold(state);
-        self.events.webhooks.learn(self.space, state);
         let mut views = self.views.write().expect("views lock");
         let views = &mut *views;
         let now = now_seconds();

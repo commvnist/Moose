@@ -13,8 +13,19 @@ can't open the community's files with the new server. One server process now
 serves a server, and Valkey is gone: `MOOSE_PROCESSES` and `MOOSE_VALKEY_URL`
 do nothing any more, and the update removes the Valkey container.
 
+### Removed
+
+- **Webhooks are gone:** they were the one feature where the server read what
+  was posted. Their addresses answer no more, and posts still waiting are
+  dropped. Post with `moose-bot post` instead ([docs/bots.md](docs/bots.md)).
+  What they posted before shows as a message of the member whose app passed it
+  on.
+
 ### Added
 
+- `moose-bot post` sends one message, a line or a file's text, as a bot and
+  ends: for scripts and monitoring tools.
+- Each release has the bot program for Linux on x86-64 ready to download.
 - **A ban can suspend the account too,** on the server whose own community it
   is. The box is ticked when you ban somebody. Unbanning lets them in again.
 - **Ban who they brought:** when you ban somebody, the app offers to ban
@@ -51,6 +62,8 @@ do nothing any more, and the update removes the Valkey container.
 
 ### Changed
 
+- A second `moose-bot run` from one bot's folder is refused: the two spoiled
+  each other's saved state.
 - One server process serves a server. A second one started on the same
   database stops at once and says that another serves it.
 - How many megabytes of files each person sent lately is now kept in the

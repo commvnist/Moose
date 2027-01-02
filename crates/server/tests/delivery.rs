@@ -4335,7 +4335,6 @@ impl Client {
             thread,
             pins,
             wake: None,
-            webhook_post: 0,
             ..Default::default()
         }))
         .await
@@ -7767,14 +7766,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
     });
     let entry = o.entry(&owner.identity, ban).await;
     o.submit(entry).await.unwrap();
-    let hook = Change::CreateWebhook(pb::CreateWebhook {
-        channel,
-        name: "CI".into(),
-        token_hash: Sha256::digest(b"token").to_vec(),
-        relay_bot: vec![],
-    });
-    let entry = o.entry(&owner.identity, hook).await;
-    let hook = o.submit(entry).await.unwrap().sequence;
     let entries = o.entries().await.unwrap();
     let head = entries.len() as u64 - 1;
     let readers = readers_at(&entries, channel, head);
@@ -7937,35 +7928,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
     let mention = sealed_in(&server, space, Request::SendMessage(mention)).await;
     out.push(("a sealed mention", outcome(&mention)));
 
-    // A webhook's post, from outside to the channel; an app asks for those
-    // that wait as it opens a community.
-    let ask = || Request::GetWebhookPosts(pb::GetWebhookPosts {});
-    o.request(ask()).await.unwrap();
-    use base64::Engine as _;
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"token");
-    let posted = reqwest::Client::new()
-        .post(format!("http://{}/v1/hooks/{hook}/{token}", server.addr))
-        .body(r#"{"content":"built"}"#)
-        .send()
-        .await
-        .unwrap();
-    out.push(("a webhook's post", posted.status().to_string()));
-    let waits = |e| matches!(e, pb::event::Event::WebhookPostsWaiting(_)).then_some(());
-    told(&mut o, waits, "a post that waits").await;
-    let Ok(Reply::WebhookPosts(posts)) = o
-        .request(Request::GetWebhookPosts(pb::GetWebhookPosts {}))
-        .await
-    else {
-        panic!("no posts");
-    };
-    out.push(("GetWebhookPosts", posts.posts.len().to_string()));
-    let relayed = pb::SendMessage {
-        webhook_post: posts.posts.first().map_or(0, |p| p.id),
-        ..text(epoch)
-    };
-    let relayed = o.request(Request::SendMessage(relayed)).await;
-    out.push(("a post relayed", outcome(&relayed)));
-
     // Changes to it.
     let state = Community::replay(&o.entries().await.unwrap()).unwrap();
     let attestation = sign_attestation(&owner.identity, &state, now());
@@ -7988,10 +7950,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
                 channel,
                 message_id: root.to_be_bytes().to_vec(),
             }),
-        ),
-        (
-            "a webhook ended",
-            Change::DeleteWebhook(pb::DeleteWebhook { webhook: hook }),
         ),
     ];
     for (what, change) in changes {
@@ -8151,10 +8109,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
             }),
         ),
         ("GetSendTokens", Request::GetSendTokens(Default::default())),
-        (
-            "GetWebhookPosts",
-            Request::GetWebhookPosts(pb::GetWebhookPosts {}),
-        ),
         ("SendMessage", Request::SendMessage(text(epoch))),
     ];
     let mut stranger = Client::login(&server, &Person::new()).await.0;
@@ -8213,115 +8167,12 @@ async fn a_community_under_another_number_does_all_that_one_at_home_does() {
         .filter(|(a, _)| !["GetHostState", "AskHost"].contains(&a.0))
         .collect();
     assert!(differ.is_empty(), "{differ:#?}");
-    for (what, came_of_it) in &home[..24] {
+    for (what, came_of_it) in &home[..20] {
         assert!(
             !came_of_it.starts_with("refused") || what.contains("twice"),
             "{what}: {came_of_it}"
         );
     }
-}
-
-/// A community that moved here takes posts like the server's own, also before
-/// anybody's app asked for them, and gives them to who asks.
-#[tokio::test]
-async fn a_post_to_a_community_that_moved_here_is_taken() {
-    let (server, owner, mut o) = founded_with(|c| c.bots = true).await;
-    let pool = server.pool.clone();
-    let entry = o.entry(&owner.identity, text_channel("ci")).await;
-    let channel = o.submit(entry).await.unwrap().sequence;
-    let hook = |token: &[u8]| {
-        Change::CreateWebhook(pb::CreateWebhook {
-            channel,
-            name: "CI".into(),
-            token_hash: Sha256::digest(token).to_vec(),
-            relay_bot: vec![],
-        })
-    };
-    let entry = o.entry(&owner.identity, hook(b"token")).await;
-    let id = o.submit(entry).await.unwrap().sequence;
-    drop(o);
-    server.stop().await;
-    sqlx::query("INSERT INTO spaces (id, creator, kind) VALUES (77, $1, 0)")
-        .bind(owner.id().to_vec())
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE governance_log SET space = 77")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let server = TestServer::start_configured(pool, |c| c.bots = true).await;
-    let (mut o, _) = Client::login(&server, &owner).await;
-    o.open_space(77).await.unwrap();
-    o.space = 77;
-    use base64::Engine as _;
-    let post = async |token: &[u8]| {
-        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
-        let url = format!("http://{}/v1/hooks/{id}/{token}", server.addr);
-        let posted = reqwest::Client::new().post(url);
-        let posted = posted.body(r#"{"content":"built"}"#).send().await.unwrap();
-        posted.status().as_u16()
-    };
-    let kept = async || -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM webhook_posts")
-            .fetch_one(&server.pool)
-            .await
-            .unwrap()
-    };
-    assert_eq!((post(b"token").await, kept().await), (204, 1));
-    let ask = Request::GetWebhookPosts(pb::GetWebhookPosts {});
-    let Reply::WebhookPosts(posts) = o.request(ask).await.unwrap() else {
-        panic!("not the posts");
-    };
-    let posts: Vec<_> = posts.posts.iter().map(|p| p.content.as_str()).collect();
-    assert_eq!(posts, ["built"]);
-    // One nobody passed on goes after its day.
-    sqlx::query("UPDATE webhook_posts SET received_at = received_at - 90000")
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    moose_server::webhooks::expire(&server.app).await.unwrap();
-    assert_eq!(kept().await, 0);
-
-    // Who tries tokens is told to wait, and keeps nobody else on that
-    // network from posting.
-    let mut told = Vec::new();
-    for _ in 0..80 {
-        told.push(post(b"wrong").await);
-    }
-    assert_eq!((told[0], told[79]), (404, 429), "{told:?}");
-    assert_eq!(post(b"token").await, 204);
-}
-
-/// Where a community's log can't be read, its webhooks aren't said to be
-/// gone, on which some services delete them, and no post stays past its day.
-#[tokio::test]
-async fn a_community_that_cant_be_read_keeps_no_post_and_loses_no_webhook() {
-    let (server, owner, o) = founded_with(|c| c.bots = true).await;
-    let pool = server.pool.clone();
-    drop(o);
-    server.stop().await;
-    for sql in [
-        "INSERT INTO spaces (id, creator, kind) VALUES (77, $1, 0), (78, $1, 0)",
-        "INSERT INTO governance_log (space, sequence, hash, entry)
-         SELECT 77, 0, sha256($1), 'x'",
-        "INSERT INTO webhook_posts (webhook, channel, content, received_at, space)
-         SELECT 1, 1, 'x', 1, s FROM unnest(ARRAY[0, 77, 78]) s WHERE $1::bytea IS NOT NULL",
-    ] {
-        let done = sqlx::query(sql).bind(owner.id().to_vec());
-        done.execute(&pool).await.unwrap();
-    }
-    let server = TestServer::start_configured(pool, |c| c.bots = true).await;
-    moose_server::webhooks::expire(&server.app).await.unwrap();
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_posts")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(left, 0);
-    let url = format!("http://{}/v1/hooks/1/dG9rZW4", server.addr);
-    let posted = reqwest::Client::new().post(url);
-    let posted = posted.body(r#"{"content":"built"}"#).send().await.unwrap();
-    assert_eq!(posted.status().as_u16(), 503);
 }
 
 /// A sealed file is nobody's, so beside the server's own community, where

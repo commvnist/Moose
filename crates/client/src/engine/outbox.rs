@@ -497,11 +497,6 @@ impl Engine {
                             message.thread = queued.thread();
                             message.title = queued.title().to_owned();
                             if let Some(pb::content::Kind::Text(t)) = &queued.content.kind {
-                                let me = self.identity();
-                                message.webhook =
-                                    self.webhook_shown(channel, &me, t, a.server_time);
-                                message.webhook_gone =
-                                    t.webhook.is_some() && message.webhook.is_none();
                                 message.command.clone_from(&t.command);
                                 message.first_sent_at = t.first_sent_at;
                             }
@@ -513,9 +508,6 @@ impl Engine {
                         // Shown first, so the app's copy waiting to be sent
                         // goes with it.
                         self.out.tell(Event::MessageDeleted { channel, id: a.id });
-                    }
-                    if queued.relay.is_some() {
-                        self.relayed_one();
                     }
                 }
                 self.sync_slot(slot);
@@ -735,9 +727,6 @@ impl Engine {
                                         && refuses_for_good(code)
                                     {
                                         self.stays_undeleted(channel, id);
-                                    }
-                                    if text.relay.is_some() {
-                                        self.relayed_one();
                                     }
                                 }
                             }

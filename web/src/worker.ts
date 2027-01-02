@@ -3336,8 +3336,6 @@ function addMessage(
     ...(m.shown ? { shown: m.shown } : {}),
     ...(m.deleted ? { deleted: true } : {}),
     ...(m.hidden ? { hidden: true } : {}),
-    ...(m.webhook != null ? { webhook: m.webhook } : {}),
-    ...(m.webhookGone ? { webhookGone: true } : {}),
     ...(m.commandFor ? { commandFor: m.commandFor } : {}),
     ...(m.call ? { call: m.call } : {}),
   };
@@ -3852,8 +3850,6 @@ function isNote(where: string, m: ArrivedMessage, note: CallNote): boolean {
     !m.thread &&
     !m.title &&
     m.replyTo === null &&
-    m.webhook == null &&
-    !m.webhookGone &&
     !m.commandFor
   );
 }
@@ -3891,8 +3887,6 @@ function received(
     text: event.text,
     held: event.held ?? null,
     ...(event.serverKnows ? { known: true } : {}),
-    ...(event.webhook != null ? { webhook: event.webhook } : {}),
-    ...(event.webhookGone ? { webhookGone: true } : {}),
     ...(event.commandFor ? { commandFor: event.commandFor } : {}),
     ...(event.call && isNote(where, event, event.call) ? { call: event.call } : {}),
     attachments: event.attachments.map((a) => ({

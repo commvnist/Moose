@@ -138,11 +138,10 @@ pub const CLAIMS: u8 = 0;
 pub const TOKEN: u8 = 1;
 pub const ROOM: u8 = 2;
 pub const SUBSCRIPTION: u8 = 3;
-pub const POST: u8 = 4;
-pub const BEARER: u8 = 5;
-pub const BLOB: u8 = 6;
-pub const PARTICIPANT: u8 = 7;
-const HTTP_KINDS: u8 = 8;
+pub const BEARER: u8 = 4;
+pub const BLOB: u8 = 5;
+pub const PARTICIPANT: u8 = 6;
+const HTTP_KINDS: u8 = 7;
 
 pub const LIVEKIT: &str = "livekit";
 pub const NOW: u64 = 1_800_000_000;
@@ -181,11 +180,6 @@ pub fn http_in(data: &[u8]) {
                     let host = host.trim_matches(['[', ']']);
                     assert!(host.parse::<IpAddr>().is_err(), "a push to an address");
                     reached("subscription");
-                }
-            }
-            POST => {
-                if fuzzing::posted(bytes) {
-                    reached("post");
                 }
             }
             PARTICIPANT => {

@@ -140,13 +140,6 @@ pub fn http_in() -> Seeds {
                 ],
             ),
         ),
-        (
-            "webhook",
-            input(
-                &[],
-                &[(POST, r#"{"content":"hi","text":null,"n":[1.5e3]}"#)],
-            ),
-        ),
     ]
 }
 

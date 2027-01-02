@@ -89,7 +89,7 @@ services:
       # Whether conversations may move between this server and members'
       # home servers.
       MOOSE_HUB_MOVES: ${MOOSE_HUB_MOVES:-true}
-      # Whether admins may add bots and webhooks. Turn on once members'
+      # Whether admins may add bots. Turn on once members'
       # desktop and Android apps are on a release that shows bots.
       MOOSE_BOTS: ${MOOSE_BOTS:-false}
       # Whether this server keeps copies of conversations hosted elsewhere
