@@ -160,3 +160,33 @@ async fn a_step_by_a_recovery_key_that_counts_no_more_comes_back_only_by_somebod
     assert_eq!(given, Ok(()));
     assert!(week.is_taken().await);
 }
+
+/// A new recovery key that the password brought waits for a week. Dated back,
+/// it would count at once, and the person's own no more: so the account's
+/// devices alone don't bring it, nor does anybody where the restore can't have
+/// lost it.
+#[tokio::test]
+async fn a_recovery_key_that_the_password_brought_comes_back_only_by_somebody_else() {
+    let here = Here::new().await;
+    let mut ada = Person::at(now() - 20 * DAY);
+    here.joins(&ada).await;
+    let bob = here.member().await;
+    let before = ada.clone();
+    ada.at = now() - 8 * DAY;
+    let (way, new) = (same_key(&ada.password), RecoveryKey::generate());
+    let step = ada.renew_by(&way, |draft| draft.recovery(&new.signing_key()));
+    here.was_put_back_to(1, Some(now() - 2 * DAY)).await;
+    for door in [Door::Give, Door::SignIn, Door::Entry] {
+        let done = here.brought(door, &bob, &before, &step).await;
+        assert_eq!(done, refused("ENTRY_REFUSED"), "{door:?}");
+    }
+    here.was_put_back_to(1, Some(now() - 9 * DAY)).await;
+    for door in [Door::SignIn, Door::Entry] {
+        let done = here.brought(door, &bob, &before, &step).await;
+        assert_eq!(done, refused("ENTRY_REFUSED"), "{door:?}");
+    }
+    assert_eq!(here.held(&ada).await.head(), before.state.head());
+    let given = here.brought(Door::Give, &bob, &before, &step).await;
+    assert_eq!(given, Ok(()));
+    assert_eq!(here.held(&ada).await.head(), ada.state.head());
+}
