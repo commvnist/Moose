@@ -535,6 +535,7 @@ impl Community {
             ),
             PbChange::CreateInvite(c)
                 if c.max_uses != 1
+                    || c.expires_at == 0
                     || c.expires_at != day_of(c.expires_at)
                     || !(day_of(at)..=day_of(at) + INVITE_LASTS).contains(&c.expires_at) =>
             {

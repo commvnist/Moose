@@ -6,6 +6,8 @@ import { expect, test, type Page } from "@playwright/test";
 import type { NoticeItem } from "../src/notices";
 import { checksOf, headline, type Facts } from "../src/protection";
 import { keyAskAt } from "../src/shared/keyAsk";
+import { isOutdated, newKeyOf, nextLook, seenAfter } from "../src/shared/newKey";
+import type { AccountInfo } from "../src/shared/pieces";
 import type { KeyStoreState, LastUse, Screen } from "../src/shared/protocol";
 import { STRICT_CHOICES, strictOf } from "../src/shared/strict";
 import { watchConsole } from "./console";
@@ -81,6 +83,38 @@ test("every combination of states gives the right line, unknowns included", () =
   expect(seen).toBe(6 * 2 * 2 * 2 * 9 * 2 * 3 * 2 * 2 * 4);
   expect(well).toBeGreaterThan(0);
   expect(headline([], []).is).toBe("unknown");
+});
+
+test("a device tells of a new recovery key until it counts, and seven days from when it first saw it", () => {
+  const DAY = 86_400_000;
+  const [due, by] = [7 * DAY, "d2"];
+  const key = { key: "new", by, since: 0, due: due / 1000 };
+  const at = (now: number, byPassword: typeof key | null = key) => ({ byPassword, waiting: byPassword && now < due ? byPassword : null, all: [{ device: by, label: "Phone" }] }) as unknown as AccountInfo;
+  const tells = { due: due / 1000, by, device: "Phone", here: false };
+
+  // It waits: everywhere, until its day.
+  const first = seenAfter(undefined, at(DAY), true, DAY);
+  expect(first).toEqual({ of: "new", at: DAY });
+  expect(newKeyOf(at(DAY), first, "d1", DAY)).toEqual({ ...tells, counts: false });
+  expect(newKeyOf(at(DAY), first, by, DAY)).toEqual({ ...tells, counts: false, here: true });
+  expect([isOutdated(at(DAY), due - 1), isOutdated(at(DAY), due), isOutdated(at(due), due)]).toEqual([false, true, false]);
+  expect([nextLook(at(DAY), first, DAY), nextLook(at(DAY), first, due - 5)]).toEqual([DAY, 5]);
+
+  // A device that heard of it a day late goes on for that day.
+  expect(newKeyOf(at(due), first, "d1", due)).toEqual({ ...tells, counts: true });
+  expect(newKeyOf(at(due), first, by, due)).toBeNull();
+  expect(newKeyOf(at(due), first, "d1", 8 * DAY)).toBeNull();
+  expect(nextLook(at(due), first, 8 * DAY)).toBeNull();
+
+  // Steps held back until it counted are told of all the same, and what was so
+  // before this device came isn't.
+  const late = seenAfter(undefined, at(30 * DAY), true, 30 * DAY);
+  expect(newKeyOf(at(30 * DAY), late, "d1", 36 * DAY)).toEqual({ ...tells, counts: true });
+  expect(seenAfter(undefined, at(30 * DAY), false, 30 * DAY)).toBeUndefined();
+
+  // It goes with its device, and looking again doesn't begin anew.
+  expect(seenAfter(first, at(2 * DAY, null), true, 2 * DAY)).toBeUndefined();
+  expect(seenAfter(first, at(2 * DAY), false, 2 * DAY)).toBe(first);
 });
 
 test("the recovery key is asked about 30 days after it was saved, then after 90, then every 180", () => {

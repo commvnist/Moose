@@ -928,7 +928,7 @@ fn after(mut state: AccountState, steps: Vec<(u64, u8, Option<u8>, Change)>) -> 
 }
 
 #[test]
-fn chain_a_recovery_key_by_the_old_one_counts_at_once() {
+fn chain_recovery_by_old_key_at_once() {
     let state = after(
         three(),
         vec![(0, P1, Some(R), change(|d| d.recovery(&sk(R + 1)).renew(1)))],
@@ -939,7 +939,7 @@ fn chain_a_recovery_key_by_the_old_one_counts_at_once() {
 }
 
 #[test]
-fn chain_a_recovery_key_by_the_password_waits_seven_days() {
+fn chain_recovery_waits_seven_days() {
     let asked = |device| {
         after(
             three(),
@@ -1074,6 +1074,79 @@ fn chain_a_recovery_key_by_the_password_waits_seven_days() {
         Some(WayKind::Recovery)
     );
     assert_eq!(state.which_way(&pk(R), T0 + 20 * DAY), None);
+}
+
+/// The chain remembers that the password alone brought the recovery key, also
+/// once it counts, and what the last renewal sealed the vault key for.
+#[test]
+fn chain_recovery_wait_ends_with_its_device() {
+    let sealed = |state: &AccountState| {
+        let of = state.sealed_for().unwrap();
+        (of.counts, of.waits)
+    };
+    let brought = |state: &AccountState| state.recovery_by_password().map(|w| w.key);
+    let asked = || -> (u64, u8, Option<u8>, Change) {
+        let asks = change(|d| d.recovery(&sk(R + 1)).renew(1));
+        (0, T, Some(W), asks)
+    };
+    let state = after(three(), vec![asked()]);
+    assert_eq!(sealed(&state), (pk(R), Some(pk(R + 1))));
+    assert_eq!(brought(&state), Some(pk(R + 1)));
+
+    // Taken off in time, the device takes its key along.
+    let off = change(|d| d.remove(&pk(T)).renew(2));
+    let ended = after(three(), vec![asked(), (WAIT - 1, P1, Some(W + 1), off)]);
+    assert_eq!((sealed(&ended), brought(&ended)), ((pk(R), None), None));
+    let at = T0 + 2 * WAIT;
+    assert_eq!(ended.way(WayKind::Recovery, at), Some(pk(R)));
+
+    // From that day on it is too late.
+    let off = change(|d| d.remove(&pk(T)).renew(2));
+    let late = after(three(), vec![asked(), (WAIT, P1, Some(W + 1), off)]);
+    assert_eq!(sealed(&late), (pk(R + 1), None));
+    assert_eq!(brought(&late), Some(pk(R + 1)));
+    assert_eq!(late.way(WayKind::Recovery, at), Some(pk(R + 1)));
+
+    // A step that seals nothing anew leaves that as it was.
+    let joins = change(|d| d.with(9));
+    let state = after(three(), vec![asked(), (WAIT, P1, None, joins)]);
+    assert_eq!(sealed(&state), (pk(R), Some(pk(R + 1))));
+    assert_eq!(brought(&state), Some(pk(R + 1)));
+
+    // One that the recovery key brings needs no telling.
+    let another = change(|d| d.recovery(&sk(R + 2)).renew(2));
+    let state = after(three(), vec![asked(), (DAY, P1, Some(R), another)]);
+    assert_eq!((sealed(&state), brought(&state)), ((pk(R + 2), None), None));
+}
+
+/// Whoever finds an old recovery key signs nothing with it as of before it was
+/// replaced: not after the steps held, nor in place of them.
+#[test]
+fn chain_an_old_recovery_key_signs_nothing_dated_back() {
+    let new = || change(|d| d.recovery(&sk(R + 1)).renew(1));
+    let joins = || change(|d| d.with(9));
+    let at_once = after(three(), vec![(DAY, P1, Some(R), new())]);
+    let waited = after(
+        three(),
+        vec![(DAY, P1, Some(W), new()), (DAY + WAIT, P1, None, joins())],
+    );
+    for state in [at_once, waited] {
+        for (at, result) in [
+            (state.made_at() - 1, StepError::Date),
+            (state.made_at(), StepError::UnknownWay),
+        ] {
+            let back = StepDraft::after(&state, 0)
+                .renew(5)
+                .but(|s| s.made_at = at)
+                .by(T, Some(R));
+            assert_eq!(state.apply(&back).map(drop), Err(result));
+        }
+        let instead = after(
+            three(),
+            vec![(DAY - 1, T, Some(R), change(|d| d.remove(&pk(P1)).renew(5)))],
+        );
+        assert_eq!(state.offer(&chain(&instead)), Ok(Offer::Parted));
+    }
 }
 
 #[test]

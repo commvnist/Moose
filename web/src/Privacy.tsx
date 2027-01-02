@@ -18,7 +18,7 @@ import type { HomeScreen, LastUse, Screen, SystemState } from "./shared/protocol
 import { CheckRecoveryKey, isUnsaved, RecoverySetting, ReplaceRecoveryKey } from "./recovery";
 import { client } from "./session";
 import { Renew } from "./renew";
-import { Devices, LinkDevice } from "./devices";
+import { Devices } from "./devices";
 import { DeviceLock, KeptByBrowser } from "./deviceLock";
 import { LOCK_CHANGED, type Part } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
@@ -30,7 +30,7 @@ import { orSay } from "./ui/Notice";
 
 export type { Part };
 
-type Open = "save" | "check" | "recovery" | "password" | "link" | "stricter" | null;
+type Open = "save" | "check" | "recovery" | "password" | "stricter" | null;
 
 const LOOK_AGAIN_MS = 10_000;
 
@@ -59,7 +59,7 @@ function useAsked(home: HomeScreen | null) {
 const FIXES: Record<Fix, string> = {
   save: "Save it…",
   check: "Check it…",
-  link: "Link a device…",
+  recovery: "Make a new one…",
   devices: "Look",
   device: "Show me",
   lists: "Use what this device has…",
@@ -226,7 +226,6 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
       {open === "recovery" && home && <Renew why="recovery" home={home} onClose={close} />}
       {open === "save" && <SaveRecoveryKey screen={screen} onClose={close} />}
       {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
-      {open === "link" && <LinkDevice onClose={close} />}
       {open === "password" && home && <Renew why="password" home={home} onClose={close} />}
     </>
   );

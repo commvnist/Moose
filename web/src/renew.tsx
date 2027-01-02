@@ -9,7 +9,7 @@ import { passwordProblem } from "./password";
 import { KEY_HERE } from "./recovery";
 import { client } from "./session";
 import { KeyToSave } from "./Setup";
-import { date } from "./shared/dates";
+import { date, dayOf } from "./shared/dates";
 import { claimedName } from "./shared/names";
 import type { HomeScreen, NewAccess } from "./shared/protocol";
 import { Dialog } from "./ui/Dialog";
@@ -50,6 +50,7 @@ export function DeviceTicks({
               Added {date(d.addedAt)}
               {from && ` · Signed in by ${from}`}
               {d.current && " · This device"}
+              {d.newKeyDue && ` · Asked for a new recovery key, which counts from ${dayOf(d.newKeyDue)}`}
             </small>
           </span>
         );
@@ -95,7 +96,7 @@ const WORDS: Record<Why, { title: string; about: string; action: string; done: s
   },
   recovery: {
     title: "New recovery key",
-    about: "The new key counts once you press “Use the new key”. The old one then stops working.",
+    about: "The new key takes the place of the one you have, which then stops working.",
     action: "Use the new key",
     done: "Your new recovery key counts now. The old one doesn't work any more.",
   },
@@ -123,7 +124,7 @@ export function Renew({ why, home, off: first = [], onDone, onClose }: { why: Wh
         <KeyToSave
           recovery={fresh}
           address={home.address}
-          note="Save this key before it replaces the one you have. Until the last step, your old key stays the right one."
+          note="Save this key before it replaces the one you have. Until the new one counts, your old key stays the right one."
           cancel="Cancel"
           onSaved={() => setSaved(true)}
           onClose={onClose}
@@ -160,7 +161,7 @@ function RenewForm({ why, home, first, fresh, onDone, onClose }: { why: Why; hom
   }, []);
 
   const holdsKey = screen?.recoveryState === "plain" ? screen.recovery : null;
-  const needsCurrent = why === "recovery" && !holdsKey && !way.byRecovery;
+  const asksCurrent = why === "recovery" && !holdsKey && !way.byRecovery;
   const newPassword = way.byRecovery || why === "password" || why === "stranger";
   const going = off.filter((device) => listed.includes(device));
 
@@ -176,11 +177,11 @@ function RenewForm({ why, home, first, fresh, onDone, onClose }: { why: Why; hom
       }
       const ask: NewAccess = { way: typed, off: going, seen, anyway: lost };
       if (newPassword) ask.next = next;
-      if (fresh) ask.recovery = { current: ("recovery" in typed ? typed.recovery : (holdsKey ?? current)).trim(), fresh };
-      await client.request({ op: "renew", ask });
+      if (fresh) ask.recovery = { current: ("recovery" in typed ? typed.recovery : (holdsKey ?? current)).trim() || undefined, fresh };
+      const due = await client.request<number | null>({ op: "renew", ask });
       onDone?.();
       onClose();
-      say(words.done);
+      say(due ? `Your new recovery key counts from ${dayOf(due)}. Until then the old one does.` : words.done);
     } catch (e) {
       setBusy(false);
       const code = e instanceof WorkerError ? e.code : undefined;
@@ -198,13 +199,13 @@ function RenewForm({ why, home, first, fresh, onDone, onClose }: { why: Why; hom
         <input type="text" autoComplete="username" value={home.address} readOnly hidden />
         <p>{words.about}</p>
         {way.fields(busy)}
-        {needsCurrent && (
+        {asksCurrent && (
           <label>
-            <span>Your current recovery key</span>
+            <span>Your current recovery key, if you have it</span>
             <input value={current} onChange={(e) => setCurrent(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} />
             <small className="muted">
-              {screen?.recoveryState === "copy" && `${KEY_HERE} `}Without it nobody can change the recovery key, not even you: that keeps a stolen device
-              from locking you out.
+              {screen?.recoveryState === "copy" && `${KEY_HERE} `}With it, the new key counts at once. Without it, the new key counts after 7 days, and
+              all your devices tell you so until then: whoever steals a device can't take your account by this.
             </small>
           </label>
         )}
@@ -222,7 +223,7 @@ function RenewForm({ why, home, first, fresh, onDone, onClose }: { why: Why; hom
         <FormEnd
           action={lost ? "Go on anyway" : words.action}
           busy={busy && "One moment…"}
-          disabled={!way.ready || (newPassword && !next) || (needsCurrent && !current.trim()) || (why === "device" && going.length === 0)}
+          disabled={!way.ready || (newPassword && !next) || (why === "device" && going.length === 0)}
           onCancel={onClose}
         />
       </form>

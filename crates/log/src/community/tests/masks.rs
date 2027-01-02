@@ -516,7 +516,7 @@ fn a_mask_founds_what_it_may() {
         };
         let signed = match root {
             Some(root) => sign_founding(signer, root, 1000, found),
-            None => sign_entry(signer, 0, None, 1000, PbChange::Found(found)),
+            None => sign_entry(signer, 0, None, 0, PbChange::Found(found)),
         };
         Community::found(&signed).map(|_| ())
     };
@@ -713,7 +713,7 @@ fn an_entry_among_masks_says_the_day_alone() {
     // Made now is what says today, or yesterday just after midnight.
     let of_now = |at, now| is_of_now(true, at, now, 300);
     assert!(of_now(3 * DAY, 3 * DAY + 80_000));
-    assert!(of_now(2 * DAY, 3 * DAY + 300) && !of_now(2 * DAY, 3 * DAY + 301));
+    assert!(of_now(2 * DAY, 3 * DAY + 299) && !of_now(2 * DAY, 3 * DAY + 300));
     assert!(of_now(4 * DAY, 4 * DAY - 300) && !of_now(4 * DAY, 4 * DAY - 301));
     assert!(is_of_now(false, 700, 1_000, 300) && !is_of_now(false, 699, 1_000, 300));
 }

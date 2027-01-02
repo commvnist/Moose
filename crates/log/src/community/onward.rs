@@ -144,6 +144,11 @@ impl Onward {
         &self.there
     }
 
+    /// [`Community::needs_second`] there.
+    pub fn needs_second(&mut self, author: &PublicKey, change: &PbChange, time: u64) -> bool {
+        self.there.would_need_second(author, change, time)
+    }
+
     /// The number here of what the server gave `id`.
     fn id(&self, id: Id) -> Id {
         match id > self.after {

@@ -325,14 +325,9 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     (
         "sealed",
         "other names",
-        &[
-            "Automod",
-            "CategoryName",
-            "ChannelTopic",
-            "CommunityName",
-            "RoleName",
-        ],
+        &["CategoryName", "ChannelTopic", "CommunityName", "RoleName"],
     ),
+    ("sealed", "automod", &["Automod"]),
     (
         "sealed",
         "reasons and keys",

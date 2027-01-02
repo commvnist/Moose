@@ -151,6 +151,11 @@ pub(crate) struct Whose<'a> {
 }
 
 impl<'a> Whose<'a> {
+    /// The sequence of the newest entry all this goes by.
+    pub(crate) fn head(&self) -> Option<u64> {
+        self.log.map(|c| c.head_sequence)
+    }
+
     /// Whether `device` is the member `who`'s now: what it signs from here on
     /// is theirs.
     pub(crate) fn lists(&self, who: &PublicKey, device: &PublicKey) -> bool {
