@@ -98,7 +98,7 @@ pub(crate) struct Passes {
     left: Vec<(Id, Class, usize)>,
     /// When they were last asked for by themselves, Unix ms.
     asked_ms: Option<u64>,
-    /// How often in a row the server took none.
+    /// How often in a row the server took none, or gave none of now.
     refused: u32,
     /// When the server gave none of these, Unix ms.
     given_none: BTreeMap<Key, u64>,
@@ -529,6 +529,7 @@ impl Outbox {
             || ended != self.sealing.numbers.number()
         {
             self.passes.left.clear();
+            self.passes.refused += 1;
             return;
         }
         let space = around.session.space();

@@ -233,6 +233,10 @@ struct Double {
     hold_commits_of: Option<u64>,
     /// How many pages of messages were asked for.
     history_asked: usize,
+    /// The server's clock seems to go with the device's, which a test sets on
+    /// by hours: its passes are of hours, and a device doesn't read by one of
+    /// another hour than its own.
+    hours: Option<Hours>,
     /// The channel of each posted, and what its pass is for.
     read_by: Vec<(u64, pb::TokenPayment)>,
     /// So many of those about segments fail without reaching the server.
@@ -267,6 +271,88 @@ struct Double {
     /// Sends and history requests lose their thread, pin-list and id
     /// fields on the way, as a server from before them ignores them.
     no_thread_index: bool,
+}
+
+/// Makes the server's hours out to be those of a device's clock.
+struct Hours {
+    key: moose_core::tokens::TokenKey,
+    /// What the device asked tokens for, by the request's id.
+    asked: HashMap<u64, Vec<pb::TokenBatch>>,
+}
+
+impl Hours {
+    async fn of(server: &TestServer) -> Option<Self> {
+        let secret: Vec<u8> = sqlx::query_scalar("SELECT secret FROM token_key")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        Some(Self {
+            key: moose_core::tokens::TokenKey::from_secret(&secret).unwrap(),
+            asked: HashMap::new(),
+        })
+    }
+
+    /// What comes in `bytes`, as at the hour of a clock `ahead` seconds on.
+    fn incoming(&mut self, bytes: &[u8], ahead: u64) -> Vec<u8> {
+        use moose_core::tokens::{Class, info, period};
+        let mut frame = pb::ServerFrame::decode(bytes).unwrap();
+        match &mut frame.frame {
+            Some(Frame::Event(pb::Event {
+                event: Some(pb::event::Event::Message(m)),
+            })) => m.server_time += ahead,
+            Some(Frame::Response(pb::Response {
+                request_id,
+                result: Some(reply),
+            })) => match reply {
+                Reply::Ready(r) => r.server_time += ahead,
+                Reply::MessageAccepted(a) => a.server_time += ahead,
+                Reply::SendTokens(t) => {
+                    // None for what it asked before its clock was set on.
+                    let Some(asked) = self.asked.remove(request_id) else {
+                        return bytes.to_vec();
+                    };
+                    t.period = period(now_ms() / 1000 + ahead);
+                    for (batch, issued) in asked.iter().zip(&mut t.batches) {
+                        if issued.evaluated.is_empty() {
+                            continue;
+                        }
+                        let class = Class::from_u32(batch.class).unwrap();
+                        let what = info(0, class, batch.channel, (t.rights, t.ended), t.period);
+                        let again = self.key.issue(&what, &batch.blinded).unwrap();
+                        (issued.evaluated, issued.proof) = (again.evaluated, again.proof);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        frame.encode_to_vec()
+    }
+
+    /// The pass that the server takes now for what `shown` is.
+    fn pass(&self, shown: &pb::TokenPayment) -> pb::TokenPayment {
+        use moose_core::tokens::{Blinded, Class, info, period};
+        let class = match shown.older {
+            true => Class::ReadOlder,
+            false => Class::Read,
+        };
+        let period = period(now_ms() / 1000);
+        let what = info(0, class, shown.channel, (shown.rights, shown.ended), period);
+        let blinded = Blinded::new(1);
+        let issued = self.key.issue(&what, &blinded.blinded).unwrap();
+        let tokens = blinded
+            .finish(&self.key.public(), &what, &issued.evaluated, &issued.proof)
+            .unwrap();
+        let tokens = tokens.into_iter().map(|t| pb::SendToken {
+            input: t.input.to_vec(),
+            output: t.output,
+        });
+        pb::TokenPayment {
+            period,
+            tokens: tokens.collect(),
+            ..shown.clone()
+        }
+    }
 }
 
 impl Double {
@@ -484,8 +570,11 @@ impl Peer {
                     .extend(h.pass.clone().map(|p| (h.channel, p)));
                 if self.double.no_thread_index {
                     (h.thread, h.pins, h.ids) = (0, false, vec![]);
-                    frame = decoded.encode_to_vec();
                 }
+                if let (Some(hours), Some(pass)) = (&self.double.hours, &mut h.pass) {
+                    *pass = hours.pass(pass);
+                }
+                frame = decoded.encode_to_vec();
             } else {
                 if self.double.unposted > 0 {
                     self.double.unposted -= 1;
@@ -654,8 +743,11 @@ impl Peer {
                     self.double.swallowed.push(m.clone());
                     continue;
                 }
-                Some(Request::GetSendTokens(_)) => {
+                Some(Request::GetSendTokens(g)) => {
                     self.double.token_fetches += 1;
+                    if let Some(hours) = &mut self.double.hours {
+                        hours.asked.insert(decoded.request_id, g.batches.clone());
+                    }
                     if self.double.refuse_tokens {
                         self.engine
                             .receive(&refuse(ErrorCode::Malformed).encode_to_vec(), self.clock())
@@ -955,9 +1047,12 @@ impl Peer {
                     self.answered(bytes);
                 }
                 if let WsMessage::Binary(bytes) = message
-                    && let Some(bytes) = self.double.incoming(&bytes)
+                    && let Some(mut bytes) = self.double.incoming(&bytes)
                 {
                     let now = self.clock();
+                    if let Some(hours) = &mut self.double.hours {
+                        bytes = hours.incoming(&bytes, self.clock_ahead_ms / 1000);
+                    }
                     let secrets = secrets_before(&self.engine, &bytes);
                     self.engine.receive(&bytes, now).unwrap();
                     self.deleted_keys |= lacks(&self.engine, secrets);
@@ -3631,8 +3726,18 @@ async fn left_for_a_week() -> (TestServer, Person, Peer, Peer, Peer, u64) {
 async fn waits(owner_peer: &mut Peer, peer: &mut Peer, body: &str) {
     alongside(owner_peer, peer.run_for(Duration::from_secs(1))).await;
     let sent = |e: &Event| matches!(e, Event::Message(m) if m.text == body);
-    let gone = |e: &Event| matches!(e, Event::Failed { .. });
-    assert!(!peer.events.iter().any(|e| sent(e) || gone(e)), "{body}");
+    // Of the channel: that the clock is off is told too.
+    let gone = |e: &Event| {
+        matches!(
+            e,
+            Event::Failed {
+                channel: Some(_),
+                ..
+            }
+        )
+    };
+    let wrong = peer.events.iter().find(|e| sent(e) || gone(e));
+    assert_eq!(wrong, None, "{body}");
 }
 
 #[tokio::test]
@@ -3997,12 +4102,13 @@ async fn a_text_sent_before_the_stored_attestations_load_waits_for_them() {
         .engine
         .send_text(general, "back again", bob_peer.clock());
     alongside(&mut bob_peer, owner_peer.text(general, "back again")).await;
-    assert!(
-        !bob_peer
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::Failed { .. }))
-    );
+    assert!(!bob_peer.events.iter().any(|e| matches!(
+        e,
+        Event::Failed {
+            channel: Some(_),
+            ..
+        }
+    )));
 }
 
 #[tokio::test]
@@ -5637,6 +5743,9 @@ async fn what_somebody_put_apart_wrote_is_read_once_they_are_back() {
     for (updated, made_up, most) in [(false, 0, 180), (true, 0, 180), (false, 10, 1_000)] {
         println!("updated: {updated}, made up: {made_up}");
         let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+        for peer in [&mut owner_peer, &mut bob_peer] {
+            peer.double.hours = Hours::of(&server).await;
+        }
         let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
         pass(&mut owner_peer, &mut bob_peer, 1).await;
         let owner = owner_peer.engine.device_key();
@@ -5656,7 +5765,11 @@ async fn what_somebody_put_apart_wrote_is_read_once_they_are_back() {
             assert!(!state.channel_stays.is_empty());
             state.channel_stays.clear();
             let state = state.encode_to_vec();
-            bob_peer = opened_from(&server, &state, ahead, Double::default()).await;
+            let double = Double {
+                hours: Hours::of(&server).await,
+                ..Double::default()
+            };
+            bob_peer = opened_from(&server, &state, ahead, double).await;
             bob_peer.ready(general).await;
         }
         let now = owner_peer.clock();
@@ -6426,6 +6539,9 @@ async fn a_device_that_lost_its_data_is_added_to_a_large_group_again() {
 #[tokio::test]
 async fn texts_and_replies_missed_in_gaps_all_day_are_read() {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    for peer in [&mut owner_peer, &mut bob_peer] {
+        peer.double.hours = Hours::of(&server).await;
+    }
     bob_peer.send(general, "root").await;
     let root = root_of(&alongside(&mut bob_peer, owner_peer.text(general, "root")).await);
     for round in 0..7 {
@@ -6588,6 +6704,9 @@ fn told_of_missing_keys(peer: &Peer) -> usize {
 #[tokio::test]
 async fn an_unanswered_request_for_keys_is_made_again_now_and_then() {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    for peer in [&mut owner_peer, &mut bob_peer] {
+        peer.double.hours = Hours::of(&server).await;
+    }
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
     let device = owner_peer.engine.device_key();
     let package = meddler.claim(device).await;
@@ -10183,7 +10302,17 @@ async fn slow_mode_gives_a_text_back_with_its_time_and_files_and_a_restart_remem
     let Event::Failed {
         unsent: Some(unsent),
         ..
-    } = bob_peer.until(|e| matches!(e, Event::Failed { .. })).await
+    } = bob_peer
+        .until(|e| {
+            matches!(
+                e,
+                Event::Failed {
+                    unsent: Some(_),
+                    ..
+                }
+            )
+        })
+        .await
     else {
         panic!("the words weren't given back");
     };
