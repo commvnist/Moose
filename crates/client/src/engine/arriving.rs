@@ -21,8 +21,13 @@ impl Engine {
                 }
             }
             Some(E::EntryAppended(entry)) => {
+                let held = self.replay.log.len();
                 let changed = self.take_entry(&entry);
-                self.after_entry(changed);
+                // The log of who was removed by the server's word lacks the
+                // entry that did it, and lists them until it goes on.
+                if !self.removed() || self.replay.log.len() > held {
+                    self.after_entry(changed);
+                }
             }
             Some(E::GroupBehind(b)) => {
                 // Readers changed, or a device that had no key packages of use
@@ -225,6 +230,12 @@ impl Engine {
             Ok(o) if !m.control && o.channel == channel && whose.wrote(&o, m.server_time) => {
                 ch.read_late(m.id);
                 return;
+            }
+            // The log is read again only up to some entry until the server has
+            // named the groups there, and the group stands at a later one: who
+            // is in it may be among what follows. It waits for that.
+            Ok(o) if o.channel == channel && group.head().map(|h| h.sequence) > whose.head() => {
+                return ch.wait_early(m);
             }
             // By a device that isn't the account's it names, or sealed in
             // another channel of the same group: the server moved it.

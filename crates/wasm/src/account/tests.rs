@@ -247,6 +247,11 @@ fn a_renewal_gives_the_new_vault_key_to_both_ways_and_every_device_left() {
                 assert_eq!(opens(waiting, &new), vault_key);
                 let due = is["waiting"]["due"].as_u64().unwrap();
                 assert_eq!(due, NOW as u64 / 1000 + 7 * 86_400);
+                let later = read_account(&me.account, None, NOW + 7.0 * 86_400_000.0);
+                let later = read(&later.ok().unwrap());
+                assert!(later["waiting"].is_null());
+                assert_eq!(later["byPassword"], is["waiting"]);
+                assert_eq!(later["ways"]["recovery"], later["byPassword"]["key"]);
             }
         }
         let devices = made["devices"].as_object().unwrap();

@@ -113,7 +113,8 @@ impl Read {
         change: Change,
         step: Option<pb::NamesKeyStep>,
     ) -> Signed {
-        sign_on(self.log(), author, self.e.now().max(T0), change, step)
+        let at = self.e.now().max(T0);
+        sign_on(&mut self.log().clone(), author, at, change, step)
     }
 
     pub(crate) fn write(

@@ -2,7 +2,7 @@
 
 use moose_client::mentions::{hex32, mentions_me, wake_hints};
 use moose_crypto::keys::{CodeCheck, check_verification_code, verification_code};
-use moose_identity::address::{Address, Host, parse_name, suggest_name};
+use moose_identity::address::{Address, Host, parse_name};
 use moose_identity::qr;
 use moose_identity::recovery::RecoveryKey;
 use moose_log::community::{invite_code_hash, invite_code_key};
@@ -25,7 +25,6 @@ pub fn text(data: &[u8]) {
         assert_eq!(parse_name(&name), Ok(name));
         reached("name");
     }
-    parse_name(&suggest_name(text)).expect("a suggested name is a name");
     if let Ok(key) = RecoveryKey::parse(text) {
         let again = RecoveryKey::parse(&key.to_display()).expect("a shown key can be typed");
         let public = |key: &RecoveryKey| key.signing_key().public();

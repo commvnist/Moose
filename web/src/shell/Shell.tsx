@@ -1,7 +1,7 @@
 // The signed-in app: the rail of servers and what is beside it.
 
 import { useEffect, useRef, useState } from "react";
-import { ListsFrom, NewCode, NewSignIns, PasswordChanged, RenewalDue } from "../AccountNotices";
+import { ListsFrom, NewCode, NewRecoveryKey, NewSignIns, PasswordChanged, RenewalDue } from "../AccountNotices";
 import { calls, useCallSounds, useInCall } from "../calls/live";
 import { Ringing } from "../calls/Ringing";
 import { useMuteKey, useTalkKey } from "../callHotkeys";
@@ -157,6 +157,7 @@ export function Shell({
         {screen.home && (
           <>
             <PasswordChanged home={screen.home} />
+            <NewRecoveryKey home={screen.home} />
             <RenewalDue home={screen.home} />
             <NewCode home={screen.home} />
             <NewSignIns home={screen.home} />

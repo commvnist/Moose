@@ -176,8 +176,9 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 
 **Your account**
 
-- **Nobody can make you another recovery key,** whoever runs your server
-  included. If you forgot your password or didn't keep its account code, have
+- **Nobody else can make you a recovery key,** whoever runs your server
+  included. You can: with your old one it counts at once, with your password
+  alone after 7 days, and until then all your devices tell you so. If you forgot your password or didn't keep its account code, have
   no signed-in device and no recovery key, the account is lost.
   Keep the password, its account code and the recovery key outside your
   devices. The account code changes with each new password or recovery key and
