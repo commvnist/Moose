@@ -58,7 +58,7 @@ pub fn main(machine: &Machine, typed: &[String]) -> Exit {
             settings,
         } => return restore::command(machine, typed, &from, key_file.as_ref(), &settings),
         Command::Rollback { with_data } => return rollback::command(machine, with_data.as_ref()),
-        Command::Export { to, keep_running } => return export::command(machine, &to, keep_running),
+        Command::Export { to, here } => return export::command(machine, &to, here),
         Command::Import {
             from,
             key_file,

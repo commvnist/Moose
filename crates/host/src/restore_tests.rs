@@ -458,7 +458,7 @@ fn export_it(machine: &Machine, to_file: bool) -> Exit {
     } else {
         words::Source::Dash
     };
-    export::command(machine, &to, false)
+    export::command(machine, &to, words::Here::Ask)
 }
 
 #[test]
@@ -494,12 +494,22 @@ fn a_closed_server_stays_so_until_its_owner_says_that_it_never_moved() {
 
     // A copy to try out closes nothing, and asks nothing.
     let world = with_backup(|w| w.terminal.types.clear());
-    let copy = |machine: &Machine| export::command(machine, &words::Source::Dash, true);
+    let copy = |machine: &Machine| {
+        export::command(machine, &words::Source::Dash, words::Here::KeepRunning)
+    };
     assert_eq!(world.run(copy).ended(), Exit::Done);
     world.with(|w| {
         assert_eq!(whole_with(w, NOW).unwrap().wanted, Wanted::Running);
         assert!(opens(&w.terminal.out));
     });
+
+    // In a pipe over ssh nobody can be asked, so it has to be said.
+    let piped =
+        |here| move |machine: &Machine| export::command(machine, &words::Source::Dash, here);
+    assert_eq!(world.run(piped(words::Here::Ask)).ended(), Exit::NotDone);
+    world.with(|w| assert_eq!(whole_with(w, NOW).unwrap().wanted, Wanted::Running));
+    assert_eq!(world.run(piped(words::Here::Close)).ended(), Exit::Done);
+    world.with(|w| assert_eq!(whole_with(w, NOW).unwrap().wanted, Wanted::Moved));
 }
 
 /// What the other server sent, and what is here before it.

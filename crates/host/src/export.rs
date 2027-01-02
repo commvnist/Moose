@@ -26,7 +26,7 @@ use crate::{
     restore::{self, Given},
     run, settings,
     state::{Store, Wanted},
-    words::Source,
+    words::{Here, Source},
 };
 use std::path::{Path, PathBuf};
 
@@ -38,12 +38,12 @@ const SPARE: u64 = 1 << 30;
 
 // ---- export ----
 
-pub fn command(machine: &Machine, to: &Source, keep_running: bool) -> Exit {
+pub fn command(machine: &Machine, to: &Source, here: Here) -> Exit {
     let talk = match to {
         Source::Dash => Talk::aside(machine),
         Source::File(_) => Talk::new(machine),
     };
-    change::exit(&talk, export(machine, &talk, to, keep_running))
+    change::exit(&talk, export(machine, &talk, to, here))
 }
 
 /// All of it is written, and nobody can open it or find it yet.
@@ -60,7 +60,7 @@ fn half_of(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn export(machine: &Machine, talk: &Talk, to: &Source, keep_running: bool) -> Told {
+fn export(machine: &Machine, talk: &Talk, to: &Source, here: Here) -> Told {
     match to {
         Source::Dash if machine.terminal.is_screen() => {
             return Err(
@@ -76,11 +76,18 @@ fn export(machine: &Machine, talk: &Talk, to: &Source, keep_running: bool) -> To
         }
         _ => {}
     }
+    // Over ssh, in a pipe, nobody can be asked.
+    if here == Here::Ask && !machine.terminal.is_there() {
+        return Err(Trouble::as_before(
+            "This closes the server here, and nobody is at a terminal to say yes",
+        )
+        .to_do("To close it without being asked: sudo moose export --close -"));
+    }
     let lock = change::lock(machine, talk, "an export")?;
     let mut store = change::known(machine, talk, &lock)?;
     let (ran, _) = change::ready(machine, store.state())?;
     let domain = settings::get(&ran, settings::DOMAIN).to_string();
-    if !keep_running {
+    if here == Here::Ask {
         change::agree(
             machine,
             &format!(
@@ -88,6 +95,7 @@ fn export(machine: &Machine, talk: &Talk, to: &Source, keep_running: bool) -> To
             ),
         )?;
     }
+    let keep_running = here == Here::KeepRunning;
     let mut stopped = false;
     let written = write(machine, talk, &mut store, to, keep_running, &mut stopped);
     let written = written.and_then(|written| machine.stop.check().map(|()| written));

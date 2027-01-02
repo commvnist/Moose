@@ -38,7 +38,7 @@ pub enum Command {
     },
     Export {
         to: Source,
-        keep_running: bool,
+        here: Here,
     },
     Import {
         from: Source,
@@ -101,6 +101,15 @@ pub enum Copy {
     Off,
 }
 
+/// What an export does to the server here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Here {
+    /// Closes it, once somebody at the terminal said so.
+    Ask,
+    Close,
+    KeepRunning,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Private {
     Show,
@@ -153,6 +162,7 @@ sudo moose <command>
   restore [<backup>|<folder>] put a backup's messages and accounts back; where no server
                               is installed, install one with them
   export <file>|-             close this server and write all of it into one file
+                              (--close: without asking, as in a pipe to import)
   import <file>|-             go on here with a server that was exported
   set [NAME=value]            list or change settings
   private [on|off]            hide the server from anyone without its link
@@ -216,7 +226,14 @@ pub fn parse(typed: &[String]) -> Result<Command, String> {
             from: which(words.next()),
         },
         "export" => Command::Export {
-            keep_running: words.flag("--keep-running"),
+            here: match (words.flag("--close"), words.flag("--keep-running")) {
+                (false, false) => Here::Ask,
+                (true, false) => Here::Close,
+                (false, true) => Here::KeepRunning,
+                (true, true) => {
+                    return Err("export either closes the server here or keeps it running".into());
+                }
+            },
             to: words
                 .next()
                 .map(source)
@@ -565,7 +582,14 @@ mod tests {
                 "export -",
                 Export {
                     to: Source::Dash,
-                    keep_running: false,
+                    here: Here::Ask,
+                },
+            ),
+            (
+                "export --close -",
+                Export {
+                    to: Source::Dash,
+                    here: Here::Close,
                 },
             ),
             (
@@ -627,6 +651,7 @@ mod tests {
             "backup-copy me@nas:a --port 70000",
             "backup-copy me@nas:a --port",
             "export",
+            "export --close --keep-running -",
             "set moose=1",
             "accounts delete",
             "accounts ban ann",
