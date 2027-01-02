@@ -68,8 +68,8 @@ volumes:
     name: ${MOOSE_DATABASE_VOLUME:-moose_postgres}
   media:
     name: moose_media
-  caddy:
-    name: moose_caddy
+  caddy_data:
+    name: moose_caddy_data
 ";
 
 fn env() -> String {

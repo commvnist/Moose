@@ -348,7 +348,8 @@ pub trait Docker: Send + Sync {
     fn remove_image(&self, name: &str) -> Done;
     /// The folder of a volume, None if there is none.
     fn volume(&self, name: &str) -> Done<Option<PathBuf>>;
-    /// The names of all the server's volumes.
+    /// The names of all volumes with the label of the server's project, which another
+    /// project of that name has too: see [`is_our_volume`](crate::sets::is_our_volume).
     fn volumes(&self) -> Done<Vec<String>>;
     /// Not there is fine.
     fn remove_volume(&self, name: &str) -> Done;

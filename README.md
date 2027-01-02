@@ -103,8 +103,8 @@ Caddy (for HTTPS).
 
 ## Install a server
 
-You need a Linux server with Docker (with the Compose plugin) and `curl`,
-and a domain name whose DNS record points at the server. Ports 80 and 443
+You need a Linux server with systemd, Docker 25 or later (with the Compose
+plugin) and `curl`, and a domain name whose DNS record points at the server. Ports 80 and 443
 must be open, and TCP 7881 and UDP 7882 for calls.
 
 ```sh
@@ -119,13 +119,15 @@ script itself first, see
 your own build instead, see
 [Building it yourself](docs/self-hosting.md#building-it-yourself).
 
-The script checks that `chat.example.org` reaches this machine and that the
-ports are free, generates the server's secrets, starts the server with an
+It checks that `chat.example.org` reaches this machine and that the
+ports are free, and shows you the key that opens the server's backups. Save that
+key somewhere else, and paste it back. Then it starts the server with an
 HTTPS certificate, and prints a link. Open that link to become the server's
 owner. If something is missing (Docker, DNS, a free port), it says what and
 stops before starting anything.
 
-To update: `sudo moose update` ([Updating](docs/self-hosting.md#updating)).
+The server backs itself up each hour, encrypted. To update:
+`sudo moose update` ([Updating](docs/self-hosting.md#updating)).
 
 The [hosting guide](docs/self-hosting.md) goes by task: what you need before
 you start, day to day, backups and a new machine, what to do when something

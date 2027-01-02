@@ -103,7 +103,7 @@ fn kinds(state: &pb::HostState, far_ahead: bool, before: &[String]) -> Vec<&'sta
     } else {
         DISK_FULL
     };
-    // Who turned the nightly backup off has none on purpose.
+    // Who turned the backups off has none on purpose.
     let missing = state.stale;
     let there = |kind: &str| match kind {
         "backup" => state.backup_failed.is_some() || missing,
