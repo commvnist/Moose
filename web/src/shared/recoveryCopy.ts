@@ -1,16 +1,16 @@
 // A copy of a recovery key nobody has saved, for after this device dropped
-// the key itself. Only the account's own sign-in opens it: a password's by
-// the key that the home's answer gives with it, never by anything made from
-// the password alone, or a passkey's by what only that passkey puts out.
+// the key itself. Only the account's password opens it, by the key that the
+// home's answer gives with it, never by anything made from the password
+// alone.
 
-import { unwrap_for_passkey, unwrap_for_password, vault_key, vault_open, vault_seal, wrap_for_passkey, wrap_for_password } from "../wasm/moose_wasm.js";
+import { unwrap_for_password, vault_key, vault_open, vault_seal, wrap_for_password } from "../wasm/moose_wasm.js";
 
 export interface RecoveryCopy {
   /// The public half of the recovery key it holds.
   recovery: string;
-  /// The sign-in that opens it (`signInsIn`).
+  /// The password that opens it (`passwordIn`).
   by: string;
-  /// The key it is sealed under, made for it alone, wrapped by the sign-in.
+  /// The key it is sealed under, made for it alone, wrapped by the password.
   wrap: string;
   sealed: string;
   /// When it was made (Unix ms).
@@ -27,12 +27,11 @@ export interface KeptCopies {
   sealed: ArrayBuffer;
 }
 
-/// What a sign-in gave: OPAQUE's export key, or a passkey's output.
-export type SignInKey = { exportKey: string } | { prfOutput: string; credentialId: string };
+/// What a sign-in gave: OPAQUE's export key.
+export type SignInKey = { exportKey: string };
 
 const PLACE = "recovery-copy";
 const PASSWORD = "wrap/password";
-const PASSKEYS = "wrap/passkey/";
 
 /// The password whose wrap of the vault key is `wrapped`, as `by` names it.
 /// Versions wouldn't do: an account made again starts them anew.
@@ -41,17 +40,17 @@ export async function passwordOf(wrapped: string): Promise<string> {
   return `${PASSWORD} ${Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
-/// The sign-ins the vault's `items` say the account has.
-export async function signInsIn(items: { item: string; ciphertext: string }[]): Promise<string[]> {
+/// The password the vault's `items` say the account has, as `by` names it.
+export async function passwordIn(items: { item: string; ciphertext: string }[]): Promise<string | null> {
   const wrapped = items.find((i) => i.item === PASSWORD);
-  return [...items.map((i) => i.item).filter((item) => item.startsWith(PASSKEYS)), ...(wrapped ? [await passwordOf(wrapped.ciphertext)] : [])];
+  return wrapped ? passwordOf(wrapped.ciphertext) : null;
 }
 
-/// How long a copy may wait for the home to have the sign-in that opens it:
+/// How long a copy may wait for the home to have the password that opens it:
 /// an answer that was lost may have told of a change still to come.
 const WAITS_MS = 60 * 60_000;
 
-/// Whether `copy`, which no sign-in of the account opens now, may still be
+/// Whether `copy`, which the account's password doesn't open now, may still be
 /// opened by one to come. `stands`: a password that was asked for waits, or
 /// the home didn't say.
 export function copyWaits(copy: Pick<RecoveryCopy, "at" | "asked">, stands: boolean): boolean {
@@ -63,7 +62,7 @@ export function sealCopy(key: string, recovery: string, by: string, given: SignI
   return {
     recovery,
     by,
-    wrap: "exportKey" in given ? wrap_for_password(own, given.exportKey) : wrap_for_passkey(own, given.prfOutput, given.credentialId),
+    wrap: wrap_for_password(own, given.exportKey),
     sealed: vault_seal(own, PLACE, new TextEncoder().encode(key)),
     at: Date.now(),
     ...(asked && { asked }),
@@ -73,8 +72,7 @@ export function sealCopy(key: string, recovery: string, by: string, given: SignI
 /// The recovery key `copy` holds, or null where `given` doesn't open it.
 export function openCopy(copy: RecoveryCopy, given: SignInKey): string | null {
   try {
-    const own = "exportKey" in given ? unwrap_for_password(copy.wrap, given.exportKey) : unwrap_for_passkey(copy.wrap, given.prfOutput, given.credentialId);
-    return new TextDecoder().decode(vault_open(own, PLACE, copy.sealed));
+    return new TextDecoder().decode(vault_open(unwrap_for_password(copy.wrap, given.exportKey), PLACE, copy.sealed));
   } catch {
     return null;
   }

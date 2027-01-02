@@ -36,14 +36,14 @@ async function eraseHere(request: Extract<Parameters<typeof client.request>[0], 
 
 /// Has the home the account left take word of the move, which it does only
 /// from someone with a way into the account.
-function TellHome({ home, moved, onClose }: { home: HomeScreen; moved: NonNullable<HomeScreen["moved"]>; onClose: () => void }) {
+function TellHome({ moved, onClose }: { moved: NonNullable<HomeScreen["moved"]>; onClose: () => void }) {
   const here = serverName(location.host);
-  const way = useWayIn(home.noPassword === true);
+  const way = useWayIn();
   const { busy, error, run } = useRun();
   const tell = (event: FormEvent) => {
     event.preventDefault();
     void run(async () => {
-      if (!(await client.request<boolean>({ op: "moveAllow", host: moved.host, way: await way.show() }))) {
+      if (!(await client.request<boolean>({ op: "moveAllow", host: moved.host, way: way.way() }))) {
         throw new Error(`${here} doesn't answer. Try again later.`);
       }
       onClose();
@@ -93,7 +93,7 @@ export function MoveNotices({ home }: { home: HomeScreen | null }) {
       ),
       actions: [
         { label: "Sign in there", run: () => signInThere(moved.host, () => setClosed(moved.host), closed === moved.host) },
-        ...(moved.untold ? [{ label: "Tell it…", dialog: (close: () => void) => <TellHome home={home!} moved={moved} onClose={close} /> }] : []),
+        ...(moved.untold ? [{ label: "Tell it…", dialog: (close: () => void) => <TellHome moved={moved} onClose={close} /> }] : []),
         { label: "I didn't move it", run: refuse },
       ],
     },

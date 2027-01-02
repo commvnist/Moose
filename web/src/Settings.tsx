@@ -163,14 +163,12 @@ async function leftBehind() {
 /// the account can leave all the same.
 function HandOver({
   host,
-  home,
   loses,
   canTell,
   onGo,
   onClose,
 }: {
   host: string;
-  home: HomeScreen;
   loses: string | null;
   canTell: boolean;
   onGo: () => void;
@@ -178,7 +176,7 @@ function HandOver({
 }) {
   const there = serverName(host);
   const here = serverName(location.host);
-  const way = useWayIn(home.noPassword === true);
+  const way = useWayIn();
   /// Whether the home let it go; false where it couldn't be asked.
   const [let_, setLet] = useState<boolean | null>(canTell ? null : false);
   const { busy, error, run } = useRun();
@@ -187,7 +185,7 @@ function HandOver({
     // Pressed again once that is known, as a browser opens a window only at
     // once after a click.
     if (let_ !== null) onGo();
-    else void run(async () => setLet(await client.request<boolean>({ op: "moveAllow", host, way: await way.show() })));
+    else void run(async () => setLet(await client.request<boolean>({ op: "moveAllow", host, way: way.way() })));
   };
   return (
     <Dialog title={`Make ${there} your home?`} onClose={onClose}>
@@ -200,7 +198,7 @@ function HandOver({
         {let_ === null ? (
           <>
             {way.fields(busy)}
-            <p className="fine">Have none of them? Set a new password first, under Privacy and security. That takes three days.</p>
+            <p className="fine">Have neither? Set a new password first, under Privacy and security. That takes three days.</p>
           </>
         ) : let_ ? (
           <p role="status">That was right. The last step opens a window of {there}.</p>
@@ -286,7 +284,7 @@ function MoveHome({ home, servers, onClose }: { home: HomeScreen; servers: Serve
   }
   if (chosen) {
     return (
-      <HandOver host={chosen.host} home={home} loses={loses ?? null} canTell={canTell} onGo={() => void handOver(chosen).catch((e: unknown) => setError(wordsOf(e)))} onClose={() => setChosen(null)} />
+      <HandOver host={chosen.host} loses={loses ?? null} canTell={canTell} onGo={() => void handOver(chosen).catch((e: unknown) => setError(wordsOf(e)))} onClose={() => setChosen(null)} />
     );
   }
   return (

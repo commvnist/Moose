@@ -5,7 +5,6 @@
 import type { AppServers } from "../appServers";
 import type { LinkPage } from "../desktop";
 import type { FingerBridge } from "../finger";
-import type { PhonePasskey } from "../phonePasskey";
 import type { PhonePush } from "../phonePush";
 import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
 
@@ -63,7 +62,6 @@ export interface Platform extends PlatformEnvironment {
   /// The Android app's own window about updates, where it has one.
   readonly updates: { open(): void } | null;
   readonly finger: FingerBridge | null;
-  readonly passkey: PhonePasskey | null;
   readonly push: PhonePush | null;
 
   /// Opens the window an account move runs in, with the door kept at its end

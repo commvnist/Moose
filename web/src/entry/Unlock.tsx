@@ -9,7 +9,6 @@ import { WorkerError } from "../client";
 import { client } from "../session";
 import { Centered, Logo } from "../ui/Card";
 import { Notice, orSay } from "../ui/Notice";
-import { Cancelled, NoPrf, lockPasskeyPrf } from "../passkey";
 import { CopyToo, useDamagedCopy } from "../deviceLock";
 import { useRun } from "../settingsState";
 import { notingFirst } from "../keep";
@@ -366,15 +365,12 @@ export function Unlock({
     account: boolean;
     tries: number;
     total: number;
-    proof: { pin: string } | { prf: string } | { finger: string };
+    proof: { pin: string } | { finger: string };
   } | null>(null);
   const damaged = useDamagedCopy();
   const [goes, setGoes] = useState(false);
-  const passkey = locked.passkey;
-  // With a passkey, the PIN is the fallback, shown on request.
-  const [withPin, setWithPin] = useState(!passkey);
   const digits = locked.pin?.digits ?? false;
-  const noun = locked.pin ? (digits ? "PIN" : locked.kept ? "device password" : "password") : "passkey";
+  const noun = digits ? "PIN" : locked.kept ? "device password" : "password";
   const { store, back } = locked;
   // A PIN opens nothing without the system's key store.
   const pinOpens = !!locked.pin && !(store && digits);
@@ -407,7 +403,7 @@ export function Unlock({
   // While Android asks for the finger the PIN can be typed too; whichever comes first opens it.
   const [fingering, setFingering] = useState(false);
   const typed = useRef(false);
-  const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string } | { op: "unlock"; finger: string }) =>
+  const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; finger: string }) =>
     client
       .request<Opened & { wrongTries: number; totalTries: number }>(request)
       .then(async (r) => {
@@ -421,7 +417,7 @@ export function Unlock({
           account: r.account,
           tries: r.wrongTries,
           total: r.totalTries,
-          proof: "pin" in request ? { pin: request.pin } : "finger" in request ? { finger: request.finger } : { prf: request.prf },
+          proof: "pin" in request ? { pin: request.pin } : { finger: request.finger },
         });
       })
       .catch((err: Error) => {
@@ -438,24 +434,6 @@ export function Unlock({
     setError(null);
     typed.current = true;
     void open({ op: "unlock", pin });
-  };
-  const unlockWithPasskey = () => {
-    if (!passkey) return;
-    setBusy(true);
-    setError(null);
-    lockPasskeyPrf(passkey.credentialId, passkey.salt).then(
-      (prf) => open({ op: "unlock", prf }),
-      (err: Error) => {
-        setError(
-          err instanceof Cancelled
-            ? "The passkey wasn't used. Try again."
-            : err instanceof NoPrf
-              ? `This passkey gave no answer this browser can use. Try again, or ${locked.pin ? "use your PIN" : "erase this device"}.`
-              : err.message,
-        );
-        setBusy(false);
-      },
-    );
   };
   const unlockWithFinger = () => {
     if (!finger || !sealed) return;
@@ -496,14 +474,9 @@ export function Unlock({
       setError(null);
       client
         .request(
-          locked.kept && !("prf" in warned.proof)
+          locked.kept
             ? { op: "systemSet", current: warned.proof, pin: "keep", asks: true }
-            : {
-                op: "lockSet",
-                current: warned.proof,
-                pin: locked.pin ? "keep" : null,
-                passkey: locked.passkey ? "keep" : null,
-              },
+            : { op: "lockSet", current: warned.proof, pin: "keep" },
         )
         .then(() => (goes ? damaged.remove() : undefined))
         .then(() => onOpen(warned.account))
@@ -567,11 +540,6 @@ export function Unlock({
             Unlock with your finger or face
           </button>
         )}
-        {passkey && (
-          <button type="button" className="primary" onClick={unlockWithPasskey} disabled={busy}>
-            {busy && !withPin ? "Unlocking…" : "Unlock with your passkey"}
-          </button>
-        )}
         {byAccount && (
           <OpenByAccount
             main={!!store}
@@ -589,7 +557,7 @@ export function Unlock({
             recovery key. Then open this device with it and the new account code, which Settings there shows.
           </p>
         )}
-        {pinOpens && withPin && !byAccount && (
+        {pinOpens && !byAccount && (
           <form onSubmit={unlock} className="stack">
             <label>
               <span>Your {noun}</span>
@@ -611,14 +579,11 @@ export function Unlock({
         {error && (
           <Notice kind="error">{error}</Notice>
         )}
-        {pinOpens && (byAccount || !withPin) && (
+        {pinOpens && byAccount && (
           <button
             type="button"
             className="link"
-            onClick={() => {
-              setByAccount(false);
-              setWithPin(true);
-            }}
+            onClick={() => setByAccount(false)}
             disabled={busy}
           >
             Use your {noun} instead
@@ -638,7 +603,7 @@ export function Unlock({
         <PuttingBack />
         {(byAccount || !locked.account) && (
           <button type="button" className="link" onClick={() => setForgot(true)} disabled={busy}>
-            {locked.account || store ? "Erase this device…" : locked.pin ? `Forgot your ${noun}?` : "Lost your passkey?"}
+            {locked.account || store ? "Erase this device…" : `Forgot your ${noun}?`}
           </button>
         )}
       </div>

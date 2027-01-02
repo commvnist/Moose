@@ -17,7 +17,6 @@ const shell = globalThis as {
   mooseKeys?: MooseKeys;
   mooseServers?: unknown;
   mooseFinger?: unknown;
-  moosePasskey?: unknown;
   mooseMove?: unknown;
   mooseMoving?: unknown;
   moosePush?: unknown;
@@ -37,7 +36,6 @@ const env: PlatformEnvironment = {
 const androidShell = !!(
   phone ||
   shell.mooseFinger ||
-  shell.moosePasskey ||
   shell.mooseMove ||
   shell.mooseMoving ||
   shell.moosePush ||

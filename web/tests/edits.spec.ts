@@ -8,7 +8,6 @@ import { tmpdir } from "node:os";
 import { test, expect, type Browser, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
 import { watchConsole } from "./console";
-import { passkeys } from "./engine";
 
 watchConsole();
 
@@ -58,7 +57,7 @@ test.afterAll(async () => {
   rmSync(MEDIA, { recursive: true, force: true });
 });
 
-/// A browser profile of its own, with a passkey authenticator.
+/// A browser profile of its own.
 async function person(browser: Browser): Promise<Page> {
   const context = await browser.newContext();
   await context.route(ENGINE_WORKER, async (route) => {
@@ -67,7 +66,6 @@ async function person(browser: Browser): Promise<Page> {
     await route.fulfill({ status: response.status(), headers, body: CUT + (await response.text()) });
   });
   const page = await context.newPage();
-  await passkeys(page);
   return page;
 }
 
@@ -120,7 +118,7 @@ test("an edit made offline shows as on its way and goes later, and one then refu
   await ada.goto(`${ORIGIN}/claim#${link.match(/claim#(\S+)/)![1]}`);
   await ada.getByLabel("Community name").fill("Garden club");
   await ada.getByLabel("What should people call you?").fill("Ada");
-  await ada.getByRole("button", { name: "Use a passkey instead" }).click();
+  await ada.getByLabel("Choose a password").fill("correct horse battery");
   await ada.getByRole("button", { name: "Create community" }).click();
   await ada.getByRole("button", { name: "Invite people" }).click({ timeout: 30_000 });
   const invite = await ada.getByLabel("Community invite link").inputValue();
@@ -131,7 +129,7 @@ test("an edit made offline shows as on its way and goes later, and one then refu
   const ben = await person(browser);
   await ben.goto(invite);
   await ben.getByLabel("What should people call you?").fill("Ben");
-  await ben.getByRole("button", { name: "Use a passkey instead" }).click();
+  await ben.getByLabel("Choose a password").fill("correct horse battery");
   await ben.getByRole("button", { name: "Join Garden club" }).click();
   await expect(row(ben, "bring yuor seeds")).toBeVisible({ timeout: 60_000 });
   await send(ben, "the beans are in");

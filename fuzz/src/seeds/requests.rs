@@ -75,8 +75,6 @@ pub fn requests() -> Seeds {
     let account = format!(
         r#"{{"identity_document":"AAAA","vault":[{{"item":"wrap/password","ciphertext":"AAAA"}}],"device_key":"{key}"}}"#
     );
-    let created = r#"{"id":"AAAA","rawId":"AAAA","response":{"attestationObject":"AAAA","clientDataJSON":"AAAA"},"type":"public-key"}"#;
-    let signed = r#"{"id":"AAAA","rawId":"AAAA","response":{"authenticatorData":"AAAA","clientDataJSON":"AAAA","signature":"AAAA"},"type":"public-key"}"#;
     let proof = r#"{"document":"AAAA","signature":"AAAA","time":5}"#;
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
     vec![
@@ -89,14 +87,11 @@ pub fn requests() -> Seeds {
         ("payment", one(PAYMENT + KINDS, payment.encode_to_vec())),
         ("uploader", one(PAYMENT, vec![9; 32])),
         (
-            "passkeys",
+            "passwords",
             bodies(
                 0,
                 &[
-                    format!(r#"{{"name":"ada","display_name":"Ada","member_proof":{proof}}}"#),
-                    format!(r#"{{"ceremony":"a","credential":{created},"account":{account}}}"#),
-                    format!(r#"{{"ceremony":"a","credential":{signed},"device_key":"{key}"}}"#),
-                    r#"{"name":"ada","request":"AAAA","open":true}"#.into(),
+                    format!(r#"{{"name":"ada","request":"AAAA","member_proof":{proof}}}"#),
                     format!(r#"{{"ceremony":"a","upload":"AAAA","account":{account}}}"#),
                     r#"{"name":"ada","request":"AAAA"}"#.into(),
                     format!(r#"{{"ceremony":"a","finalization":"AAAA","device_key":"{key}"}}"#),
@@ -107,7 +102,7 @@ pub fn requests() -> Seeds {
         (
             "recovery",
             bodies(
-                8,
+                5,
                 &[
                     r#"{"recovery":"AAAA","ceremony":"a","upload":"AAAA","wrapped":"AAAA"}"#.into(),
                     r#"{"name":"ada"}"#.into(),
@@ -123,14 +118,14 @@ pub fn requests() -> Seeds {
         (
             "devices",
             bodies(
-                16,
+                13,
                 &[
                     format!(r#"{{"device_key":"{key}","recovery":"AAAA"}}"#),
                     r#"{"address":"ada@other.example","version":2}"#.into(),
                     r#"{"ciphertext":"AAAA","version":1}"#.into(),
                     format!(r#"{{"device_key":"{key}"}}"#),
                     r#"{"document":"AAAA"}"#.into(),
-                    r#"{"display_name":"Ada","password_request":"AAAA"}"#.into(),
+                    r#"{"password_request":"AAAA"}"#.into(),
                     r#"{"ceremony":"a","upload":"AAAA","statement":"AAAA","document":"AAAA","vault":[]}"#.into(),
                     r#"{"friend":true}"#.into(),
                 ],
@@ -139,14 +134,14 @@ pub fn requests() -> Seeds {
         (
             "settings",
             bodies(
-                24,
+                21,
                 &[r#"{"friend_requests":"nobody","dms_at_home":true}"#.into()],
             ),
         ),
         (
             "locks and wakes",
             bodies(
-                25,
+                22,
                 &[
                     r#"{"id":"AAAA","share":"AAAA","auths":["AAAA"],"keep":"AAAA"}"#.into(),
                     r#"{"id":"AAAA","auth":"AAAA"}"#.into(),
@@ -160,8 +155,8 @@ pub fn requests() -> Seeds {
             input(
                 &[],
                 &[
-                    (BODY, b"\x1d{\"until\":1800000000}".to_vec()),
-                    (BODY, b"\x1d{\"until\":18446744073709551615}".to_vec()),
+                    (BODY, b"\x1a{\"until\":1800000000}".to_vec()),
+                    (BODY, b"\x1a{\"until\":18446744073709551615}".to_vec()),
                 ],
             ),
         ),

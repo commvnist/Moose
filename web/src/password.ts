@@ -69,5 +69,5 @@ export async function passwordProblem(password: string, names: string[]): Promis
 /// The length rule alone, which needs no list.
 export function lengthProblem(password: string): string | null {
   const n = [...password].length;
-  return n < MIN_PASSWORD ? `Use at least ${MIN_PASSWORD} characters (${MIN_PASSWORD - n} more), or a passkey.` : null;
+  return n < MIN_PASSWORD ? `Use at least ${MIN_PASSWORD} characters (${MIN_PASSWORD - n} more).` : null;
 }

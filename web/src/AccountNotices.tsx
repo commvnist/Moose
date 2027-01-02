@@ -5,18 +5,14 @@
 import { useEffect, useState } from "react";
 import { APP } from "./shared/name";
 import { full, sentence, when } from "./shared/dates";
-import { localSettings } from "./localSettings";
-import { useNoPasskeys } from "./noPasskeys";
 import { useNotice } from "./notices";
 import type { HomeScreen, Screen } from "./shared/protocol";
 import { client } from "./session";
 import { ChangeKeys } from "./changeKeys";
 import { openSettings, useRun } from "./settingsState";
 import { ShutOut } from "./ShutOut";
-import { ChangePassword } from "./SignIn";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { PASSWORD_LATER } from "./shared/storageNames";
 import { Notice, say } from "./ui/Notice";
 
 const seen = (ids: number[]) =>
@@ -115,40 +111,6 @@ export function ListsFrom({ at }: { at: number | null }) {
       ),
       actions: [{ label: "OK", run: () => client.request({ op: "listsFromSeen" }) }],
     },
-  );
-  return null;
-}
-
-/// When the person last put off setting a password, on this device (Unix ms).
-const putOff = localSettings<{ at: number }>(PASSWORD_LATER, (saved) => {
-  const at = (saved as { at?: unknown } | null)?.at;
-  return { at: typeof at === "number" ? at : 0 };
-});
-const LATER_MS = 30 * 24 * 3600 * 1000;
-
-/// Told in the apps, where they can't use passkeys, so that the end of a sign-in
-/// there leaves only another signed-in device or the recovery key.
-export function NoPassword({ home }: { home: HomeScreen }) {
-  const { at } = putOff.use();
-  const noPasskeys = useNoPasskeys();
-  useNotice(
-    noPasskeys &&
-      home.noPassword === true &&
-      Date.now() - at > LATER_MS && {
-        id: "no-password",
-        level: "ask",
-        name: "You have no password",
-        text: (
-          <>
-            <strong>Set a password to stay able to sign in here.</strong> You sign in with a passkey, which this app can't use.
-            Your sign-in here ends after 180 days without opening the app, or when another device removes this one.
-          </>
-        ),
-        actions: [
-          { label: "Not now", run: () => putOff.set({ at: Date.now() }) },
-          { label: "Set a password…", dialog: (close) => <ChangePassword home={home} onClose={close} /> },
-        ],
-      },
   );
   return null;
 }
@@ -257,37 +219,6 @@ export function PasswordWaiting({ home }: { home: HomeScreen }) {
             ],
             later: () => 12 * 3600 * 1000,
           }),
-  );
-  return null;
-}
-
-/// A passkey another device added or removed.
-export function PasskeysChanged({ home }: { home: HomeScreen }) {
-  const added = home.passkeyAdded;
-  const change = added ?? home.passkeyRemoved;
-  useNotice(
-    change && {
-      id: added ? "passkey-added" : "passkey-removed",
-      level: "ask",
-      name: added ? "New passkey" : "Passkey removed",
-      text: (
-        <span title={full(change.at)}>
-          <strong>{sentence(`A passkey was ${added ? "added to" : "removed from"} your account ${when(change.at)}`)}</strong>{" "}
-          {change.device && (
-            <>
-              By the device that calls itself "<bdi>{change.device}</bdi>".{" "}
-            </>
-          )}
-          {added && "“No” gives your account new keys. You can also only remove the passkey, in Settings › Privacy and security. "}
-          Was this you?
-        </span>
-      ),
-      actions: [
-        { label: "Yes", run: () => seen(change.ids) },
-        // New keys end every passkey, and sign out every other device.
-        { label: "No", dialog: (close) => <ChangeKeys onChanged={() => void seen(change.ids)} onClose={close} /> },
-      ],
-    },
   );
   return null;
 }

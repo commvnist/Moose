@@ -38,6 +38,10 @@ can't open the community's files with the new server.
 
 ### Removed
 
+- **Passkeys.** You sign in with your name, password and account code, or with
+  your recovery key. If yours has only a passkey, set a password before you
+  update: after that only the recovery key signs it in. A device that a passkey locks
+  doesn't open after the update: lock it with a PIN or password first.
 - **Getting an account back through friends.** You get back in with another
   device that is signed in, your password or your recovery key. If you chose
   friends for this, they can't help any more: make sure you have your

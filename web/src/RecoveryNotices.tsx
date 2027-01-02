@@ -109,7 +109,7 @@ export function RecoveryNotices({ screen }: { screen: Screen }) {
       id: "recovery-key-gone",
       level: "ask",
       name: "Recovery key",
-      text: "This device can't show your recovery key any more. If you never saved it, nobody can make you another: keep your passkey, or your password and account code, safe, and stay signed in on a second device.",
+      text: "This device can't show your recovery key any more. If you never saved it, nobody can make you another: keep your password and account code safe, and stay signed in on a second device.",
       actions: [
         { label: "OK", run: () => client.request({ op: "copyEndSeen" }) },
         {

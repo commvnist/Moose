@@ -850,8 +850,7 @@ pub fn notice_answer(device_seed: &str, host: &str, ids: &str) -> Result<String,
 /// `subject` becomes the account's password. `delete`: the account of the
 /// identity key `subject` is deleted. `sign-in`: `subject` is the server's
 /// challenge, and `token` the account's name as it is written. `move`: the
-/// account may move to the server `subject`, a host. `add-passkey` and
-/// `remove-passkey`: of the credential id `subject`. `account`: the vault
+/// account may move to the server `subject`, a host. `account`: the vault
 /// keeps `subject` as the key's word on whose it is. All else but the order,
 /// the key and the host is unpadded base64url.
 #[wasm_bindgen]
@@ -878,8 +877,6 @@ pub fn recovery_order(
         "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
         "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
         "account" => signed(RecoveryOrder::Account(&subject), &unb64(token)?),
-        "add-passkey" => signed(RecoveryOrder::AddPasskey(&subject), &unb64(token)?),
-        "remove-passkey" => signed(RecoveryOrder::RemovePasskey(&subject), &unb64(token)?),
         "sign-in" => {
             let challenge = subject.as_slice().try_into().map_err(err)?;
             signed(RecoveryOrder::SignIn(&challenge), token.as_bytes())
@@ -891,8 +888,7 @@ pub fn recovery_order(
 /// The order `order` signed by the device of `device_seed` for its account's
 /// home at `host`, in answer to that one's `challenge`
 /// (`moose_core::account::DeviceOrder`). `subject`: the new device's key for
-/// `link`, the credential id for `add-passkey` and `remove-passkey`, the
-/// OPAQUE upload for `password`, whose `wrapped` is the vault key under it;
+/// `link`, the OPAQUE upload for `password`, whose `wrapped` is the vault key under it;
 /// else empty. All but the order and the host is unpadded base64url.
 #[wasm_bindgen]
 pub fn device_order(
@@ -922,8 +918,6 @@ pub fn device_order(
             upload: &subject,
             wrapped: &wrapped,
         },
-        "add-passkey" => DeviceOrder::AddPasskey(&subject),
-        "remove-passkey" => DeviceOrder::RemovePasskey(&subject),
         _ => return Err(JsError::new("no such order")),
     };
     Ok(b64(&order.sign(&device, &host, &challenge)))
@@ -1273,36 +1267,6 @@ pub fn member_identity(seed: &str, recovery: &str, identity: &str) -> Result<Str
 #[wasm_bindgen]
 pub fn vault_key() -> String {
     b64(VaultKey::generate().as_bytes())
-}
-
-/// The vault key wrapped under a passkey's PRF output.
-#[wasm_bindgen]
-pub fn wrap_for_passkey(
-    vault_key: &str,
-    prf_output: &str,
-    credential_id: &str,
-) -> Result<String, JsError> {
-    let key = VaultKey::from_bytes(key32(vault_key)?);
-    Ok(b64(&key.wrap_for_passkey(
-        &unb64(prf_output)?,
-        &unb64(credential_id)?,
-    )))
-}
-
-/// The vault key from its passkey wrap; fails for another passkey.
-#[wasm_bindgen]
-pub fn unwrap_for_passkey(
-    wrapped: &str,
-    prf_output: &str,
-    credential_id: &str,
-) -> Result<String, JsError> {
-    let key = VaultKey::unwrap_with_passkey(
-        &unb64(prf_output)?,
-        &unb64(credential_id)?,
-        &unb64(wrapped)?,
-    )
-    .map_err(err)?;
-    Ok(b64(key.as_bytes()))
 }
 
 /// The vault key from its password wrap, with a sign-in's export key.

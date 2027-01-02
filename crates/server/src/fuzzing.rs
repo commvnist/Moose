@@ -269,8 +269,7 @@ fn again<T: serde::Serialize + serde::de::DeserializeOwned>(body: &[u8]) -> Opti
 }
 
 bodies! {
-    account: PasskeyRegisterStart, PasskeyRegisterFinish, PasskeyLoginFinish,
-        PasswordRegisterStart, PasswordRegisterFinish, PasswordLoginStart, PasswordLoginFinish,
+    account: PasswordRegisterStart, PasswordRegisterFinish, PasswordLoginStart, PasswordLoginFinish,
         PasswordChangeStart, PasswordChangeFinish, RecoveryLoginStart, RecoveryLoginFinish,
         AccountDeletion, NoticesSeen, InviteCode, SessionDevice, SessionProof, DeviceRemoval,
         Move, VaultPut, SessionRequest, IdentityPut, RotateStart, RotateFinish;

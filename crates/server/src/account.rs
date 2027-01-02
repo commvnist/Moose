@@ -1,10 +1,9 @@
-//! Home accounts: registration and sign-in with a passkey or a password
-//! (OPAQUE), account sessions, the encrypted vault, and the public identity
+//! Home accounts: registration and sign-in with a password (OPAQUE),
+//! account sessions, the encrypted vault, and the public identity
 //! documents of this server's users.
 //!
-//! The server never learns a secret that opens the vault: a passkey's PRF
-//! output and OPAQUE's export key stay on the device, and the vault's items
-//! arrive encrypted.
+//! The server never learns a secret that opens the vault: OPAQUE's export
+//! key stays on the device, and the vault's items arrive encrypted.
 //!
 //! JSON over HTTPS. Binary fields are unpadded base64url.
 
@@ -35,12 +34,6 @@ use opaque_ke::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use webauthn_rs::prelude::{
-    CreationChallengeResponse, DiscoverableAuthentication, Passkey, PasskeyRegistration,
-    PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Url, Uuid,
-    Webauthn, WebauthnBuilder,
-};
-use webauthn_rs_proto::ResidentKeyRequirement;
 
 use crate::community::CommunityService;
 use crate::error::{ApiError, ServerError};
@@ -103,7 +96,6 @@ const PLACES_KEPT: i64 = 10;
 const PLACE_DAYS: i32 = 100;
 
 pub struct Accounts {
-    webauthn: Webauthn,
     opaque: ServerSetup<Suite>,
     /// Sign-in and registration attempts per client network: 10 a minute.
     by_client: ClientLimiter,
@@ -177,19 +169,8 @@ impl WrongPassword<'_> {
 }
 
 impl Accounts {
-    /// Loads the OPAQUE server key, making it on first start. `origin` is
-    /// where the web app runs, e.g. `https://chat.example.org`.
-    pub async fn load(pool: &PgPool, origin: &Url) -> Result<Self, ServerError> {
-        let rp_id = origin
-            .host_str()
-            .ok_or_else(|| ServerError::Corrupt("the web origin has no host".into()))?;
-        let webauthn = WebauthnBuilder::new(rp_id, origin)
-            .and_then(|b| {
-                b.rp_name("Moose")
-                    .append_allowed_origin(&crate::android::origin())
-                    .build()
-            })
-            .map_err(|e| ServerError::Corrupt(format!("WebAuthn settings: {e}")))?;
+    /// Loads the OPAQUE server key, making it on first start.
+    pub async fn load(pool: &PgPool) -> Result<Self, ServerError> {
         let opaque = match db::setting(pool, OPAQUE_SETUP).await? {
             Some(bytes) => ServerSetup::<Suite>::deserialize(&bytes)
                 .map_err(|e| ServerError::Corrupt(format!("OPAQUE server key: {e}")))?,
@@ -204,7 +185,6 @@ impl Accounts {
             }
         };
         Ok(Self {
-            webauthn,
             opaque,
             by_client: ClientLimiter::new(10.0 / 60.0, 20.0),
             wrong: WrongPasswords::new(),
@@ -262,7 +242,7 @@ impl Failure {
         Self::new(
             StatusCode::UNAUTHORIZED,
             ErrorCode::BadSignature,
-            "That didn't work. Check your password, or use your passkey, and try again.",
+            "That didn't work. Check your name, password and account code, and try again.",
         )
     }
 
@@ -432,20 +412,6 @@ pub struct MemberProof {
 /// How far a move proof's time may be from this server's clock.
 const MOVE_PROOF_SECONDS: u64 = 5 * 60;
 
-#[derive(Deserialize, Serialize, Debug)]
-pub struct PasskeyRegisterStart {
-    pub name: String,
-    pub display_name: String,
-    #[serde(flatten)]
-    pub admission: Admission,
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct PasskeyRegisterStarted {
-    pub ceremony: String,
-    pub options: CreationChallengeResponse,
-}
-
 /// What a new account starts with: its identity document, naming
 /// `{name}@{this server}`, and its first encrypted vault items (the
 /// wrapped vault key among them).
@@ -467,32 +433,9 @@ pub struct VaultWrite {
 }
 
 #[derive(Deserialize, Serialize, Debug)]
-pub struct PasskeyRegisterFinish {
-    pub ceremony: String,
-    pub credential: RegisterPublicKeyCredential,
-    pub account: NewAccount,
-}
-
-#[derive(Deserialize, Serialize, Debug)]
 pub struct SessionBody {
     pub token: String,
     pub name: String,
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct PasskeyLoginStarted {
-    pub ceremony: String,
-    pub options: RequestChallengeResponse,
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct PasskeyLoginFinish {
-    pub ceremony: String,
-    pub credential: PublicKeyCredential,
-    /// The signing-in device's public key (unpadded base64url), so the
-    /// session names it.
-    #[serde(default)]
-    pub device_key: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -526,7 +469,8 @@ pub struct PasswordLoginStart {
 pub struct PasswordLoginFinish {
     pub ceremony: String,
     pub finalization: String,
-    /// As for a passkey sign-in.
+    /// The signing-in device's public key (unpadded base64url), so the
+    /// session names it.
     #[serde(default)]
     pub device_key: Option<String>,
 }
@@ -549,9 +493,6 @@ pub struct PasswordChangeFinish {
     pub finalization: String,
     #[serde(default)]
     pub recovery: Option<String>,
-    /// A passkey of the account, in place of the current password.
-    #[serde(default)]
-    pub passkey: Option<signin::PasskeyProof>,
     pub ceremony: String,
     pub upload: String,
     /// The vault key wrapped under the new password: the vault item
@@ -719,14 +660,6 @@ pub(crate) async fn expire_others(pool: &PgPool) -> Result<(), ServerError> {
 }
 
 // -- Ceremonies -------------------------------------------------------------
-
-#[derive(Serialize, Deserialize)]
-struct PendingPasskey {
-    name: String,
-    user_handle: Uuid,
-    admission: Admission,
-    state: PasskeyRegistration,
-}
 
 #[derive(Serialize, Deserialize)]
 struct PendingPassword {
@@ -1361,14 +1294,13 @@ fn name_taken_failure() -> Failure {
 const HAS_ACCOUNT: &str = "You already have an account here. Sign in to it instead.";
 
 /// Verifies a new account's document (it must name `{name}@{this server}`)
-/// and stores the account, its first vault items and the given way in, in
-/// one transaction. Returns a session.
+/// and stores the account, its first vault items and its password's OPAQUE
+/// record, in one transaction. Returns a session.
 async fn create_account(
     app: &App,
     name: &str,
-    user_handle: Uuid,
     account: &NewAccount,
-    way_in: WayIn<'_>,
+    opaque_record: &[u8],
     admitted: Admitted,
 ) -> Result<SessionBody, Failure> {
     let signed = Signed::decode(decode_b64(&account.identity_document)?.as_slice())
@@ -1472,28 +1404,23 @@ async fn create_account(
                 .map_err(Failure::invite_refused)?;
         }
     }
-    let opaque_record = match &way_in {
-        WayIn::Password(record) => Some(record.as_slice()),
-        WayIn::Passkey(_) => None,
-    };
     if let Some(old) = &replacing {
         // A move back after a key change: the account left behind takes
-        // the current key, the new name and way in, and loses its other
-        // ways in, its vault (sealed under a vault key the change replaced),
-        // its sessions and its devices' remote-wipe shares. Its inbox and contacts follow the rename.
+        // the current key, the new name and password, and loses its vault
+        // (sealed under a vault key the change replaced), its sessions and
+        // its devices' remote-wipe shares. Its inbox and contacts follow the
+        // rename.
         sqlx::query(
-            "UPDATE home_accounts SET name = $2, user_handle = $3, opaque_record = $4, identity_key = $5
+            "UPDATE home_accounts SET name = $2, opaque_record = $3, identity_key = $4
              WHERE name = $1",
         )
         .bind(old)
         .bind(name)
-        .bind(user_handle.as_bytes().as_slice())
         .bind(opaque_record)
         .bind(document.identity_key.as_bytes().as_slice())
         .execute(&mut *tx)
         .await?;
         for delete in [
-            "DELETE FROM passkeys WHERE name = $1",
             "DELETE FROM vault_items WHERE name = $1",
             "DELETE FROM account_sessions WHERE name = $1",
             // Remote-wipe shares of devices the key change retired.
@@ -1513,18 +1440,17 @@ async fn create_account(
         1
     } else {
         sqlx::query(
-        "INSERT INTO home_accounts (name, identity_key, user_handle, opaque_record, open_signup)
-         VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO home_accounts (name, identity_key, opaque_record, open_signup)
+         VALUES ($1, $2, $3, $4)
          ON CONFLICT DO NOTHING",
-    )
-    .bind(name)
-    .bind(document.identity_key.as_bytes().as_slice())
-    .bind(user_handle.as_bytes().as_slice())
-    .bind(opaque_record)
-    .bind(matches!(admitted, Admitted::Open))
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
+        )
+        .bind(name)
+        .bind(document.identity_key.as_bytes().as_slice())
+        .bind(opaque_record)
+        .bind(matches!(admitted, Admitted::Open))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
     };
     if inserted == 0 {
         let held: bool = sqlx::query_scalar(
@@ -1538,9 +1464,6 @@ async fn create_account(
         } else {
             name_taken_failure()
         });
-    }
-    if let WayIn::Passkey(passkey) = way_in {
-        insert_passkey(&mut tx, name, passkey).await?;
     }
     if let Admitted::Member {
         member_key: Some(member_key),
@@ -1632,11 +1555,6 @@ async fn store_moved(
     }
     crate::identity::store(&mut *conn, &document, signed, None).await?;
     Ok(())
-}
-
-enum WayIn<'a> {
-    Passkey(&'a Passkey),
-    Password(Vec<u8>),
 }
 
 /// Sessions an account keeps: far more than anyone's browsers and devices.
@@ -1782,8 +1700,8 @@ pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<Stri
 }
 
 /// Whether `device` holds a live session of the account here whose identity
-/// key is `identity_key`: its way in (a passkey, a password, or a link from
-/// a signed-in device) made that session.
+/// key is `identity_key`: its way in (a password, the recovery key, or a
+/// link from a signed-in device) made that session.
 pub(crate) async fn device_signed_in(
     pool: &PgPool,
     identity_key: &PublicKey,
@@ -1870,54 +1788,6 @@ pub(crate) fn parse_vault(vault: &[VaultWrite]) -> Result<Vec<(String, Vec<u8>)>
     Ok(items)
 }
 
-/// Starts registering a discoverable passkey for `name`, so signing in
-/// needs no user name.
-fn start_discoverable_registration(
-    app: &App,
-    user_handle: Uuid,
-    name: &str,
-    display_name: &str,
-) -> Result<(CreationChallengeResponse, PasskeyRegistration), Failure> {
-    let display_name = display_name.trim();
-    if display_name.is_empty() || display_name.chars().count() > 64 {
-        return Err(Failure::bad_request(
-            "A display name has 1 to 64 characters.",
-        ));
-    }
-    let (mut options, state) = app
-        .accounts
-        .webauthn
-        .start_passkey_registration(user_handle, name, display_name, None)
-        .map_err(|e| ServerError::Corrupt(format!("passkey registration: {e}")))?;
-    if let Some(selection) = options.public_key.authenticator_selection.as_mut() {
-        selection.resident_key = Some(ResidentKeyRequirement::Required);
-        selection.require_resident_key = true;
-    }
-    Ok((options, state))
-}
-
-async fn insert_passkey(
-    tx: &mut sqlx::PgConnection,
-    name: &str,
-    passkey: &Passkey,
-) -> Result<(), Failure> {
-    sqlx::query("INSERT INTO passkeys (credential_id, name, passkey) VALUES ($1, $2, $3)")
-        .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
-        .bind(name)
-        .bind(serde_json::to_value(passkey).map_err(|e| ServerError::Corrupt(e.to_string()))?)
-        .execute(tx)
-        .await
-        .map_err(|e| match e.as_database_error() {
-            Some(why) if why.is_unique_violation() => Failure::new(
-                StatusCode::CONFLICT,
-                ErrorCode::AlreadyDone,
-                "That passkey is in use already. Make another one.",
-            ),
-            _ => e.into(),
-        })?;
-    Ok(())
-}
-
 fn check_item(item: &str) -> Result<String, Failure> {
     let valid = (1..=128).contains(&item.len())
         && item
@@ -1930,143 +1800,6 @@ fn check_item(item: &str) -> Result<String, Failure> {
             "A vault item name has 1 to 128 lowercase letters, digits or / _ . -",
         ))
     }
-}
-
-// -- Passkeys -------------------------------------------------------------
-
-pub async fn passkey_register_start(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<PasskeyRegisterStart>,
-) -> Result<Json<PasskeyRegisterStarted>, Failure> {
-    limit(&app, peer, &headers)?;
-    let name = check_name(&body.name)?;
-    let admitted = admit(&app, &body.admission, &name, Stage::Start).await?;
-    check_free(&app, &name, &admitted).await?;
-    limit_open(&app, peer, &headers, &admitted)?;
-    let user_handle = Uuid::from_bytes(random_bytes());
-    let (options, state) =
-        start_discoverable_registration(&app, user_handle, &name, &body.display_name)?;
-    let pending = PendingPasskey {
-        name: name.clone(),
-        user_handle,
-        admission: body.admission,
-        state,
-    };
-    let state = serde_json::to_vec(&pending).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let ceremony = put_ceremony(&app.pool, "passkey-register", Some(&name), &state).await?;
-    Ok(Json(PasskeyRegisterStarted { ceremony, options }))
-}
-
-pub async fn passkey_register_finish(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<PasskeyRegisterFinish>,
-) -> Result<Json<SessionBody>, Failure> {
-    let (_, state) = take_ceremony(&app.pool, "passkey-register", &body.ceremony).await?;
-    let pending: PendingPasskey =
-        serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    // The invite may have run out meanwhile, or the member left.
-    let admitted = admit(&app, &pending.admission, &pending.name, Stage::Finish).await?;
-    let passkey = app
-        .accounts
-        .webauthn
-        .finish_passkey_registration(&body.credential, &pending.state)
-        .map_err(|_| Failure::sign_in_failed())?;
-    let session = create_account(
-        &app,
-        &pending.name,
-        pending.user_handle,
-        &body.account,
-        WayIn::Passkey(&passkey),
-        admitted,
-    )
-    .await?;
-    remember_place(&app, peer, &headers, &session.name).await;
-    Ok(Json(session))
-}
-
-/// Starts a sign-in with whichever passkey the device offers.
-pub async fn passkey_login_start(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Result<Json<PasskeyLoginStarted>, Failure> {
-    limit(&app, peer, &headers)?;
-    let (options, state) = app
-        .accounts
-        .webauthn
-        .start_discoverable_authentication()
-        .map_err(|e| ServerError::Corrupt(format!("passkey sign-in: {e}")))?;
-    let state = serde_json::to_vec(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let ceremony = put_ceremony(&app.pool, "passkey-login", None, &state).await?;
-    Ok(Json(PasskeyLoginStarted { ceremony, options }))
-}
-
-pub async fn passkey_login_finish(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<PasskeyLoginFinish>,
-) -> Result<Json<SessionBody>, Failure> {
-    let device = device_key(body.device_key.as_deref())?;
-    let (_, state) = take_ceremony(&app.pool, "passkey-login", &body.ceremony).await?;
-    let state: DiscoverableAuthentication =
-        serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let (user_handle, credential_id) = app
-        .accounts
-        .webauthn
-        .identify_discoverable_authentication(&body.credential)
-        .map_err(|_| Failure::sign_in_failed())?;
-    let row: Option<(String, serde_json::Value)> = sqlx::query_as(
-        "SELECT p.name, p.passkey FROM passkeys p JOIN home_accounts a ON a.name = p.name
-         WHERE p.credential_id = $1 AND a.user_handle = $2",
-    )
-    .bind(credential_id)
-    .bind(user_handle.as_bytes().as_slice())
-    .fetch_optional(&app.pool)
-    .await?;
-    let (name, stored) = row.ok_or_else(Failure::sign_in_failed)?;
-    let mut passkey: Passkey =
-        serde_json::from_value(stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let result = app
-        .accounts
-        .webauthn
-        .finish_discoverable_authentication_v2(&body.credential, state, &passkey)
-        .map_err(|_| Failure::sign_in_failed())?;
-    let mut tx = app.pool.begin().await?;
-    // Still the account's: the account is locked first, as a key change
-    // locks it, so the change commits wholly before or after this session
-    // and the two never deadlock.
-    sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR NO KEY UPDATE")
-        .bind(&name)
-        .execute(&mut *tx)
-        .await?;
-    let kept: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM passkeys WHERE credential_id = $1 AND name = $2")
-            .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
-            .bind(&name)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if kept.is_none() {
-        return Err(Failure::sign_in_failed());
-    }
-    if passkey.update_credential(&result) == Some(true) {
-        sqlx::query("UPDATE passkeys SET passkey = $2 WHERE credential_id = $1")
-            .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
-            .bind(serde_json::to_value(&passkey).map_err(|e| ServerError::Corrupt(e.to_string()))?)
-            .execute(&mut *tx)
-            .await?;
-    }
-    let token = new_session(&mut tx, &name, device).await?;
-    let session = token_hash(&token)?;
-    drop_password(&mut tx, &name).await?;
-    note_sign_in(&mut tx, &name, &session, device).await?;
-    commit_sign_in(&app, tx, &name, &session).await?;
-    remember_place(&app, peer, &headers, &name).await;
-    Ok(Json(SessionBody { token, name }))
 }
 
 // -- Passwords (OPAQUE) -------------------------------------------------
@@ -2114,16 +1847,7 @@ pub async fn password_register_finish(
     let record = ServerRegistration::<Suite>::finish(upload)
         .serialize()
         .to_vec();
-    let user_handle = Uuid::from_bytes(random_bytes());
-    let session = create_account(
-        &app,
-        &pending.name,
-        user_handle,
-        &body.account,
-        WayIn::Password(record),
-        admitted,
-    )
-    .await?;
+    let session = create_account(&app, &pending.name, &body.account, &record, admitted).await?;
     remember_place(&app, peer, &headers, &session.name).await;
     Ok(Json(session))
 }
@@ -2365,8 +2089,8 @@ pub async fn password_change_start(
 }
 
 /// `POST /v1/account/password/change/finish`: puts a new password in place
-/// of the account's current one, which the request proves, or by a passkey
-/// or the recovery key's order, with the vault key wrapped under it, both or
+/// of the account's current one, which the request proves, or by the
+/// recovery key's order, with the vault key wrapped under it, both or
 /// neither. A session alone isn't enough, so
 /// whoever holds one can't take the account over. Every other session ends
 /// but those that showed they hold the key of a listed device: one that the
@@ -2393,11 +2117,10 @@ pub async fn password_change_finish(
         return Err(Failure::malformed());
     }
     let proof = signin::Proof {
-        password: body.passkey.is_none().then_some(signin::PasswordProof {
+        password: Some(signin::PasswordProof {
             ceremony: body.login_ceremony,
             finalization: body.finalization,
         }),
-        passkey: body.passkey,
         recovery: body.recovery,
     };
     let changed = async {
@@ -2579,8 +2302,7 @@ const NOTICES_LISTED: i64 = 20;
 pub struct AccountNotice {
     pub id: i64,
     /// `password`: it was changed. `sign-in`: someone signed in, or a
-    /// device was linked. `passkey-added`, `passkey-removed`: a passkey was.
-    /// An app leaves out a kind it doesn't know.
+    /// device was linked. An app leaves out a kind it doesn't know.
     pub kind: String,
     /// The device that did it, as its sign-in named itself: a claim, which
     /// nothing proved.
@@ -3332,7 +3054,7 @@ async fn check_move(
         return Err(Failure::new(
             StatusCode::FORBIDDEN,
             ErrorCode::NotPermitted,
-            "Moving your account needs your password, a passkey or your recovery key. Update the app, then move it again.",
+            "Moving your account needs your password or your recovery key. Update the app, then move it again.",
         ));
     }
     Ok(())
@@ -3490,7 +3212,7 @@ pub async fn remove_device(
 /// Devices of an account, by their public keys (unpadded base64url).
 #[derive(Deserialize, Serialize, Debug)]
 pub struct AccountDevices {
-    /// Those that came in by a passkey, a password or a link, and whose
+    /// Those that came in by a password, the recovery key or a link, and whose
     /// sign-in holds or that keep a remote-wipe share here and weren't
     /// signed out. The identity key alone makes a device neither, though it
     /// can list any.
@@ -3895,13 +3617,13 @@ pub async fn vault_put(
 ) -> Result<Response, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let item = check_item(&item)?;
-    // Set with the password or passkey they open with, and only with proof
-    // of who does: a session alone may not change them.
-    if item == "wrap/password" || item.starts_with("wrap/passkey/") {
+    // Set with the password it opens with, and only with proof of who does:
+    // a session alone may not change it.
+    if item == "wrap/password" {
         return Err(Failure::new(
             StatusCode::FORBIDDEN,
             ErrorCode::NotPermitted,
-            "That changes only with the password or passkey it belongs to.",
+            "That changes only with the password it belongs to.",
         ));
     }
     let ciphertext = decode_b64(&body.ciphertext)?;
@@ -4241,51 +3963,31 @@ pub async fn identity_put(
 
 // -- Changing keys -----------------------------------------------------------
 
-/// Starts a key change: the new passkey's creation options when
-/// `display_name` is given, and OPAQUE's registration response when
-/// `password_request` is. At least one is needed, since the change
-/// replaces every way into the account with these.
-#[derive(Deserialize, Serialize, Debug, Default)]
+/// Starts a key change with OPAQUE's registration request for the new
+/// password, since the change replaces the way into the account.
+#[derive(Deserialize, Serialize, Debug)]
 pub struct RotateStart {
-    #[serde(default)]
-    pub display_name: Option<String>,
-    #[serde(default)]
-    pub password_request: Option<String>,
+    pub password_request: String,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
 pub struct RotateStarted {
     pub ceremony: String,
-    #[serde(default)]
-    pub passkey: Option<CreationChallengeResponse>,
-    #[serde(default)]
-    pub password_response: Option<String>,
+    pub password_response: String,
 }
 
 /// Finishes a key change. `statement` is the `RotationStatement` signed
 /// by the account's recovery key, `document` the new identity's first
 /// document (listing only the device making the change), and `vault` every
 /// vault item again, under the new vault key: it replaces the whole vault.
-/// The credentials are those the start asked for, each one present exactly
-/// when it was asked for.
+/// `upload` ends the new password's registration.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct RotateFinish {
     pub ceremony: String,
-    #[serde(default)]
-    pub credential: Option<RegisterPublicKeyCredential>,
-    #[serde(default)]
-    pub upload: Option<String>,
+    pub upload: String,
     pub statement: String,
     pub document: String,
     pub vault: Vec<VaultWrite>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct PendingRotation {
-    name: String,
-    user_handle: Uuid,
-    passkey: Option<PasskeyRegistration>,
-    password: bool,
 }
 
 /// The largest key-change request: the whole vault travels in it.
@@ -4300,45 +4002,15 @@ pub async fn rotate_start(
 ) -> Result<Json<RotateStarted>, Failure> {
     limit(&app, peer, &headers)?;
     let name = signed_in(&app.pool, &headers).await?;
-    if body.display_name.is_none() && body.password_request.is_none() {
-        return Err(Failure::bad_request(
-            "Make a new passkey or a new password to change keys.",
-        ));
-    }
-    // A new user handle, so the old passkeys name no account here even
-    // where a provider still offers them.
-    let user_handle = Uuid::from_bytes(random_bytes());
-    let mut options = None;
-    let mut state = None;
-    if let Some(display_name) = &body.display_name {
-        let (started, registration) =
-            start_discoverable_registration(&app, user_handle, &name, display_name)?;
-        options = Some(started);
-        state = Some(registration);
-    }
-    let password_response = match &body.password_request {
-        Some(request) => {
-            let request = RegistrationRequest::<Suite>::deserialize(&decode_b64(request)?)
-                .map_err(|_| Failure::malformed())?;
-            let started =
-                ServerRegistration::<Suite>::start(&app.accounts.opaque, request, name.as_bytes())
-                    .map_err(|_| Failure::malformed())?;
-            Some(B64.encode(started.message.serialize()))
-        }
-        None => None,
-    };
-    let pending = PendingRotation {
-        name: name.clone(),
-        user_handle,
-        passkey: state,
-        password: password_response.is_some(),
-    };
-    let pending = serde_json::to_vec(&pending).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let ceremony = put_ceremony(&app.pool, "rotate", Some(&name), &pending).await?;
+    let request = RegistrationRequest::<Suite>::deserialize(&decode_b64(&body.password_request)?)
+        .map_err(|_| Failure::malformed())?;
+    let started =
+        ServerRegistration::<Suite>::start(&app.accounts.opaque, request, name.as_bytes())
+            .map_err(|_| Failure::malformed())?;
+    let ceremony = put_ceremony(&app.pool, "rotate", Some(&name), &[]).await?;
     Ok(Json(RotateStarted {
         ceremony,
-        passkey: options,
-        password_response,
+        password_response: B64.encode(started.message.serialize()),
     }))
 }
 
@@ -4376,9 +4048,9 @@ fn not_recovery_key() -> Failure {
 
 /// `POST /v1/account/rotate/finish` (session required, by the account that
 /// started the ceremony). In one transaction: stores the new identity's
-/// document and moves the account to it, replaces every passkey and the
-/// password with the new credentials, replaces the vault, and deletes
-/// every other session. The asking session stays, naming the new device.
+/// document and moves the account to it, replaces the password and the
+/// vault, and deletes every other session. The asking session stays, naming
+/// the new device.
 pub async fn rotate_finish(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -4391,7 +4063,7 @@ pub async fn rotate_finish(
     let presented =
         Signed::decode(decode_b64(&body.document)?.as_slice()).map_err(|_| Failure::malformed())?;
     let items = parse_vault(&body.vault)?;
-    let (owner, state) = take_ceremony(&app.pool, "rotate", &body.ceremony).await?;
+    let (owner, _) = take_ceremony(&app.pool, "rotate", &body.ceremony).await?;
     if owner.as_deref() != Some(name.as_str()) {
         return Err(Failure::new(
             StatusCode::BAD_REQUEST,
@@ -4399,39 +4071,9 @@ pub async fn rotate_finish(
             "This sign-in took too long. Start again.",
         ));
     }
-    let pending: PendingRotation =
-        serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let passkey = match (&pending.passkey, &body.credential) {
-        (Some(state), Some(credential)) => Some(
-            app.accounts
-                .webauthn
-                .finish_passkey_registration(credential, state)
-                .map_err(|_| Failure::sign_in_failed())?,
-        ),
-        (None, None) => None,
-        _ => {
-            return Err(Failure::bad_request(
-                "Send the credentials the change began with.",
-            ));
-        }
-    };
-    let record = match (pending.password, &body.upload) {
-        (true, Some(upload)) => {
-            let upload = RegistrationUpload::<Suite>::deserialize(&decode_b64(upload)?)
-                .map_err(|_| Failure::malformed())?;
-            Some(
-                ServerRegistration::<Suite>::finish(upload)
-                    .serialize()
-                    .to_vec(),
-            )
-        }
-        (false, None) => None,
-        _ => {
-            return Err(Failure::bad_request(
-                "Send the credentials the change began with.",
-            ));
-        }
-    };
+    let upload = RegistrationUpload::<Suite>::deserialize(&decode_b64(&body.upload)?)
+        .map_err(|_| Failure::malformed())?;
+    let record = ServerRegistration::<Suite>::finish(upload).serialize();
 
     let mut tx = app.pool.begin().await?;
     lock_account(&mut tx, &name, &headers).await?;
@@ -4491,13 +4133,12 @@ pub async fn rotate_finish(
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "UPDATE home_accounts SET identity_key = $2, user_handle = $3, opaque_record = $4
+        "UPDATE home_accounts SET identity_key = $2, opaque_record = $3
          WHERE name = $1",
     )
     .bind(&name)
     .bind(document.identity_key.as_bytes().as_slice())
-    .bind(pending.user_handle.as_bytes().as_slice())
-    .bind(record)
+    .bind(record.as_slice())
     .execute(&mut *tx)
     .await?;
     // New keys answer whatever was done with the old ones.
@@ -4505,13 +4146,6 @@ pub async fn rotate_finish(
         .bind(&name)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM passkeys WHERE name = $1")
-        .bind(&name)
-        .execute(&mut *tx)
-        .await?;
-    if let Some(passkey) = &passkey {
-        insert_passkey(&mut tx, &name, passkey).await?;
-    }
     sqlx::query("DELETE FROM vault_items WHERE name = $1")
         .bind(&name)
         .execute(&mut *tx)
@@ -4526,7 +4160,7 @@ pub async fn rotate_finish(
         .execute(&mut *tx)
         .await?;
     }
-    // Sign-ins and key changes under way began with the old credentials.
+    // Sign-ins and key changes under way began with the old password.
     sqlx::query("DELETE FROM ceremonies WHERE name = $1")
         .bind(&name)
         .execute(&mut *tx)

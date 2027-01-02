@@ -33,7 +33,7 @@ import type { InitReply, Opened } from "./shared/protocol";
 import { route, forgetLink } from "./entry/route";
 import { SignedOut } from "./entry/SignedOut";
 import { triedAgain, noteReload, saidStays, sayStays } from "./entry/reload";
-import { SignIn, PasskeyFor } from "./entry/SignInForms";
+import { SignIn } from "./entry/SignInForms";
 import { type LockedInfo, PuttingBack, KeyStoreSlow, Unlock } from "./entry/Unlock";
 import { Unread, CopyInTheWay, CopyLeft, Lost } from "./entry/Damaged";
 import { Onboarding, MoveHere } from "./entry/Onboarding";
@@ -98,8 +98,6 @@ export function App() {
   // whether the person went on to the app with it all the same.
   const [before, setBefore] = useState<boolean | null>(null);
   const [oldKept, setOldKept] = useState(false);
-  /// The link opened here is an app's, to be signed in with a passkey.
-  const [forApp, setForApp] = useState(!inApp && openedAt.searchParams.get("by") === "passkey");
   const keyStoreSlow = useKeyStoreSlow();
   useNotifications(client, screen?.notify);
   useOpenedFor(client, screen);
@@ -185,7 +183,7 @@ export function App() {
             <Leaving />
             {copyLeft && !stays && <CopyLeft />}
             <p className="muted">
-              To use your account here again, sign in with your new {inApp ? "password and account code, or from a signed-in device" : "passkey, or password and account code"}. Your
+              To use your account here again, sign in with your new password and account code, or from a signed-in device. Your
               communities, friends and conversations come back. Messages that were only on this device can't be brought back.
             </p>
           </>
@@ -293,7 +291,7 @@ export function App() {
             <p className="muted">
               {full ? "If you can't free that much" : "If that doesn't help"}, you can open it as it is.{" "}
               {!full && !inPhoneApp && `${APP} keeps a copy first if it can. `}What is stored here may then be deleted, with every
-              message that is only on this device. You'd then need your password, passkey or recovery key to sign in again.
+              message that is only on this device. You'd then need your password and account code, or your recovery key, to sign in again.
             </p>
             <button type="button" className="link" onClick={() => void openAnyway().then(() => location.reload())}>
               Open it as it is
@@ -405,15 +403,6 @@ export function App() {
       />
     );
   }
-  if (here.page === "link" && forApp) {
-    return (
-      <SignedOut>
-        <Logo />
-        <h1>Sign in the app with your passkey</h1>
-        <PasskeyFor link={here.link} onBack={() => setForApp(false)} />
-      </SignedOut>
-    );
-  }
   if (here.page === "link") {
     return (
       <SignedOut>
@@ -427,11 +416,6 @@ export function App() {
           If your account is on another server, this link can't add to it: on the new device, open Moose at that server's
           address, and choose "Use a signed-in device" there.
         </p>
-        {!inApp && (
-          <button type="button" className="primary" onClick={() => setForApp(true)}>
-            Sign in the app with your passkey
-          </button>
-        )}
         <button
           className="link"
           onClick={() => {

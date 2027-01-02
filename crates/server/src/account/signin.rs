@@ -1,7 +1,7 @@
 //! What a sign-in alone, which someone may have copied, can't have done: a
 //! device's fresh signature renews its own sign-in or asks for a new
-//! password, and a way in (the password, a passkey or the recovery key)
-//! stands behind a move and a change of passkeys.
+//! password, and a way in (the password or the recovery key) stands behind a
+//! move.
 
 use std::time::Duration;
 
@@ -22,8 +22,6 @@ const SETTLED_DAYS: i32 = 30;
 /// this long times `MISSED` went by since.
 pub const ALIVE_EVERY: Duration = Duration::from_secs(60);
 const MISSED: u32 = 3;
-/// Far more than anyone's devices and password managers.
-const MAX_PASSKEYS: i64 = 20;
 
 /// The challenge a device signs an order over.
 #[derive(Deserialize, Serialize, Debug)]
@@ -226,8 +224,6 @@ fn refused(failure: Failure) -> Failure {
 pub struct Proof {
     #[serde(default)]
     pub password: Option<PasswordProof>,
-    #[serde(default)]
-    pub passkey: Option<PasskeyProof>,
     /// The recovery key's order for exactly this
     /// (`moose_identity::account::RecoveryOrder`), unpadded base64url.
     #[serde(default)]
@@ -241,17 +237,9 @@ pub struct PasswordProof {
     pub finalization: String,
 }
 
-/// As a passkey sign-in ends.
-#[derive(Deserialize, Serialize, Debug, Clone)]
-pub struct PasskeyProof {
-    pub ceremony: String,
-    pub credential: PublicKeyCredential,
-}
-
 /// A `Proof` whose ceremony is spent.
 pub(super) enum Shown {
     Password { record: Vec<u8> },
-    Passkey(Box<(PublicKeyCredential, DiscoverableAuthentication)>),
     Recovery(String),
 }
 
@@ -260,19 +248,13 @@ impl Proof {
         if let Some(signature) = &self.recovery {
             return Ok(Shown::Recovery(signature.clone()));
         }
-        if let Some(proof) = &self.password {
-            let (of, state) = take_ceremony(&app.pool, "password-login", &proof.ceremony).await?;
-            if of.as_deref() != Some(name) {
-                return Err(Failure::malformed());
-            }
-            let record = password_proved(&state, &proof.finalization)?.to_vec();
-            return Ok(Shown::Password { record });
+        let proof = self.password.as_ref().ok_or_else(Failure::malformed)?;
+        let (of, state) = take_ceremony(&app.pool, "password-login", &proof.ceremony).await?;
+        if of.as_deref() != Some(name) {
+            return Err(Failure::malformed());
         }
-        let proof = self.passkey.as_ref().ok_or_else(Failure::malformed)?;
-        let (_, state) = take_ceremony(&app.pool, "passkey-login", &proof.ceremony).await?;
-        let state =
-            serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-        Ok(Shown::Passkey(Box::new((proof.credential.clone(), state))))
+        let record = password_proved(&state, &proof.finalization)?.to_vec();
+        Ok(Shown::Password { record })
     }
 }
 
@@ -286,9 +268,9 @@ impl Shown {
         order: RecoveryOrder<'_>,
         session: &[u8],
     ) -> Result<(), Failure> {
-        let (credential, state) = match self {
+        match self {
             Self::Recovery(signature) => {
-                return check_order(app, conn, name, order, &signature, session).await;
+                check_order(app, conn, name, order, &signature, session).await
             }
             Self::Password { record } => {
                 let current: Option<Vec<u8>> =
@@ -296,43 +278,12 @@ impl Shown {
                         .bind(name)
                         .fetch_one(conn)
                         .await?;
-                return match current {
+                match current {
                     Some(r) if Sha256::digest(&r).as_slice() == record => Ok(()),
                     _ => Err(Failure::sign_in_failed()),
-                };
+                }
             }
-            Self::Passkey(both) => *both,
-        };
-        let webauthn = &app.accounts.webauthn;
-        let (user_handle, id) = webauthn
-            .identify_discoverable_authentication(&credential)
-            .map_err(|_| Failure::sign_in_failed())?;
-        let stored: Option<serde_json::Value> = sqlx::query_scalar(
-            "SELECT p.passkey FROM passkeys p JOIN home_accounts a USING (name)
-             WHERE p.credential_id = $1 AND a.user_handle = $2 AND a.name = $3",
-        )
-        .bind(id)
-        .bind(user_handle.as_bytes().as_slice())
-        .bind(name)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let mut passkey: Passkey =
-            serde_json::from_value(stored.ok_or_else(Failure::sign_in_failed)?)
-                .map_err(|e| ServerError::Corrupt(e.to_string()))?;
-        let result = webauthn
-            .finish_discoverable_authentication_v2(&credential, state, &passkey)
-            .map_err(|_| Failure::sign_in_failed())?;
-        if passkey.update_credential(&result) == Some(true) {
-            sqlx::query("UPDATE passkeys SET passkey = $2 WHERE credential_id = $1")
-                .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
-                .bind(
-                    serde_json::to_value(&passkey)
-                        .map_err(|e| ServerError::Corrupt(e.to_string()))?,
-                )
-                .execute(conn)
-                .await?;
         }
-        Ok(())
     }
 }
 
@@ -992,234 +943,4 @@ async fn note(
     .execute(conn)
     .await?;
     Ok(())
-}
-
-// -- Passkeys of an account ----------------------------------------------------
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct OwnPasskeys {
-    pub passkeys: Vec<OwnPasskey>,
-    /// Whether the account has a password too.
-    pub password: bool,
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct OwnPasskey {
-    /// The credential's id, unpadded base64url.
-    pub id: String,
-    /// Seconds since 1970.
-    pub created: i64,
-}
-
-/// `GET /v1/account/passkeys`: the account's passkeys, the oldest first.
-pub async fn passkeys(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-) -> Result<Json<OwnPasskeys>, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT credential_id, extract(epoch FROM created_at)::bigint FROM passkeys
-         WHERE name = $1 ORDER BY created_at, credential_id",
-    )
-    .bind(&name)
-    .fetch_all(&app.pool)
-    .await?;
-    let password: bool =
-        sqlx::query_scalar("SELECT opaque_record IS NOT NULL FROM home_accounts WHERE name = $1")
-            .bind(&name)
-            .fetch_one(&app.pool)
-            .await?;
-    let passkeys = rows
-        .into_iter()
-        .map(|(id, created)| OwnPasskey {
-            id: B64.encode(id),
-            created,
-        })
-        .collect();
-    Ok(Json(OwnPasskeys { passkeys, password }))
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct PasskeyAddStart {
-    pub display_name: String,
-}
-
-/// `POST /v1/account/passkeys/start`: the options for one more passkey.
-pub async fn passkey_add_start(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<PasskeyAddStart>,
-) -> Result<Json<PasskeyRegisterStarted>, Failure> {
-    limit(&app, peer, &headers)?;
-    let name = signed_in(&app.pool, &headers).await?;
-    let handle: Vec<u8> =
-        sqlx::query_scalar("SELECT user_handle FROM home_accounts WHERE name = $1")
-            .bind(&name)
-            .fetch_one(&app.pool)
-            .await?;
-    let handle =
-        Uuid::from_slice(&handle).map_err(|e| ServerError::Corrupt(format!("user handle: {e}")))?;
-    let (options, state) =
-        start_discoverable_registration(&app, handle, &name, &body.display_name)?;
-    let state = serde_json::to_vec(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let ceremony = put_ceremony(&app.pool, "passkey-add", Some(&name), &state).await?;
-    Ok(Json(PasskeyRegisterStarted { ceremony, options }))
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct PasskeyAddFinish {
-    /// Of `passkeys/start`.
-    pub adding: String,
-    pub credential: RegisterPublicKeyCredential,
-    /// The vault key wrapped under it: the vault's item for this passkey.
-    pub wrapped: String,
-    pub proof: Proof,
-    #[serde(flatten)]
-    pub ordered: Ordered,
-}
-
-/// The vault's item with the vault key wrapped under the passkey `id`.
-fn wrap_item(id: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut item = String::from("wrap/passkey/");
-    for byte in &Sha256::digest(id)[..16] {
-        write!(item, "{byte:02x}").expect("writing to a string");
-    }
-    item
-}
-
-/// `POST /v1/account/passkeys/finish`: the new passkey signs in from now on.
-/// By a device of the account and a way in there is already.
-pub async fn passkey_add_finish(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<PasskeyAddFinish>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let session = bearer_hash(&headers)?;
-    let wrapped = decode_b64(&body.wrapped)?;
-    if wrapped.is_empty() || wrapped.len() > MAX_WRAPPED_KEY_BYTES {
-        return Err(Failure::malformed());
-    }
-    let (of, state) = take_ceremony(&app.pool, "passkey-add", &body.adding).await?;
-    if of.as_ref() != Some(&name) {
-        return Err(Failure::malformed());
-    }
-    let state: PasskeyRegistration =
-        serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let passkey = app
-        .accounts
-        .webauthn
-        .finish_passkey_registration(&body.credential, &state)
-        .map_err(|_| Failure::bad_request("The new passkey didn't work. Try again."))?;
-    let id = AsRef::<[u8]>::as_ref(passkey.cred_id()).to_vec();
-    let answer = body.ordered.take(&app).await?;
-    guessed(&app, peer, &headers, &name, &body.proof, async {
-        let shown = body.proof.take(&app, &name).await?;
-        let mut tx = app.pool.begin().await?;
-        lock_account(&mut tx, &name, &headers).await?;
-        none_waits(&mut tx, &name, "add the passkey").await?;
-        let order = DeviceOrder::AddPasskey(&id);
-        let device = answer
-            .by_asking(&app, &mut tx, &name, &headers, order)
-            .await?;
-        let order = RecoveryOrder::AddPasskey(&id);
-        shown.check(&app, &mut tx, &name, order, &session).await?;
-        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM passkeys WHERE name = $1")
-            .bind(&name)
-            .fetch_one(&mut *tx)
-            .await?;
-        if kept >= MAX_PASSKEYS {
-            return Err(Failure::new(
-                StatusCode::CONFLICT,
-                ErrorCode::NotPermitted,
-                "Your account has 20 passkeys, the most it can. Remove one you don't use first.",
-            ));
-        }
-        insert_passkey(&mut tx, &name, &passkey).await?;
-        sqlx::query(
-            "INSERT INTO vault_items (name, item, ciphertext, version) VALUES ($1, $2, $3, 1)
-             ON CONFLICT (name, item) DO UPDATE SET ciphertext = $3, version = vault_items.version + 1",
-        )
-        .bind(&name)
-        .bind(wrap_item(&id))
-        .bind(&wrapped)
-        .execute(&mut *tx)
-        .await?;
-        note(&mut tx, &name, "passkey-added", &session, Some(&device)).await?;
-        commit_telling(&app, tx, &name, Kind::Account, &session).await?;
-        Ok(())
-    })
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct PasskeyRemoval {
-    pub id: String,
-    pub proof: Proof,
-    #[serde(flatten)]
-    pub ordered: Ordered,
-}
-
-/// `POST /v1/account/passkeys/remove`: that passkey signs in no more. The
-/// account keeps a passkey or a password.
-pub async fn passkey_remove(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<PasskeyRemoval>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let session = bearer_hash(&headers)?;
-    let id = decode_b64(&body.id)?;
-    let answer = body.ordered.take(&app).await?;
-    guessed(&app, peer, &headers, &name, &body.proof, async {
-        let shown = body.proof.take(&app, &name).await?;
-        let mut tx = app.pool.begin().await?;
-        lock_account(&mut tx, &name, &headers).await?;
-        none_waits(&mut tx, &name, "remove the passkey").await?;
-        let order = DeviceOrder::RemovePasskey(&id);
-        let device = answer
-            .by_asking(&app, &mut tx, &name, &headers, order)
-            .await?;
-        let order = RecoveryOrder::RemovePasskey(&id);
-        shown.check(&app, &mut tx, &name, order, &session).await?;
-        let another: bool = sqlx::query_scalar(
-            "SELECT opaque_record IS NOT NULL OR EXISTS (
-                 SELECT 1 FROM passkeys p WHERE p.name = a.name AND p.credential_id <> $2)
-             FROM home_accounts a WHERE name = $1",
-        )
-        .bind(&name)
-        .bind(&id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !another {
-            return Err(Failure::new(
-                StatusCode::CONFLICT,
-                ErrorCode::NotPermitted,
-                "This is your only way to sign in. Set a password or add another passkey first.",
-            ));
-        }
-        let gone = sqlx::query("DELETE FROM passkeys WHERE name = $1 AND credential_id = $2")
-            .bind(&name)
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        if gone > 0 {
-            sqlx::query("DELETE FROM vault_items WHERE name = $1 AND item = $2")
-                .bind(&name)
-                .bind(wrap_item(&id))
-                .execute(&mut *tx)
-                .await?;
-            note(&mut tx, &name, "passkey-removed", &session, Some(&device)).await?;
-        }
-        commit_telling(&app, tx, &name, Kind::Account, &session).await?;
-        Ok(())
-    })
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
 }
