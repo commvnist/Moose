@@ -22,10 +22,11 @@
 //!   was cut off and keeps the server as its owner wants it.
 //! - [`settings`], [`change`], [`private`], [`update`]: the owner's `.env`, and
 //!   the commands that change the server.
+//! - [`restore`], [`rollback`], [`export`]: going back to a backup or to the
+//!   version before, and going on with the server on another machine.
 //! - [`words`], [`output`], [`log`]: what a person types, and what they are told.
 //!
-//! Still to come, each as a module of its own: `restore` and `export`, `told`
-//! and `doctor`.
+//! Still to come, each as a module of its own: `told` and `doctor`.
 //!
 //! Rules for all of it: no shell starts a program, only a list of arguments; no
 //! secret is in an argument, in the log or in a [`fault::Fault`]; a file with a
@@ -38,6 +39,7 @@ pub mod backup;
 pub mod change;
 pub mod commands;
 pub mod copies;
+pub mod export;
 pub mod fault;
 pub mod keep;
 pub mod key;
@@ -48,6 +50,8 @@ pub mod pipe;
 pub mod places;
 pub mod private;
 pub mod release;
+pub mod restore;
+pub mod rollback;
 pub mod run;
 pub mod sets;
 pub mod settings;

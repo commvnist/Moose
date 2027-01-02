@@ -8,6 +8,8 @@
 //!   .env          what its owner wrote, and what the program adds
 //!   image         the image's name, which always means the same one
 //!   version       0.19.0
+//!   back-to       only where its release says so: the lowest version whose
+//!                 server can use its database
 //!   env.before    only where .env is another: what it was before this set
 //! ```
 //!
@@ -39,6 +41,7 @@ const ENV: &str = ".env";
 const IMAGE: &str = "image";
 const VERSION: &str = "version";
 const BEFORE: &str = "env.before";
+const BACK_TO: &str = "back-to";
 
 const SET_IMAGE: &str = "moose-set:";
 const BUILD_IMAGE: &str = "moose-build:";
@@ -88,6 +91,8 @@ pub struct New<'a> {
     pub env_before: &'a str,
     pub image: &'a str,
     pub version: Version,
+    /// See [`back_to`].
+    pub back_to: Option<Version>,
 }
 
 /// Makes a set. It is on the disk after this, and names no one else's number.
@@ -130,6 +135,10 @@ pub fn make(machine: &Machine, state: &State, new: &New) -> Done<SetNumber> {
         let before = new.env_before.as_bytes();
         machine.write_new(&folder.join(BEFORE), before, Access::SECRET)?;
     }
+    if let Some(back_to) = new.back_to {
+        let text = format!("{back_to}\n");
+        machine.write_new(&folder.join(BACK_TO), text.as_bytes(), Access::SECRET)?;
+    }
     files.flush(&folder)?;
     files.flush(&machine.places.sets())?;
     machine
@@ -150,6 +159,18 @@ pub fn version(machine: &Machine, set: SetNumber) -> Done<Version> {
 }
 pub fn image(machine: &Machine, set: SetNumber) -> Done<String> {
     line(machine, set, IMAGE)
+}
+/// The lowest version that can go on with the database this set leaves. None:
+/// its release names none.
+pub fn back_to(machine: &Machine, set: SetNumber) -> Done<Option<Version>> {
+    let path = machine.places.set(set).join(BACK_TO);
+    match machine.files.look(&path)? {
+        Some(_) => line(machine, set, BACK_TO)?
+            .parse()
+            .map(Some)
+            .map_err(Fault::damaged),
+        None => Ok(None),
+    }
 }
 /// A set's whole `.env`.
 pub fn env(machine: &Machine, set: SetNumber) -> Done<Secret> {

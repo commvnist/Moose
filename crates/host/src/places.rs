@@ -106,6 +106,10 @@ impl Places {
     pub fn pool(&self) -> PathBuf {
         self.at("backups/files")
     }
+    /// Where what `export` wrote is unpacked, until it is restored.
+    pub fn import(&self) -> PathBuf {
+        self.at("import")
+    }
     /// The public half of the key for backups, and what seals them.
     pub fn backup_key(&self) -> PathBuf {
         self.at("host/backup-key")

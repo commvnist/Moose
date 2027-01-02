@@ -12,7 +12,8 @@
 //! | `opened` | *It is well, and people are let in* | on, or back if it isn't well |
 //! | `stays` | One write: it is the good one | on |
 //!
-//! *Only with another version.* A new version may change the database as it
+//! *Only with another version, and for a restore, which has loaded its database
+//! instead of copying one.* A new version may change the database as it
 //! starts, and the old one can't read that. So the new one starts on a copy,
 //! while nobody is let in: going back finds the database as the old one left it.
 //! Once people were let in, what they wrote is in the new one, and it is left
@@ -29,13 +30,15 @@ use crate::{
     release,
     run::{self, Https},
     sets, settings,
-    state::{Change, SetNumber, State, Step, Store, Swap, Tries, Wanted, What, locks::Lock},
+    state::{Change, Hold, SetNumber, State, Step, Store, Swap, Tries, Wanted, What, locks::Lock},
 };
 
 /// How long HTTPS may take to come back, in seconds.
 pub const HTTPS: u64 = 120;
 /// Stays free beside a copy of the database.
 const SPARE: u64 = 1 << 30;
+/// See there.
+const COPIED: &str = include_str!("copied.sql");
 
 /// A change that is prepared: its set is made and its images are there.
 pub struct Plan {
@@ -45,6 +48,14 @@ pub struct Plan {
     pub databases: Option<Swap>,
     /// `.env` as it was read for this set, and as it is to be.
     pub env: Option<(Secret, Secret)>,
+    /// It answered over HTTPS before whoever made this plan stopped it.
+    pub answered: bool,
+}
+
+/// Whether the new set goes on with a copy of the database. A restore brings
+/// its own.
+fn copies(what: What) -> bool {
+    matches!(what, What::Update | What::Rollback)
 }
 
 /// How a change ended.
@@ -77,7 +88,7 @@ pub fn has_room(machine: &Machine) -> Done {
     Err(Fault::new(
         Kind::Full,
         format!(
-            "The disk is nearly full: an update copies the database first, which takes {} MB and has to leave 1 GB free, and {} MB are",
+            "The disk is nearly full: a change of version copies the database first, which takes {} MB and has to leave 1 GB free, and {} MB are",
             needs.div_ceil(1_000_000),
             free / 1_000_000
         ),
@@ -154,6 +165,7 @@ fn forward(machine: &Machine, store: &mut Store, plan: &Plan) -> Done {
     }
     let from = store.state().current;
     let https = match from {
+        Some(_) if plan.answered => true,
         Some(from) => {
             let settings = settings_in(&sets::env(machine, from)?);
             run::https(machine, &settings)? != Https::No
@@ -164,7 +176,7 @@ fn forward(machine: &Machine, store: &mut Store, plan: &Plan) -> Done {
         // No change is open, so nobody needs one that is still called so. Later
         // it would be taken for the one to go back to.
         machine.databases.remove(&swap.before)?;
-        if plan.what == What::Update {
+        if copies(plan.what) {
             machine.databases.remove(&swap.beside)?;
         }
     }
@@ -187,8 +199,9 @@ fn forward(machine: &Machine, store: &mut Store, plan: &Plan) -> Done {
         step(store, Step::Stopped)?;
         run::stop(machine, false)?;
         asked()?;
-        if plan.what == What::Update {
+        if copies(plan.what) {
             machine.databases.copy(DATABASE, &swap.beside)?;
+            machine.databases.ask(&swap.beside, COPIED)?;
             asked()?;
         }
         step(store, Step::Swapped)?;
@@ -241,8 +254,15 @@ fn stays(machine: &Machine, store: &mut Store, change: &Change) -> Done {
         None => None,
     };
     store.write(|s| {
-        if let Some((good, _)) = before.filter(|(_, before)| *before != version) {
+        if let Some((good, left)) = before.filter(|(_, before)| *before != version) {
             s.before = Some(good);
+            // Its owner went back on purpose: no night undoes that.
+            if matches!(change.what, What::Rollback | What::Restore) && version < left {
+                s.held = Some(Hold {
+                    since: change.began,
+                    from: left,
+                });
+            }
         }
         (s.current, s.good) = (Some(change.to), Some(change.to));
         if matches!(change.what, What::Install | What::Update) {
@@ -360,6 +380,11 @@ fn finish(machine: &Machine, store: &mut Store) -> Done {
 /// Back to the set before, in an order in which the old server never finds
 /// another's database, and no two run at once.
 fn go_back(machine: &Machine, store: &mut Store, broke: Option<&Fault>) -> Done {
+    if open(store)?.step == Step::Opened {
+        // Whoever finds it half way back goes on back, and doesn't wait for the
+        // new one any more: its database may have changed names already.
+        step(store, Step::Started)?;
+    }
     let change = open(store)?;
     let places = &machine.places;
     let Some(from) = change.from else {
