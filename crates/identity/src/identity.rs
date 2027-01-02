@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::address::{Address, Host};
+use crate::secrets::{Secret, Secrets};
 use moose_crypto::keys::{KeyError, PublicKey, Purpose, SigningKey};
 
 pub use held::{Compared, Held, compare};
@@ -312,11 +313,10 @@ const MAX_LABEL: usize = 24;
 /// [`Details`] before sealing: a time, a length and the padded name.
 const DETAILS: usize = 8 + 1 + MAX_LABEL;
 
-/// The key that seals [`Details`]: each of the account's devices has the
-/// identity key's seed.
-fn details_key(identity: &SigningKey) -> Zeroizing<[u8; 32]> {
+/// The key that seals [`Details`], from the account secret.
+fn details_key(secret: &Secret) -> Zeroizing<[u8; 32]> {
     let mut key = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(None, identity.to_seed().as_ref())
+    Hkdf::<Sha256>::new(None, secret.as_bytes())
         .expand(b"moose.v1 device-details", key.as_mut())
         .expect("32 bytes is a valid HKDF length");
     key
@@ -327,7 +327,7 @@ fn details_of(device: &PublicKey) -> Vec<u8> {
     [b"moose.v1 device-details".as_slice(), device.as_bytes()].concat()
 }
 
-fn seal_details(identity: &SigningKey, device: &PublicKey, details: &Details) -> Vec<u8> {
+fn seal_details(secret: &Secret, device: &PublicKey, details: &Details) -> Vec<u8> {
     let mut end = details.label.len().min(MAX_LABEL);
     while !details.label.is_char_boundary(end) {
         end -= 1;
@@ -336,11 +336,13 @@ fn seal_details(identity: &SigningKey, device: &PublicKey, details: &Details) ->
     plain[..8].copy_from_slice(&details.issued_at.to_le_bytes());
     plain[8] = end as u8;
     plain[9..9 + end].copy_from_slice(&details.label.as_bytes()[..end]);
-    crate::account::seal(&details_key(identity), &details_of(device), &plain)
+    crate::account::seal(&details_key(secret), &details_of(device), &plain)
 }
 
-fn open_details(identity: &SigningKey, device: &PublicKey, sealed: &[u8]) -> Option<Details> {
-    let plain = crate::account::open(&details_key(identity), &details_of(device), sealed).ok()?;
+fn open_details(secrets: &Secrets, device: &PublicKey, sealed: &[u8]) -> Option<Details> {
+    let plain = secrets.all().find_map(|secret| {
+        crate::account::open(&details_key(secret), &details_of(device), sealed).ok()
+    })?;
     let (time, rest) = plain.split_first_chunk::<8>()?;
     let (length, label) = rest.split_first()?;
     Some(Details {
@@ -356,6 +358,7 @@ fn open_details(identity: &SigningKey, device: &PublicKey, sealed: &[u8]) -> Opt
 /// ([`crate::account::VaultKey::seal_start`]).
 pub fn issue_own_certificate(
     identity: &SigningKey,
+    secrets: &Secrets,
     device_key: PublicKey,
     label: &str,
     now: u64,
@@ -367,16 +370,16 @@ pub fn issue_own_certificate(
     };
     let start = DeviceStart {
         saved_lists,
-        details: Some(seal_details(identity, &device_key, &details)),
+        details: Some(seal_details(secrets.newest(), &device_key, &details)),
     };
     certify(identity, device_key, "", now - now % DAY, start)
 }
 
 /// What the certificates of `document`'s devices say to the account's own
-/// devices, which have `identity`: nothing for one up to 0.13, which says it
+/// devices, which have `secrets`: nothing for one up to 0.13, which says it
 /// to anyone, or one that can't be read.
 pub fn own_details(
-    identity: &SigningKey,
+    secrets: &Secrets,
     document: &Signed,
 ) -> Result<Vec<(PublicKey, Details)>, IdentityError> {
     let verified = verify_document(document)?;
@@ -387,7 +390,7 @@ pub fn own_details(
             let sealed = DeviceStart::decode(certificate.body.as_slice())
                 .ok()?
                 .details?;
-            let details = open_details(identity, &device.device_key, &sealed)?;
+            let details = open_details(secrets, &device.device_key, &sealed)?;
             Some((device.device_key, details))
         })
         .collect())
@@ -398,6 +401,7 @@ pub fn own_details(
 /// [`issue_own_certificate`] does; `None` where none does.
 pub fn hide_details(
     identity: &SigningKey,
+    secrets: &Secrets,
     current: &Signed,
 ) -> Result<Option<Signed>, IdentityError> {
     let verified = verify_document(current)?;
@@ -419,6 +423,7 @@ pub fn hide_details(
             let start = DeviceStart::decode(certificate.body.as_slice()).unwrap_or_default();
             *certificate = issue_own_certificate(
                 identity,
+                secrets,
                 device.device_key,
                 &device.label,
                 device.issued_at,

@@ -73,6 +73,7 @@ const OWNERS = {
   commit_senders: "delivery",
   deleted_sends: "delivery",
   device_locks: "account",
+  device_wraps: "account",
   doors: "account",
   file_sets: "media",
   failover_notices: "federation",
@@ -101,7 +102,6 @@ const OWNERS = {
   move_refusals: "federation",
   moves_allowed: "account",
   network_lists: "federation",
-  password_requests: "account",
   peer_contact: "federation",
   peers: "federation",
   profiles: "directory",
@@ -116,7 +116,6 @@ const OWNERS = {
   report_keys: "reports",
   reports: "reports",
   senders_forgotten: "delivery",
-  server_alive: "account",
   server_key: "federation",
   server_settings: "db",
   sign_in_places: "account",
@@ -202,7 +201,7 @@ const SHARED = {
   key_packages: {
     owner: "delivery",
     others: {
-      account: "operator deletion clears keys",
+      account: "operator deletion and devices that leave clear keys",
       community: "join and removal drop stale key packages",
       db: "startup drops old call packages",
     },
@@ -231,7 +230,7 @@ const SHARED = {
   },
   push_wakes: {
     owner: "notify",
-    others: { account: "operator deletion clears wakes" },
+    others: { account: "operator deletion and devices that leave clear wakes" },
   },
   reports: {
     owner: "reports",

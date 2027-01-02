@@ -427,11 +427,8 @@ async fn accept_over_stored(
         _ => None,
     };
     let mut tx = pool.begin().await.map_err(ServerError::from)?;
-    if account
-        && let Some(before) = &before
-        && !crate::account::signin::document_brought(&mut tx, before, &newest, by).await?
-    {
-        return Ok(Some((newest, None)));
+    if account && let Some(before) = &before {
+        crate::account::signin::document_brought(&mut tx, before, &newest, by).await?;
     }
     if !store(
         &mut *tx,

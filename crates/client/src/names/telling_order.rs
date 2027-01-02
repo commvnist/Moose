@@ -183,7 +183,11 @@ fn a_heard_key_takes_its_turn_in_the_groups_that_could_not_take_it() {
     let Four { mut r, x, y, .. } = four();
     let bob = SigningKey::generate();
     r.admit(&bob);
-    let (key, step) = moose_core::names::next_step(&bob, r.log(), &NamesKeys::default());
+    let (key, step) = moose_core::names::next_step(
+        Secrets::first(bob.to_seed()).newest(),
+        r.log(),
+        &NamesKeys::default(),
+    );
     let change = Change::SetNickname(pb::SetNickname {
         member: bob.public().to_vec(),
         nickname: "Bobby".into(),
@@ -295,7 +299,11 @@ fn a_heard_key_is_told_on_only_where_it_is_another_members_new_and_untold() {
     let mut r = Read::joined();
     let bob = SigningKey::generate();
     r.admit(&bob);
-    let (key, step) = moose_core::names::next_step(&bob, r.log(), &NamesKeys::default());
+    let (key, step) = moose_core::names::next_step(
+        Secrets::first(bob.to_seed()).newest(),
+        r.log(),
+        &NamesKeys::default(),
+    );
     let change = Change::SetNickname(pb::SetNickname {
         member: bob.public().to_vec(),
         nickname: "Bobby".into(),

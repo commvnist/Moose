@@ -39,7 +39,7 @@ const MAX_NAME: usize = 64;
 /// room that makes up for what the others are shorter by. The longest of all
 /// fit, so it is as much for everybody: a message's size doesn't tell which
 /// kind of member wrote it.
-pub const SENDER_BYTES: usize = 1128;
+pub const SENDER_BYTES: usize = 1132;
 
 const DEVICE_LABEL: &[u8] = b"moose.v1 member-device";
 const RECOVERY_LABEL: &[u8] = b"moose.v1 member-recovery";

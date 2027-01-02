@@ -2,7 +2,7 @@
 //! home keeps a share each locked device needs to open what it stores,
 //! and gives it only for one of the device's unlock proofs, for at most
 //! ten wrong proofs since the share was stored, and until a device that may
-//! erase this one removes it (`crate::account::remove_device`).
+//! erase this one removes it (`crate::account::renew`).
 
 use std::net::SocketAddr;
 use std::sync::Arc;

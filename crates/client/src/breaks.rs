@@ -2590,7 +2590,7 @@ fn a_text_nobody_can_open_costs_no_more_than_twice_what_is_sent_without() {
             w.run(hours * 3_600_000);
             assert_eq!(w.unread(), []);
             let (told, asked) = w.told_and_asked(0);
-            // What says who the sender is takes 1,128 bytes of each.
+            // What says who the sender is takes 1,132 bytes of each.
             let of_4_kib = |m: &pb::StoredMessage| m.envelope.len() < 4_300;
             let controls = |m: &&pb::StoredMessage| m.control;
             assert!(w.server.messages.iter().filter(controls).all(of_4_kib));

@@ -204,9 +204,9 @@ impl Engine {
     pub(super) fn found_change(&mut self, mut found: pb::Found) -> Change {
         let named = <core_names::KeyId>::try_from(found.names_key_id.as_slice())
             .ok()
-            .and_then(|id| core_names::recover(&self.keys.identity, &id));
+            .and_then(|id| core_names::recover(&self.keys.secrets, &id));
         let key = named.unwrap_or_else(|| {
-            let (key, id) = core_names::new_key(&self.keys.identity);
+            let (key, id) = core_names::new_key(self.keys.secrets.newest());
             found.names_key_id = id.to_vec();
             key
         });
@@ -429,6 +429,20 @@ impl Engine {
                 self.caught_up();
             }
         }
+        self.pump();
+    }
+
+    /// The account's `secrets` now, as one of its devices renewed them. Where
+    /// they make keys of names that this device lacked, it has these then.
+    pub fn set_secrets(&mut self, secrets: Secrets, now_ms: u64) {
+        self.set_time(now_ms);
+        if secrets.newest().number() <= self.keys.secrets.newest().number() {
+            return;
+        }
+        self.keys.secrets = secrets;
+        self.names.look_again();
+        self.learn_names_keys();
+        self.out.keep(Keep::State);
         self.pump();
     }
 

@@ -8,6 +8,7 @@
 //! files and before comparing.
 
 use moose_client::Engine;
+use moose_core::secrets::Secrets;
 use moose_proto::Message as _;
 use moose_proto::v1::ClientState;
 
@@ -20,10 +21,13 @@ fn state_saved_before_the_split_is_saved_back_the_same() {
         let name = file.file_name().into_string().unwrap();
         let (_, hub) = name.split_once('~').unwrap();
         let saved = std::fs::read(file.path()).unwrap();
+        // The account's secrets came after that commit.
+        let mut before = ClientState::decode(saved.as_slice()).unwrap();
+        before.secrets = Secrets::first([1; 32]).renewed().to_bytes().to_vec();
+        let saved = before.encode_to_vec();
         let engine = Engine::restore(&saved, hub).unwrap();
         let mut again = ClientState::decode(engine.snapshot().as_slice()).unwrap();
         again.store.sort_by(|a, b| a.key.cmp(&b.key));
-        let before = ClientState::decode(saved.as_slice()).unwrap();
         assert_eq!(again, before, "{name}");
         assert!(again.encode_to_vec() == saved, "{name}: other bytes");
         seen += 1;

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use common::*;
+use moose_core::secrets::Secrets;
 
 const STEPS_APART: i64 = 1 << 20;
 
@@ -152,6 +153,7 @@ macro_rules! version {
                 );
                 let document = document.encode_to_vec();
                 let keys = $client::Keys {
+                    secrets: Secrets::first(identity.to_seed()),
                     identity,
                     device,
                     document: $proto::Message::decode(&document[..]).unwrap(),

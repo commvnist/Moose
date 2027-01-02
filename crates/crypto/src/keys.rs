@@ -48,6 +48,7 @@ pub enum Purpose {
     DeviceConsent,
     WayProof,
     WayOrder,
+    VaultRenewed,
 }
 
 impl Purpose {
@@ -90,6 +91,7 @@ impl Purpose {
             Purpose::DeviceConsent => b"moose.v1 device-consent",
             Purpose::WayProof => b"moose.v1 way-proof",
             Purpose::WayOrder => b"moose.v1 way-order",
+            Purpose::VaultRenewed => b"moose.v1 vault-renewed",
         }
     }
 

@@ -132,6 +132,8 @@ message ClientState {
   // When this person's last text in a channel was stored, where slow mode may
   // still count it.
   repeated LastSent last_sent = 341;
+  // The account's secrets (`moose_identity::secrets`).
+  bytes secrets = 342;
 }
 
 message LastSent {
@@ -592,9 +594,12 @@ message QueuedText {
   // Its writer agreed that it goes signed in, though the log has no reason
   // for it.
   bool agreed_signed = 66;
+  // As SealedBody.secret, the same for every try; 0 until it is tried.
+  uint64 secret = 67;
 }
 
 message QueuedDeletion {
   uint64 id = 1;
   bytes message_ref = 2; // moose-core `message_ref`, 16 bytes
+  uint64 secret = 3; // as its SealedBody.secret; 0: not known
 }

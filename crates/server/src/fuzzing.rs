@@ -236,12 +236,12 @@ fn again<T: serde::Serialize + serde::de::DeserializeOwned>(body: &[u8]) -> Opti
 }
 
 bodies! {
-    account: PasswordRegisterStart, PasswordRegisterFinish, PasswordLoginStart, PasswordLoginFinish,
-        PasswordChangeStart, PasswordChangeFinish, RecoveryLoginStart, RecoveryLoginFinish,
-        AccountDeletion, NoticesSeen, InviteCode, SessionDevice, SessionProof, DeviceRemoval,
-        Move;
+    account: PasswordRegisterStart, PasswordRegisterFinish, PasswordLoginStart, PasswordLoginFinish;
+    renew: RenewStart, Renewal;
+    account: RecoveryLoginStart, RecoveryLoginFinish, AccountDeletion, NoticesSeen, InviteCode,
+        SessionDevice, SessionProof, Move;
     vault: VaultChange;
-    account: SessionRequest, IdentityPut, RotateStart, RotateFinish;
+    account: SessionRequest, IdentityPut;
     inbox: Contact, Settings;
     device_lock: LockPut, LockOpen;
     push: Wakes, WakesAnswer;

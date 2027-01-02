@@ -218,6 +218,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use moose_core::community::{BenchmarkLog, benchmark_log, sign_entry};
+    use moose_core::secrets::Secrets;
     use moose_e2ee::encryption::ReaderTracker;
     use moose_proto::v1::community_entry::Change;
 
@@ -230,6 +231,7 @@ mod tests {
     /// The keys, session and log of a member of a community of a few entries.
     fn member(built: &BenchmarkLog) -> (Keys, Session, Replay) {
         let keys = Keys {
+            secrets: Secrets::first(built.newcomer.to_seed()),
             identity: SigningKey::from_seed(&built.newcomer.to_seed()),
             device: SigningKey::from_seed(&built.newcomer_device.to_seed()),
             document: built.newcomer_document.clone(),

@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use moose_client::{Engine, Event, Intent, Keep, Keys, Notice};
+use moose_core::secrets::Secrets;
 
 use crate::common::*;
 
@@ -38,6 +39,7 @@ pub struct App {
 
 pub fn keys_of(person: &Person, device: &SigningKey, document: Signed) -> Keys {
     Keys {
+        secrets: Secrets::first(person.identity.to_seed()),
         identity: SigningKey::from_seed(&person.identity.to_seed()),
         device: SigningKey::from_seed(&device.to_seed()),
         document,

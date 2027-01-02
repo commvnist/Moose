@@ -1134,6 +1134,7 @@ mod tests {
     };
     use moose_core::keys::SigningKey;
     use moose_core::member;
+    use moose_core::secrets::Secrets;
     use moose_proto::Message as _;
     use moose_proto::v1::event::Event as E;
     use moose_proto::v1::response::Result as Reply;
@@ -1658,7 +1659,8 @@ mod tests {
             r.admit(&bob);
             // Bob names a key and tells nobody.
             let held = moose_core::names::NamesKeys::of(r.log(), [old]);
-            let (key, step) = names::next_step(&bob, r.log(), &held);
+            let (key, step) =
+                names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held);
             let mut nickname = Change::SetNickname(pb::SetNickname {
                 member: bob.public().to_vec(),
                 nickname: "Bobby".into(),
@@ -1722,7 +1724,8 @@ mod tests {
         let mut posted = None;
         for n in 0..12 {
             let held = moose_core::names::NamesKeys::of(r.log(), [old]);
-            let (_, step) = names::next_step(&bob, r.log(), &held);
+            let (_, step) =
+                names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held);
             let nickname = Change::SetNickname(pb::SetNickname {
                 member: bob.public().to_vec(),
                 nickname: format!("Bob {n}"),
@@ -1749,7 +1752,8 @@ mod tests {
         r.admit(&bob);
         let name = |r: &mut Read, held: &[names::NamesKey], nickname: &str| {
             let held = moose_core::names::NamesKeys::of(r.log(), held.iter().copied());
-            let (key, step) = names::next_step(&bob, r.log(), &held);
+            let (key, step) =
+                names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held);
             let mut change = Change::SetNickname(pb::SetNickname {
                 member: bob.public().to_vec(),
                 nickname: nickname.into(),

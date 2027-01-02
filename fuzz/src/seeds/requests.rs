@@ -93,7 +93,7 @@ pub fn requests() -> Seeds {
             bodies(
                 5,
                 &[
-                    r#"{"recovery":"AAAA","ceremony":"a","upload":"AAAA","wrapped":"AAAA"}"#.into(),
+                    format!(r#"{{"proof":{{"recovery":"AAAA"}},"ceremony":"a","upload":"AAAA","document":"AAAA","base":1,"pieces":[{{"name":"AAAA","sealed":"AAAA"}}],"wraps":{{"password":"AAAA","recovery":"AAAA"}},"devices":{{"{key}":"AAAA"}}}}"#),
                     r#"{"name":"ada"}"#.into(),
                     format!(r#"{{"ceremony":"a","signature":"AAAA","device_key":"{key}"}}"#),
                     r#"{"recovery":"AAAA","check":true}"#.into(),
@@ -109,13 +109,10 @@ pub fn requests() -> Seeds {
             bodies(
                 13,
                 &[
-                    format!(r#"{{"device_key":"{key}","recovery":"AAAA"}}"#),
                     r#"{"address":"ada@other.example","version":2}"#.into(),
                     r#"{"base":1,"put":[{"name":"AAAA","sealed":"AAAA"}],"drop":["AAAA"]}"#.into(),
                     format!(r#"{{"device_key":"{key}"}}"#),
                     r#"{"document":"AAAA"}"#.into(),
-                    r#"{"password_request":"AAAA"}"#.into(),
-                    r#"{"ceremony":"a","upload":"AAAA","statement":"AAAA","document":"AAAA","vault":[],"wraps":{}}"#.into(),
                     r#"{"friend":true}"#.into(),
                 ],
             ),
@@ -123,14 +120,14 @@ pub fn requests() -> Seeds {
         (
             "settings",
             bodies(
-                21,
+                18,
                 &[r#"{"friend_requests":"nobody","dms_at_home":true}"#.into()],
             ),
         ),
         (
             "locks and wakes",
             bodies(
-                22,
+                19,
                 &[
                     r#"{"id":"AAAA","share":"AAAA","auths":["AAAA"],"keep":"AAAA"}"#.into(),
                     r#"{"id":"AAAA","auth":"AAAA"}"#.into(),
@@ -144,8 +141,8 @@ pub fn requests() -> Seeds {
             input(
                 &[],
                 &[
-                    (BODY, b"\x1a{\"until\":1800000000}".to_vec()),
-                    (BODY, b"\x1a{\"until\":18446744073709551615}".to_vec()),
+                    (BODY, b"\x17{\"until\":1800000000}".to_vec()),
+                    (BODY, b"\x17{\"until\":18446744073709551615}".to_vec()),
                 ],
             ),
         ),

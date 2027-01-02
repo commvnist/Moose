@@ -9,6 +9,7 @@ use moose_crypto::keys::{Purpose, SigningKey};
 use moose_e2ee::encryption::{GroupMode, HeldKey};
 use moose_e2ee::names;
 use moose_e2ee::report;
+use moose_identity::secrets::Secrets;
 use moose_log::community::ChannelKind;
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
@@ -118,6 +119,7 @@ const CONVERSATION: u64 = 5;
 fn keys(who: usize) -> Keys {
     let person = &people()[who];
     Keys {
+        secrets: Secrets::first(person.key.to_seed()),
         identity: SigningKey::from_seed(&person.key.to_seed()),
         device: SigningKey::from_seed(&person.device.to_seed()),
         document: person.signed_document(1),
@@ -130,6 +132,7 @@ fn holding(who: usize, which: u8) -> Vec<u8> {
     let me = keys(who);
     pb::ClientState {
         identity_seed: me.identity.to_seed().to_vec(),
+        secrets: Secrets::to_bytes(&me.secrets).to_vec(),
         device_seed: me.device.to_seed().to_vec(),
         document: Some(me.document),
         certificate: Some(me.certificate),

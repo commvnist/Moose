@@ -1,7 +1,9 @@
 use super::*;
 
+use moose_crypto::keys::SigningKey;
 use moose_identity::address::Address;
 use moose_identity::identity::{self, DocumentContent, sign_document, sign_rotation};
+use moose_identity::secrets::Secrets;
 use moose_log::community::{
     EntryError, FAILOVER_AFTER_SECONDS, check_lengths, invite_code_hash, open_entry, sign_entry,
     sign_entry_with,
@@ -128,12 +130,12 @@ fn clearing_a_topic_writes_no_name_and_stays_unsealed() {
 #[test]
 fn a_names_key_is_derived_again_only_by_the_identity_that_named_it() {
     let identity = SigningKey::generate();
-    let (key, id) = new_key(&identity);
+    let (key, id) = new_key(Secrets::first(identity.to_seed()).newest());
     assert!(names(&id, &key));
-    assert_eq!(recover(&identity, &id), Some(key));
-    assert_eq!(recover(&SigningKey::generate(), &id), None);
+    assert_eq!(recover(&Secrets::first(identity.to_seed()), &id), Some(key));
+    assert_eq!(recover(&Secrets::generate(), &id), None);
     // Each naming draws its own salt, so its own key.
-    let (other, other_id) = new_key(&identity);
+    let (other, other_id) = new_key(Secrets::first(identity.to_seed()).newest());
     assert_ne!((other, other_id), (key, id));
     assert!(!names(&id, &other));
 }
@@ -173,7 +175,7 @@ fn a_conversations_founding_seals_its_name_only_under_the_key_it_names() {
 fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
     let owner = Person::new();
     let bob = Person::new();
-    let (key, id) = new_key(&owner.key);
+    let (key, id) = new_key(Secrets::first(owner.key.to_seed()).newest());
     let mut found = PbChange::Found(pb::Found {
         name: "Friends".into(),
         owner_document: Some(owner.document()),
@@ -245,7 +247,10 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
     assert_eq!(shown.members[&bob.id()].nickname, "B");
     assert!(shown.roles.values().any(|r| r.name == "Mods"));
     // Another key, or none: placeholders, plain names still shown.
-    for other in [None, Some(new_key(&owner.key).0)] {
+    for other in [
+        None,
+        Some(new_key(Secrets::first(owner.key.to_seed()).newest()).0),
+    ] {
         let unread = super::shown(c, &NamesKeys::of(c, other));
         assert_eq!(unread.channels[&channel].name, PLACEHOLDER);
         assert!(unread.roles.values().any(|r| r.name == "Mods"));
@@ -257,7 +262,10 @@ fn the_first_names_key_is_named_once() {
     let owner = Person::new();
     let mut log = Log::found(&owner);
     assert_eq!(log.state.names_key_id, None);
-    let (first, second) = (new_key(&owner.key).1, new_key(&owner.key).1);
+    let (first, second) = (
+        new_key(Secrets::first(owner.key.to_seed()).newest()).1,
+        new_key(Secrets::first(owner.key.to_seed()).newest()).1,
+    );
     log.by(&owner, naming(&first));
     log.by(&owner, naming(&second));
     assert_eq!(log.state.names_key_id, Some(first));
@@ -277,7 +285,7 @@ impl Named {
     }
 
     fn on(mut log: Log, owner: &Person) -> Self {
-        let (key, id) = new_key(&owner.key);
+        let (key, id) = new_key(Secrets::first(owner.key.to_seed()).newest());
         log.by(owner, naming(&id));
         Named { log, key }
     }
@@ -292,7 +300,11 @@ impl Named {
         let mut step = None;
         if renew || self.log.state.names_key_due {
             let held = self.keys(self.key);
-            let (key, next) = next_step(&author.key, &self.log.state, &held);
+            let (key, next) = next_step(
+                Secrets::first(author.key.to_seed()).newest(),
+                &self.log.state,
+                &held,
+            );
             (self.key, step) = (key, Some(next));
         }
         seal_change(&mut change, &self.key, false);
@@ -419,7 +431,11 @@ fn the_newest_key_opens_every_name_before_it() {
 
     // A step whose older key doesn't open parts the names before it from
     // those after; the next writer who holds both keys joins them again.
-    let (alone, mut step) = next_step(&owner.key, &n.log.state, &NamesKeys::default());
+    let (alone, mut step) = next_step(
+        Secrets::first(owner.key.to_seed()).newest(),
+        &n.log.state,
+        &NamesKeys::default(),
+    );
     step.older.push(pb::OlderKey {
         key_id: n.log.state.names_key_newest.unwrap().to_vec(),
         sealed: vec![7; 112],
@@ -431,7 +447,11 @@ fn the_newest_key_opens_every_name_before_it() {
     assert!(keys.learn(&n.log.state, n.key));
     assert_eq!(keys.roots(), [alone, n.key]);
     assert_eq!(keys.newest(&n.log.state), Some(alone));
-    let (joined, step) = next_step(&owner.key, &n.log.state, &keys);
+    let (joined, step) = next_step(
+        Secrets::first(owner.key.to_seed()).newest(),
+        &n.log.state,
+        &keys,
+    );
     let entry = n.log.next(&owner.key, channel("six", 0));
     n.take(with_step(&owner, &entry, step));
     let all = ["one", "two", "three", "four", "five", "six"];
@@ -445,7 +465,12 @@ fn a_names_key_that_breaks_its_rules_is_refused_when_made_and_passed_over_in_rep
     let (owner, bob) = (Person::new(), Person::new());
     let mut n = Named::found(&owner);
     n.log.admit(&owner, &bob);
-    let good = next_step(&owner.key, &n.log.state, &n.keys(n.key)).1;
+    let good = next_step(
+        Secrets::first(owner.key.to_seed()).newest(),
+        &n.log.state,
+        &n.keys(n.key),
+    )
+    .1;
     let leave = PbChange::Leave(pb::Leave {});
     let named = |key_id: Vec<u8>| pb::NamesKeyStep {
         key_id,
@@ -571,7 +596,7 @@ fn the_newest_key_held_is_the_logs_own_whatever_a_lost_side_named() {
         let mut keys = NamesKeys::of(c, given);
         assert_eq!(keys.newest(c), Some(new.key));
         // The next key opens both.
-        let (key, step) = next_step(&owner.key, c, &keys);
+        let (key, step) = next_step(Secrets::first(owner.key.to_seed()).newest(), c, &keys);
         let entry = sign_entry_with(
             &owner.key,
             c.head_sequence + 1,
@@ -641,7 +666,12 @@ fn a_new_names_key_is_judged_as_at_its_entrys_own_time() {
     n.log.by(&owner, offered);
     let until = n.log.time + 100;
     n.log.by(&owner, time_out(&bob, until));
-    let step = next_step(&bob.key, &n.log.state, &n.keys(n.key)).1;
+    let step = next_step(
+        Secrets::first(bob.key.to_seed()).newest(),
+        &n.log.state,
+        &n.keys(n.key),
+    )
+    .1;
     let takes = n.log.next(&bob.key, take_over(&owner));
     assert!(n.log.state.clone().apply(&takes).is_err());
 
@@ -682,7 +712,11 @@ fn an_invites_preview_leads_from_the_newest_key_to_a_name_sealed_under_an_older_
     }
     assert_eq!(open_name(&keys[3], &sealed, &[]), None);
     assert_eq!(shown(&n, &[7; 32]), None);
-    let first = recover(&owner.key, &n.log.state.names_key_id.unwrap()).unwrap();
+    let first = recover(
+        &Secrets::first(owner.key.to_seed()),
+        &n.log.state.names_key_id.unwrap(),
+    )
+    .unwrap();
     assert_eq!(shown(&n, &first), None);
     // Steps a server made up lead nowhere.
     let mut made_up = steps.clone();
@@ -699,7 +733,11 @@ fn measure_10_000_names_keys() {
     let mut held = n.keys(n.key);
     let mut time = n.log.time;
     for i in 0..10_000 {
-        let (key, step) = next_step(&owner.key, &n.log.state, &held);
+        let (key, step) = next_step(
+            Secrets::first(owner.key.to_seed()).newest(),
+            &n.log.state,
+            &held,
+        );
         time += 10;
         let entry = sign_entry_with(
             &owner.key,

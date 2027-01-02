@@ -27,8 +27,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::community::Community;
-use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::keys::PublicKey;
 use moose_core::names::{KeyId, NamesKey, NamesKeys};
+use moose_core::secrets::{Secret, Secrets};
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
 use crate::layout::Seen;
@@ -40,8 +41,8 @@ use telling::Telling;
 
 /// What names are read and decided by, and may not change.
 pub(crate) struct Around<'a> {
-    /// This identity's key: names keys are made and opened with it.
-    pub(crate) identity: &'a SigningKey,
+    /// The account's secrets: names keys are made and opened with them.
+    pub(crate) secrets: &'a Secrets,
     /// The identity document, as this device holds it.
     pub(crate) document: &'a Signed,
     pub(crate) session: &'a Session,
@@ -342,7 +343,8 @@ impl Names {
         if (held > 0 && (due || lacks))
             || (held == 0 && lacks && self.may_start_over(around, standing, change))
         {
-            let (key, step) = moose_core::names::next_step(around.identity, c, &self.names_keys);
+            let (key, step) =
+                moose_core::names::next_step(around.secrets.newest(), c, &self.names_keys);
             (Some(key), Some(step))
         } else {
             (key, None)
@@ -428,16 +430,21 @@ impl Names {
         out.keep(Keep::State);
     }
 
+    /// The account has new secrets: the log may name keys made from them.
+    pub(crate) fn look_again(&mut self) {
+        self.names_keys_named = 0;
+    }
+
     /// Brings the keys held in step with the log `c`, which may name more
     /// than it did.
-    pub(crate) fn learn_names_keys(&mut self, c: &Community, identity: &SigningKey) -> Came {
+    pub(crate) fn learn_names_keys(&mut self, c: &Community, secrets: &Secrets) -> Came {
         let named = c.names_ids.len();
         let before = std::mem::replace(&mut self.names_keys_named, named);
         if named == before {
             return Came::Known;
         }
         let new = c.names_ids[before..].iter();
-        let made = new.filter_map(|id| moose_core::names::recover(identity, id));
+        let made = new.filter_map(|id| moose_core::names::recover(secrets, id));
         let made: Vec<_> = made.collect();
         for key in made {
             self.names_keys.learn(c, key);
@@ -548,12 +555,8 @@ impl Names {
     }
 
     /// A new key on top of those held and of `c`, and what names it.
-    pub(crate) fn next_step(
-        &self,
-        identity: &SigningKey,
-        c: &Community,
-    ) -> (NamesKey, pb::NamesKeyStep) {
-        moose_core::names::next_step(identity, c, &self.names_keys)
+    pub(crate) fn next_step(&self, secret: &Secret, c: &Community) -> (NamesKey, pb::NamesKeyStep) {
+        moose_core::names::next_step(secret, c, &self.names_keys)
     }
 
     /// The key being told, where it waits for the group in `slot`.

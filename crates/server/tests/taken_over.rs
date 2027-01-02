@@ -14,6 +14,7 @@ use moose_client::{Engine, Event, Intent, Keep, Keys, Signing, ThreadRef, rich};
 use moose_core::address::Host;
 use moose_core::community::{FAILOVER_AFTER_SECONDS, sign_reachability};
 use moose_core::identity::RecoveryKey;
+use moose_core::secrets::Secrets;
 use moose_server::config::NetworkConfig;
 use moose_server::network::Invite;
 use tokio::sync::watch;
@@ -69,6 +70,7 @@ fn address(name: &str) -> String {
 
 fn keys_of(person: &Person, name: &str) -> Keys {
     Keys {
+        secrets: Secrets::first(person.identity.to_seed()),
         identity: SigningKey::from_seed(&person.identity.to_seed()),
         device: SigningKey::from_seed(&person.device.to_seed()),
         document: person.document_at(&address(name), 1),

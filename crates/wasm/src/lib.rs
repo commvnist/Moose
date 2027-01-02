@@ -28,6 +28,7 @@ use moose_core::identity::{
 use moose_core::keys::{self, CodeCheck, PublicKey, SigningKey};
 use moose_core::permissions::{Overwrite, Permissions};
 use moose_core::pieces;
+use moose_core::secrets::Secrets;
 use moose_e2ee::encryption::HeldKey;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed};
@@ -292,7 +293,7 @@ pub fn names_meant(typed: &str) -> String {
 
 /// A new identity for `name@host` shown as `display_name`, with this
 /// browser as its first device, named `label`. Returns JSON: `identitySeed`,
-/// `deviceSeed`, `recovery` (the recovery key to show for
+/// `secrets` (the account's, encoded), `deviceSeed`, `recovery` (the recovery key to show for
 /// saving), `document` and `certificate` (encoded, signed).
 #[wasm_bindgen]
 pub fn new_identity(
@@ -306,8 +307,10 @@ pub fn new_identity(
     let identity = SigningKey::generate();
     let device = SigningKey::generate();
     let recovery = RecoveryKey::generate();
+    let secrets = Secrets::generate();
     let certificate = issue_own_certificate(
         &identity,
+        &secrets,
         device.public(),
         label,
         (now_ms / 1000.0) as u64,
@@ -326,6 +329,7 @@ pub fn new_identity(
     );
     Ok(json!({
         "identitySeed": b64(&identity.to_seed()),
+        "secrets": b64(&secrets.to_bytes()),
         "deviceSeed": b64(&device.to_seed()),
         "recovery": recovery.to_display(),
         "document": b64(&document.encode_to_vec()),
@@ -339,6 +343,77 @@ fn signing_key(seed: &str) -> Result<SigningKey, JsError> {
         .try_into()
         .map_err(|_| JsError::new("a key seed is 32 bytes"))?;
     Ok(SigningKey::from_seed(&seed))
+}
+
+/// An account's secrets as they are kept, unpadded base64url.
+fn secrets_of(encoded: &str) -> Result<Secrets, JsError> {
+    Secrets::from_bytes(&unb64(encoded)?).ok_or_else(|| JsError::new("not an account's secrets"))
+}
+
+/// `secrets` with a new one, as each renewal makes it.
+#[wasm_bindgen]
+pub fn renewed_secrets(secrets: &str) -> Result<String, JsError> {
+    Ok(b64(&secrets_of(secrets)?.renewed().to_bytes()))
+}
+
+/// The number of the newest of `secrets`: how often the account was renewed,
+/// and one.
+#[wasm_bindgen]
+pub fn secrets_number(secrets: &str) -> Result<f64, JsError> {
+    Ok(secrets_of(secrets)?.newest().number() as f64)
+}
+
+/// Whether `next` has each of `secrets`, so that whoever takes it loses none.
+#[wasm_bindgen]
+pub fn secrets_go_on(secrets: &str, next: &str) -> Result<bool, JsError> {
+    let (secrets, next) = (secrets_of(secrets)?, secrets_of(next)?);
+    Ok(secrets.all().all(|one| {
+        next.numbered(one.number())
+            .is_some_and(|same| same.as_bytes() == one.as_bytes())
+    }))
+}
+
+/// The vault key `vault_key`, which came with the account secret `number`,
+/// sealed by this device (`device_seed`) to the account's device `to`.
+#[wasm_bindgen]
+pub fn seal_to_device(
+    vault_key: &str,
+    number: f64,
+    device_seed: &str,
+    to: &str,
+) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    let to = PublicKey::from_bytes(&unb64(to)?).map_err(err)?;
+    let by = signing_key(device_seed)?;
+    let sealed = moose_core::secrets::seal_to_device(&key, number as u64, &by, &to);
+    let sealed = sealed.ok_or_else(|| JsError::new("nothing can be sealed to this device"))?;
+    Ok(b64(&sealed))
+}
+
+/// What [`seal_to_device`] sealed to the device of `device_seed`, as JSON:
+/// `vaultKey`, `number` and `by`, the key of the device that sealed it.
+/// Nothing where it doesn't open.
+#[wasm_bindgen]
+pub fn open_as_device(device_seed: &str, sealed: &str) -> Result<Option<String>, JsError> {
+    let device = signing_key(device_seed)?;
+    let opened = moose_core::secrets::open_as_device(&device, &unb64(sealed)?);
+    Ok(opened.map(|it| {
+        json!({
+            "vaultKey": b64(&it.key),
+            "number": it.number,
+            "by": b64(it.by.as_bytes()),
+        })
+        .to_string()
+    }))
+}
+
+/// What the recovery key signs to order a renewal (`renew` of
+/// [`recovery_order`]), base64url.
+#[wasm_bindgen]
+pub fn renewal_digest(document: &str, upload: &str, wrapped: &str) -> Result<String, JsError> {
+    let digest =
+        moose_core::account::renewal_digest(&signed(document)?, &unb64(upload)?, &unb64(wrapped)?);
+    Ok(b64(&digest))
 }
 
 fn signed(encoded: &str) -> Result<Signed, JsError> {
@@ -624,6 +699,7 @@ fn lists_start(
 /// says no `start` where the document has no room for it.
 fn listing(
     identity: &SigningKey,
+    secrets: &Secrets,
     device: &PublicKey,
     label: &str,
     now_ms: f64,
@@ -632,25 +708,30 @@ fn listing(
 ) -> Result<(Signed, Signed), JsError> {
     let now = (now_ms / 1000.0) as u64;
     if start.is_some() {
-        let certificate = issue_own_certificate(identity, *device, label, now, start);
+        let certificate = issue_own_certificate(identity, secrets, *device, label, now, start);
         if let Ok(next) = document(&certificate) {
             return Ok((certificate, next));
         }
     }
-    let certificate = issue_own_certificate(identity, *device, label, now, None);
+    let certificate = issue_own_certificate(identity, secrets, *device, label, now, None);
     let next = document(&certificate).map_err(err)?;
     Ok((certificate, next))
 }
 
 /// From which of the account's saved lists its devices started, as JSON:
 /// `{<device key, base64url>: counter}`, without those that don't say or
-/// said it under another vault key.
+/// said it under none of `vault_keys`, the account's vault keys so far as
+/// JSON.
 #[wasm_bindgen]
-pub fn device_starts(document: &str, vault_key: &str) -> Result<String, JsError> {
-    let key = VaultKey::from_bytes(key32(vault_key)?);
+pub fn device_starts(document: &str, vault_keys: &str) -> Result<String, JsError> {
+    let keys: Vec<String> = serde_json::from_str(vault_keys).map_err(err)?;
+    let keys = keys
+        .iter()
+        .map(|key| Ok(VaultKey::from_bytes(key32(key)?)))
+        .collect::<Result<Vec<_>, JsError>>()?;
     let starts = moose_core::identity::device_starts(&signed(document)?).map_err(err)?;
     let counters = starts.iter().filter_map(|(device, sealed)| {
-        let counter = key.open_start(device, sealed)?;
+        let counter = keys.iter().find_map(|key| key.open_start(device, sealed))?;
         Some((b64(device.as_bytes()), json!(counter)))
     });
     Ok(Value::Object(counters.collect()).to_string())
@@ -663,8 +744,10 @@ pub fn device_starts(document: &str, vault_key: &str) -> Result<String, JsError>
 /// that counter to the account's other devices ([`device_starts`]). Returns
 /// JSON: `certificate` and `document` (encoded, signed).
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn add_this_device(
     identity_seed: &str,
+    secrets: &str,
     device_seed: &str,
     document: &str,
     label: &str,
@@ -678,6 +761,7 @@ pub fn add_this_device(
     let start = lists_start(&device.public(), vault_key, lists_counter)?;
     let (certificate, next) = listing(
         &identity,
+        &secrets_of(secrets)?,
         &device.public(),
         label,
         now_ms,
@@ -700,6 +784,7 @@ pub fn add_this_device(
 #[allow(clippy::too_many_arguments)]
 pub fn moved_document(
     identity_seed: &str,
+    secrets: &str,
     device_seed: &str,
     document: &str,
     address: &str,
@@ -715,6 +800,7 @@ pub fn moved_document(
     let start = lists_start(&device.public(), vault_key, lists_counter)?;
     let (certificate, next) = listing(
         &identity,
+        &secrets_of(secrets)?,
         &device.public(),
         label,
         now_ms,
@@ -847,8 +933,8 @@ pub fn notice_answer(device_seed: &str, host: &str, ids: &str) -> Result<String,
 
 /// The order `order` signed by the recovery key `recovery` (as shown or
 /// typed), for the session of `token` at `host` to send. `erase`: the
-/// device `subject` deletes what it kept. `password`: the OPAQUE upload
-/// `subject` becomes the account's password. `delete`: the account of the
+/// device `subject` deletes what it kept. `renew`: the renewal with the digest
+/// `subject` ([`renewal_digest`]) counts. `delete`: the account of the
 /// identity key `subject` is deleted. `sign-in`: `subject` is the server's
 /// challenge, and `token` the account's name as it is written. `move`: the
 /// account may move to the server `subject`, a host. `account`: the vault
@@ -877,7 +963,10 @@ pub fn recovery_order(
     Ok(match order {
         "erase" => signed(RecoveryOrder::Erase(&key()?), &unb64(token)?),
         "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
-        "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
+        "renew" => {
+            let digest = subject.as_slice().try_into().map_err(err)?;
+            signed(RecoveryOrder::Renew(&digest), &unb64(token)?)
+        }
         "account" => signed(RecoveryOrder::Account(&subject), &unb64(token)?),
         "wrap" => signed(RecoveryOrder::Wrap(&subject), &unb64(token)?),
         "sign-in" => {
@@ -891,36 +980,27 @@ pub fn recovery_order(
 /// The order `order` signed by the device of `device_seed` for its account's
 /// home at `host`, in answer to that one's `challenge`
 /// (`moose_core::account::DeviceOrder`). `subject`: the new device's key for
-/// `link`, the OPAQUE upload for `password`, whose `wrapped` is the vault key under it;
-/// else empty. All but the order and the host is unpadded base64url.
+/// `link`; else empty. All but the order and the host is unpadded base64url.
 #[wasm_bindgen]
 pub fn device_order(
     device_seed: &str,
     host: &str,
     order: &str,
     subject: &str,
-    wrapped: &str,
     challenge: &str,
 ) -> Result<String, JsError> {
     use moose_core::account::DeviceOrder;
     let host = Host::parse(host).map_err(err)?;
     let device = signing_key(device_seed)?;
-    let (subject, wrapped) = (unb64(subject)?, unb64(wrapped)?);
     let challenge = unb64(challenge)?.as_slice().try_into().map_err(err)?;
     let new;
     let order = match order {
         "renew" => DeviceOrder::Renew,
-        "waiting" => DeviceOrder::Waiting,
-        "cancel" => DeviceOrder::Cancel,
         "sign-out" => DeviceOrder::SignOut,
         "link" => {
-            new = PublicKey::from_bytes(&subject).map_err(err)?;
+            new = PublicKey::from_bytes(&unb64(subject)?).map_err(err)?;
             DeviceOrder::Link(&new)
         }
-        "password" => DeviceOrder::Password {
-            upload: &subject,
-            wrapped: &wrapped,
-        },
         _ => return Err(JsError::new("no such order")),
     };
     Ok(b64(&order.sign(&device, &host, &challenge)))
@@ -950,79 +1030,6 @@ pub fn member_move_proof(
     let signature =
         moose_core::account::sign_move_proof(&member, &host, name, (now_ms / 1000.0) as u64);
     Ok(json!({ "profile": b64(&profile), "signature": b64(&signature) }).to_string())
-}
-
-/// A key change for the identity whose document is `document`, with the
-/// recovery key `recovery` as the person typed it: a new identity key and
-/// a new device key for this browser, certified with `label`. Returns JSON:
-/// `identitySeed`, `deviceSeed`, `certificate`, `document` (the new
-/// identity's first document, listing only this device) and `statement`
-/// (the `RotationStatement`), encoded and signed. Fails with "That isn't
-/// your recovery key." for a key that doesn't parse or isn't this
-/// identity's.
-#[wasm_bindgen]
-pub fn change_keys(
-    document: &str,
-    recovery: &str,
-    label: &str,
-    now_ms: f64,
-) -> Result<String, JsError> {
-    let wrong = || JsError::new("That isn't your recovery key.");
-    let recovery = RecoveryKey::parse(recovery).map_err(|_| wrong())?;
-    let identity = SigningKey::generate();
-    let device = SigningKey::generate();
-    let now = (now_ms / 1000.0) as u64;
-    let certificate = issue_own_certificate(&identity, device.public(), label, now, None);
-    let (statement, next) = moose_core::identity::rotate_identity(
-        &recovery,
-        &signed(document)?,
-        &identity,
-        &certificate,
-        now,
-    )
-    .map_err(|e| match e {
-        moose_core::identity::IdentityError::NotRecoveryKey => wrong(),
-        other => err(other),
-    })?;
-    Ok(json!({
-        "identitySeed": b64(&identity.to_seed()),
-        "deviceSeed": b64(&device.to_seed()),
-        "certificate": b64(&certificate.encode_to_vec()),
-        "document": b64(&next.encode_to_vec()),
-        "statement": b64(&statement.encode_to_vec()),
-    })
-    .to_string())
-}
-
-/// A key change's step for one member key (decision record 0006): a new
-/// member key replacing `seed`, and the statement moving the community's
-/// membership to it, signed by the member recovery key, which only the
-/// identity's recovery key (`recovery`, as typed) opens from
-/// `sealed_recovery`. Returns JSON `{seed, statement}`, base64url. Fails
-/// with "That isn't your recovery key." where it doesn't open.
-#[wasm_bindgen]
-pub fn rotate_member(
-    seed: &str,
-    sealed_recovery: &str,
-    recovery: &str,
-    now_ms: f64,
-) -> Result<String, JsError> {
-    let wrong = || JsError::new("That isn't your recovery key.");
-    let recovery = RecoveryKey::parse(recovery).map_err(|_| wrong())?;
-    let member_recovery =
-        moose_core::member::open_recovery(&recovery, &unb64(sealed_recovery)?).ok_or_else(wrong)?;
-    let old = signing_key(seed)?;
-    let new = SigningKey::generate();
-    let statement = moose_core::identity::sign_rotation(
-        &member_recovery,
-        old.public(),
-        new.public(),
-        (now_ms / 1000.0) as u64,
-    );
-    Ok(
-        json!({ "seed": b64(&new.to_seed()), "statement": b64(&statement.encode_to_vec()) })
-            .to_string(),
-    )
 }
 
 /// A member recovery key's seed, sealed to the identity's recovery key
@@ -1154,15 +1161,15 @@ pub fn without_device(
 
 /// What a signed identity document says, as JSON: `identity`, `version`,
 /// `address`, `displayName`, `devices` ([{device, label, issuedAt}]) and
-/// `revoked` (device keys); keys unpadded base64url. With `identity_seed`,
-/// the seed of the identity it is of, what its certificates say of their
+/// `revoked` (device keys); keys unpadded base64url. With `secrets`, those of
+/// the account it is of, what its certificates say of their
 /// devices to the account's own alone.
 #[wasm_bindgen]
-pub fn document_info(document: &str, identity_seed: Option<String>) -> Result<String, JsError> {
+pub fn document_info(document: &str, secrets: Option<String>) -> Result<String, JsError> {
     let document = signed(document)?;
     let d = verify_document(&document).map_err(err)?;
-    let details: std::collections::BTreeMap<_, _> = match identity_seed {
-        Some(seed) => moose_core::identity::own_details(&signing_key(&seed)?, &document)
+    let details: std::collections::BTreeMap<_, _> = match secrets {
+        Some(secrets) => moose_core::identity::own_details(&secrets_of(&secrets)?, &document)
             .map_err(err)?
             .into_iter()
             .collect(),
@@ -1194,9 +1201,14 @@ pub fn document_info(document: &str, identity_seed: Option<String>) -> Result<St
 /// `document`'s next version, which names none of the account's devices to
 /// anyone but the account's own; nothing where it names none now.
 #[wasm_bindgen]
-pub fn hide_details(identity_seed: &str, document: &str) -> Result<Option<String>, JsError> {
-    let next = moose_core::identity::hide_details(&signing_key(identity_seed)?, &signed(document)?)
-        .map_err(err)?;
+pub fn hide_details(
+    identity_seed: &str,
+    secrets: &str,
+    document: &str,
+) -> Result<Option<String>, JsError> {
+    let (identity, secrets) = (signing_key(identity_seed)?, secrets_of(secrets)?);
+    let next =
+        moose_core::identity::hide_details(&identity, &secrets, &signed(document)?).map_err(err)?;
     Ok(next.map(|next| b64(&next.encode_to_vec())))
 }
 
@@ -1258,6 +1270,7 @@ pub fn member_identity(seed: &str, recovery: &str, identity: &str) -> Result<Str
     let profile = member::bound_profile(&identity_key, &current, &member_key);
     Ok(json!({
         "identitySeed": b64(&member_key.to_seed()),
+        "secrets": field("secrets")?,
         "deviceSeed": b64(&member_device.to_seed()),
         "document": b64(&document.encode_to_vec()),
         "certificate": b64(&certificate.encode_to_vec()),
@@ -1824,6 +1837,7 @@ impl Session {
             Ok(SigningKey::from_seed(&seed))
         };
         let keys = Keys {
+            secrets: secrets_of(identity["secrets"].as_str().unwrap_or_default())?,
             identity: seed("identitySeed")?,
             device: seed("deviceSeed")?,
             document: Signed::decode(field("document")?.as_slice()).map_err(err)?,
@@ -2373,8 +2387,8 @@ impl Session {
     }
 
     /// Deletes this member's own message for everyone
-    /// ([`Engine::delete_message`]). `named` is JSON: `[{id, ref}]`, the
-    /// message and then its edits; `thread` as `{id, hash}`, or empty;
+    /// ([`Engine::delete_message`]). `named` is JSON: `[{id, ref, secret}]`, the
+    /// message and then its edits, each with its `secret` as it came; `thread` as `{id, hash}`, or empty;
     /// `signing` is `known` when the server knows who sent them, `agreed`
     /// when the person agreed that it may learn it, or empty.
     pub fn delete_message(
@@ -2385,9 +2399,9 @@ impl Session {
         signing: &str,
         now_ms: f64,
     ) -> Result<(), JsError> {
-        let named: Vec<Value> =
+        let given: Vec<Value> =
             serde_json::from_str(named).map_err(|_| JsError::new("messages are a JSON list"))?;
-        let named = named
+        let named = given
             .iter()
             .map(|m| {
                 let id = m["id"].as_u64()?;
@@ -2396,6 +2410,10 @@ impl Session {
             })
             .collect::<Option<Vec<(u64, [u8; 16])>>>()
             .ok_or_else(|| JsError::new("a message to delete has an id and a ref"))?;
+        for (m, (_, reference)) in given.iter().zip(&named) {
+            let number = m["secret"].as_u64().unwrap_or(0);
+            self.engine.sent_with(*reference, number);
+        }
         let thread = match thread {
             "" => None,
             t => Some(thread_ref(
@@ -2645,6 +2663,13 @@ impl Session {
     pub fn set_document(&mut self, document: &str, now_ms: f64) -> Result<(), JsError> {
         self.changing()
             .set_document(signed(document)?, now_ms as u64);
+        Ok(())
+    }
+
+    /// The account's secrets after a renewal, encoded; older ones are ignored.
+    pub fn set_secrets(&mut self, secrets: &str, now_ms: f64) -> Result<(), JsError> {
+        let secrets = secrets_of(secrets)?;
+        self.changing().set_secrets(secrets, now_ms as u64);
         Ok(())
     }
 
@@ -4076,6 +4101,9 @@ fn event_json(event: &Event) -> Value {
             "attachments": m.attachments.iter().map(attachment_json).collect::<Vec<_>>(),
             "profileKey": (!m.profile_key.is_empty()).then(|| b64(&m.profile_key)),
             "ref": b64(&m.reference),
+            // Which of the account's secrets deletes it, where it is this
+            // account's own; 0: it doesn't say.
+            "secret": m.secret,
             "replyTo": m.reply_to,
             "targetRef": m.target_ref.map(|r| b64(&r)),
             "emoji": m.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
