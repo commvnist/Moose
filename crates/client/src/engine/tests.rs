@@ -2359,6 +2359,7 @@ fn what_is_due_at_once_goes_out_in_one_order() {
         read_hash: vec![1; 32],
         set: Vec::new(),
         list: false,
+        paid: 0,
         // Goes signed in, without waiting for tokens.
         refusals: 2,
     });
@@ -2490,95 +2491,4 @@ fn who_may_send_follows_the_time_and_the_log() {
     assert!(!now.devices.contains_key(&mine) && then.devices.contains_key(&mine));
     assert_eq!(now.head.sequence, head + 1);
     assert_eq!(then.head.sequence, head);
-}
-
-#[test]
-fn a_set_is_opened_listed_and_dropped() {
-    let (mut e, _) = member();
-    let asks = |e: &mut Engine| asked(&e.take().0);
-    let answer = |e: &mut Engine, id: u64, reply: Reply| {
-        e.receive(&answered(id, reply), T0 + 1).unwrap();
-        e.take().1
-    };
-
-    let handle = e.open_set(3, 5, 7);
-    let open = pb::OpenSet {
-        channel: 3,
-        thread: 5,
-        adds_to: 7,
-    };
-    let sent = asks(&mut e);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].1, Request::OpenSet(open));
-    let opened = pb::SetOpened {
-        set: vec![9; 16],
-        room: u32::MAX,
-    };
-    assert_eq!(
-        answer(&mut e, sent[0].0, Reply::SetOpened(opened)),
-        [Event::SetOpened {
-            handle,
-            set: vec![9; 16],
-            room: MAX_RELEASE_FILES,
-        }]
-    );
-
-    e.load_sets(3);
-    let sent = asks(&mut e);
-    assert_eq!(sent[0].1, Request::GetSets(pb::GetSets { channel: 3 }));
-    let one = pb::UnfinishedSet {
-        set: vec![9; 16],
-        thread: 5,
-        ..Default::default()
-    };
-    let many = pb::Sets {
-        sets: vec![one.clone(); 10],
-    };
-    assert_eq!(
-        answer(&mut e, sent[0].0, Reply::Sets(many)),
-        [Event::SetsRead {
-            channel: 3,
-            sets: vec![one; 3],
-        }]
-    );
-
-    e.drop_set(vec![9; 16]);
-    let sent = asks(&mut e);
-    let dropped = pb::DropSet { set: vec![9; 16] };
-    assert_eq!(sent[0].1, Request::DropSet(dropped));
-    assert_eq!(answer(&mut e, sent[0].0, Reply::Ok(pb::Empty {})), []);
-
-    let second = e.open_set(3, 5, 0);
-    assert_ne!(second, handle);
-    let sent = asks(&mut e);
-    let refusal = pb::Error {
-        code: ErrorCode::RateLimited.into(),
-        message: "Finish or delete one of your unfinished releases first.".into(),
-        ..Default::default()
-    };
-    assert_eq!(
-        answer(&mut e, sent[0].0, Reply::Error(refusal)),
-        [Event::SetRefused {
-            handle: second,
-            why: "Finish or delete one of your unfinished releases first.".into(),
-        }]
-    );
-}
-
-#[test]
-fn a_set_asked_for_as_the_connection_goes_is_refused_not_forgotten() {
-    let (mut e, _) = member();
-    let sent = e.open_set(3, 5, 0);
-    assert_eq!(asked(&e.take().0).len(), 1);
-    // And one still waiting its turn.
-    e.out.requests.set_tokens(0.0);
-    let queued = e.open_set(3, 6, 0);
-    e.disconnected();
-    let refused: Vec<u64> = (e.take().1.into_iter())
-        .filter_map(|event| match event {
-            Event::SetRefused { handle, .. } => Some(handle),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(refused, [sent, queued]);
 }

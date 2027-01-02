@@ -15503,6 +15503,7 @@ async fn an_edit_says_whether_it_changes_a_posts_tags() {
 async fn with_library(most: u32) -> (TestServer, Person, Peer, u64, u64) {
     let (server, owner, mut owner_peer, general) =
         set_up_configured(|c| c.max_release_files = most).await;
+    owner_peer.engine.set_sealed_sending(true);
     assert!(owner_peer.engine.change(
         Change::CreateChannel(pb::CreateChannel {
             name: "downloads".into(),
@@ -15561,7 +15562,8 @@ impl Peer {
     }
 
     async fn opened_set(&mut self, library: u64, item: u64) -> Vec<u8> {
-        let handle = self.engine.open_set(library, item, 0);
+        let now = self.clock();
+        let handle = self.engine.open_set(library, item, None, 1_000, now);
         let opened = self
             .until(|e| matches!(e, Event::SetOpened { handle: h, .. } if *h == handle))
             .await;
@@ -15917,7 +15919,57 @@ async fn a_moderator_deletes_a_release_of_100_files_with_one_entry() {
     assert_eq!(left, 0);
 }
 
-/// Without being asked whether the server may know: it knows who publishes.
+/// The app shows what deletes a version to add to it, and finds a set again
+/// that another device of the person's could go on with.
+#[tokio::test]
+async fn files_are_added_to_ones_own_version_and_an_open_set_is_found_again() {
+    let (server, _owner, mut peer, _, library) = with_library(100).await;
+    let item = peer.library_item(library).await;
+    let (version, _) = peer
+        .release(&server, library, &item, "1.0", &["a.bin".to_owned()])
+        .await;
+    let now = peer.clock();
+    let adds_to = Some((version.id, version.reference));
+    let handle = (peer.engine).open_set(library, item.id, adds_to, 1_000, now);
+    let opened = peer
+        .until(|e| {
+            matches!(e, Event::SetOpened { handle: h, .. } | Event::SetRefused { handle: h, .. }
+                if *h == handle)
+        })
+        .await;
+    let Event::SetOpened { set, room, .. } = opened else {
+        panic!("{opened:?}");
+    };
+    assert_eq!(room, 99, "the version has a file already");
+    peer.set_file(&server, library, &set, false, "b.bin", b"b")
+        .await;
+
+    peer.engine.load_sets(library, now);
+    let read = peer.until(|e| matches!(e, Event::SetsRead { .. })).await;
+    let Event::SetsRead { sets, .. } = read else {
+        unreachable!()
+    };
+    assert_eq!(sets.len(), 1);
+    assert_eq!((&sets[0].set, sets[0].adds_to), (&set, version.id));
+    assert_eq!(sets[0].files.len(), 1);
+    let named: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs WHERE uploader <> ''")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(named, 0);
+
+    let all = Vec::new();
+    peer.engine.drop_set(library, &set, all, now);
+    peer.until(|e| matches!(e, Event::SetDropped { .. })).await;
+    peer.engine.load_sets(library, now);
+    let none = Event::SetsRead {
+        channel: library,
+        sets: vec![],
+    };
+    peer.until(|e| *e == none).await;
+}
+
+/// Without being asked whether the server may know: it doesn't learn it.
 #[tokio::test]
 async fn a_publisher_deletes_their_own_version_and_its_file() {
     let (server, owner, owner_peer, general, library) = with_library(100).await;
@@ -15943,14 +15995,15 @@ async fn a_publisher_deletes_their_own_version_and_its_file() {
     assert_eq!(hangs, 0);
 }
 
-/// A version as large as one message takes: sent signed in, its report fits
-/// what the server takes, and the moderator is shown it without its keys.
+/// A version as large as one message takes: its report fits what the server
+/// takes, and the moderator is shown it without its keys.
 #[tokio::test]
 async fn a_version_with_the_longest_list_is_reported_and_goes_when_deleted() {
     use moose_client::library::{MAX_INLINE_LIST, ReportedFile, ReportedNote, write_list};
     let (server, owner, owner_peer, general, library) = with_library(1_000).await;
     let (server, _owner, mut owner_peer, mut bob_peer, _) =
         bob_joins(server, owner, owner_peer, general).await;
+    bob_peer.engine.set_sealed_sending(true);
     alongside(&mut owner_peer, bob_peer.ready(library)).await;
     let item = alongside(&mut owner_peer, bob_peer.library_item(library)).await;
     let set = alongside(&mut owner_peer, bob_peer.opened_set(library, item.id)).await;
@@ -15992,7 +16045,7 @@ async fn a_version_with_the_longest_list_is_reported_and_goes_when_deleted() {
             .fetch_one(&server.pool)
             .await
             .unwrap();
-    assert!(signed_in > 0);
+    assert_eq!(signed_in, 0, "whose it is stays with those who read it");
 
     let now = owner_peer.clock();
     owner_peer

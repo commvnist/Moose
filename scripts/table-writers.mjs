@@ -67,6 +67,8 @@ const OWNERS = {
   device_wraps: "account",
   failover_notices: "migrations",
   file_sets: "media",
+  places_given: "delivery",
+  set_places: "media",
   governance_log: "community",
   group_commits: "delivery",
   group_segments: "delivery",
@@ -204,6 +206,8 @@ const HISTORICAL_SQL = new Set([
   "call_commits",
   "claimed_key_packages",
   "failover_notices",
+  // Lets go of the release sets that named who opened them.
+  "file_sets",
   "group_segments",
   "home_accounts",
   "inbox_items",

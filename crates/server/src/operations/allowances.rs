@@ -49,6 +49,7 @@ pub(crate) enum What {
     TokensEnded = 9,
     Joins = 10,
     Downloads = 11,
+    Publications = 12,
 }
 
 impl What {

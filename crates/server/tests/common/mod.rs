@@ -436,6 +436,8 @@ pub struct Client {
     pub makes_account: bool,
     /// The passes it reads each channel of the community with.
     pub passes: std::collections::BTreeMap<u64, pb::TokenPayment>,
+    /// Those of the account it signed in with.
+    pub secrets: Option<moose_core::secrets::Secrets>,
     addr: SocketAddr,
     pool: PgPool,
 }
@@ -484,6 +486,7 @@ impl Client {
             says_got: false,
             makes_account: true,
             passes: Default::default(),
+            secrets: None,
             addr: server.addr,
             pool: server.pool.clone(),
         };
@@ -547,6 +550,7 @@ impl Client {
         challenge: pb::Challenge,
         hidden: pb::Hidden,
     ) -> Result<pb::Ready, pb::Error> {
+        self.secrets = Some(person.secrets.clone());
         let signature = person.device.sign(
             Purpose::LoginChallenge,
             pb::LoginChallenge {
@@ -664,25 +668,42 @@ impl Client {
         }
     }
 
-    /// Reads with the pass there is, or a new one where that ended.
     async fn read_by_pass(&mut self, h: pb::GetHistory) -> Result<Reply, pb::Error> {
-        for kept in [true, false] {
-            let pass = match self.passes.get(&h.channel) {
-                Some(pass) if kept => pass.clone(),
-                _ => tokens::pass_for(self, h.channel).await?,
-            };
-            self.passes.insert(h.channel, pass.clone());
-            let ask = pb::GetHistory {
+        let channel = h.channel;
+        let ask = |pass| {
+            Request::GetHistory(pb::GetHistory {
                 pass: Some(pass),
                 ..h.clone()
+            })
+        };
+        self.by_pass(channel, ask).await
+    }
+
+    /// Posts what `ask` makes of the pass there is for `channel`, or of a new
+    /// one where that ended.
+    pub async fn by_pass(
+        &mut self,
+        channel: u64,
+        ask: impl Fn(pb::TokenPayment) -> Request,
+    ) -> Result<Reply, pb::Error> {
+        for kept in [true, false] {
+            let pass = match self.passes.get(&channel) {
+                Some(pass) if kept => pass.clone(),
+                _ => tokens::pass_for(self, channel).await?,
             };
-            let read = tokens::post_to(self.addr, 0, Request::GetHistory(ask)).await;
+            self.passes.insert(channel, pass.clone());
+            let read = self.post(ask(pass)).await;
             match read {
                 Err(e) if kept && e.code() == ErrorCode::StaleToken => {}
                 read => return read,
             }
         }
         unreachable!("the second try answers")
+    }
+
+    /// Posts `request` with no session.
+    pub async fn post(&self, request: Request) -> Result<Reply, pb::Error> {
+        tokens::post_to(self.addr, self.space, request).await
     }
 
     /// Sends a request on the connection and returns its reply, keeping events

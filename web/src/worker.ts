@@ -2011,7 +2011,7 @@ function handle(c: Conn, events: EngineEvent[]) {
       case "uploadRefused":
         fileSvc.uploadAnswered(c.host, event);
         break;
-      case "setOpened": case "setRefused": case "setsRead": case "headlinesRead": publishingSvc.heard(c.host, event); break;
+      case "setOpened": case "setRefused": case "setDropped": case "setsRead": case "headlinesRead": publishingSvc.heard(c.host, event); break;
       case "message":
         {
           const kept = received(c.host, c, event);

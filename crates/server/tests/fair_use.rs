@@ -52,6 +52,7 @@ async fn fetch(
                 channel,
                 blinded: blinded.blinded.clone(),
             }],
+            places: vec![],
         }))
         .await
         .unwrap();

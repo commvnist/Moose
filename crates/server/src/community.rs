@@ -1234,6 +1234,19 @@ impl CommunityService {
         })
     }
 
+    /// Whether `member` may publish in some library now.
+    pub async fn may_publish_somewhere(&self, member: &PublicKey, now: u64) -> bool {
+        use moose_log::permissions::Permissions;
+        let guard = self.state.read().await;
+        guard.as_ref().is_some_and(|c| {
+            let mut libraries = c.channels.iter().filter(|(_, c)| c.library);
+            libraries.any(|(&channel, _)| {
+                c.channel_permissions(member, channel, now)
+                    .contains(Permissions::SEND_MESSAGES | Permissions::ATTACH_FILES)
+            })
+        })
+    }
+
     /// Seconds between two texts of `member` in `channel` under its slow
     /// mode; 0 where it is off, or never holds them back.
     pub async fn slow_interval(&self, member: &PublicKey, channel: Id, now: u64) -> u64 {

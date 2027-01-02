@@ -3,7 +3,7 @@
 
 use crate::outbox::Outbox;
 use crate::requests::failed::{self, Standing};
-use crate::requests::in_parts;
+use crate::requests::{by_pass, in_parts, pass_in};
 use crate::*;
 
 impl Engine {
@@ -12,15 +12,16 @@ impl Engine {
         self.statuses_due();
         self.sealing_tick();
         self.start_uploads();
+        self.start_publishing();
         let now_ms = self.out.clock.now_ms;
         self.out.requests.refill(now_ms);
-        let by_pass = self.reads_by_pass();
-        let passes = if by_pass {
+        let needed = self.reads_by_pass();
+        let passes = if needed {
             self.passes_to_read()
         } else {
             BTreeMap::new()
         };
-        let may_read = |channel| !by_pass || passes.contains_key(&channel);
+        let may_read = |channel| !needed || passes.contains_key(&channel);
         // Sending one may change which reads the next turn puts first.
         while let Some((pending, request)) =
             self.out
@@ -43,14 +44,15 @@ impl Engine {
             }
             // What is kept to ask again has no pass: it goes with that of then.
             let mut sent = request.clone();
-            if let Request::GetHistory(h) = &mut sent {
-                h.pass = passes.get(&h.channel).cloned();
+            let shown = by_pass(&sent).and_then(|channel| passes.get(&channel));
+            if let Some(pass) = pass_in(&mut sent) {
+                *pass = shown.cloned();
             }
             let space = self.space();
             let id = if Outbox::is_sealed(&sent) {
                 let id = self.out.requests.allocate_posted_id();
-                if let Request::GetHistory(pb::GetHistory { pass: Some(p), .. }) = &sent {
-                    self.outbox.pass_shown(id, p);
+                if let Some(pass) = shown {
+                    self.outbox.pass_shown(id, pass);
                 }
                 self.outbox.post(space, id, sent);
                 id

@@ -454,7 +454,8 @@ message QueuedText {
   // The newest edit of the message a deletion deletes that wasn't known to
   // be stored as it was queued: told of should the deletion not go through.
   Edit edit = 62;
-  // The release set it publishes (SendMessage.set).
+  // The release set it publishes: SendMessage.set and .set_secret, one after
+  // the other.
   bytes set = 65;
   // Its writer agreed that it goes signed in, though the log has no reason
   // for it.

@@ -244,6 +244,7 @@ impl Issuer {
             ended: 1,
             period,
             batches: batches.collect(),
+            places: vec![],
         }))
     }
 }

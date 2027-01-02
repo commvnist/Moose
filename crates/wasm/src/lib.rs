@@ -1698,22 +1698,56 @@ impl Session {
         Ok(())
     }
 
-    /// Asks for a release set ([`Engine::open_set`]); answered by a setOpened
-    /// or setRefused event carrying the handle returned.
-    pub fn open_set(&mut self, channel: f64, thread: f64, adds_to: f64) -> f64 {
-        self.engine
-            .open_set(channel as Id, thread as u64, adds_to as u64) as f64
+    /// Asks for a release set for files of `bytes`, sealed
+    /// ([`Engine::open_set`]); answered by a setOpened or setRefused event
+    /// carrying the handle returned. `adds_to`: the version it adds to, as JSON
+    /// `{id, ref, secret}`, its `secret` as it came.
+    pub fn open_set(
+        &mut self,
+        channel: f64,
+        thread: f64,
+        adds_to: Option<String>,
+        bytes: f64,
+        now_ms: f64,
+    ) -> Result<f64, JsError> {
+        let version = |said: &str| {
+            let m: Value = serde_json::from_str(said).ok()?;
+            let reference: [u8; 16] = unb64(m["ref"].as_str()?).ok()?.try_into().ok()?;
+            let number = m["secret"].as_u64().unwrap_or(0);
+            Some((m["id"].as_u64()?, reference, number))
+        };
+        let adds_to = match adds_to {
+            None => None,
+            Some(said) => {
+                let (id, reference, number) =
+                    version(&said).ok_or_else(|| JsError::new("a version has an id and a ref"))?;
+                self.engine.sent_with(reference, number);
+                Some((id, reference))
+            }
+        };
+        let (channel, thread) = (channel as Id, thread as u64);
+        let engine = &mut self.engine;
+        Ok(engine.open_set(channel, thread, adds_to, bytes as u64, now_ms as u64) as f64)
     }
 
     /// Asks for this member's unfinished sets in `channel`; answered by a
     /// setsRead event.
-    pub fn load_sets(&mut self, channel: f64) {
-        self.engine.load_sets(channel as Id);
+    pub fn load_sets(&mut self, channel: f64, now_ms: f64) {
+        self.engine.load_sets(channel as Id, now_ms as u64);
     }
 
-    /// Gives up the unfinished set (base64url) and its files.
-    pub fn drop_set(&mut self, set: &str) -> Result<(), JsError> {
-        self.engine.drop_set(unb64(set)?);
+    /// Gives up the unfinished set (base64url) of `channel` and its files, or
+    /// those alone that `blobs` names (base64url); answered by a setDropped event.
+    pub fn drop_set(
+        &mut self,
+        channel: f64,
+        set: &str,
+        blobs: Vec<String>,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let blobs: Vec<Vec<u8>> = blobs.iter().map(|b| unb64(b)).collect::<Result<_, _>>()?;
+        self.engine
+            .drop_set(channel as Id, &unb64(set)?, blobs, now_ms as u64);
         Ok(())
     }
 
@@ -3215,6 +3249,7 @@ fn event_json(event: &Event) -> Value {
         Event::SetRefused { handle, why } => {
             json!({"type": "setRefused", "handle": handle, "why": why})
         }
+        Event::SetDropped { set } => json!({"type": "setDropped", "set": b64(set)}),
         Event::SetsRead { channel, sets } => json!({
             "type": "setsRead",
             "channel": channel,

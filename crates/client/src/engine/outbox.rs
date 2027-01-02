@@ -11,6 +11,7 @@ use crate::outbox::passes::Reads;
 use crate::outbox::sealed::{NotServed, Signing};
 use crate::outbox::wallet::{CarriesNone, Waiting};
 use crate::outbox::{Around, Outbox};
+use crate::requests::by_pass;
 use crate::session::Session;
 use crate::*;
 
@@ -24,6 +25,7 @@ fn around<'a>(
     clock: Clock,
 ) -> Around<'a> {
     Around {
+        secrets: &keys.secrets,
         session,
         seen: Seen {
             layout,
@@ -100,8 +102,11 @@ impl Engine {
     /// nothing: it and every later text go signed in on this connection.
     pub fn sealed_not_served(&mut self, id: u64, now_ms: u64) {
         let taken = self.out.requests.inflight_request(id);
-        if taken.is_some_and(|(_, request)| matches!(request, Request::GetHistory(_))) {
-            // There is no other way to read: it may be there again later.
+        let only_so = |request: &Request| {
+            by_pass(request).is_some() || matches!(request, Request::OpenSet(_))
+        };
+        if taken.is_some_and(|(_, request)| only_so(request)) {
+            // There is no other way to ask: it may be there again later.
             return self.sealed_unposted(id, now_ms);
         }
         self.set_time(now_ms);
@@ -224,6 +229,14 @@ impl Engine {
     pub(crate) fn start_uploads(&mut self) {
         let (outbox, around, out) = self.outbox_parts();
         outbox.start_uploads(&around, out);
+    }
+
+    /// Opens the release sets that wait, and announces their files, each as
+    /// there are tokens for it.
+    pub(crate) fn start_publishing(&mut self) {
+        let (outbox, around, out) = self.outbox_parts();
+        outbox.start_openings(&around, out);
+        outbox.start_set_uploads(&around, out);
     }
 
     /// Schedules and makes the fixed fetches; called as time passes and
@@ -371,13 +384,11 @@ impl Engine {
 
 impl Engine {
     /// Whether the server keeps who sent this member's messages in
-    /// `channel`: in a conversation or a library, and a bot's anywhere.
-    fn server_keeps_sender(&self, channel: Id) -> bool {
+    /// `channel`: in a conversation, and a bot's anywhere.
+    fn server_keeps_sender(&self) -> bool {
         let me = self.identity();
         self.community().is_none_or(|c| {
-            c.is_conversation()
-                || c.members.get(&me).is_some_and(|m| m.bot.is_some())
-                || c.channels.get(&channel).is_some_and(|ch| ch.library)
+            c.is_conversation() || c.members.get(&me).is_some_and(|m| m.bot.is_some())
         })
     }
 
@@ -434,6 +445,7 @@ impl Engine {
                 self.tell_in(slot);
                 if let Some(Outgoing::Text(text)) = &sent {
                     self.done_with(channel, text);
+                    self.outbox.set_done(&text.set);
                     for file in text.files() {
                         self.outbox.secret_done(&file.blob);
                     }
@@ -517,7 +529,7 @@ impl Engine {
                             hash,
                         };
                         let mut message = Message::new(at, shown, false);
-                        message.server_knows = !sealed && self.server_keeps_sender(channel);
+                        message.server_knows = !sealed && self.server_keeps_sender();
                         let me = self.identity();
                         message.by_moderator = self.is_moderator(channel, &me);
                         if matches!(message.kind, rich::Kind::Text) {
@@ -549,26 +561,30 @@ impl Engine {
                 });
             }
             (Pending::RemoveUpload, Reply::Ok(_)) => {}
-            (Pending::OpenSet { handle }, Reply::SetOpened(s)) => {
-                self.out.tell(Event::SetOpened {
-                    handle,
-                    set: s.set,
-                    room: s.room.min(MAX_RELEASE_FILES),
-                });
+            (Pending::OpenSet { opening }, Reply::SetOpened(s)) => {
+                let room = s.room.min(MAX_RELEASE_FILES);
+                self.outbox.set_opened(&mut self.out, &opening, room);
             }
-            (Pending::Sets { channel }, Reply::Sets(mut s)) => {
+            (Pending::Sets { channel, own }, Reply::Sets(s)) if own.is_empty() => {
+                let own = Outbox::own_sets(&self.keys.secrets, &s.sets);
+                if own.is_empty() {
+                    let sets = Vec::new();
+                    self.out.tell(Event::SetsRead { channel, sets });
+                } else {
+                    self.ask_sets(channel, own);
+                }
+            }
+            (Pending::Sets { channel, own }, Reply::Sets(s)) => {
+                let mut sets = self.outbox.sets_told(&own, s.sets);
                 // No more than an app would show, whatever a server sends.
-                s.sets.truncate(MAX_UNFINISHED_SETS);
-                for set in &mut s.sets {
+                sets.truncate(MAX_UNFINISHED_SETS);
+                for set in &mut sets {
                     // The files and the list of them.
                     set.files.truncate(MAX_RELEASE_FILES as usize + 1);
                 }
-                self.out.tell(Event::SetsRead {
-                    channel,
-                    sets: s.sets,
-                });
+                self.out.tell(Event::SetsRead { channel, sets });
             }
-            (Pending::DropSet, Reply::Ok(_)) => {}
+            (Pending::DropSet { set }, Reply::Ok(_)) => self.out.tell(Event::SetDropped { set }),
             _ => return Err(ClientError::Malformed),
         }
         Ok(())
@@ -592,11 +608,8 @@ impl Engine {
             }
             // The sweep deletes it either way.
             Pending::RemoveUpload => {}
-            Pending::OpenSet { handle } => self.out.tell(Event::SetRefused {
-                handle,
-                why: e.message,
-            }),
-            Pending::Sets { channel } => {
+            Pending::OpenSet { opening } => self.outbox.set_refused(&mut self.out, *opening, e),
+            Pending::Sets { channel, .. } => {
                 self.fail(Some(channel), e.message);
                 self.out.tell(Event::SetsRead {
                     channel,
@@ -604,10 +617,11 @@ impl Engine {
                 });
             }
             // One already gone is what was asked for.
-            Pending::DropSet => {
+            Pending::DropSet { set } => {
                 if code != ErrorCode::NotFound {
                     self.fail(None, e.message);
                 }
+                self.out.tell(Event::SetDropped { set });
             }
             Pending::Tokens => self.tokens_refused(code),
             Pending::Send { channel, slot, .. } if self.outbox.slowed(&pending, &e) => {

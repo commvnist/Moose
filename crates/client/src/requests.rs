@@ -222,7 +222,7 @@ impl Requests {
                 continue;
             }
             let first = match request {
-                Request::GetHistory(g) if !may_read(g.channel) => continue,
+                _ if by_pass(request).is_some_and(|channel| !may_read(channel)) => continue,
                 Request::GetHistory(g) if wants_reads(g.channel) => &mut wanted,
                 Request::GetHistory(_) => &mut read,
                 _ => &mut other,
@@ -263,24 +263,21 @@ impl Requests {
         Some((pending, request))
     }
 
-    /// The channels whose messages are asked for by `now_ms`.
+    /// The channels whose passes are shown by what is due by `now_ms`.
     pub(crate) fn channels_read(&self, now_ms: u64) -> BTreeSet<Id> {
         let due = self.queue.iter().filter(|(at, ..)| *at <= now_ms);
-        let channels = due.filter_map(|(_, _, request)| match request {
-            Request::GetHistory(g) => Some(g.channel),
-            _ => None,
-        });
+        let channels = due.filter_map(|(_, _, request)| by_pass(request));
         channels.collect()
     }
 
-    /// Takes the queued reads of `channels`' messages.
+    /// Takes the queued requests that show a pass of `channels`.
     pub(crate) fn take_reads(&mut self, channels: &[Id]) -> Vec<(Pending, Request)> {
         if channels.is_empty() {
             return Vec::new();
         }
         let queue = std::mem::take(&mut self.queue).into_iter();
         let (taken, left): (VecDeque<_>, VecDeque<_>) = queue.partition(|(_, _, request)| {
-            matches!(request, Request::GetHistory(g) if channels.contains(&g.channel))
+            by_pass(request).is_some_and(|channel| channels.contains(&channel))
         });
         self.queue = left;
         taken.into_iter().map(|(_, p, r)| (p, r)).collect()
@@ -298,7 +295,7 @@ impl Requests {
         let uploading = self.uploading();
         let mut waits = false;
         let may_go = self.queue.iter().filter(|(_, _, request)| match request {
-            Request::GetHistory(g) if !may_read(g.channel) => {
+            _ if by_pass(request).is_some_and(|channel| !may_read(channel)) => {
                 waits = true;
                 false
             }
@@ -308,6 +305,29 @@ impl Requests {
             .map(|(not_before, _, _)| (*not_before).max(token_at))
             .min();
         (at, waits)
+    }
+}
+
+/// The channel whose pass `request` shows, where it shows one: whoever reads
+/// messages, or asks about a release set.
+pub(crate) fn by_pass(request: &Request) -> Option<Id> {
+    match request {
+        Request::GetHistory(g) => Some(g.channel),
+        Request::GetSets(g) => Some(g.channel),
+        Request::DropSet(d) => Some(d.channel),
+        Request::CreateUpload(c) if !c.set.is_empty() => Some(c.channel),
+        _ => None,
+    }
+}
+
+/// The place for that pass.
+pub(crate) fn pass_in(request: &mut Request) -> Option<&mut Option<pb::TokenPayment>> {
+    match request {
+        Request::GetHistory(g) => Some(&mut g.pass),
+        Request::GetSets(g) => Some(&mut g.pass),
+        Request::DropSet(d) => Some(&mut d.pass),
+        Request::CreateUpload(c) if !c.set.is_empty() => Some(&mut c.pass),
+        _ => None,
     }
 }
 

@@ -2863,8 +2863,10 @@ impl Delivery {
             || (m.headline
                 && (m.thread == 0 || m.control || !m.deletes.is_empty()))
             // A release set is published by an ordinary message of a thread.
+            || (m.set.is_empty() != m.set_secret.is_empty())
             || (!m.set.is_empty()
                 && (m.set.len() != 16
+                    || m.set_secret.len() != 32
                     || m.thread == 0
                     || m.control
                     || m.pins
@@ -2909,16 +2911,12 @@ impl Delivery {
                 Some(self.paid_deletion(tokens, community, m, now).await?)
             }
             Sender::Sealed(tokens) => {
-                if m.pins
-                    || (!m.control
-                        && (community.slowmode_on(m.channel).await
-                            || community.is_library(m.channel).await))
-                {
+                if m.pins || (!m.control && community.slowmode_on(m.channel).await) {
                     return Err(crate::sealed::signed_in_only().into());
                 }
                 let class = if m.control {
                     moose_crypto::tokens::Class::Control
-                } else if files.is_empty() {
+                } else if files.is_empty() && m.set.is_empty() {
                     moose_crypto::tokens::Class::Send
                 } else {
                     moose_crypto::tokens::Class::SendFiles
@@ -2991,7 +2989,7 @@ impl Delivery {
         };
         match check(Class::Control).await {
             Err(Failure::Refused(e)) if e.code == ErrorCode::NotPermitted => {
-                if community.slowmode_on(m.channel).await || community.is_library(m.channel).await {
+                if community.slowmode_on(m.channel).await {
                     return Err(e.into());
                 }
                 check(Class::Send).await
@@ -3199,12 +3197,12 @@ impl Delivery {
             .filter(|after| ordinary && !library && *after > 0)
             .and_then(|after| crate::expiry::expires_at(now, after));
         // A community's text or deletion that came signed in is stored as a
-        // sealed one is. Of a bot, in a library, or with no tag to delete it
-        // by, somebody still has to be asked whose it is.
+        // sealed one is. Of a bot, or with no tag to delete it by, somebody
+        // still has to be asked whose it is.
         let as_sealed = match sender {
             Sender::Signed(session) => {
                 !community.is_conversation()
-                    && !(m.control || m.pins || library)
+                    && !(m.control || m.pins)
                     && !keeps_sender(ordinary, &m.delete_tag)
                     && !community.is_bot(&session.identity).await
             }
@@ -3279,11 +3277,7 @@ impl Delivery {
             }
         }
         if !m.set.is_empty() {
-            let Sender::Signed(session) = sender else {
-                return Err(crate::sealed::signed_in_only().into());
-            };
-            let published =
-                crate::media::sets::publish(&mut tx, community, session, m, id, now).await?;
+            let published = crate::media::sets::publish(&mut tx, community, m, id, now).await?;
             sqlx::query(
                 "UPDATE messages SET release = $3, adds_files = $4 WHERE space = $1 AND id = $2",
             )
