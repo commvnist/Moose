@@ -237,9 +237,8 @@ impl Kept {
         };
         let now = world.now;
         if which == COMMUNITY {
-            world.sides[0]
-                .engine
-                .change(Change::SetMemberRoles(roles), now);
+            let made = world.sides[0].change(Change::SetMemberRoles(roles), now);
+            assert!(made, "the owner gives roles");
             world.sides[0].hear_back();
         }
         write(&mut world, 0, channel, "four");
@@ -250,7 +249,7 @@ impl Kept {
             })
         };
         let now = world.now;
-        world.sides[0].engine.change(add("more"), now);
+        world.sides[0].change(add("more"), now);
         world.sides[0].hear_back();
         pass(&mut world);
         let removed = pb::Kick {
@@ -258,7 +257,7 @@ impl Kept {
             ..Default::default()
         };
         let removed = Change::Kick(removed);
-        world.sides[0].engine.change(removed, now);
+        world.sides[0].change(removed, now);
         world.sides[0].hear_back();
         pass(&mut world);
         write(&mut world, 1, channel, "five");
@@ -460,13 +459,14 @@ impl Run {
             OTHER => {
                 let now = self.world.now;
                 let Some(first) = self.first() else { return };
-                let engine = &mut self.world.sides[first].engine;
+                let side = &mut self.world.sides[first];
                 if choice.is_multiple_of(2) {
-                    engine.send_text(self.channel, &String::from_utf8_lossy(bytes), now);
+                    side.engine
+                        .send_text(self.channel, &String::from_utf8_lossy(bytes), now);
                 } else if let Ok(entry) = pb::CommunityEntry::decode(bytes)
                     && let Some(change) = entry.change
                 {
-                    engine.change(change, now);
+                    side.change(change, now);
                 }
                 self.world.sides[first].hear_back();
                 while self.world.answer_next(first) {}
@@ -735,7 +735,7 @@ impl Run {
         } else if choice > 1 {
             let entry = pb::CommunityEntry::decode(bytes).unwrap_or_default();
             if let Some(change) = entry.change {
-                side.engine.change(change, now);
+                side.change(change, now);
             }
         } else if let Some(newest) = side.told.iter().rev().find_map(|told| match told {
             Told::Message(m) if m.kind == rich::Kind::Text => Some(m),

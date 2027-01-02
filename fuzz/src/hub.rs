@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use moose_client::Engine;
-use moose_crypto::keys::PublicKey;
+use moose_crypto::keys::{PublicKey, SigningKey};
 use moose_e2ee::encryption::{
     Assignment, GroupMode, ReaderTracker, commit_frame, key_package_ref, parse_group_id,
 };
@@ -704,6 +704,16 @@ impl Side {
 
     pub fn device(&self) -> PublicKey {
         people()[self.who].device.public()
+    }
+
+    /// The person makes `change`, and approves it by their password where it
+    /// takes that.
+    pub fn change(&mut self, change: Change, now: u64) -> bool {
+        if !self.engine.takes_approval(&change) {
+            return self.engine.change(change, now);
+        }
+        let way = SigningKey::from_seed(&people()[self.who].password.to_seed());
+        self.engine.change_approved(change, way, now, false)
     }
 
     /// Notes what the engine asked and told.

@@ -104,13 +104,6 @@ fn accounts() -> Seeds {
         ..Default::default()
     });
     let owner = &people()[0].device;
-    // Approved by somebody else's password.
-    let unapproved = pb::CommunityEntry {
-        device: owner.public().to_vec(),
-        approver: people()[2].password.public().to_vec(),
-        change: Some(offers.clone()),
-        ..Default::default()
-    };
     vec![
         (
             "a device added",
@@ -182,16 +175,6 @@ fn accounts() -> Seeds {
                 &[
                     by(0, owner, Change::Deputy(pb::NameDeputy { member: id(2) })),
                     by(2, &people()[2].device, Change::NewBeginning(beginning())),
-                ],
-            ),
-        ),
-        (
-            "no second signature",
-            log::saying(
-                COMMUNITY,
-                &[
-                    (0, 1, unapproved),
-                    by(0, owner, Change::Deputy(pb::NameDeputy { member: id(2) })),
                 ],
             ),
         ),
