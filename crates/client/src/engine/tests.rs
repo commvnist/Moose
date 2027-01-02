@@ -2375,7 +2375,7 @@ fn what_is_due_at_once_goes_out_in_one_order() {
     r.e.pump();
 
     let posted: Vec<u64> = r.e.take_sealed().into_iter().map(|(id, _)| id).collect();
-    assert_eq!(posted, [2]);
+    assert_eq!(posted, [(1 << 52) + 1]);
     let sent: Vec<_> = (r.requests().into_iter())
         .map(|(id, request)| {
             let kind = match request {
@@ -2393,13 +2393,13 @@ fn what_is_due_at_once_goes_out_in_one_order() {
         .collect();
     let expected = [
         (1, "head"),
-        (3, "submit"),
-        (4, "history"),
-        (5, "idle"),
-        (6, "statuses"),
-        (7, "tokens"),
-        (8, "history"),
-        (9, "upload"),
+        (2, "submit"),
+        (3, "history"),
+        (4, "idle"),
+        (5, "statuses"),
+        (6, "tokens"),
+        (7, "history"),
+        (8, "upload"),
     ];
     assert_eq!(sent, expected);
 }

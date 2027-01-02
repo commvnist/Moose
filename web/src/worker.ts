@@ -1806,15 +1806,15 @@ const READ_AGAIN_MS = 10 * 60_000;
 type Sealed = { id: number; frame: Uint8Array<ArrayBuffer> };
 
 /// Posts a sealed request to the connection's server with nothing that
-/// names this device or account (no cookie, no referrer), and gives the
-/// answer to the engine as any frame; one that couldn't be posted goes
-/// again later.
+/// names this device or account (no cookie, no session, no referrer and no
+/// number of its own), and gives the answer to the engine, which knows what it
+/// answers; one that couldn't be posted goes again later.
 /// `goesOn` answers what to do once `session` has the answer, or false where
 /// it is no longer the one in use.
 async function postSealed(c: Conn, session: Session, request: Sealed, goesOn: () => false | (() => void)) {
   let answer: Uint8Array | null = null;
   // Not found: a server without sealed sending (older, or rolled back to
-  // one) stored nothing, so the text goes signed in at once.
+  // one) stored nothing, so a text goes signed in at once.
   let notServed = false;
   try {
     const response = await fetch(`${originOf(c.host)}/v1/sealed`, {
@@ -1835,7 +1835,7 @@ async function postSealed(c: Conn, session: Session, request: Sealed, goesOn: ()
   if (!then) return;
   try {
     if (notServed) session.sealed_not_served(request.id, Date.now());
-    else if (answer) session.receive(answer, Date.now());
+    else if (answer) session.receive_sealed(request.id, answer, Date.now());
     else session.sealed_unposted(request.id, Date.now());
   } catch (error) {
     console.error("moose: a sealed answer didn't read:", error);

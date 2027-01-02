@@ -30,7 +30,7 @@ use self::collecting::{Collecting, Waits};
 use crate::Outgoing;
 use crate::calls;
 use crate::db;
-use crate::delivery::{self, check_key_packages, store_key_packages};
+use crate::delivery::{self, Reader, check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
 use crate::events::Events;
 use crate::gateway::now_seconds;
@@ -957,6 +957,43 @@ impl CommunityService {
         let views = self.views.read().expect("views lock");
         let readers = views.tracker.readers.get(&channel);
         readers.is_some_and(|r| r.devices.contains_key(device))
+    }
+
+    /// Whether `device` may read `channel`'s history too.
+    pub fn reads_older(&self, channel: Id, device: &PublicKey) -> bool {
+        let views = self.views.read().expect("views lock");
+        let readers = views.tracker.readers.get(&channel);
+        readers.is_some_and(|r| {
+            let owner = r.devices.get(device);
+            owner.is_some_and(|owner| r.history.contains(owner))
+        })
+    }
+
+    /// Whom a pass given out after the entry `rights`, for the channel `of`,
+    /// lets read `channel` now: who reads the one reads the other while both
+    /// are in one group, and no entry since took a channel from anybody.
+    /// `older`: a pass for the history too, which not every channel of a group
+    /// shows to the same people.
+    pub(crate) async fn read_by(
+        &self,
+        rights: u64,
+        of: Id,
+        channel: Id,
+        older: bool,
+    ) -> Option<Reader> {
+        // Held while the readers are looked at, which change under it.
+        let state = self.state.read().await;
+        if state.as_ref()?.rights != rights {
+            return None;
+        }
+        let views = self.views.read().expect("views lock");
+        let group = |channel| views.groups.group_of(channel);
+        let history = |channel| views.tracker.readers.get(&channel).map(|r| &r.history);
+        let same = group(channel).is_some()
+            && group(channel) == group(of)
+            && (!older || history(channel) == history(of));
+        let covered = history(channel).is_some() && (channel == of || same);
+        covered.then(|| Reader::by_pass(channel, older))
     }
 
     /// The sequence of the newest entry that changed who may read a

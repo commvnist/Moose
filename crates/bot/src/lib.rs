@@ -422,6 +422,78 @@ fn gateway_at(server: &str, door: Option<&str>) -> String {
     }
 }
 
+/// How long an answer to what is posted may take, and how many are under way
+/// at once.
+const POST_TIMEOUT: Duration = Duration::from_secs(30);
+const POSTED_AT_ONCE: usize = 8;
+
+/// Posts what the engine sends with no session, to the server whose gateway is
+/// known by its URL: every message a bot reads is asked for so. Nothing that
+/// names the bot goes along.
+#[derive(Clone)]
+struct Poster {
+    url: String,
+    client: reqwest::Client,
+    turns: Arc<tokio::sync::Semaphore>,
+    answers: mpsc::UnboundedSender<(u64, Posted)>,
+}
+
+/// The connection to a server's gateway.
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// What came of each request posted, by the engine's id for it.
+type Answers = mpsc::UnboundedReceiver<(u64, Posted)>;
+
+enum Posted {
+    Answer(Vec<u8>),
+    /// The server has no such address.
+    NotServed,
+    Failed,
+}
+
+impl Poster {
+    fn beside(gateway: &str) -> (Self, Answers) {
+        let (answers, heard) = mpsc::unbounded_channel();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(POST_TIMEOUT)
+            .build();
+        let poster = Self {
+            url: sealed_at(gateway),
+            client: client.unwrap_or_default(),
+            turns: Arc::new(tokio::sync::Semaphore::new(POSTED_AT_ONCE)),
+            answers,
+        };
+        (poster, heard)
+    }
+
+    fn post(&self, id: u64, frame: Vec<u8>) {
+        let poster = self.clone();
+        tokio::spawn(async move {
+            let _turn = poster.turns.acquire().await;
+            let posted = poster.posted(frame).await.unwrap_or(Posted::Failed);
+            let _ = poster.answers.send((id, posted));
+        });
+    }
+
+    async fn posted(&self, frame: Vec<u8>) -> reqwest::Result<Posted> {
+        let answer = self.client.post(&self.url).body(frame).send().await?;
+        if answer.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Posted::NotServed);
+        }
+        let bytes = answer.error_for_status()?.bytes().await?;
+        Ok(Posted::Answer(bytes.to_vec()))
+    }
+}
+
+/// Where requests with no session are posted, at the server of `gateway`.
+fn sealed_at(gateway: &str) -> String {
+    let http = gateway.replacen("ws", "http", 1);
+    let root = http.strip_suffix("/gateway").unwrap_or(&http);
+    format!("{root}/sealed")
+}
+
 /// Why connecting to `url` failed, without the secret its path may hold.
 fn unreached(server: &str, url: &str, error: &str) -> String {
     let path = url.splitn(4, '/').nth(3).unwrap_or_default();
@@ -651,7 +723,7 @@ async fn run_connected(
             Ok((socket, _)) => {
                 session
                     .run(
-                        socket,
+                        (socket, Poster::beside(&gateway)),
                         &mut outgoing,
                         &mut receipts,
                         &mut before,
@@ -903,9 +975,7 @@ fn steady_ms() -> u64 {
 impl Session<'_> {
     async fn run(
         mut self,
-        mut socket: tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
+        (mut socket, (poster, mut posted)): (Socket, (Poster, Answers)),
         outgoing: &mut mpsc::UnboundedReceiver<Outgoing>,
         receipts: &mut Receipts,
         before: &mut BTreeMap<Id, Handed>,
@@ -976,6 +1046,9 @@ impl Session<'_> {
                     return Ended::Dropped;
                 }
             }
+            for (id, frame) in self.engine.take_sealed() {
+                poster.post(id, frame);
+            }
             match self.post.as_deref_mut().map(|post| post.look(self.engine)) {
                 Some(Step::Send) => {
                     changed = true;
@@ -1006,6 +1079,20 @@ impl Session<'_> {
                         }
                         Some(Ok(_)) => {}
                         Some(Err(_)) | None => return Ended::Dropped,
+                    }
+                }
+                Some((id, answer)) = posted.recv() => {
+                    changed = true;
+                    self.engine.steady(now_ms(), steady_ms());
+                    match answer {
+                        Posted::Answer(answer) => {
+                            if let Err(e) = self.engine.receive_sealed(id, &answer, now_ms()) {
+                                self.tell(format!("The server sent something unreadable ({e}); reconnecting."));
+                                return Ended::Dropped;
+                            }
+                        }
+                        Posted::NotServed => self.engine.sealed_not_served(id, now_ms()),
+                        Posted::Failed => self.engine.sealed_unposted(id, now_ms()),
                     }
                 }
                 _ = ping.tick() => {
@@ -1568,6 +1655,10 @@ mod tests {
             gateway_at("chat.example", None),
             "wss://chat.example/v1/gateway"
         );
+        let posts = sealed_at(&url);
+        assert_eq!(posts, format!("https://chat.example/{DOOR}/v1/sealed"));
+        let local = sealed_at("ws://127.0.0.1:9/v1/gateway");
+        assert_eq!(local, "http://127.0.0.1:9/v1/sealed");
         for error in [format!("no {url} there"), format!("no /{DOOR}/v1/gateway")] {
             assert!(!unreached("chat.example", &url, &error).contains(DOOR));
         }
