@@ -74,10 +74,8 @@ pub struct Seat {
     unsaved_since: Option<u64>,
     /// What the engine said as it went to another server.
     events: Vec<Event>,
-    /// Its hub and space there, while it is read from a copy, or reached
-    /// through the home, instead.
+    /// Its hub and space there, while it is read from a copy instead.
     pub reading: Option<(usize, u64)>,
-    pub relayed: bool,
     /// The space of the copy this person's home keeps.
     pub replica: Option<u64>,
     pub replica_asked: u64,
@@ -96,7 +94,6 @@ pub struct Seat {
     pub tries: u32,
     pub failed_over_at: u64,
     pub reported_at: u64,
-    pub relay_failed_at: u64,
     pub taken_from_older: bool,
     /// What the app last said of its server having been put back.
     pub restored: Restored,
@@ -134,7 +131,6 @@ impl Seat {
             disk: None,
             unsaved_since: None,
             reading: None,
-            relayed: false,
             replica: None,
             replica_asked: 0,
             rows: BTreeMap::new(),
@@ -149,7 +145,6 @@ impl Seat {
             tries: 0,
             failed_over_at: 0,
             reported_at: 0,
-            relay_failed_at: 0,
             restored: Restored::Over,
             taken_from_older: false,
             joined_after: 0,
@@ -163,7 +158,7 @@ impl Seat {
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.reading.is_some() && !self.relayed
+        self.reading.is_some()
     }
 
     pub fn save(&mut self) {
@@ -508,14 +503,6 @@ impl Device {
                         self.note(format!("  {}: {said}", r.request_id));
                     }
                 }
-                if let Some(pb::server_frame::Frame::FromHub(f)) = &decoded.frame {
-                    let said = match pb::ServerFrame::decode(f.as_ref()) {
-                        Ok(inner) => format!("{:?}", inner.frame),
-                        Err(_) => format!("{f:?}"),
-                    };
-                    let said: String = said.chars().take(200).collect();
-                    self.note(format!("  from the hub in {}: {said}", decoded.space));
-                }
                 for seat in self.seats.iter_mut().filter(|s| s.host == host) {
                     if let Err(e) = seat.engine.receive(&frame, now) {
                         eprintln!("{}: a frame refused: {e:?}", self.name);
@@ -560,10 +547,7 @@ impl Device {
                 };
                 let name = name_of(request);
                 *self.requests.entry(name).or_default() += 1;
-                let said: String = format!("{request:?}")
-                    .chars()
-                    .take(if name == "ToHub" { 900 } else { 160 })
-                    .collect();
+                let said: String = format!("{request:?}").chars().take(160).collect();
                 if name != "GetHead" {
                     self.note(format!(
                         "{} in {} at {host}: {said}",
@@ -572,8 +556,7 @@ impl Device {
                 }
                 self.largest = self.largest.max(frame.len());
                 let line = &mut self.lines[host];
-                // What goes on to the hub is answered in frames of its own.
-                if line.is_up() && name != "ToHub" {
+                if line.is_up() {
                     line.unanswered
                         .insert((decoded.space, decoded.request_id), name);
                 }
@@ -607,20 +590,6 @@ impl Device {
         if self.lines[host].signed_in {
             seat.engine.open_space(clock::now_ms());
         }
-    }
-
-    /// Reaches `seat`'s hub itself again rather than through the home.
-    pub fn unrelay(&mut self, seat: usize, failed: bool) {
-        let s = &mut self.seats[seat];
-        if !s.relayed || !s.engine.back_to_hub() {
-            return;
-        }
-        let (host, space) = s.reading.take().unwrap();
-        s.relayed = false;
-        if failed {
-            s.relay_failed_at = clock::now_ms();
-        }
-        self.move_seat(seat, host, space);
     }
 
     fn post(&mut self, host: usize, engine: u64, id: u64, frame: Vec<u8>, net: &Net) {

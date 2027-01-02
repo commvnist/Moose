@@ -83,7 +83,6 @@ const PINNED = {
     [12, "singular bool shared_groups"],
     [13, "singular uint64 names_at"],
     [14, "repeated GroupNames names"],
-    [15, "repeated KeptMeasurements measurements"],
     [16, "repeated SentText sent"],
     [30, "repeated bytes names_keys"],
     [31, "repeated bytes member_profiles"],
@@ -189,10 +188,6 @@ const PINNED = {
     [5, "repeated bytes waiting"],
     [6, "singular bool void"],
     [7, "optional uint64 void_copied"],
-  ],
-  "KeptMeasurements": [
-    [1, "singular bytes device"],
-    [2, "singular Measurements measurements"],
   ],
   "LastSent": [
     [1, "singular uint64 channel"],
@@ -422,7 +417,6 @@ const PINNED_IMPORTED = {
     [3, "singular KeyringDelivery keyring_delivery"],
     [4, "singular EntriesRequest entries_request"],
     [5, "singular EntriesDelivery entries_delivery"],
-    [6, "singular Measurements measurements"],
     [7, "singular Reaction reaction"],
     [8, "singular Edit edit"],
     [20, "singular PinList pins"],
@@ -574,7 +568,6 @@ const PINNED_IMPORTED = {
   "Links": [[1, "repeated string allowed_domains"]],
   "LostBranch": [[1, "repeated Signed entries"]],
   "MarkedText": [[1, "singular uint64 epoch"], [2, "singular bytes nonce"], [3, "singular bytes key_mark"]],
-  "Measurements": [[1, "singular uint64 at"], [2, "repeated RoundTrip round_trips"], [3, "singular uint32 activity_weight"]],
   "MoveRole": [[1, "singular uint64 role"], [2, "singular uint32 position"]],
   "NamesKeyStep": [[1, "singular bytes key_id"], [2, "repeated OlderKey older"]],
   "OlderKey": [[1, "singular bytes key_id"], [2, "singular bytes sealed"]],
@@ -601,7 +594,6 @@ const PINNED_IMPORTED = {
   "RevokeInvite": [[1, "singular bytes code_hash"]],
   "RotateIdentity": [[1, "singular Signed statement"], [2, "singular Signed new_document"]],
   "RotateWebhook": [[1, "singular uint64 webhook"], [2, "singular bytes token_hash"]],
-  "RoundTrip": [[1, "singular string domain"], [2, "singular uint32 ms"]],
   "SealedKeys": [[1, "singular bytes nonce"], [2, "repeated SealedStep steps"]],
   "SealedStep": [
     [1, "singular uint64 epoch"],
@@ -633,7 +625,11 @@ const PINNED_IMPORTED = {
     [5, "singular uint64 allow"],
     [6, "singular uint64 deny"],
   ],
-  "Signed": [[1, "singular bytes body"], [2, "singular bytes signature"]],
+  "Signed": [
+    [1, "singular bytes body"],
+    [2, "singular bytes signature"],
+    [3, "singular bytes second"],
+  ],
   "TakeOver": [[1, "singular bytes from"]],
   "Text": [
     [1, "singular string body"],

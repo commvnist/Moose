@@ -7,12 +7,6 @@
 //! gives it ([`Event::CallKeys`]) into LiveKit's keyring. No key of a call is
 //! ever in saved state.
 //!
-//! A call may be held on another server's LiveKit (the one the first
-//! device to join named): the server then answers with a ticket, which the
-//! engine signs over to present there ([`Event::CallTicket`]), and since
-//! that LiveKit tells this server nothing, the device says itself that it
-//! is in the call, every [`PRESENCE_EVERY_MS`] while LiveKit lists it.
-//!
 //! What a call is decided by is lent to the calls ([`Around`]), and what they
 //! ask and tell goes to [`Out`]. What leaves a call with something to do is
 //! answered by which one it is ([`ToStep`]), and a step of a call stops where
@@ -23,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::call_keys::{Party, Place as CallPlace};
 use moose_core::community::{Community, Id, entry_hash};
-use moose_core::keys::{PublicKey, SigningKey, random_bytes};
+use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::permissions::Permissions;
 use moose_proto::Message as _;
 use moose_proto::v1::client_frame::Request;
@@ -32,16 +26,13 @@ use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use crate::groups::Groups;
 use crate::out::{Clock, Out};
 use crate::session::Session;
-use crate::{Event, Pending, Purpose, Readers};
+use crate::{Event, Pending, Readers};
 use keys::CallKeys;
 
 pub(crate) mod keys;
 
 /// Why this device left its calls when the log no longer listed it.
 const UNLISTED: &str = "Your account stopped listing this device, so it left the call. If it still belongs to you, join again in a moment.";
-/// How often a device in a call held on another server says it is there
-/// (the server forgets one silent for 150 seconds).
-pub const PRESENCE_EVERY_MS: u64 = 60_000;
 /// While somebody's grace runs, the engine looks at the time this often: where
 /// it couldn't for as long as [`SLEPT_MS`], the device slept.
 const LOOK_MS: u64 = 2_000;
@@ -64,22 +55,15 @@ struct Call {
     in_room: bool,
     /// Who may be in it, and when (ms) that was read; None once the log moved.
     allowed: Option<(BTreeMap<PublicKey, PublicKey>, u64)>,
-    /// The server the call is wished at, while this device's way in is still
-    /// asked for: asked again on the next connection.
-    asked: Option<String>,
-    /// The server the call is held on, when not this one.
-    held_on: Option<String>,
-    /// When (ms) this device last said it is in the call held elsewhere;
-    /// None while it isn't in LiveKit's room there.
-    present_at: Option<u64>,
+    /// This device's way in is still asked for: asked again on the next
+    /// connection.
+    asked: bool,
 }
 
 /// What calls go by, and may not change.
 pub(crate) struct Around<'a> {
     pub(crate) me: PublicKey,
     pub(crate) device: &'a SigningKey,
-    /// This identity's document, which a ticket is presented with.
-    pub(crate) document: &'a Signed,
     pub(crate) session: &'a Session,
     pub(crate) community: Option<&'a Community>,
     pub(crate) log: &'a [Signed],
@@ -134,26 +118,6 @@ impl Around<'_> {
             .then_some(readers)
     }
 
-    /// Whether this space's calls may be held at `via`: this server, or
-    /// in a conversation the home of one of its members or a server its
-    /// members named to keep copies, as this device's copy of the log
-    /// says.
-    fn may_hold_call(&self, via: &str) -> bool {
-        if via == self.session.server_name() {
-            return true;
-        }
-        let Ok(via) = moose_core::address::Host::parse(via) else {
-            return false;
-        };
-        self.community.is_some_and(|c| {
-            c.is_conversation()
-                && (c.replica_servers.contains(&via)
-                    || c.members
-                        .values()
-                        .any(|m| m.identity.document().address.host() == &via))
-        })
-    }
-
     /// Whether this device has no place in `channel`'s call only as the log
     /// doesn't list it, though its member may be there: another device of the
     /// account removed it, which its person may refuse.
@@ -173,24 +137,6 @@ impl Around<'_> {
             devices.any(|d| d.device_key == *device)
         };
         members.iter().find(|(_, m)| of(m)).map(|(id, _)| *id)
-    }
-
-    /// What `via` is shown to take this device into a call by `ticket`.
-    fn redeem_ticket(&self, via: &str, ticket: Signed) -> Vec<u8> {
-        let presentation = pb::TicketPresentation {
-            ticket: Some(ticket),
-            via: via.into(),
-            time: self.clock.now,
-            nonce: random_bytes::<16>().to_vec(),
-        };
-        pb::RedeemTicket {
-            presentation: Some(
-                self.device
-                    .sign(Purpose::TicketPresentation, presentation.encode_to_vec()),
-            ),
-            identity_document: Some(self.document.clone()),
-        }
-        .encode_to_vec()
     }
 }
 
@@ -228,7 +174,6 @@ pub(super) enum PendingCall {
     Token {
         channel: Id,
     },
-    Presence,
     Keys {
         channel: Id,
     },
@@ -237,27 +182,10 @@ pub(super) enum PendingCall {
 }
 
 pub(super) enum CallReply {
-    Token {
-        channel: Id,
-        token: pb::VoiceToken,
-    },
-    Ticket {
-        channel: Id,
-        via: String,
-        ticket: Signed,
-    },
-    Keys {
-        channel: Id,
-        sent: pb::CallKeysSent,
-    },
-    JoinRefused {
-        channel: Id,
-        error: pb::Error,
-    },
-    KeysRefused {
-        channel: Id,
-        error: pb::Error,
-    },
+    Token { channel: Id, token: pb::VoiceToken },
+    Keys { channel: Id, sent: pb::CallKeysSent },
+    JoinRefused { channel: Id, error: pb::Error },
+    KeysRefused { channel: Id, error: pb::Error },
 }
 
 /// The calls this device is in, and who the server says is in each
@@ -349,20 +277,13 @@ impl Calls {
         }
     }
 
-    /// Wishes to be in `channel`'s call, held at `via`.
-    pub(crate) fn join_call(
-        &mut self,
-        around: &Around<'_>,
-        out: &mut Out,
-        channel: Id,
-        via: &str,
-    ) -> ToStep {
+    /// Wishes to be in `channel`'s call.
+    pub(crate) fn join_call(&mut self, around: &Around<'_>, out: &mut Out, channel: Id) -> ToStep {
         // Joined again, it comes in anew: the app holds none of the keys that
         // it was given before.
         out.requests.forget_call_keys(channel);
-        let asked = Some(via.into());
         let call = Call {
-            asked,
+            asked: true,
             ..Call::default()
         };
         self.calls.insert(channel, call);
@@ -374,15 +295,13 @@ impl Calls {
     }
 
     fn ask_into_call(&mut self, out: &mut Out, channel: Id) {
-        let asked = self.calls.get(&channel).and_then(|c| c.asked.clone());
-        if out.requests.asks_for_call_token(channel) {
-            return;
+        let asked = self.calls.get(&channel).is_some_and(|c| c.asked);
+        if asked && !out.requests.asks_for_call_token(channel) {
+            out.ask(
+                Pending::Call(PendingCall::Token { channel }),
+                Request::JoinVoice(pb::JoinVoice { channel }),
+            );
         }
-        let Some(via) = asked else { return };
-        out.ask(
-            Pending::Call(PendingCall::Token { channel }),
-            Request::JoinVoice(pb::JoinVoice { channel, via }),
-        );
     }
 
     /// The devices LiveKit lists in `channel`'s room now (this device's
@@ -390,21 +309,13 @@ impl Calls {
     #[must_use]
     pub(crate) fn call_room(
         &mut self,
-        around: &Around<'_>,
-        out: &mut Out,
+        me: &PublicKey,
         channel: Id,
         devices: &[PublicKey],
     ) -> Option<ToStep> {
-        let me = around.device.public();
         let call = self.calls.get_mut(&channel)?;
-        call.room = devices.iter().copied().filter(|d| *d != me).collect();
-        call.in_room = devices.contains(&me);
-        // Held elsewhere: this server hears of the room only from its
-        // devices.
-        if call.held_on.is_some() && call.in_room != call.present_at.is_some() {
-            let here = call.in_room;
-            self.tell_presence(around, out, channel, here);
-        }
+        call.room = devices.iter().copied().filter(|d| d != me).collect();
+        call.in_room = devices.contains(me);
         Some(ToStep(channel))
     }
 
@@ -434,24 +345,9 @@ impl Calls {
         })
     }
 
-    /// Tells the server this device is (`here`) or isn't in `channel`'s
-    /// call held elsewhere.
-    fn tell_presence(&mut self, around: &Around<'_>, out: &mut Out, channel: Id, here: bool) {
-        let now = around.clock.now_ms;
-        if let Some(call) = self.calls.get_mut(&channel) {
-            call.present_at = here.then_some(now);
-        }
-        if around.session.signed_in() {
-            out.ask(
-                Pending::Call(PendingCall::Presence),
-                Request::CallPresence(pb::CallPresence { channel, here }),
-            );
-        }
-    }
-
     /// Leaves the call on this device's own account and says why.
-    fn leave_with(&mut self, around: &Around<'_>, out: &mut Out, channel: Id, message: &str) {
-        self.forget_call(around, out, channel);
+    fn leave_with(&mut self, out: &mut Out, channel: Id, message: &str) {
+        self.forget_call(out, channel);
         out.tell(Event::CallLeft {
             channel,
             message: message.into(),
@@ -463,26 +359,15 @@ impl Calls {
     pub(crate) fn calls_unlisted(&mut self, around: &Around<'_>, out: &mut Out) {
         for channel in self.channels() {
             if around.unlisted_in(channel) {
-                self.leave_with(around, out, channel, UNLISTED);
+                self.leave_with(out, channel, UNLISTED);
             }
         }
     }
 
-    /// Drops `channel`'s call here, telling the server of a call held
-    /// elsewhere that this device has left it.
-    pub(crate) fn forget_call(&mut self, around: &Around<'_>, out: &mut Out, channel: Id) {
-        let Some(call) = self.calls.remove(&channel) else {
-            return;
-        };
-        out.requests.forget_call_keys(channel);
-        if call.held_on.is_some() && around.session.signed_in() {
-            out.ask(
-                Pending::Call(PendingCall::Presence),
-                Request::CallPresence(pb::CallPresence {
-                    channel,
-                    here: false,
-                }),
-            );
+    /// Drops `channel`'s call here.
+    pub(crate) fn forget_call(&mut self, out: &mut Out, channel: Id) {
+        if self.calls.remove(&channel).is_some() {
+            out.requests.forget_call_keys(channel);
         }
     }
 
@@ -491,14 +376,8 @@ impl Calls {
     pub(crate) fn sync_call(&mut self, around: &Around<'_>, out: &mut Out, channel: Id) -> ToStep {
         let call = self.calls.get_mut(&channel).expect("listed above");
         call.allowed = None;
-        // A server reached again may have taken the silence as leaving.
-        let present = call.present_at.is_some();
-        let asks = call.asked.is_some() && around.session.signed_in();
-        if asks {
+        if around.session.signed_in() {
             self.ask_into_call(out, channel);
-        }
-        if present {
-            self.tell_presence(around, out, channel, true);
         }
         ToStep(channel)
     }
@@ -506,12 +385,9 @@ impl Calls {
     /// When a call next has something to do on its own (Unix ms).
     pub(crate) fn calls_wakeup(&self, now: u64) -> Option<u64> {
         let wakeup = |call: &Call| {
-            let presence = call.present_at.map(|t| t + PRESENCE_EVERY_MS);
-            let keys = call.keys.as_ref();
-            let look = keys.is_some_and(CallKeys::waits).then_some(now + LOOK_MS);
-            (presence.into_iter().chain(look))
-                .chain(keys.and_then(|keys| keys.wakes))
-                .min()
+            let keys = call.keys.as_ref()?;
+            let look = keys.waits().then_some(now + LOOK_MS);
+            look.into_iter().chain(keys.wakes).min()
         };
         self.calls.values().filter_map(wakeup).min()
     }
@@ -527,24 +403,6 @@ impl Calls {
             .filter(|(_, call)| due(call))
             .map(|(id, _)| ToStep(*id))
             .collect()
-    }
-
-    /// Says anew that this device is in the calls held elsewhere, where that
-    /// is due.
-    pub(crate) fn tell_presences(&mut self, around: &Around<'_>, out: &mut Out) {
-        let now = around.clock.now_ms;
-        let present: Vec<Id> = self
-            .calls
-            .iter()
-            .filter(|(_, call)| {
-                call.present_at
-                    .is_some_and(|t| t + PRESENCE_EVERY_MS <= now)
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for channel in present {
-            self.tell_presence(around, out, channel, true);
-        }
     }
 
     /// Somebody's device in a call says something about keys.
@@ -589,7 +447,7 @@ impl Calls {
                 // but for one that no longer lists this device, which says why
                 // itself ([`Engine::calls_unlisted`]).
                 if around.session.signed_in() && !around.unlisted_in(channel) {
-                    self.leave_with(around, out, channel, "You can no longer be in this call.");
+                    self.leave_with(out, channel, "You can no longer be in this call.");
                 }
                 return None;
             };
@@ -652,8 +510,7 @@ impl Calls {
         match reply {
             CallReply::Token { channel, token: t } => {
                 if let Some(call) = self.calls.get_mut(&channel) {
-                    call.held_on = None;
-                    call.asked = None;
+                    call.asked = false;
                     out.tell(Event::CallToken {
                         channel,
                         url: t.livekit_url,
@@ -661,37 +518,6 @@ impl Calls {
                         room: t.room,
                     });
                 }
-            }
-            CallReply::Ticket {
-                channel,
-                via,
-                ticket,
-            } => {
-                let call = self.calls.get_mut(&channel)?;
-                call.asked = None;
-                if !around.may_hold_call(&via) {
-                    // A server that would get this device's address,
-                    // identity and keys, named by no one here.
-                    self.leave_with(
-                        around,
-                        out,
-                        channel,
-                        &format!(
-                            "This call was sent to {}, which no one here calls home or keeps copies on, so this device didn't go.",
-                            via
-                        ),
-                    );
-                    return None;
-                }
-                let redeem = around.redeem_ticket(&via, ticket);
-                if let Some(call) = self.calls.get_mut(&channel) {
-                    call.held_on = Some(via.clone());
-                }
-                out.tell(Event::CallTicket {
-                    channel,
-                    via,
-                    redeem,
-                });
             }
             CallReply::Keys { channel, sent } => {
                 let key = |bytes: &Vec<u8>| PublicKey::from_bytes(bytes).ok();
@@ -705,14 +531,14 @@ impl Calls {
             }
             CallReply::JoinRefused { channel, error } => {
                 if self.calls.contains_key(&channel) {
-                    self.leave_with(around, out, channel, &error.message);
+                    self.leave_with(out, channel, &error.message);
                 }
             }
             CallReply::KeysRefused { channel, error } => {
                 let code = ErrorCode::try_from(error.code).unwrap_or(ErrorCode::Unspecified);
                 if shut_out(code) {
                     if self.calls.contains_key(&channel) {
-                        self.leave_with(around, out, channel, &error.message);
+                        self.leave_with(out, channel, &error.message);
                     }
                     return None;
                 }

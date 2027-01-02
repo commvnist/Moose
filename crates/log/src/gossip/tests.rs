@@ -591,6 +591,7 @@ fn an_answer_holds_the_asked_range_capped_and_nothing_past_the_log() {
     let big = Signed {
         body: vec![7; crate::community::MAX_ENTRY_BYTES],
         signature: vec![0; 64],
+        second: Vec::new(),
     };
     let many = vec![big.clone(); 10];
     let got = answer(&many, 0, u64::MAX);
@@ -609,6 +610,7 @@ fn an_answer_holds_the_asked_range_capped_and_nothing_past_the_log() {
     let huge = Signed {
         body: vec![7; MAX_ANSWER_BYTES + 1],
         signature: vec![],
+        second: Vec::new(),
     };
     assert_eq!(
         answer(&[huge.clone(), huge.clone(), huge.clone()], 0, 2),

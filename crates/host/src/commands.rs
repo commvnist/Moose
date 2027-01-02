@@ -1,10 +1,11 @@
 //! From the words typed to what is done and the number the program ends with.
 
 use crate::{
+    backup, copies, key,
     machine::Machine,
     output::{Exit, Talk, Trouble},
     release,
-    words::{self, Command},
+    words::{self, Command, Work},
 };
 
 /// Runs the command `typed` names, and says how it ended.
@@ -21,6 +22,11 @@ pub fn main(machine: &Machine, typed: &[String]) -> Exit {
     match command {
         Command::Help => talk.say(words::HELP),
         Command::Version => talk.say(concat!("moose-host ", env!("CARGO_PKG_VERSION"))),
+        Command::Backup => return backup::command(machine),
+        Command::BackupKey(what) => return key::command(machine, &what),
+        Command::BackupCopy(what) => return copies::command(machine, &what),
+        Command::Work(Work::Backup) => return backup::work(machine),
+        Command::Work(Work::Copies) => return copies::work(machine),
         Command::AutoUpdate { on } => return release::auto_update(machine, on),
         _ => {
             return talk.trouble(&Trouble::as_before(

@@ -73,7 +73,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt as _;
-use moose_crypto::keys::{PublicKey, Purpose};
+use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
 use moose_log::community::{self, Community, Side};
 use moose_proto::Message as _;
@@ -127,8 +127,6 @@ pub(crate) const TELL_FOR_DAYS: i32 = 7;
 const WEEK_AGO: &str = "now() - interval '7 days' + interval '1 minute'";
 /// How often old hubs gone for longer are looked for.
 const LOOK_EVERY: Duration = Duration::from_secs(3600);
-/// A load card's largest size; real ones are under 200 bytes.
-const CARD_BYTES: usize = 1024;
 /// The longest wait before a server that didn't answer is told again.
 const MOST_BACKOFF_SECONDS: f64 = 300.0;
 /// A sending process's hold on the notices it took, so no other sends
@@ -662,7 +660,7 @@ pub async fn gather(
 }
 
 /// Notes, at a conversation's hub, that `peer` asked about each of
-/// `spaces`, or relayed a member's request for it, now (one statement for a new span, one to extend a span last
+/// `spaces` now (one statement for a new span, one to extend a span last
 /// extended over 10 seconds ago), space 0 among them. Not noted, a
 /// failure is logged and the request served: a missing span only lets an
 /// old hub take a failover that it would otherwise refuse.
@@ -1966,25 +1964,11 @@ pub async fn goes_on_at(app: &App) -> Result<Vec<pb::GoesOn>, sqlx::Error> {
         .collect())
 }
 
-/// Whether the server at `domain` now holds `key`: by its load card, which
-/// it signs anew each minute, so whoever has the domain after it can't show
-/// an old one.
+/// Whether the server at `domain` now holds `key`, by its card.
 async fn holds_key(app: &App, domain: &str, key: &[u8]) -> Result<bool, String> {
     let host = Host::parse(domain).map_err(|e| e.to_string())?;
-    let path = "/.well-known/moose/load";
-    let answer = app
-        .peers
-        .get_public(&host, path, TELL_TIMEOUT, CARD_BYTES)
-        .await?;
-    let signed = Signed::decode(answer.body.as_slice()).map_err(|e| e.to_string())?;
-    let key = PublicKey::from_bytes(key).map_err(|e| e.to_string())?;
-    if key.verify(Purpose::LoadCard, &signed).is_err() {
-        return Ok(false);
-    }
-    let card = pb::LoadCard::decode(signed.body.as_slice()).map_err(|e| e.to_string())?;
-    let now = crate::gateway::now_seconds();
-    Ok(Host::parse(&card.domain).ok() == Some(host)
-        && card.at.abs_diff(now) <= crate::community::MAX_CLOCK_SKEW_SECONDS)
+    let card = app.peers.read(&host).await?;
+    Ok(card.key.as_bytes().as_slice() == key)
 }
 
 async fn tell_rounds(app: &App) {

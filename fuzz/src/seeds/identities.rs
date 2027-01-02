@@ -44,6 +44,7 @@ pub fn identity() -> Seeds {
     let started = Signed {
         body: [other.body.clone(), start.encode_to_vec()].concat(),
         signature: vec![],
+        second: Vec::new(),
     };
     vec![
         (

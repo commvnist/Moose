@@ -8,9 +8,8 @@ use moose_proto::v1::{self as pb, Signed};
 use super::messages::{holding, lasting};
 use super::{Seeds, input};
 use crate::engine::{
-    ACT, ADDED, AGAIN, ANSWER, CALL, CHANGE, CONTROL, EVENT, FOUNDING, FRAME, INVITED, JOINING,
-    KINDS, LATER, LIVE, MEMBER, MESSAGE, OTHER, PATCH, PINS, RELAYED, REPORT, SETTLE, STORED,
-    TALKING, WITH, WRITE,
+    ACT, ADDED, AGAIN, ANSWER, CALL, CHANGE, CONTROL, EVENT, FOUNDING, INVITED, JOINING, KINDS,
+    LATER, LIVE, MEMBER, MESSAGE, OTHER, PATCH, PINS, REPORT, SETTLE, STORED, TALKING, WITH, WRITE,
 };
 use crate::log::{COMMUNITY, GROUP, ids, start};
 use crate::people::{people, unsigned};
@@ -83,6 +82,7 @@ pub fn engine() -> Seeds {
             attestation: Some(Signed {
                 body: attestation(which, start(which).time),
                 signature: vec![],
+                second: Vec::new(),
             }),
         }))
     };
@@ -111,12 +111,6 @@ pub fn engine() -> Seeds {
             device: people()[0].device.public().to_vec(),
         }],
     }));
-    let ended = pb::ServerFrame {
-        space: 9,
-        frame: Some(pb::server_frame::Frame::RelayEnded(pb::RelayEnded {
-            reason: "no".into(),
-        })),
-    };
     let updated = event(Event::IdentityUpdated(unsigned(&people()[0].document(2))));
     let wants_keys = Kind::KeyringRequest(pb::KeyringRequest {
         seal_key: vec![9; 32],
@@ -129,14 +123,6 @@ pub fn engine() -> Seeds {
     });
     let brings_entries = Kind::EntriesDelivery(pb::EntriesDelivery {
         entries: start(COMMUNITY).entries[2..4].to_vec(),
-    });
-    let measured = Kind::Measurements(pb::Measurements {
-        at: 100_000,
-        round_trips: vec![pb::RoundTrip {
-            domain: "home.example".into(),
-            ms: 20,
-        }],
-        activity_weight: 3,
     });
     let pins = Kind::Pins(pb::PinList {
         messages: vec![pb::PinnedMessage {
@@ -277,7 +263,6 @@ pub fn engine() -> Seeds {
                     message(0, CONTROL, wants_keys),
                     message(0, CONTROL, wants_entries),
                     message(0, CONTROL, brings_entries),
-                    message(0, CONTROL, measured),
                     settle(),
                     later(3),
                     settle(),
@@ -314,7 +299,7 @@ pub fn engine() -> Seeds {
                 &[
                     settle(),
                     renamed.clone(),
-                    channel.clone(),
+                    channel,
                     left,
                     voice,
                     updated,
@@ -371,20 +356,6 @@ pub fn engine() -> Seeds {
             input(
                 &[INVITED],
                 &[settle(), later(3), settle(), other("hi"), settle()],
-            ),
-        ),
-        (
-            "relayed",
-            input(
-                &[RELAYED],
-                &[
-                    settle(),
-                    channel,
-                    message(0, LIVE, text("hi")),
-                    settle(),
-                    (FRAME, ended.encode_to_vec()),
-                    later(3),
-                ],
             ),
         ),
         (

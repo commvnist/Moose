@@ -56,8 +56,7 @@ pub fn peer(data: &[u8]) {
             HEADER => {
                 let header =
                     String::from_utf8_lossy(bytes).replace(" now ", &format!(" {} ", now()));
-                if let Some((from, named)) = fuzzing::peer_header(header.as_bytes()) {
-                    assert_eq!(Some(from), named, "read as another server");
+                if fuzzing::peer_header(header.as_bytes()).is_some() {
                     reached("header");
                 }
             }
@@ -202,44 +201,19 @@ pub fn http_in(data: &[u8]) {
     }
 }
 
-/// A frame as it comes.
-pub const FRAME: u8 = 0;
-/// What a device asks this hub through its home, signed by it.
-pub const RELAYED: u8 = 1;
-const FRAME_KINDS: u8 = 2;
-
 /// The size of each part but the last, for the small ones of an input.
 pub const PART: usize = 16;
 
 pub fn client_frame(data: &[u8]) {
-    for (tag, bytes) in Records(data).take(8) {
-        match tag % FRAME_KINDS {
-            FRAME => {
-                let frame = pb::ClientFrame::decode(bytes).unwrap_or_default();
-                match &frame.request {
-                    Some(Request::SubmitCommitPart(part)) if fuzzing::sized(part, PART) => {
-                        assert!(part.bytes.len() == PART || part.last && part.bytes.len() < PART);
-                        reached("part");
-                    }
-                    Some(request) => statuses(request),
-                    None => {}
-                }
+    for (_, bytes) in Records(data).take(8) {
+        let frame = pb::ClientFrame::decode(bytes).unwrap_or_default();
+        match &frame.request {
+            Some(Request::SubmitCommitPart(part)) if fuzzing::sized(part, PART) => {
+                assert!(part.bytes.len() == PART || part.last && part.bytes.len() < PART);
+                reached("part");
             }
-            _ => {
-                let who = &people()[usize::from(tag / FRAME_KINDS) % PEOPLE];
-                let relay = pb::PeerRelay {
-                    request: Some(who.device.sign(Purpose::HubRequest, bytes.to_vec())),
-                    identity_document: None,
-                };
-                let body = relay.encode_to_vec();
-                if let Some((device, frame)) = fuzzing::relayed(&body, &host(HERE), SPACE, NOW) {
-                    assert_eq!(device, who.device.public(), "taken as another device's");
-                    assert_eq!(frame.space, SPACE);
-                    reached("relayed");
-                    frame.request.iter().for_each(statuses);
-                }
-                fuzzing::relayed(bytes, &host(HERE), SPACE, NOW);
-            }
+            Some(request) => statuses(request),
+            None => {}
         }
     }
 }

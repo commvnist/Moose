@@ -1,5 +1,7 @@
 # Notifications, mentions and unread badges
 
+> **Parts removed since 0.19.0.** No conversation is relayed through a home any more: a device sets its wake at the conversation's own server, over its own connection. What follows on relayed conversations is how it was.
+
 - Status: approved (2026-12-15, under the owner's delegation: "Go with your recommendation"; three plan reviews)
 - Owner: Nick
 - Approvers: Nick (delegated: "Go with your recommendation", and merging, releasing and deploying preapproved, 2026-12-15)

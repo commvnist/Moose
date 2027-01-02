@@ -129,6 +129,13 @@ impl Disk {
     pub fn is_there(&self, path: &Path) -> bool {
         self.find(path, false).is_some()
     }
+    /// Whether any file ever held this, also one that was deleted since.
+    pub fn ever_held(&self, text: &str) -> bool {
+        self.entries.iter().any(|entry| match &entry.node {
+            Node::File { live, .. } => live.windows(text.len()).any(|part| part == text.as_bytes()),
+            _ => false,
+        })
+    }
     /// Every file, folder and link below `folder`, in order.
     pub fn below(&self, folder: &Path) -> Vec<PathBuf> {
         let mut found = Vec::new();

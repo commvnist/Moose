@@ -101,10 +101,10 @@ impl Engine {
 
     /// Signed in.
     pub(crate) fn statuses_ready(&mut self, served: bool, hidden: bool) {
-        let (now_ms, relaying) = (self.out.clock.now_ms, self.relaying());
+        let now_ms = self.out.clock.now_ms;
         self.presence
             .statuses
-            .statuses_ready(now_ms, relaying, served, hidden);
+            .statuses_ready(now_ms, served, hidden);
     }
 
     /// Reads and posts what is due.

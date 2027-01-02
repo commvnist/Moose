@@ -180,10 +180,7 @@ What is said and shown in a call is encrypted between the devices.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `call_rooms` | `room`, `space`, `channel`, `participants`, `updated_at`, `via` | Who is in each call now, with which device, and on which server the call is. | The last one leaves. |
-| `call_servers` | `space`, `channel`, `via`, `named_by`, `named_at`, `ticketed` | Which server holds the call, which device chose it, and when. | The call ends. |
-| `call_presence` | `space`, `channel`, `device`, `identity`, `seen_at` | Who is in a call that another server holds, and when their device last said so. | They leave, or about 150 seconds after the device last said so. |
-| `ticket_nonces` | `nonce`, `until` | Random numbers of tickets to calls that were used. They name nobody. | The ticket couldn't be used any more anyway. |
+| `call_rooms` | `room`, `space`, `channel`, `participants`, `updated_at` | Who is in each call now, with which device. | The last one leaves. |
 | `call_groups` | `space`, `channel`, `epoch`, `head_sequence`, `start_epoch`, `updated_at` | Nothing now. Earlier versions counted the changes of a call's keys here. | Rows from then stay. They name nobody. |
 | `call_commits` | `space`, `channel`, `epoch`, `commit`, `welcome`, `tree`, `head_sequence`, `created_at` | Nothing now. Earlier versions kept those changes here. | The server empties it when it starts. |
 
@@ -222,7 +219,6 @@ nobody more.
 | `spent_tokens` | `hash`, `period` | That a sending token was used, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
 | `read_passes` | `hash`, `period`, `used` | How much was fetched with a pass for files, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
 | `tokens_ended` | `id`, `number`, `raised_at`, `raised_by_members_at`, `owed_since`, `owed_by_members` | How often all sending tokens were ended at once because somebody lost the right to send, and when lately. Not who it was. | The number for ever. Times older than about an hour go at the next one. |
-| `relay_nonces` | `nonce`, `until` | Random numbers of requests that came through another server, so that each counts once. | The request couldn't be used any more anyway. |
 
 ## Other servers
 

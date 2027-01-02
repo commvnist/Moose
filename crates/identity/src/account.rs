@@ -151,6 +151,7 @@ pub fn verify_move_proof(
     let signed = Signed {
         body: move_proof_body(server, name, time),
         signature: signature.to_vec(),
+        second: Vec::new(),
     };
     identity.verify(Purpose::MoveProof, &signed).map(|_| ())
 }
@@ -187,6 +188,7 @@ pub fn verify_session_proof(
     let signed = Signed {
         body: session_proof_body(server, device, token_hash),
         signature: signature.to_vec(),
+        second: Vec::new(),
     };
     device.verify(Purpose::SessionProof, &signed).map(|_| ())
 }
@@ -224,6 +226,7 @@ pub fn verify_notice_answer(
     let signed = Signed {
         body: notice_answer_body(server, device, notices),
         signature: signature.to_vec(),
+        second: Vec::new(),
     };
     device.verify(Purpose::NoticeAnswer, &signed).map(|_| ())
 }
@@ -290,6 +293,7 @@ impl RecoveryOrder<'_> {
         let signed = Signed {
             body: self.body(server, session),
             signature: signature.to_vec(),
+            second: Vec::new(),
         };
         recovery.verify(Purpose::RecoveryOrder, &signed).map(|_| ())
     }
@@ -358,6 +362,7 @@ impl DeviceOrder<'_> {
         let signed = Signed {
             body: self.body(server, device, challenge),
             signature: signature.to_vec(),
+            second: Vec::new(),
         };
         device.verify(Purpose::DeviceOrder, &signed).map(|_| ())
     }

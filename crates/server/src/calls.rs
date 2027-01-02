@@ -7,17 +7,6 @@
 //! sent as `VoiceChanged` to the devices that may view the channel. Media
 //! keys never reach the server: clients derive them from the call's own MLS
 //! group.
-//!
-//! With `MOOSE_FEDERATED_CALLS` on, a call of this server's spaces may
-//! instead run on another server's LiveKit, the one the first device to
-//! join named (`call_servers`). Its devices then get a ticket this server
-//! signs, which that server checks against this one's card before giving a
-//! token for a room named by this server's domain, the space and the
-//! channel (crate::tickets). Who is in such a call is what its devices say
-//! of themselves (`call_presence`). Who can hear and be heard is decided in
-//! the apps, whose messages about their keys go through this server either way.
-
-pub mod tickets;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,11 +14,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
-use moose_crypto::keys::{PublicKey, Purpose};
-use moose_identity::address::Host;
+use moose_crypto::keys::PublicKey;
 use moose_log::community::Id;
 use moose_log::permissions::Permissions;
-use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -50,19 +37,6 @@ const API_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 /// Spaces whose log moved, waiting to have their rooms checked.
 const RECHECKS_WAITING: usize = 1024;
-/// How long a call ticket admits its holder to the room on another server:
-/// long enough to present it, short enough that one copied is soon spent.
-pub const TICKET_SECONDS: u64 = 120;
-/// How long a call's server stays named with no one in the call, so the
-/// devices given it can connect there before the next device names another.
-pub const NAMED_SECONDS: f64 = 120.0;
-/// How long a device in a call held elsewhere counts as there after it
-/// last said so (apps say so every 60 seconds).
-pub const PRESENCE_SECONDS: f64 = 150.0;
-/// How often calls held elsewhere are checked for devices gone quiet and
-/// for having ended.
-pub const SETTLE_INTERVAL: Duration = Duration::from_secs(30);
-
 /// Permissions a device needs to be in a call at all.
 const ENTITLED: Permissions = Permissions(Permissions::VIEW_CHANNEL.0 | Permissions::CONNECT.0);
 
@@ -71,12 +45,10 @@ pub(crate) async fn purge_space(
     tx: &mut sqlx::PgConnection,
     space: i64,
 ) -> Result<(), sqlx::Error> {
-    for delete in [
-        "DELETE FROM call_rooms WHERE space = $1",
-        "DELETE FROM call_servers WHERE space = $1",
-    ] {
-        sqlx::query(delete).bind(space).execute(&mut *tx).await?;
-    }
+    sqlx::query("DELETE FROM call_rooms WHERE space = $1")
+        .bind(space)
+        .execute(&mut *tx)
+        .await?;
     Ok(())
 }
 
@@ -117,9 +89,9 @@ pub fn entitled(permissions: Permissions) -> bool {
 
 /// Said to whoever would need this server's newest door for a call and
 /// isn't told it.
-pub(crate) const NO_WAY: &str = "This server's link changed, and calls need the new one, which this account wasn't given. Ask the server's owner.";
+const NO_WAY: &str = "This server's link changed, and calls need the new one, which this account wasn't given. Ask the server's owner.";
 
-pub(crate) fn b64(bytes: &[u8]) -> String {
+fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
@@ -165,25 +137,13 @@ pub fn verify(secret: &str, key: &str, token: &str, now: u64) -> Option<Value> {
 enum Recheck {
     /// Of a space, or only one channel's.
     Space(u64, Option<Id>),
-    /// A room here for another server's call, by name.
-    Outside(String),
-    /// Every call that this server checks.
+    /// Every call.
     All,
-}
-
-/// What joining a call gives a device: a token for this server's LiveKit,
-/// or a ticket for the server the call is held on.
-#[derive(Debug)]
-pub enum Admission {
-    Token(pb::VoiceToken),
-    Ticket(pb::CallTicketIssued),
 }
 
 /// The call service: present only when LiveKit is set up.
 pub struct Calls {
     livekit: Option<LiveKit>,
-    /// Calls may be held on other servers (`MOOSE_FEDERATED_CALLS`).
-    federated: bool,
     rechecks: tokio::sync::mpsc::Sender<Recheck>,
     waiting: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Recheck>>>,
     /// Whether LiveKit was out of reach when last checked (health.rs).
@@ -210,10 +170,9 @@ pub(crate) struct Participant {
 }
 
 impl Calls {
-    pub fn new(config: Option<LiveKitConfig>, federated: bool) -> Self {
+    pub fn new(config: Option<LiveKitConfig>) -> Self {
         let (rechecks, waiting) = tokio::sync::mpsc::channel(RECHECKS_WAITING);
         Self {
-            federated,
             livekit: config.map(|config| LiveKit {
                 config,
                 http: reqwest::Client::builder()
@@ -236,103 +195,11 @@ impl Calls {
         self.api("ListRooms", None, json!({})).await.map(|_| ())
     }
 
-    pub(crate) fn livekit_config(&self) -> Option<&LiveKitConfig> {
-        self.livekit.as_ref().map(|l| &l.config)
-    }
-
-    /// Whether this server's calls are ever checked: its own LiveKit's, or
-    /// those held on other servers.
-    fn watched(&self) -> bool {
-        self.livekit.is_some() || self.federated
-    }
-
     pub fn unavailable() -> ApiError {
         ApiError::new(
             ErrorCode::Unavailable,
             "Voice isn't available on this server right now. Text keeps working.",
         )
-    }
-
-    /// What `session`'s device joins `asked.channel`'s call in `community`'s
-    /// space with, publishing what its permissions allow: a token for this
-    /// server's LiveKit, or a ticket for the server the call is held on.
-    /// `asked.via` is the server the device would rather use (empty from an app
-    /// that can't take a ticket); it counts only for the first device to
-    /// join, only with federated calls on, and only in a conversation one
-    /// of whose members has it for a home, or whose log names it among the
-    /// servers keeping copies while it shares a network with this server
-    /// (else this server is named).
-    pub async fn join(
-        &self,
-        app: &App,
-        community: &CommunityService,
-        session: &Session,
-        asked: &pb::JoinVoice,
-        now: u64,
-    ) -> Result<Admission, ApiError> {
-        let (identity, device) = (&session.identity, &session.device);
-        let (channel, via) = (asked.channel, asked.via.as_str());
-        if !self.federated {
-            return self
-                .token(app, community, session, asked, now)
-                .await
-                .map(Admission::Token);
-        }
-        // Only a conversation's call goes elsewhere, and only to one of its
-        // members' homes or a network peer its members named to keep
-        // copies: any other server a member names would be sent every
-        // later caller's address and identity.
-        let wanted = match via {
-            "" => None,
-            via => {
-                let host = Host::parse(via).map_err(|_| ApiError::malformed())?;
-                let entitled = host != app.config.domain
-                    && (community.is_member_home(&host).await
-                        || (community.names_keeper(&host).await
-                            && app.network.shares(app, &host).await
-                                == crate::network::Shared::Yes));
-                entitled.then_some(host)
-            }
-        };
-        // Checked before a server is named, so one not entitled names none.
-        self.entitlement(community, (identity, device), channel, now)
-            .await?;
-        let named = self
-            .name_server(app, community.space(), channel, device, wanted, !via.is_empty())
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, space = community.space(), channel, "naming a call's server failed");
-                ApiError::internal()
-            })?;
-        match named {
-            None => self
-                .token(app, community, session, asked, now)
-                .await
-                .map(Admission::Token),
-            Some(held) if via.is_empty() => Err(ApiError::new(
-                ErrorCode::Unavailable,
-                format!(
-                    "This call is on {held}, which this version of the app can't join. Update the app."
-                ),
-            )),
-            Some(held) => {
-                let permissions = community.channel_permissions(identity, channel, now).await;
-                let ticket = pb::CallTicket {
-                    issuer: app.config.domain.to_string(),
-                    via: held.clone(),
-                    space: community.space(),
-                    channel,
-                    identity: identity.to_vec(),
-                    device: device.to_vec(),
-                    publish: sources(permissions).into_iter().map(String::from).collect(),
-                    expires: now + TICKET_SECONDS,
-                };
-                Ok(Admission::Ticket(pb::CallTicketIssued {
-                    ticket: Some(app.server.sign(Purpose::CallTicket, ticket.encode_to_vec())),
-                    via: held,
-                }))
-            }
-        }
     }
 
     /// Refuses a channel without calls, and a member not entitled to it.
@@ -361,9 +228,9 @@ impl Calls {
         Ok(permissions)
     }
 
-    /// A token for this server's LiveKit, as every call had before calls
-    /// could be held elsewhere.
-    async fn token(
+    /// What `session`'s device joins `asked.channel`'s call in `community`'s
+    /// space with, publishing what its permissions allow.
+    pub async fn join(
         &self,
         app: &App,
         community: &CommunityService,
@@ -415,231 +282,6 @@ impl Calls {
         })
     }
 
-    /// The server `channel`'s call in `space` is held on (None: this one).
-    /// A call under way keeps its server; else `device` names `wanted`
-    /// (None: this one, unless this server has no LiveKit). `issuing`: a
-    /// ticket goes to `device` if the call is held elsewhere.
-    async fn name_server(
-        &self,
-        app: &App,
-        space: u64,
-        channel: Id,
-        device: &PublicKey,
-        wanted: Option<Host>,
-        issuing: bool,
-    ) -> Result<Option<String>, sqlx::Error> {
-        let mut tx = app.pool.begin().await?;
-        lock_room(&mut tx, &room_name(space, channel)).await?;
-        let named: Option<(String, Vec<u8>, bool, bool, bool)> = sqlx::query_as(
-            "SELECT via, named_by, ticketed,
-                    named_at > clock_timestamp() - make_interval(secs => $3),
-                    EXISTS (SELECT 1 FROM call_presence p
-                            WHERE p.space = s.space AND p.channel = s.channel
-                              AND p.seen_at > clock_timestamp() - make_interval(secs => $4))
-             FROM call_servers s WHERE space = $1 AND channel = $2",
-        )
-        .bind(space as i64)
-        .bind(channel as i64)
-        .bind(NAMED_SECONDS)
-        .bind(PRESENCE_SECONDS)
-        .fetch_optional(&mut *tx)
-        .await?;
-        // A call on this server's LiveKit, as last read.
-        let here: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM call_rooms
-                            WHERE space = $1 AND channel = $2 AND via IS NULL)",
-        )
-        .bind(space as i64)
-        .bind(channel as i64)
-        .fetch_one(&mut *tx)
-        .await?;
-        let current = match &named {
-            Some((via, by, ticketed, recent, present)) => {
-                let occupied = if via.is_empty() { here } else { *present };
-                // The device that named it may name again until anyone is
-                // in the call or another device was sent to it: its app
-                // tries the host when the server it chose refuses it, and
-                // a device sent there must not be left alone in that room.
-                let renaming = by.as_slice() == device.as_bytes() && !occupied && !ticketed;
-                ((*recent || occupied) && !renaming).then(|| (via.clone(), by.clone()))
-            }
-            None => here.then(|| (String::new(), Vec::new())),
-        };
-        let via = match current {
-            Some((via, by)) => {
-                if issuing && !via.is_empty() && by.as_slice() != device.as_bytes() {
-                    sqlx::query(
-                        "UPDATE call_servers SET ticketed = true WHERE space = $1 AND channel = $2",
-                    )
-                    .bind(space as i64)
-                    .bind(channel as i64)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                via
-            }
-            None => {
-                let via = wanted.map(|h| h.to_string()).unwrap_or_default();
-                if via.is_empty() && self.livekit.is_none() {
-                    return Ok(None);
-                }
-                if let Some((old, ..)) = &named
-                    && !old.is_empty()
-                {
-                    // The call held elsewhere before has ended, and so does
-                    // who was in it.
-                    sqlx::query("DELETE FROM call_rooms WHERE room = $1 AND via IS NOT NULL")
-                        .bind(room_name(space, channel))
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                sqlx::query("DELETE FROM call_presence WHERE space = $1 AND channel = $2")
-                    .bind(space as i64)
-                    .bind(channel as i64)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query(
-                    "INSERT INTO call_servers (space, channel, via, named_by, named_at)
-                     VALUES ($1, $2, $3, $4, clock_timestamp())
-                     ON CONFLICT (space, channel) DO UPDATE
-                       SET via = $3, named_by = $4, named_at = clock_timestamp(),
-                           ticketed = false",
-                )
-                .bind(space as i64)
-                .bind(channel as i64)
-                .bind(&via)
-                .bind(device.as_bytes().as_slice())
-                .execute(&mut *tx)
-                .await?;
-                via
-            }
-        };
-        tx.commit().await?;
-        Ok((!via.is_empty()).then_some(via))
-    }
-
-    /// `device` of `identity` says it is in `channel`'s call held on
-    /// another server (`here`), or has left it.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn presence(
-        &self,
-        app: &App,
-        community: &CommunityService,
-        identity: &PublicKey,
-        device: &PublicKey,
-        channel: Id,
-        here: bool,
-        now: u64,
-    ) -> Result<(), ApiError> {
-        let not_here = || {
-            ApiError::new(
-                ErrorCode::NotFound,
-                "This call isn't held on another server. Join it again.",
-            )
-        };
-        if !self.federated {
-            return Err(not_here());
-        }
-        if here {
-            self.entitlement(community, (identity, device), channel, now)
-                .await?;
-        }
-        let space = community.space();
-        let room = room_name(space, channel);
-        let internal = |e: sqlx::Error| {
-            tracing::error!(error = %e, space, channel, "keeping who is in a call failed");
-            ApiError::internal()
-        };
-        let mut tx = app.pool.begin().await.map_err(internal)?;
-        lock_room(&mut tx, &room).await.map_err(internal)?;
-        let held: Option<String> = sqlx::query_scalar(
-            "SELECT via FROM call_servers WHERE space = $1 AND channel = $2 AND via <> ''",
-        )
-        .bind(space as i64)
-        .bind(channel as i64)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(internal)?;
-        let Some(held) = held else {
-            return Err(not_here());
-        };
-        if here {
-            sqlx::query(
-                "INSERT INTO call_presence (space, channel, device, identity, seen_at)
-                 VALUES ($1, $2, $3, $4, clock_timestamp())
-                 ON CONFLICT (space, channel, device) DO UPDATE
-                   SET identity = $4, seen_at = clock_timestamp()",
-            )
-            .bind(space as i64)
-            .bind(channel as i64)
-            .bind(device.as_bytes().as_slice())
-            .bind(identity.as_bytes().as_slice())
-            .execute(&mut *tx)
-            .await
-            .map_err(internal)?;
-        } else {
-            sqlx::query(
-                "DELETE FROM call_presence WHERE space = $1 AND channel = $2 AND device = $3",
-            )
-            .bind(space as i64)
-            .bind(channel as i64)
-            .bind(device.as_bytes().as_slice())
-            .execute(&mut *tx)
-            .await
-            .map_err(internal)?;
-        }
-        let changed = settle_elsewhere(&mut tx, community, channel, &held)
-            .await
-            .map_err(internal)?;
-        commit(app, tx, community, channel, changed.as_deref())
-            .await
-            .map_err(internal)?;
-        Ok(())
-    }
-
-    /// Checks every call held on another server for devices gone quiet or
-    /// no longer entitled, and for having ended, and forgets calls named
-    /// here that never began. One that fails holds up none of the others; the
-    /// first failure is returned.
-    pub async fn settle(&self, app: &App) -> Result<(), CallError> {
-        if !self.federated {
-            return Ok(());
-        }
-        let db = |e: sqlx::Error| CallError(format!("settling calls held elsewhere: {e}"));
-        sqlx::query(
-            "DELETE FROM call_servers s
-             WHERE via = '' AND named_at <= clock_timestamp() - make_interval(secs => $1)
-               AND NOT EXISTS (SELECT 1 FROM call_rooms r
-                               WHERE r.space = s.space AND r.channel = s.channel AND r.via IS NULL)",
-        )
-        .bind(NAMED_SECONDS)
-        .execute(&app.pool)
-        .await
-        .map_err(db)?;
-        let held: Vec<(i64, i64)> =
-            sqlx::query_as("SELECT space, channel FROM call_servers WHERE via <> ''")
-                .fetch_all(&app.pool)
-                .await
-                .map_err(db)?;
-        let mut done = Ok(());
-        for (space, channel) in held {
-            let service = match space {
-                0 => None,
-                s => match app.spaces.get(s as u64).await {
-                    Ok(Some(service)) => Some(service),
-                    Ok(None) => continue,
-                    Err(e) => {
-                        tracing::warn!(error = %e, space = s, "loading a space to settle its call failed; the next round retries");
-                        continue;
-                    }
-                },
-            };
-            let community: &CommunityService = service.as_deref().unwrap_or(&app.community);
-            done = done.and(self.refresh_room(app, community, channel as u64).await);
-        }
-        done
-    }
-
     /// Who is in each call of `community`'s space whose channel `device`
     /// may view, as last read from LiveKit.
     pub async fn voice(
@@ -687,7 +329,7 @@ impl Calls {
     }
 
     fn ask(&self, what: Recheck) {
-        if self.watched()
+        if self.livekit.is_some()
             && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
                 self.rechecks.try_send(what)
         {
@@ -772,24 +414,6 @@ impl Calls {
         // stored after a newer one would bring back who has left.
         let mut tx = app.pool.begin().await.map_err(db)?;
         lock_room(&mut tx, &room).await.map_err(db)?;
-        let held: Option<String> = sqlx::query_scalar(
-            "SELECT via FROM call_servers WHERE space = $1 AND channel = $2 AND via <> ''",
-        )
-        .bind(community.space() as i64)
-        .bind(channel as i64)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db)?;
-        if let Some(held) = held {
-            // Held on another server: who is in it is what its devices say.
-            let changed = settle_elsewhere(&mut tx, community, channel, &held)
-                .await
-                .map_err(db)?;
-            commit(app, tx, community, channel, changed.as_deref())
-                .await
-                .map_err(db)?;
-            return Ok(());
-        }
         let listed = self
             .api("ListParticipants", Some(&room), json!({ "room": room }))
             .await?;
@@ -850,7 +474,7 @@ impl Calls {
             }
             kept.push(participant);
         }
-        let changed = store(&mut tx, community.space(), channel, &kept, None)
+        let changed = store(&mut tx, community.space(), channel, &kept)
             .await
             .map_err(db)?;
         commit(app, tx, community, channel, changed.then_some(&*kept))
@@ -888,10 +512,7 @@ impl Calls {
                 .map_err(|e| CallError(e.to_string()))?;
         let mut channels: std::collections::BTreeSet<Id> =
             stored.into_iter().map(|c| c as u64).collect();
-        let listed = match self.livekit {
-            Some(_) => self.api("ListRooms", None, json!({})).await?,
-            None => json!({}),
-        };
+        let listed = self.api("ListRooms", None, json!({})).await?;
         channels.extend(
             listed["rooms"]
                 .as_array()
@@ -908,33 +529,6 @@ impl Calls {
         done
     }
 
-    /// Takes out of `room`, a call held here for another server, whose
-    /// account here is suspended or was deleted. Who else may be in it is
-    /// that server's to say, by the tickets it gives.
-    async fn refresh_outside_room(&self, app: &App, room: &str) -> Result<(), CallError> {
-        let listed = self
-            .api("ListParticipants", Some(room), json!({ "room": room }))
-            .await?;
-        for value in listed["participants"].as_array().into_iter().flatten() {
-            let Some(participant) = read_participant(value) else {
-                continue;
-            };
-            let keys = crate::operator::keys_anywhere(app, &participant.identity).await;
-            let why = crate::operator::shut_out(&app.pool, &keys)
-                .await
-                .map_err(|e| CallError(format!("checking a call held for another server: {e}")))?;
-            if why.is_some() {
-                self.api(
-                    "RemoveParticipant",
-                    Some(room),
-                    json!({ "room": room, "identity": participant.name }),
-                )
-                .await?;
-            }
-        }
-        Ok(())
-    }
-
     /// Reads every room LiveKit has, and forgets stored rooms it no longer
     /// has. One that fails holds up none of the others; the first failure is
     /// returned.
@@ -948,7 +542,6 @@ impl Calls {
         for room in listed["rooms"].as_array().into_iter().flatten() {
             let name = room["name"].as_str().unwrap_or_default();
             let Some((space, channel)) = parse_room(name) else {
-                done = done.and(self.refresh_outside_room(app, name).await);
                 continue;
             };
             live.insert(room_name(space, channel));
@@ -967,7 +560,7 @@ impl Calls {
             done = done.and(self.refresh_room(app, community, channel).await);
         }
         let stored: Vec<(String, i64, i64)> =
-            sqlx::query_as("SELECT room, space, channel FROM call_rooms WHERE via IS NULL")
+            sqlx::query_as("SELECT room, space, channel FROM call_rooms")
                 .fetch_all(&app.pool)
                 .await
                 .map_err(|e| CallError(e.to_string()))?;
@@ -992,7 +585,7 @@ impl Calls {
             let forgotten = async {
                 let mut tx = app.pool.begin().await?;
                 lock_room(&mut tx, &room).await?;
-                let changed = store(&mut tx, space as u64, channel as u64, &[], None).await?;
+                let changed = store(&mut tx, space as u64, channel as u64, &[]).await?;
                 let told = changed.then_some(&[][..]);
                 commit(app, tx, community, channel as u64, told).await
             };
@@ -1009,7 +602,7 @@ impl Calls {
         let Some(waiting) = app.calls.waiting.lock().expect("calls lock").take() else {
             return vec![];
         };
-        if !app.calls.watched() {
+        if app.calls.livekit.is_none() {
             return vec![];
         }
         let rechecking = app.clone();
@@ -1024,29 +617,10 @@ impl Calls {
                         Recheck::Space(space, channel) => {
                             calls.recheck_space(&rechecking, *space, *channel).await
                         }
-                        Recheck::Outside(room) => {
-                            calls.refresh_outside_room(&rechecking, room).await
-                        }
-                        Recheck::All => {
-                            let swept = calls.sweep(&rechecking).await;
-                            swept.and(calls.settle(&rechecking).await)
-                        }
+                        Recheck::All => calls.sweep(&rechecking).await,
                     };
                     if let Err(e) = checked {
                         tracing::warn!(error = %e, "checking calls failed; the next sweep retries");
-                    }
-                }
-            }
-        });
-        let settling = app.clone();
-        let settle = keep_running("settling calls", move || {
-            let settling = settling.clone();
-            async move {
-                let mut tick = tokio::time::interval(SETTLE_INTERVAL);
-                loop {
-                    tick.tick().await;
-                    if let Err(e) = settling.calls.settle(&settling).await {
-                        tracing::warn!(error = %e, "settling calls held on other servers failed; retrying in 30 seconds");
                     }
                 }
             }
@@ -1066,7 +640,7 @@ impl Calls {
                 }
             }
         });
-        vec![recheck, settle, sweep]
+        vec![recheck, sweep]
     }
 }
 
@@ -1089,7 +663,6 @@ async fn store(
     space: u64,
     channel: Id,
     participants: &[Participant],
-    via: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
     let room = room_name(space, channel);
     let stored: Vec<Value> = participants
@@ -1108,15 +681,14 @@ async fn store(
             .await?;
     } else {
         sqlx::query(
-            "INSERT INTO call_rooms (room, space, channel, participants, updated_at, via)
-             VALUES ($1, $2, $3, $4, now(), $5)
-             ON CONFLICT (room) DO UPDATE SET participants = $4, updated_at = now(), via = $5",
+            "INSERT INTO call_rooms (room, space, channel, participants, updated_at)
+             VALUES ($1, $2, $3, $4, now())
+             ON CONFLICT (room) DO UPDATE SET participants = $4, updated_at = now()",
         )
         .bind(&room)
         .bind(space as i64)
         .bind(channel as i64)
         .bind(Value::Array(stored.clone()))
-        .bind(via)
         .execute(&mut **tx)
         .await?;
     }
@@ -1136,94 +708,6 @@ async fn shut_out(
     Ok(why.is_some())
 }
 
-/// Brings `channel`'s call, held on `held`, up to date from its devices'
-/// presence: forgets devices gone quiet or no longer entitled, keeps who is
-/// left as the call's room, and once no one has been in it since it was
-/// named a while ago, ends it. Returns who is in it when that changed.
-async fn settle_elsewhere(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    community: &CommunityService,
-    channel: Id,
-    held: &str,
-) -> Result<Option<Vec<Participant>>, sqlx::Error> {
-    let space = community.space();
-    let room = room_name(space, channel);
-    sqlx::query(
-        "DELETE FROM call_presence WHERE space = $1 AND channel = $2
-           AND seen_at <= clock_timestamp() - make_interval(secs => $3)",
-    )
-    .bind(space as i64)
-    .bind(channel as i64)
-    .bind(PRESENCE_SECONDS)
-    .execute(&mut **tx)
-    .await?;
-    let present: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
-        "SELECT identity, device FROM call_presence
-         WHERE space = $1 AND channel = $2 ORDER BY device",
-    )
-    .bind(space as i64)
-    .bind(channel as i64)
-    .fetch_all(&mut **tx)
-    .await?;
-    let now = crate::gateway::now_seconds();
-    let mut kept = Vec::new();
-    for (identity, device) in present {
-        let pair = PublicKey::from_bytes(&identity)
-            .ok()
-            .zip(PublicKey::from_bytes(&device).ok());
-        let admitted = match pair {
-            Some((identity, device)) if community.is_member_device_of(&identity, &device).await => {
-                entitled(community.channel_permissions(&identity, channel, now).await)
-                    && community.is_call_channel(channel).await
-                    && !shut_out(tx, community, &identity).await?
-            }
-            _ => false,
-        };
-        match (pair, admitted) {
-            (Some((identity, device)), true) => kept.push(Participant {
-                identity,
-                device,
-                name: b64(device.as_bytes()),
-                sources: vec![],
-            }),
-            _ => {
-                tracing::info!(
-                    "forgetting a device the log no longer admits to a call held elsewhere"
-                );
-                sqlx::query(
-                    "DELETE FROM call_presence WHERE space = $1 AND channel = $2 AND device = $3",
-                )
-                .bind(space as i64)
-                .bind(channel as i64)
-                .bind(&device)
-                .execute(&mut **tx)
-                .await?;
-            }
-        }
-    }
-    if !kept.is_empty() {
-        let changed = store(tx, space, channel, &kept, Some(held)).await?;
-        return Ok(changed.then_some(kept));
-    }
-    let gone: Option<Value> =
-        sqlx::query_scalar("DELETE FROM call_rooms WHERE room = $1 RETURNING participants")
-            .bind(&room)
-            .fetch_optional(&mut **tx)
-            .await?;
-    sqlx::query(
-        "DELETE FROM call_servers WHERE space = $1 AND channel = $2 AND via <> ''
-           AND named_at <= clock_timestamp() - make_interval(secs => $3)",
-    )
-    .bind(space as i64)
-    .bind(channel as i64)
-    .bind(NAMED_SECONDS)
-    .execute(&mut **tx)
-    .await?;
-    let was_shown = gone.is_some_and(|p| p.as_array().is_some_and(|a| !a.is_empty()));
-    Ok(was_shown.then(Vec::new))
-}
-
-/// Sends who is in `channel`'s call to the devices that may view it.
 /// Commits `tx`, and tells the readers of `channel` who is in its call, where
 /// that changed. The next look at the call finds nothing changed: where the
 /// database's answer is lost, they are told of what is kept by then.
@@ -1366,16 +850,8 @@ pub async fn webhook(
     };
     // Read by the one worker that reads rooms, so a burst of webhooks
     // holds no more database connections than one.
-    match event["room"]["name"].as_str() {
-        None => {}
-        Some(room) => match parse_room(room) {
-            Some((space, channel)) => app.calls.recheck(space, Some(channel)),
-            // Another server's call: all to see is who came in.
-            None if app.calls.federated && event["event"] == "participant_joined" => {
-                app.calls.ask(Recheck::Outside(room.into()));
-            }
-            None => {}
-        },
+    if let Some((space, channel)) = event["room"]["name"].as_str().and_then(parse_room) {
+        app.calls.recheck(space, Some(channel));
     }
     StatusCode::OK
 }

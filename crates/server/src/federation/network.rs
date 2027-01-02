@@ -487,7 +487,7 @@ pub async fn servers(
     headers: HeaderMap,
 ) -> Result<Response, Failure> {
     let ip = client_ip(app.config.behind_proxy, addr, &headers);
-    app.probe_limits
+    app.network_limits
         .take(&community::prefix(ip), Instant::now())
         .map_err(Failure::limited)?;
     let servers: Vec<String> = if app.config.replicas {

@@ -25,14 +25,10 @@ pub enum Purpose {
     InboxItem,
     MoveProof,
     ServerCard,
-    LoadCard,
-    CallTicket,
     CallAsk,
     CallSetup,
-    TicketPresentation,
     PeerRequest,
     CopyGrant,
-    HubRequest,
     NetworkList,
     Reachability,
     InviteProof,
@@ -46,6 +42,12 @@ pub enum Purpose {
     MemberStatus,
     DeviceOrder,
     RecoveryAccount,
+    AccountStep,
+    AccountStepSecond,
+    EntrySecond,
+    DeviceConsent,
+    WayProof,
+    WayOrder,
 }
 
 impl Purpose {
@@ -65,14 +67,10 @@ impl Purpose {
             Purpose::InboxItem => b"moose.v1 inbox-item",
             Purpose::MoveProof => b"moose.v1 move-proof",
             Purpose::ServerCard => b"moose.v1 server-card",
-            Purpose::LoadCard => b"moose.v1 load-card",
-            Purpose::CallTicket => b"moose.v1 call-ticket",
             Purpose::CallAsk => b"moose.v1 call-ask",
             Purpose::CallSetup => b"moose.v1 call-setup",
-            Purpose::TicketPresentation => b"moose.v1 ticket-presentation",
             Purpose::PeerRequest => b"moose.v1 peer-request",
             Purpose::CopyGrant => b"moose.v1 copy-grant",
-            Purpose::HubRequest => b"moose.v1 hub-request",
             Purpose::NetworkList => b"moose.v1 network-list",
             Purpose::Reachability => b"moose.v1 reachability",
             Purpose::InviteProof => b"moose.v1 invite-proof",
@@ -86,6 +84,21 @@ impl Purpose {
             Purpose::MemberStatus => b"moose.v1 member-status",
             Purpose::DeviceOrder => b"moose.v1 device-order",
             Purpose::RecoveryAccount => b"moose.v1 recovery-account",
+            Purpose::AccountStep => b"moose.v1 account-step",
+            Purpose::AccountStepSecond => b"moose.v1 account-step second",
+            Purpose::EntrySecond => b"moose.v1 entry second",
+            Purpose::DeviceConsent => b"moose.v1 device-consent",
+            Purpose::WayProof => b"moose.v1 way-proof",
+            Purpose::WayOrder => b"moose.v1 way-order",
+        }
+    }
+
+    /// What the second signature is for, of the two kinds that may have one.
+    fn second(self) -> Option<Self> {
+        match self {
+            Purpose::AccountStep => Some(Purpose::AccountStepSecond),
+            Purpose::CommunityEntry => Some(Purpose::EntrySecond),
+            _ => None,
         }
     }
 
@@ -107,6 +120,8 @@ pub enum KeyError {
     BadSignatureLength,
     #[error("the signature does not verify for this key and purpose")]
     BadSignature,
+    #[error("a second signature stands where none may be, or is missing")]
+    Second,
 }
 
 /// A validated Ed25519 public key.
@@ -148,21 +163,50 @@ impl PublicKey {
         (!key.is_weak()).then(|| key.to_montgomery().to_bytes())
     }
 
-    /// Verifies `signed` for this key and purpose and returns its body.
+    /// Verifies `signed` for this key and purpose and returns its body. One
+    /// with a second signature is refused: who expects that one asks
+    /// [`Self::verify_both`].
     pub fn verify<'a>(&self, purpose: Purpose, signed: &'a Signed) -> Result<&'a [u8], KeyError> {
-        let signature: [u8; 64] = signed
-            .signature
-            .as_slice()
+        if !signed.second.is_empty() {
+            return Err(KeyError::Second);
+        }
+        self.verify_bytes(purpose, &signed.body, &signed.signature)?;
+        Ok(&signed.body)
+    }
+
+    /// Verifies `signed` where two keys have signed it: this one for
+    /// `purpose`, and `second` for approving it. Both must be good.
+    pub fn verify_both<'a>(
+        &self,
+        purpose: Purpose,
+        second: &PublicKey,
+        signed: &'a Signed,
+    ) -> Result<&'a [u8], KeyError> {
+        let approval = purpose.second().ok_or(KeyError::Second)?;
+        if signed.second.is_empty() {
+            return Err(KeyError::Second);
+        }
+        self.verify_bytes(purpose, &signed.body, &signed.signature)?;
+        second.verify_bytes(approval, &signed.body, &signed.second)?;
+        Ok(&signed.body)
+    }
+
+    fn verify_bytes(
+        &self,
+        purpose: Purpose,
+        body: &[u8],
+        signature: &[u8],
+    ) -> Result<(), KeyError> {
+        let signature: [u8; 64] = signature
             .try_into()
             .map_err(|_| KeyError::BadSignatureLength)?;
         let key = ed25519_dalek::VerifyingKey::from_bytes(&self.0)
             .expect("PublicKey holds only valid points");
         key.verify_strict(
-            &purpose.signed_bytes(&signed.body),
+            &purpose.signed_bytes(body),
             &Signature::from_bytes(&signature),
         )
-        .map_err(|_| KeyError::BadSignature)?;
-        Ok(&signed.body)
+        .map_err(|_| KeyError::BadSignature)
     }
 }
 
@@ -292,7 +336,16 @@ impl SigningKey {
         Signed {
             body,
             signature: signature.to_bytes().to_vec(),
+            second: Vec::new(),
         }
+    }
+
+    /// Adds this key's approval to what another signed for `purpose`. None
+    /// where nothing of that kind has a second signature.
+    pub fn sign_second(&self, purpose: Purpose, mut signed: Signed) -> Option<Signed> {
+        let bytes = purpose.second()?.signed_bytes(&signed.body);
+        signed.second = self.0.sign(&bytes).to_bytes().to_vec();
+        Some(signed)
     }
 }
 
@@ -355,6 +408,72 @@ mod tests {
         assert_eq!(
             PublicKey::from_bytes(&[0u8; 31]),
             Err(KeyError::BadPublicKey)
+        );
+    }
+
+    #[test]
+    fn a_second_signature_counts_only_where_it_is_asked_for() {
+        let (device, way, other) = (
+            SigningKey::generate(),
+            SigningKey::generate(),
+            SigningKey::generate(),
+        );
+        let step = Purpose::AccountStep;
+        let alone = device.sign(step, b"step".to_vec());
+        let both = way.sign_second(step, alone.clone()).unwrap();
+        let (by, second) = (device.public(), way.public());
+        assert_eq!(by.verify_both(step, &second, &both), Ok(&b"step"[..]));
+        assert_eq!(by.verify(step, &alone), Ok(&b"step"[..]));
+        // Nobody who reads one signature overlooks the other, nor takes one
+        // for two.
+        assert_eq!(by.verify(step, &both), Err(KeyError::Second));
+        assert_eq!(by.verify_both(step, &second, &alone), Err(KeyError::Second));
+        assert_eq!(
+            by.verify_both(step, &other.public(), &both),
+            Err(KeyError::BadSignature)
+        );
+        assert_eq!(
+            other.public().verify_both(step, &second, &both),
+            Err(KeyError::BadSignature)
+        );
+        // Neither signature stands for the other, nor for another kind's.
+        let swapped = Signed {
+            signature: both.second.clone(),
+            second: both.signature.clone(),
+            ..both.clone()
+        };
+        assert_eq!(
+            second.verify_both(step, &by, &swapped),
+            Err(KeyError::BadSignature)
+        );
+        let entry = device.sign(Purpose::CommunityEntry, b"step".to_vec());
+        let entry = Signed {
+            second: both.second.clone(),
+            ..entry
+        };
+        assert_eq!(
+            by.verify_both(Purpose::CommunityEntry, &second, &entry),
+            Err(KeyError::BadSignature)
+        );
+        let short = Signed {
+            second: vec![0; 63],
+            ..both.clone()
+        };
+        assert_eq!(
+            by.verify_both(step, &second, &short),
+            Err(KeyError::BadSignatureLength)
+        );
+        // Nothing else has one.
+        let message = device.sign(Purpose::Message, b"step".to_vec());
+        assert_eq!(way.sign_second(Purpose::Message, message.clone()), None);
+        let message = Signed {
+            second: both.second,
+            ..message
+        };
+        assert_eq!(by.verify(Purpose::Message, &message), Err(KeyError::Second));
+        assert_eq!(
+            by.verify_both(Purpose::Message, &second, &message),
+            Err(KeyError::Second)
         );
     }
 

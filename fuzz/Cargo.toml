@@ -56,6 +56,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "chain"
+path = "fuzz_targets/chain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "text_forms"
 path = "fuzz_targets/text_forms.rs"
 test = false

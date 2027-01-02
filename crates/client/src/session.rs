@@ -1,13 +1,13 @@
 //! Session: this engine's sign-in, the server and space it follows, and
-//! whether it reads a replica or reaches its hub through its home.
+//! whether it reads a replica.
 //!
-//! The connection's server name, space, replica and relay state, what signing
-//! in leads to and whether this device is signed in or a member, the server's
-//! ready state and key packages, the documents offered to the app and the dates
-//! of relayed requests are private here. What the session logic decides by is lent to it ([`Around`]), and what
-//! it asks and tells goes to [`Out`]. Where the connection is dropped or what
-//! was asked is sent in the middle, a method stops there. The engine's part is
-//! in `engine/session.rs`.
+//! The connection's server name, space and replica, what signing in leads to
+//! and whether this device is signed in or a member, the server's ready state
+//! and key packages, and the documents offered to the app are private here.
+//! What the session logic decides by is lent to it ([`Around`]), and what it
+//! asks and tells goes to [`Out`]. Where the connection is dropped or what was
+//! asked is sent in the middle, a method stops there. The engine's part is in
+//! `engine/session.rs`.
 
 use std::collections::BTreeMap;
 
@@ -24,8 +24,6 @@ use crate::{
     LATEST_SECONDS, Pending, change_refused,
 };
 
-mod dates;
-
 /// One engine's session: sign-in and the server and space it follows.
 pub(crate) struct Session {
     server_name: String,
@@ -37,11 +35,6 @@ pub(crate) struct Session {
     /// conversation was followed at before, which `server_name` and
     /// `space` return to. Nothing is written meanwhile.
     reading: Option<(String, u64)>,
-    /// With `reading`: the replica's server is this device's home, which
-    /// relays every request, signed for the hub, to the hub and its
-    /// answers back ([`Engine::relay_through`]), so the conversation is
-    /// written as well as read.
-    relaying: bool,
     intent: Intent,
     /// Signs in for the other spaces on its connection, and follows no log
     /// of its own: the server's community moved away, and its engine
@@ -88,9 +81,6 @@ pub(crate) struct Session {
     /// at this device's own version but differing from its own (a fork),
     /// raised as [`Event::OwnDocument`] for the app to merge.
     offered_fork: Option<[u8; 32]>,
-    /// How each request under way through the home is dated.
-    relay_dated: BTreeMap<u64, dates::Dated>,
-    request_dates: dates::RequestDates,
     /// This account's profile key, sent with each text; empty for none.
     profile_key: Vec<u8>,
     /// When the person is told that what they wrote waits for the log to list
@@ -117,7 +107,6 @@ impl Default for Session {
             server_name: String::new(),
             space: 0,
             reading: None,
-            relaying: false,
             intent: Intent::SignIn,
             only_signs_in: false,
             signed_in: false,
@@ -137,8 +126,6 @@ impl Default for Session {
             old_packages: false,
             offered_version: 0,
             offered_fork: None,
-            relay_dated: BTreeMap::new(),
-            request_dates: dates::RequestDates::default(),
             profile_key: Vec::new(),
             unlisted_at: None,
             server_clock: ServerClock::default(),
@@ -175,12 +162,12 @@ impl Around<'_> {
 
     /// The change that moves this conversation to `domain`, as `space` there,
     /// from the log's head.
-    pub(crate) fn hub_move(&self, domain: &str, space: u64, reason: pb::MoveReason) -> Change {
+    pub(crate) fn hub_move(&self, domain: &str, space: u64) -> Change {
         let base = self.community.map_or(0, |c| c.head_sequence);
         Change::HubMove(pb::HubMove {
             space,
             to_domain: domain.to_owned(),
-            reason: reason as i32,
+            reason: pb::MoveReason::Manual as i32,
             base_sequence: base,
             reachability: vec![],
         })
@@ -284,13 +271,8 @@ impl Session {
         self.only_signs_in = true;
     }
 
-    pub(crate) fn opens_own_space(&self) -> bool {
-        self.space != 0 && !self.relaying
-    }
-
     /// This conversation's own server: the one left while reading a replica
-    /// or relaying (`server_name` is then the replica's), else
-    /// `server_name`.
+    /// (`server_name` is then the replica's), else `server_name`.
     pub(crate) fn hub_name(&self) -> &str {
         self.reading
             .as_ref()
@@ -358,39 +340,12 @@ impl Session {
         out.requests.set_reads_only(self.is_reading());
     }
 
-    /// Whether the hub may be reached through the home. A home relays
-    /// conversations it keeps replicas of, never a community.
-    pub(crate) fn may_relay(&self, around: &Around<'_>) -> Result<(), ClientError> {
-        let community = |c: &Community| !c.is_conversation();
-        if self.space == 0 || around.community.is_some_and(community) {
-            return Err(ClientError::Malformed);
-        }
-        Ok(())
-    }
-
-    /// The replica read is at the home, which passes every request on.
-    pub(crate) fn starts_relaying(&mut self, out: &mut Out) {
-        self.relaying = true;
-        out.requests.set_reads_only(self.is_reading());
-    }
-
-    /// Starts back from a replica or a relay, whose end goes out. The server
-    /// and space stay until the connection there is dropped.
+    /// Starts back from a replica. The server and space stay until the
+    /// connection there is dropped.
     #[must_use]
     pub(crate) fn leaves_copy(&mut self, out: &mut Out) -> Option<Left> {
         let (hub, space) = self.reading.take()?;
-        let relayed = std::mem::take(&mut self.relaying);
         out.requests.set_reads_only(self.is_reading());
-        if relayed {
-            out.frame(
-                pb::ClientFrame {
-                    request_id: 0,
-                    space: self.space,
-                    request: Some(Request::ToHub(pb::ToHub::default())),
-                }
-                .encode_to_vec(),
-            );
-        }
         Some(Left { hub, space })
     }
 
@@ -418,7 +373,7 @@ impl Session {
     }
 
     pub(crate) fn is_reading(&self) -> bool {
-        self.reading.is_some() && !self.relaying
+        self.reading.is_some()
     }
 
     pub(crate) fn ask_replica(
@@ -462,7 +417,6 @@ impl Session {
     /// Follows `hub` from now on, once the connection left is dropped.
     pub(crate) fn moves_to(&mut self, out: &mut Out, hub: &Hub) {
         self.reading = None;
-        self.relaying = false;
         out.requests.set_reads_only(self.is_reading());
         self.server_name = hub.domain.to_string();
         self.space = hub.space;
@@ -788,12 +742,7 @@ impl Session {
         self.only_signs_in
     }
 
-    /// Whether the hub is reached through this device's home.
-    pub(crate) fn relaying(&self) -> bool {
-        self.relaying
-    }
-
-    /// While reading a replica or relaying: the server and space this
+    /// While reading a replica: the server and space this
     /// conversation was followed at before.
     pub(crate) fn reading(&self) -> Option<&(String, u64)> {
         self.reading.as_ref()
@@ -918,39 +867,9 @@ impl Session {
         self.packages_dated = dated;
     }
 
-    /// The date of the relayed request `id`, signed at `clock_ms`, which is
-    /// remembered until its answer.
-    pub(crate) fn dated_relayed_request(
-        &mut self,
-        id: u64,
-        clock_ms: u64,
-        tries: u8,
-    ) -> dates::Dated {
-        let dated = self.request_dates.next(clock_ms, tries);
-        self.relay_dated.insert(id, dated);
-        dated
-    }
-
-    pub(crate) fn take_relay_date(&mut self, id: u64) -> Option<dates::Dated> {
-        self.relay_dated.remove(&id)
-    }
-
-    pub(crate) fn relay_date_taken(&mut self, dated: dates::Dated) {
-        self.request_dates.was_taken(dated);
-    }
-
-    pub(crate) fn relay_date_refused(&mut self, dated: dates::Dated, clock_ms: u64) -> bool {
-        self.request_dates.was_refused(dated, clock_ms)
-    }
-
-    pub(crate) fn clear_relay_dates(&mut self) {
-        self.relay_dated.clear();
-    }
-
     /// What the clock nobody sets says now.
     pub(crate) fn clocks_run(&mut self, now_ms: u64, steady_ms: u64) {
         self.server_clock.runs(now_ms, steady_ms);
-        self.request_dates.runs(now_ms, steady_ms);
     }
 
     pub(crate) fn server_clock(&self) -> &ServerClock {
@@ -1009,11 +928,6 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn seem_reading(&mut self, reading: Option<(String, u64)>) {
         self.reading = reading;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seem_relaying(&mut self, relaying: bool) {
-        self.relaying = relaying;
     }
 
     #[cfg(test)]
@@ -1087,7 +1001,7 @@ mod tests {
     /// A copy is read and left by the session alone: what it may do follows
     /// from where it reads.
     #[test]
-    fn a_copy_is_read_relayed_to_and_left_by_what_the_session_is_lent_alone() {
+    fn a_copy_is_read_and_left_by_what_the_session_is_lent_alone() {
         const SINCE_MS: u64 = 1_000_000;
         let (log, identity) = (founded(), SigningKey::generate());
         let now = SINCE_MS / 1000 + moose_core::community::FAILOVER_AFTER_SECONDS;
@@ -1127,21 +1041,9 @@ mod tests {
         assert!(session.fail_over(&held, &mut out, SINCE_MS).is_some());
         assert_eq!(out.requests.queued_requests().len(), 1);
 
-        // Through the home it is written to, and none is due.
-        session.starts_relaying(&mut out);
-        assert!(!out.requests.reads_only());
-        assert!(session.fail_over(&held, &mut out, SINCE_MS).is_none());
-
-        // The relay's end goes out on the replica's space, which is left only
-        // once the caller has dropped the connection.
+        // The replica is left only once the caller has dropped the connection.
         let left = session.leaves_copy(&mut out).unwrap();
-        let (frames, events) = out.take();
-        let end = pb::ClientFrame {
-            request_id: 0,
-            space: 9,
-            request: Some(Request::ToHub(pb::ToHub::default())),
-        };
-        assert_eq!((frames, events), (vec![end.encode_to_vec()], Vec::new()));
+        assert!(!out.requests.reads_only());
         assert_eq!(at(&session), ("home.example".into(), 9));
         session.back_at(left);
         assert_eq!(at(&session), ("hub.example".into(), 3));

@@ -351,7 +351,7 @@ async fn accounts(config: &Config) -> std::process::ExitCode {
 
 /// Asks the server on this machine for /healthz over plain HTTP.
 async fn in_call(config: &Config) -> std::process::ExitCode {
-    let calls = moose_server::calls::Calls::new(config.livekit.clone(), config.federated_calls);
+    let calls = moose_server::calls::Calls::new(config.livekit.clone());
     // Without a call server there is no call to be in.
     if !calls.available() {
         return std::process::ExitCode::FAILURE;

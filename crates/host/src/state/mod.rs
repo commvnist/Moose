@@ -135,8 +135,20 @@ pub struct Backups {
     /// When one was last begun, whether it went well or not.
     pub tried: Option<Moment>,
     pub failed: Option<Failure>,
+    /// The highest number a backup was given.
+    pub number: u64,
+    /// When PostgreSQL last read one through.
+    pub read_through: Option<Moment>,
+    /// The last one was made of a stopped server. Whoever starts it takes this
+    /// back in the same write.
+    pub at_rest: bool,
+    /// The database was started for a backup alone, and has to stop again.
+    pub woke: bool,
     pub copied: Option<Moment>,
     pub copy_failed: Option<Failure>,
+    /// When copying was last begun, and the newest backup that got there.
+    pub copy_tried: Option<Moment>,
+    pub copied_last: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

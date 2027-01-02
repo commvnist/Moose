@@ -604,8 +604,7 @@ pub(crate) async fn keys_anywhere(app: &App, identity: &PublicKey) -> Vec<Public
     keys
 }
 
-/// Everyone connected here, by a relay (relay.rs) too, with every key they
-/// are known by.
+/// Everyone connected here, with every key they are known by.
 async fn connected(app: &App) -> Vec<(PublicKey, Vec<PublicKey>)> {
     let identities: Vec<PublicKey> = {
         let presence = app.presence.lock().expect("presence lock");

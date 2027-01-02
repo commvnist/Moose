@@ -107,17 +107,6 @@ impl ApiError {
         } else {
             tracing::info!(reference, code = ?self.code, cause, "request refused");
         }
-        self.referred(reference)
-    }
-
-    /// The error of another server, passed on: whatever failed did so there.
-    pub fn passed_on(&self, cause: &str) -> pb::Error {
-        let reference = format!("{:08x}", u32::from_le_bytes(crate::random_bytes()));
-        tracing::info!(reference, code = ?self.code, cause, "request refused by another server");
-        self.referred(reference)
-    }
-
-    fn referred(&self, reference: String) -> pb::Error {
         pb::Error {
             code: self.code as i32,
             message: self.message.clone(),

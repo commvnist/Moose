@@ -90,6 +90,7 @@ fn a_profile_shows_its_identity_only_for_the_member_key_it_names() {
     assert!(!forged(&|b| Signed {
         body: b.encode_to_vec(),
         signature: signature.clone(),
+        second: Vec::new(),
     }));
     assert!(open_profile(b"not a profile", &member.key.public()).is_err());
 }

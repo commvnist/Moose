@@ -143,7 +143,7 @@ fn a_step_tells_the_app_then_fetches_the_log_then_sends_keys() {
         device: r.e.device().device_key(),
     };
     let now = r.e.now_ms();
-    r.e.join_call(channel, "", now);
+    r.e.join_call(channel, now);
     r.e.call_room(channel, &[me.device, peer], now);
     let sends = |q: &Request| matches!(q, Request::SendCallKeys(k) if k.channel == channel);
     let sent = request_id(&mut r, sends);
@@ -234,10 +234,10 @@ fn late_key_reply_does_not_affect_a_rejoined_call() {
         let now = r.e.now_ms();
         let sends =
             |id| move |q: &Request| matches!(q, Request::SendCallKeys(k) if k.channel == id);
-        r.e.join_call(other, "", now);
+        r.e.join_call(other, now);
         r.e.call_room(other, &room, now);
         let other_id = request_id(&mut r, sends(other));
-        r.e.join_call(channel, "", now);
+        r.e.join_call(channel, now);
         let _ = r.e.take();
         // Hold the old payload in the rate queue until after rejoin.
         if queued {
@@ -249,7 +249,7 @@ fn late_key_reply_does_not_affect_a_rejoined_call() {
             assert!(r.requests().iter().all(|(_, q)| !sends(channel)(q)));
         }
         r.e.leave_call(channel, now);
-        r.e.join_call(channel, "", now);
+        r.e.join_call(channel, now);
         r.e.call_room(channel, &room, now);
         let later = now + 500;
         r.e.tick(later);
@@ -325,11 +325,11 @@ fn call_recovers_after_transport_reconnect() {
     let queued = voice(&mut r);
     let now = r.e.now_ms();
     let joins = |id| move |q: &Request| matches!(q, Request::JoinVoice(j) if j.channel == id);
-    r.e.join_call(channel, "", now);
+    r.e.join_call(channel, now);
     let before = request_id(&mut r, joins(channel));
     // One request is on the wire and one waits to be sent as the line drops.
     r.e.spend_tokens();
-    r.e.join_call(queued, "", now);
+    r.e.join_call(queued, now);
     assert!(r.requests().is_empty());
     r.e.disconnected();
     let later = now + 60_000;
@@ -371,7 +371,7 @@ fn removed_member_gets_no_later_call_keys() {
         Request::SendCallKeys(k) => k.to.iter().any(|to| to.device == device.to_vec()),
         _ => false,
     };
-    r.e.join_call(channel, "", now);
+    r.e.join_call(channel, now);
     r.e.call_room(channel, &room, now);
     let first = request_id(&mut r, sends);
     // The server held both back, so both are still owed the key.
@@ -417,7 +417,7 @@ fn restored_engine_starts_with_no_calls() {
     let device = r.e.device().device_key();
     let now = r.e.now_ms();
     let joined = |q: &Request| matches!(q, Request::JoinVoice(j) if j.channel == channel);
-    r.e.join_call(channel, "", now);
+    r.e.join_call(channel, now);
     r.e.call_room(channel, &[device], now);
     assert!(r.e.take().1.iter().any(|event| matches!(
         event, Event::CallKeys { channel: id, .. } if *id == channel
@@ -429,7 +429,7 @@ fn restored_engine_starts_with_no_calls() {
     assert!(!r.e.take().1.iter().any(|event| matches!(
         event, Event::CallKeys { channel: id, .. } if *id == channel
     )));
-    r.e.join_call(channel, "", now);
+    r.e.join_call(channel, now);
     let _ = request_id(&mut r, joined);
 }
 
@@ -441,7 +441,7 @@ fn removal_from_the_log_ends_this_devices_call() {
     let me = r.e.identity();
     let device = r.e.device().device_key();
     let now = r.e.now_ms();
-    r.e.join_call(channel, "", now);
+    r.e.join_call(channel, now);
     r.e.call_room(channel, &[device], now);
     assert!(r.e.take().1.iter().any(|event| matches!(
         event, Event::CallKeys { channel: id, .. } if *id == channel
@@ -531,7 +531,7 @@ fn whoever_joins_while_the_connection_is_gone_gets_in_once_it_is_back() {
         held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;
         r.e.set_signed_in(joined_before);
         let now = r.e.now_ms();
-        r.e.join_call(channel, "", now);
+        r.e.join_call(channel, now);
         assert_eq!(asked(&r.e), usize::from(joined_before));
         r.e.disconnected();
         assert_eq!(asked(&r.e), 0);
@@ -587,7 +587,7 @@ fn whoever_joins_a_call_anew_is_given_all_keys_anew() {
     let mut keys = vec![];
     for _ in 0..2 {
         let now = r.e.now_ms();
-        r.e.join_call(channel, "", now);
+        r.e.join_call(channel, now);
         r.e.call_room(channel, &[me], now);
         let (_, told) = r.e.take();
         let mut puts = told.into_iter().filter_map(|e| match e {
@@ -610,7 +610,7 @@ fn a_call_is_due_only_while_something_can_be_done_for_it() {
     r.e.set_signed_in(true);
     let me = r.e.device().device_key();
     let mut now = r.e.now_ms();
-    r.e.join_call(channel, "", now);
+    r.e.join_call(channel, now);
     r.e.call_room(channel, &[me], now);
     let _ = r.e.take();
     // Each time it wakes it does what was due: no turn after turn.
@@ -637,12 +637,11 @@ fn calls_ask_and_tell_by_what_they_are_lent_alone() {
     let (me, device) = (SigningKey::generate(), SigningKey::generate());
     let mut session = Session::new("here.example", Intent::SignIn);
     session.seem_signed_in();
-    let (document, groups) = (Signed::default(), Groups::default());
+    let groups = Groups::default();
     let now_ms = 1_000_000;
     let around = Around {
         me: me.public(),
         device: &device,
-        document: &document,
         session: &session,
         community: None,
         log: &[],
@@ -656,45 +655,32 @@ fn calls_ask_and_tell_by_what_they_are_lent_alone() {
         },
     };
     let (mut calls, mut out) = (Calls::default(), Out::default());
-    let join = |channel, via: &str| {
-        let via = via.into();
-        Request::JoinVoice(pb::JoinVoice { channel, via })
-    };
-    let presence = |here| Request::CallPresence(pb::CallPresence { channel: 7, here });
-    let ticket = |channel, via: &str| CallReply::Ticket {
-        channel,
-        via: via.into(),
-        ticket: Signed::default(),
-    };
+    let join = |channel| Request::JoinVoice(pb::JoinVoice { channel });
 
     // The way in is asked for once, however often the call goes on.
-    let _ = calls.join_call(&around, &mut out, 7, "here.example");
+    let _ = calls.join_call(&around, &mut out, 7);
     let _ = calls.sync_call(&around, &mut out, 7);
-    assert_eq!(asked(&mut out), [join(7, "here.example")]);
-    // A ticket to a server that nobody here calls home is not used.
-    let _ = calls.join_call(&around, &mut out, 8, "else.example");
-    let to_step = calls.answered(&around, &mut out, ticket(8, "else.example"));
-    assert!(to_step.is_none());
+    assert_eq!(asked(&mut out), [join(7)]);
+    let token = CallReply::Token {
+        channel: 7,
+        token: pb::VoiceToken::default(),
+    };
+    assert!(calls.answered(&around, &mut out, token).is_none());
     assert!(matches!(
         out.events().last(),
-        Some(Event::CallLeft { channel: 8, .. })
+        Some(Event::CallToken { channel: 7, .. })
     ));
-    assert_eq!(calls.channels(), [7]);
-    let _ = asked(&mut out);
-
-    // One held elsewhere hears from this device who is in its room.
-    let _ = calls.answered(&around, &mut out, ticket(7, "here.example"));
-    assert!(matches!(
-        out.events().last(),
-        Some(Event::CallTicket { channel: 7, .. })
-    ));
-    let to_step = calls.call_room(&around, &mut out, 7, &[device.public()]);
-    assert!(to_step.is_some());
-    assert_eq!(asked(&mut out), [presence(true)]);
-    assert_eq!(calls.calls_wakeup(now_ms), Some(now_ms + PRESENCE_EVERY_MS));
+    // Nor once it came.
+    let _ = calls.sync_call(&around, &mut out, 7);
+    assert_eq!(asked(&mut out), []);
+    assert!(
+        calls
+            .call_room(&device.public(), 7, &[device.public()])
+            .is_some()
+    );
     // Without a log there is nothing to step.
     assert!(calls.step_call(&around, &mut out, 7).is_none());
-    calls.forget_call(&around, &mut out, 7);
-    assert_eq!(asked(&mut out), [presence(false)]);
+    calls.forget_call(&mut out, 7);
+    assert_eq!(asked(&mut out), []);
     assert!(calls.channels().is_empty());
 }

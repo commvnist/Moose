@@ -119,16 +119,8 @@ impl Engine {
 
     /// Publishes this device's report key, once per connection.
     pub(crate) fn publish_report_key(&mut self) {
-        let around = around(
-            &self.keys,
-            &self.session,
-            &self.layout,
-            &self.replay,
-            self.device.device_key(),
-            self.out.clock,
-        );
         self.messages
-            .publish_report_key(&around, &self.keys.device, &mut self.out);
+            .publish_report_key(&self.keys.device, &mut self.out);
     }
 
     /// Whether this member holds Manage Messages in any channel now.

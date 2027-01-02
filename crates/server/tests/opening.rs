@@ -307,14 +307,14 @@ async fn somebody_a_server_let_into_a_call_hears_nothing_until_the_owner_lets_th
 
     let (owner, mallory) = (&mut p.owner_app, &mut p.mallory_app);
     let (me, them) = (owner.engine.device_key(), mallory.engine.device_key());
-    owner.engine.join_call(talks, "", owner.clock());
+    owner.engine.join_call(talks, owner.clock());
     owner.engine.call_room(talks, &[me], owner.clock());
     run("the owner's key", [&mut *owner, &mut *mallory], |apps| {
         !frame_keys(apps[0], talks, true).is_empty()
     })
     .await;
 
-    mallory.engine.join_call(talks, "", mallory.clock());
+    mallory.engine.join_call(talks, mallory.clock());
     mallory
         .engine
         .call_room(talks, &[me, them], mallory.clock());

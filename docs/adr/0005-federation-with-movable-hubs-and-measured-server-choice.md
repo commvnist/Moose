@@ -6,6 +6,8 @@ decision-makers: Nick (project owner; chose option 2 on 2026-12-12)
 
 # Federation with movable hubs, replicas on members' servers, and measured server choice
 
+> **Parts removed since 0.19.0.** Choosing servers by measurement (item 5), calls on another server than the conversation's, and passing a device's traffic on through its home are gone. A device connects to the server that hosts a conversation, and a member moves it by hand. What follows on these is how it was.
+
 ## Context and Problem Statement
 
 Record 0002 gave every user a portable identity and a home server, and ruled out any server-to-server protocol (its item 7): a client connects to every server it uses, and each conversation or community lives on exactly one server. Record 0004 made a conversation a small community ("space") hosted on the starting participant's home server.

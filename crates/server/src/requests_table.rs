@@ -28,8 +28,6 @@ pub struct Rule {
     pub of_account: bool,
     /// Whether it is answered where the space has moved away from here.
     pub once_moved: bool,
-    /// Whether the home server of a person elsewhere may pass it on.
-    pub relayed: bool,
 }
 
 const fn rule(who: Who) -> Rule {
@@ -37,7 +35,6 @@ const fn rule(who: Who) -> Rule {
         who,
         of_account: false,
         once_moved: false,
-        relayed: false,
     }
 }
 
@@ -56,13 +53,6 @@ impl Rule {
             ..self
         }
     }
-
-    const fn relayed(self) -> Self {
-        Self {
-            relayed: true,
-            ..self
-        }
-    }
 }
 
 const ANYBODY: Rule = rule(Who::Anybody);
@@ -74,55 +64,53 @@ pub const fn of(request: &Request) -> Rule {
     match request {
         // The connection's own (`gateway.rs`, before the handlers), which
         // refuse there what they don't allow.
-        Request::Auth(_) | Request::SetIdle(_) | Request::ToHub(_) => ANYBODY,
+        Request::Auth(_) | Request::SetIdle(_) => ANYBODY,
         // Not whoever was banned or suspended, which is checked there.
         Request::OpenSpace(_) => ANYBODY,
         Request::SubmitCommitPart(_) => MEMBERS,
 
         // Who isn't a member yet sees how long the log is, where they hold
         // an invite.
-        Request::GetHead(_) => ANYBODY.once_moved().relayed(),
-        Request::GetEntries(_) => MEMBERS.once_moved().relayed(),
+        Request::GetHead(_) => ANYBODY.once_moved(),
+        Request::GetEntries(_) => MEMBERS.once_moved(),
         // Founding and joining come from outside. Each entry is judged by
         // the log's own rules (`moose_log`), for its author.
-        Request::SubmitEntry(_) => ANYBODY.relayed(),
-        Request::Attest(_) => MEMBERS.relayed(),
-        Request::GetAttestations(_) => MEMBERS.once_moved().relayed(),
-        Request::PublishIdentity(_) => MEMBERS.relayed(),
+        Request::SubmitEntry(_) => ANYBODY,
+        Request::Attest(_) => MEMBERS,
+        Request::GetAttestations(_) => MEMBERS.once_moved(),
+        Request::PublishIdentity(_) => MEMBERS,
         // By the invite's code.
         Request::PreviewInvite(_) => ANYBODY,
 
         // By the device's place in the group.
-        Request::PublishKeyPackages(_) => MEMBERS.relayed(),
-        Request::ClaimKeyPackage(_) | Request::ClaimKeyPackages(_) => MEMBERS.relayed(),
-        Request::SubmitCommit(_) | Request::ClaimCommit(_) => MEMBERS.relayed(),
+        Request::PublishKeyPackages(_) => MEMBERS,
+        Request::ClaimKeyPackage(_) | Request::ClaimKeyPackages(_) => MEMBERS,
+        Request::SubmitCommit(_) | Request::ClaimCommit(_) => MEMBERS,
         Request::AddAnew(_) => MEMBERS,
         Request::GetCommits(_) | Request::GetWelcome(_) | Request::GetSegments(_) => {
-            MEMBERS.once_moved().relayed()
+            MEMBERS.once_moved()
         }
-        Request::GetGroups(_) => MEMBERS.once_moved().relayed(),
-        Request::ClaimKeyringRequest(_) => MEMBERS.relayed(),
+        Request::GetGroups(_) => MEMBERS.once_moved(),
+        Request::ClaimKeyringRequest(_) => MEMBERS,
 
         // By who reads and who writes in the channel.
-        Request::SendMessage(_) => MEMBERS.relayed(),
-        Request::GetHistory(_) => MEMBERS.once_moved().relayed(),
+        Request::SendMessage(_) => MEMBERS,
+        Request::GetHistory(_) => MEMBERS.once_moved(),
         Request::GetSendTokens(_) => MEMBERS,
-        Request::CreateUpload(_) => MEMBERS.relayed(),
+        Request::CreateUpload(_) => MEMBERS,
         // By who uploaded it, who may have left since.
-        Request::RemoveUpload(_) => ANYBODY.relayed(),
+        Request::RemoveUpload(_) => ANYBODY,
         // By who publishes in the library.
-        Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => MEMBERS.relayed(),
+        Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => MEMBERS,
 
         // By who may enter the call.
-        Request::JoinVoice(_) | Request::CallPresence(_) | Request::SendCallKeys(_) => {
-            MEMBERS.relayed()
-        }
-        Request::GetVoice(_) => MEMBERS.once_moved().relayed(),
+        Request::JoinVoice(_) | Request::SendCallKeys(_) => MEMBERS,
+        Request::GetVoice(_) => MEMBERS.once_moved(),
 
-        Request::GetPresence(_) => MEMBERS.once_moved().relayed(),
-        Request::SetStatus(_) => MEMBERS.relayed(),
-        Request::GetStatuses(_) => MEMBERS.once_moved().relayed(),
-        Request::SetWake(_) => MEMBERS.relayed(),
+        Request::GetPresence(_) => MEMBERS.once_moved(),
+        Request::SetStatus(_) => MEMBERS,
+        Request::GetStatuses(_) => MEMBERS.once_moved(),
+        Request::SetWake(_) => MEMBERS,
 
         // The device's own key, which it signed, for the reports of every
         // space it is in.

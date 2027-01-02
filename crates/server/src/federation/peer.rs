@@ -12,7 +12,7 @@
 //! 1. within the sending network's rate limit;
 //! 2. signed within 5 minutes of now (`PEER_CLOCK`);
 //! 3. by the key the card at `from`'s own domain gives (`PEER_UNKNOWN`),
-//!    read as call tickets read it (servers.rs);
+//!    read at most once an hour (servers.rs);
 //! 4. within `from`'s own rate limit: 50 requests a second;
 //! 5. about a space whose log names `from` in a role here (a member's
 //!    home, or a server keeping copies that shares a network with this
@@ -164,17 +164,11 @@ pub struct PeerHeader {
     door: Option<Door>,
 }
 
-/// The server a request says it is from, which nothing shows yet.
-pub fn named(headers: &HeaderMap) -> Option<Host> {
-    let value = headers.get(HEADER)?.to_str().ok()?;
-    Host::parse(value.split(' ').next()?).ok()
-}
-
 /// The key of `server`, which a request from `ip` names, by its card, read
 /// again with `again`. Only a server of this one's network, or one a space
 /// here has dealings with, is no stranger: others' names never keep it
 /// waiting, not after a restart either.
-pub async fn key_of(
+async fn key_of(
     app: &App,
     server: &Host,
     again: bool,
@@ -221,15 +215,9 @@ impl PeerHeader {
     }
 
     /// The server the header names, not yet verified.
+    #[cfg(feature = "fuzzing")]
     pub fn from(&self) -> &Host {
         &self.from
-    }
-
-    /// Refuses a header naming a server whose card can't be read, before
-    /// its body is: the card is read, or found cached, for the signature
-    /// anyway.
-    pub async fn sender_known(&self, app: &App) -> Result<(), Failure> {
-        self.key(app, false).await.map(|_| ())
     }
 
     /// The door the request gives, if it isn't the one known already.
@@ -291,6 +279,7 @@ impl PeerHeader {
                 self.time,
             ),
             signature: self.signature.clone(),
+            second: Vec::new(),
         };
         let verifies = |key: PublicKey| key.verify(Purpose::PeerRequest, &signed).is_ok();
         let key = self.key(app, false).await?;
@@ -426,18 +415,13 @@ pub(crate) fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
 
 /// A protobuf answer, which a repeat of the request gets again unchanged.
 pub(crate) fn answer(message: impl moose_proto::Message) -> Response {
-    answer_bytes(message.encode_to_vec())
-}
-
-/// An answer of encoded protobuf bytes.
-pub(crate) fn answer_bytes(bytes: impl Into<axum::body::Body>) -> Response {
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/x-protobuf"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        bytes.into(),
+        message.encode_to_vec(),
     )
         .into_response()
 }
@@ -1542,6 +1526,7 @@ mod tests {
         let report = pb::Signed {
             body: vec![1; 200],
             signature: vec![1; 64],
+            second: Vec::new(),
         };
         page(&pb::PeerReach {
             out_of_reach: true,
