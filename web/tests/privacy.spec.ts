@@ -193,9 +193,9 @@ test("the app asks whether the recovery key is still at hand, and takes yes for 
   await expect.poll(() => askedFor(page, "keyAsked")).toHaveLength(1);
 });
 
-test("whoever hasn't the recovery key makes a new one from the question about it", async ({ page }) => {
+test("whoever misplaced the recovery key is led on from the question about it", async ({ page }) => {
   await open(page, { home: { ...full, keyAskAt: Date.now() - 1000 }, recoveryState: "held" });
-  await page.getByRole("region", { name: "Recovery key", exact: true }).getByRole("button", { name: "Make a new one" }).click();
+  await page.getByRole("region", { name: "Recovery key", exact: true }).getByRole("button", { name: "I can't find it" }).click();
   const making = page.getByRole("dialog", { name: "New recovery key" });
   await making.getByLabel("Your current recovery key").fill("the old key");
   await making.getByRole("button", { name: "Make a new key" }).click();

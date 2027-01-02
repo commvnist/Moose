@@ -95,7 +95,7 @@ function useKeyAsk(screen: Screen) {
       text: "Do you still have your recovery key? Look where you saved it.",
       actions: [
         { label: "Yes", run: () => client.request({ op: "keyAsked" }) },
-        { label: "Make a new one", dialog: (close) => <MakeNew first={screen} onClose={close} /> },
+        { label: "I can't find it", dialog: (close) => <MakeNew first={screen} onClose={close} /> },
       ],
       later: laterFor,
     },
