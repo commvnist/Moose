@@ -103,7 +103,8 @@ pub const fn of(request: &Request) -> Rule {
         // By who reads and who writes in the channel.
         Request::SendMessage(_) => MEMBERS.on_line(),
         // In a conversation alone: the community is read by a pass
-        // (`sealed::pass`), signed in by nobody.
+        // (`sealed::pass`), signed in by nobody. Links are looked at so there
+        // too.
         Request::GetHistory(_) | Request::GetKeyLinks(_) => MEMBERS.on_line(),
         // Members, but for those that are an account's, which the handler tells
         // apart.

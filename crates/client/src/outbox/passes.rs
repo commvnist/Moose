@@ -924,7 +924,7 @@ mod tests {
             through: 9,
             above: 0,
         };
-        r.e.request(pending, Request::GetKeyLinks(walk));
+        r.e.request(pending, Request::GetKeyLinks(walk.clone()));
         r.e.pump();
         assert!(r.e.take_sealed().is_empty());
         given(&mut r, &key, true);
@@ -941,6 +941,23 @@ mod tests {
         answered(&mut r, *id, Reply::KeyLinks(pb::KeyLinks::default()));
         r.e.pump();
         assert!(r.e.take_sealed().is_empty());
+
+        // Who looks whether they are good is signed in, as with what they put
+        // then, which would show whose pass it was.
+        r.e.take();
+        let look = pb::GetKeyLinks { look: true, ..walk };
+        let pending = Pending::LinksLookedAt {
+            channel,
+            through: 9,
+        };
+        r.e.request(pending, Request::GetKeyLinks(look.clone()));
+        r.e.pump();
+        assert!(r.e.take_sealed().is_empty());
+        let frames = r.e.take().0.into_iter();
+        let asked = frames.map(|f| pb::ClientFrame::decode(f.as_slice()).unwrap().request);
+        let links = |r: &Option<Request>| matches!(r, Some(Request::GetKeyLinks(_)));
+        let asked: Vec<_> = asked.filter(links).collect();
+        assert_eq!(asked, [Some(Request::GetKeyLinks(look))]);
     }
 
     /// What is posted now but pages, with the engine's ids.

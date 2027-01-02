@@ -196,7 +196,14 @@ it happens:
   is signed in on, whether or not the channel is open.
 - **What opens older messages** lies on the server too, sealed (`key_links`), and
   an app asks for it as it asks for messages: in the community with a pass. No
-  other member's app is asked, so none of them notices.
+  other member's app is asked, so none of them notices. Only where the server
+  has nothing that leads on does the app ask the members, signed in and some time
+  later. Somebody who controls the server can bring that about, by giving nothing
+  to whoever reads with a pass, and may then guess from the time whose it was.
+- **Each app looks now and then whether that is as it should be,** and puts right
+  what isn't. It does both signed in and never with a pass. Every app does it that
+  has the keys, in each channel whose older messages it may read, so it says
+  nothing of what anybody reads.
 - **In conversations** messages are asked for signed in, so the server sees which
   member reads which part.
 
@@ -287,7 +294,7 @@ messages by them.
 | `group_segments` | `space`, `channel`, `channel_start`, `group_name`, `group_start`, `ended_at_head` | Which channels shared a group, and so had the same readers. | With the channel or the space. |
 | `group_commits` | `space`, `channel`, `epoch`, `commit`, `welcome`, `tree`, `head_sequence`, `created_at` | Each change, when it came, and which devices are in the group after it. The new keys in it are sealed to them. | 30 days, or with the space. |
 | `key_links` | `space`, `channel`, `from_epoch`, `to_epoch`, `sealed` | For each change of a group, the key its channel had before, sealed under the key it had after. See [below](#what-one-key-opens). | With the channel or the space. |
-| `key_links` | `giver` | A mark of the person whose device gave it, so that one person can't take all four places. It is different for each change, and only a key in the server's memory, a new one every week, ties it to them. | With the link. |
+| `key_links` | `giver`, `kept_place` | A mark of the person whose device gave it, so that one person can't take all places, and whether it has one of the two that are kept for whoever may manage the channel. The mark is different for each change, and only a key in the server's memory, a new one every week, ties it to them. | With the link. |
 | `commit_senders` | `space`, `group_name`, `epoch`, `identity`, `sent_at`, `complained_of`, `start_by` | Whose device made each change and when, whether others couldn't read it, and who was asked to start the group anew for that. | 7 days. |
 | `commit_leases` | `space`, `group_name`, `head_sequence`, `device_key`, `expires_at`, `counted`, `complains` | Which device is making a change now. | It is done, or within about an hour. |
 | `commit_pace` | `space`, `group_name`, `identity`, `full_at`, `following_full_at`, `counted_at`, `started`, `started_at`, `faults_full_at`, `complaints_full_at` | That a person's device made changes lately, and when they may again make as many as the limit allows. | The limits are whole again. |
@@ -315,8 +322,9 @@ channel had before, and with the stored messages its whole past. So:
 Somebody without any key of a channel, the server itself among them, can open
 none of it. Who is removed can't read what is written after. Messages that were
 deleted or that disappeared are gone from the server, and no key brings them
-back. Apps put no links for the time in which somebody was let into a channel
-against its rules.
+back from there. A backup from before still has them, and one present key opens
+them too. Apps put no links for the time in which somebody was let into a channel
+against its rules, and tell them no older keys.
 
 ## Calls
 

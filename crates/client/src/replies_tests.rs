@@ -50,7 +50,7 @@ fn name(pending: &Pending) -> &'static str {
         Pending::Lease { .. } => "Lease",
         Pending::LeftSegments { .. } => "LeftSegments",
         Pending::LinksLookedAt { .. } => "LinksLookedAt",
-        Pending::LinksPut => "LinksPut",
+        Pending::LinksPut { .. } => "LinksPut",
         Pending::LinksWalked { .. } => "LinksWalked",
         Pending::LogAhead { .. } => "LogAhead",
         Pending::LostJoin { .. } => "LostJoin",
@@ -429,7 +429,7 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::LinksPut,
+            || Pending::LinksPut { channel: 1 },
             Some(Reply::Ok(Default::default())),
             false,
         ),

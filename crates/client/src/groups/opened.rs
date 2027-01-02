@@ -57,10 +57,11 @@ impl Opening {
     }
 }
 
-/// Whom the person sends to anyway in a channel.
+/// Whom the person sends to anyway in a channel, or who was let in before this
+/// device came, which they aren't asked about.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Accepted {
-    /// The log's head when they last chose to.
+    /// The log's head when they last chose to; 0: never.
     at: u64,
     let_in: LetIn,
 }
@@ -69,10 +70,10 @@ pub(crate) struct Openings {
     /// [`HOLDS_OPENED`]; this module's tests say it themselves.
     on: bool,
     /// The log sequence from which entries are judged: the first that broke
-    /// the rules, or the next one; 0: none yet.
+    /// the rules, or the next one.
     pub(crate) judges_from: u64,
-    /// The first sequence this device ever judged from, which never moves:
-    /// a log that goes on otherwise is judged from there.
+    /// From where a log that goes on otherwise is judged; 0: this device hasn't
+    /// had the whole log yet, and the person is told of nothing in it.
     pub(crate) judged_first: u64,
     /// What was accepted counts for the log up to here (exclusive), whoever
     /// was let in by then.
@@ -83,7 +84,8 @@ pub(crate) struct Openings {
     /// The channels open to anyone not accepted.
     open: BTreeMap<Id, Opening>,
     /// From which entry on, and up to which (exclusive), somebody saw a channel
-    /// who was let in so, accepted or not; no end: they do still.
+    /// who was let in so, accepted or not; no end: they do still. Until the
+    /// channel's group has gone past that ([`Openings::past`]).
     seen: BTreeMap<Id, (u64, Option<u64>)>,
     /// While a known log is replayed, which finds `open` once it is done.
     replays: bool,
@@ -119,10 +121,10 @@ impl Openings {
         if on {
             openings.judges_from = state.judges_from;
             openings.judged_to = state.judged_to;
-            openings.judged_first = match state.judged_first {
-                0 => state.judges_from,
-                first => first,
-            };
+            openings.judged_first = state.judged_first;
+            let seen = state.seen_open.iter();
+            let seen = seen.map(|s| (s.channel, (s.from, (s.to != 0).then_some(s.to))));
+            openings.seen = seen.collect();
             let accepted = state.opened_anyway.iter().map(|o| {
                 let people = o.people.iter();
                 let let_in = LetIn {
@@ -150,19 +152,38 @@ impl Openings {
             roles: a.let_in.roles.iter().copied().collect(),
         });
         state.opened_anyway = accepted.collect();
+        let seen = self.seen.iter();
+        let seen = seen.map(|(&channel, &(from, to))| pb::SeenOpen {
+            channel,
+            from,
+            to: to.unwrap_or(0),
+        });
+        state.seen_open = seen.collect();
     }
 
     /// Whether the entry `sequence` is judged.
     fn judges(&self, sequence: u64) -> bool {
-        self.judges_from != 0 && sequence >= self.judges_from
+        self.on && sequence >= self.judges_from
     }
 
-    /// The log is known up to `head`: what comes after is judged.
-    pub(crate) fn start(&mut self, head: u64) {
-        if self.on && self.judges_from == 0 {
-            self.judges_from = head + 1;
-            self.judged_first = head + 1;
+    /// Whether the person is told of what is open.
+    fn started(&self) -> bool {
+        self.judged_first != 0
+    }
+
+    /// The log is known whole for the first time. What is open by then is no
+    /// news to the person, but links and keys go by it.
+    pub(crate) fn start(&mut self, community: Option<&Community>, me: &PublicKey) {
+        let Some(c) = community.filter(|_| self.on && !self.started()) else {
+            return;
+        };
+        self.judged_first = 1;
+        if let Some(shadow) = &self.shadow {
+            let open = shadow.let_in(c, &BTreeMap::new()).into_iter();
+            let accepted = open.map(|(channel, let_in)| (channel, Accepted { at: 0, let_in }));
+            self.accepted = accepted.collect();
         }
+        self.look_back(c, me);
     }
 
     /// Whoever was accepted and isn't let in any longer is asked for again.
@@ -186,18 +207,35 @@ impl Openings {
         self.replays = true;
         self.shadow = None;
         self.open.clear();
-        self.seen.clear();
     }
 
     /// It is replayed.
     pub(crate) fn replayed(&mut self, community: Option<&Community>, me: &PublicKey) {
         self.replays = false;
-        if let Some(c) = community {
-            self.look(c, me);
-            // Since when isn't known: at most since an entry broke the rules.
-            for (from, _) in self.seen.values_mut() {
+        if let Some(c) = community.filter(|_| self.started()) {
+            self.look_back(c, me);
+        }
+    }
+
+    /// [`Openings::look`], where the entries before weren't each looked at.
+    fn look_back(&mut self, c: &Community, me: &PublicKey) {
+        let known: BTreeSet<Id> = self.seen.keys().copied().collect();
+        self.look(c, me);
+        for (channel, (from, _)) in &mut self.seen {
+            if !known.contains(channel) {
+                // Since when isn't known: at most since an entry broke the
+                // rules.
                 *from = self.judges_from;
             }
+        }
+    }
+
+    /// The group of `channel` stands under the log entry `head`, and nothing
+    /// before that is asked about any more.
+    pub(super) fn past(&mut self, channel: Id, head: u64) {
+        let seen = self.seen.get(&channel);
+        if seen.is_some_and(|(_, to)| to.is_some_and(|to| to <= head)) {
+            self.seen.remove(&channel);
         }
     }
 
@@ -263,6 +301,12 @@ pub(crate) fn goes_on_otherwise(state: &mut pb::ClientState, base: u64) {
     state.judges_from = state.judges_from.min(base + 1);
     state.judged_to = state.judged_to.min(base + 1);
     state.opened_anyway.retain(|o| o.at <= base);
+    state.seen_open.retain(|s| s.from <= base);
+    for seen in &mut state.seen_open {
+        if seen.to > base {
+            seen.to = 0;
+        }
+    }
 }
 
 /// Whether `entry` makes a role or place, or deletes a channel.
@@ -345,7 +389,8 @@ impl Groups {
             openings.shadow = None;
             openings.judges_from = entry.sequence + 1;
         }
-        if openings.replays {
+        // What was known before is looked at once it is replayed.
+        if openings.replays && !later || !openings.started() {
             return Vec::new();
         }
         let waited: Vec<Id> = openings.open.keys().copied().collect();
@@ -369,6 +414,23 @@ impl Groups {
     pub(crate) fn let_in(&self, channel: Id, member: &PublicKey) -> bool {
         let opening = self.opening(channel);
         opening.is_some_and(|o| o.let_in.people.contains(member))
+    }
+
+    /// Who gets no keys of what was said in `channel` before: they see it only
+    /// as it was opened so, also where the person sends to them anyway.
+    pub(super) fn get_no_keys(&self, around: &Around<'_>, channel: Id) -> BTreeSet<PublicKey> {
+        let openings = &self.openings;
+        let mut people = match self.opening(channel) {
+            Some(opening) => opening.let_in.people.clone(),
+            None => BTreeSet::new(),
+        };
+        let accepted = openings.accepted.contains_key(&channel);
+        let shadow = openings.shadow.as_ref().filter(|_| accepted);
+        if let Some((shadow, c)) = shadow.zip(around.seen.replay.community.as_ref()) {
+            let anyway = shadow.let_in(c, &BTreeMap::new()).remove(&channel);
+            people.extend(anyway.into_iter().flat_map(|o| o.people));
+        }
+        people
     }
 
     /// Lets in whoever `channel` is open to, as the person chose to send
@@ -445,8 +507,8 @@ pub(crate) mod tests {
         });
         r.write(&by, given, None);
         r.write(&by, sight(r.channel, Subject::Role(EVERYONE), false), None);
-        let head = r.log().head_sequence;
-        r.e.groups_mut().openings.start(head);
+        let (log, me) = (r.log().clone(), r.e.identity());
+        r.e.groups_mut().openings.start(Some(&log), &me);
         // Nothing waits for word of the moderators.
         r.e.stored_attestations(pb::Attestations::default());
         (r, by, mallory)
@@ -1013,6 +1075,65 @@ pub(crate) mod tests {
         assert_eq!(kept(&r).judges_from, r.log().head_sequence + 1);
     }
 
+    /// The changes of a channel's group from then may come after that.
+    #[test]
+    fn when_a_channel_was_seen_is_known_after_a_restart_until_its_group_is_past_it() {
+        let (mut r, by, mallory) = private();
+        let channel = r.channel;
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        let from = r.log().head_sequence;
+        r.write(&by, sight(channel, member(&by), true), None);
+        r.write(&by, sight(channel, member(&mallory), false), None);
+        let to = r.log().head_sequence;
+        assert_eq!(r.e.opening(channel), None);
+        let mut again = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+        for e in [&mut r.e, &mut again] {
+            let openings = &mut e.groups_mut().openings;
+            let was_open =
+                |o: &Openings| (from - 1..=to).map(|at| o.was_open(channel, at)).collect();
+            let seen: Vec<bool> = was_open(openings);
+            assert_eq!(seen, [false, true, true, false]);
+            openings.past(channel, to - 1);
+            assert_eq!(seen, was_open(openings));
+            openings.past(channel, to);
+            assert!(openings.seen.is_empty());
+        }
+    }
+
+    /// A device that comes later isn't told of it, and goes by it all the same:
+    /// it puts no links that the others leave out, and tells no keys.
+    #[test]
+    fn new_device_judges_the_log_from_its_first_entry() {
+        let (mut r, by, mallory) = private();
+        let (channel, ivan) = (r.channel, Person::new());
+        r.admit(&ivan);
+        let role = role(&mut r, &by, &[]);
+        r.write(&mallory, sight(channel, Subject::Role(role), true), None);
+        let mut state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
+        (state.judges_from, state.judged_first, state.judged_to) = (0, 0, 0);
+        (state.opened_anyway, state.seen_open) = (Vec::new(), Vec::new());
+        let mut new = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        let (log, me) = (r.log().clone(), new.identity());
+        new.groups_mut().openings.start(Some(&log), &me);
+        assert_eq!(new.opening(channel), None);
+        // The role is given by who may, later on.
+        let given = Change::SetMemberRoles(pb::SetMemberRoles {
+            member: ivan.id().to_vec(),
+            roles: vec![role],
+        });
+        let entry = r.signed(&by, given, None);
+        r.e.take_entry(&entry);
+        new.take_entry(&entry);
+        let head = r.log().head_sequence;
+        for e in [&r.e, &new] {
+            let was_open = |at| e.groups().openings.was_open(channel, at);
+            assert_eq!([head - 1, head].map(was_open), [false, true]);
+            let none = e.groups().get_no_keys(&e.groups_around(), channel);
+            assert_eq!(none, [ivan.id()].into());
+        }
+        assert_eq!(new.opening(channel), None);
+    }
+
     /// As the app is with [`HOLDS_OPENED`] off.
     #[test]
     fn turned_off_nothing_waits_and_nothing_is_kept() {
@@ -1024,8 +1145,8 @@ pub(crate) mod tests {
         let kept = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
         *r.e.groups_mut().openings = Openings::restored_as(false, &kept);
         assert_eq!(r.e.opening(channel), None);
-        let head = r.log().head_sequence;
-        r.e.groups_mut().openings.start(head);
+        let (log, me) = (r.log().clone(), r.e.identity());
+        r.e.groups_mut().openings.start(Some(&log), &me);
         r.write(
             &mallory,
             sight(channel, Subject::Role(EVERYONE), true),
@@ -1048,7 +1169,8 @@ pub(crate) mod tests {
         r.write(&mallory, sight(channel, member(&mallory), true), None);
         assert_eq!(r.e.opening(channel), None);
         // Nor does knowing the log further move where it began.
-        r.e.groups_mut().openings.start(head + 9);
+        let (log, me) = (r.log().clone(), r.e.identity());
+        r.e.groups_mut().openings.start(Some(&log), &me);
         assert_eq!(r.e.groups().openings.judges_from, head + 2);
     }
 
@@ -1693,8 +1815,8 @@ pub(crate) mod tests {
         let keepers = r.log().head_sequence;
         gives(&mut r, &by, &me, vec![keepers]);
         r.write(&by, sight(channel, Subject::Role(EVERYONE), false), None);
-        let head = r.log().head_sequence;
-        r.e.groups_mut().openings.start(head);
+        let log = r.log().clone();
+        r.e.groups_mut().openings.start(Some(&log), &me.id());
         r.write(&me, sight(channel, member(&me), true), None);
         assert!(r.e.groups().openings.shadow.is_some());
         assert_eq!(r.e.opening(channel), None);

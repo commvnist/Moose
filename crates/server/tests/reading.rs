@@ -357,6 +357,7 @@ async fn links(
         above,
         limit,
         pass: Some(pass.clone()),
+        look: false,
     };
     match sealed(server, Request::GetKeyLinks(ask)).await {
         Ok(Reply::KeyLinks(came)) => {
@@ -454,6 +455,99 @@ async fn links_go_with_the_commit() {
     let (mut stand, _) = all(general).await.unwrap();
     stand.sort_unstable();
     assert_eq!(stand, [(1, 1), (2, 1), (2, 2), (3, 1)]);
+
+    // Signed in they are only looked at, by whoever may read them.
+    for (who, channel, look, came) in [
+        (true, general, true, Ok(4)),
+        (false, hides, true, Err(ErrorCode::NotPermitted)),
+        (true, general, false, Err(ErrorCode::Malformed)),
+    ] {
+        let client = if who {
+            &mut scene.client
+        } else {
+            &mut scene.bobs
+        };
+        let ask = pb::GetKeyLinks {
+            channel,
+            through: 9,
+            look,
+            ..Default::default()
+        };
+        let given = match client.request(Request::GetKeyLinks(ask)).await {
+            Ok(Reply::KeyLinks(given)) => Ok(given.links.len()),
+            Ok(other) => panic!("unexpected reply {other:?}"),
+            Err(e) => Err(code(&e)),
+        };
+        assert_eq!(given, came);
+    }
+}
+
+/// However many accounts put false links at a step at the same moment, no more
+/// stand there than have places, and one from who runs the channel is there and
+/// is given first.
+#[tokio::test]
+async fn a_step_has_places_kept_for_who_manages_the_channel() {
+    let mut scene = scene(1).await;
+    let (channel, space) = (scene.channels[0], 0_i64);
+    let group: i64 = sqlx::query_scalar(
+        "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
+         VALUES ($1, $2, 9, 0, 0) RETURNING channel",
+    )
+    .bind(space)
+    .bind(1_i64 << 40)
+    .fetch_one(&scene.server.pool)
+    .await
+    .unwrap();
+    // Two runs in it, the second from step 5.
+    for start in [0_i64, 5] {
+        sqlx::query(
+            "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start)
+             VALUES ($1, $2, $3, $4, $3)",
+        )
+        .bind(space)
+        .bind(channel as i64)
+        .bind(start)
+        .bind(group)
+        .execute(&scene.server.pool)
+        .await
+        .unwrap();
+    }
+    let mut others = Vec::new();
+    for n in 0..6_u8 {
+        change(&mut scene.client, &scene.owner, invite(&[b'x', n])).await;
+        let who = Person::new();
+        let (mut client, _) = Client::login(&scene.server, &who).await;
+        change(&mut client, &who, join(&who, &[b'x', n])).await;
+        others.push(client);
+    }
+    let put = async |client: &mut Client, links: Vec<pb::KeyLink>| {
+        let put = Request::PutKeyLinks(pb::PutKeyLinks { links });
+        client.request(put).await.unwrap();
+    };
+    let falses = others
+        .iter_mut()
+        .map(|who| put(who, vec![link(channel, 5, 7)]));
+    futures_util::future::join_all(falses).await;
+    let pass = pass_of_class(&mut scene.bobs, Class::ReadOlder, channel);
+    let pass = pass.await.unwrap();
+    let at = async |to: u64| links(&scene.server, &pass, (channel, to, to - 1), 0).await;
+    let four = vec![(5, 7); 4];
+    assert_eq!(at(5).await, Ok((four.clone(), false)));
+    put(&mut scene.client, vec![link(channel, 5, 1)]).await;
+    assert_eq!(at(5).await, Ok(([vec![(5, 1)], four].concat(), false)));
+
+    // One that jumps leads from the first step of a run into the one before.
+    let jump = |from_epoch, to| pb::KeyLink {
+        from_epoch,
+        ..link(channel, to, 3)
+    };
+    put(
+        &mut scene.client,
+        vec![jump(1, 4), jump(4, 7), link(channel, 7, 2)],
+    )
+    .await;
+    assert_eq!(at(4).await, Ok((vec![], false)));
+    assert_eq!(at(7).await, Ok((vec![(7, 2)], false)));
 }
 
 // -- When one ends ----------------------------------------------------------

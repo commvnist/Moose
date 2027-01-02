@@ -169,13 +169,6 @@ impl Engine {
         }
     }
 
-    /// This device's own commit took the slot's group a step on.
-    pub(crate) fn own_step_linked(&mut self, slot: Id) {
-        let group = self.groups.group_of(slot);
-        let head = group.and_then(Group::head).map_or(0, |h| h.sequence);
-        self.check_links(slot, head, None);
-    }
-
     pub(crate) fn restart_claimed(&mut self, slot: Id, lease: &pb::CommitLease) {
         let (groups, around, _) = self.groups_parts();
         groups.restart_claimed(&around, slot, lease);
@@ -487,11 +480,10 @@ impl Engine {
         self.groups.ask_soon(channel, now);
     }
 
-    /// The slot's group took a step under the log entry `head`, with `links`,
-    /// or by this device's own commit.
-    pub(crate) fn check_links(&mut self, slot: Id, head: u64, links: Option<&[pb::KeyLink]>) {
+    /// The slot's group took a step with `links`, or by this device's own commit.
+    pub(crate) fn check_links(&mut self, slot: Id, links: Option<&[pb::KeyLink]>) {
         let (groups, around, _) = self.groups_parts();
-        groups.check_links(&around, slot, head, links);
+        groups.check_links(&around, slot, links);
     }
 
     pub(crate) fn no_longer_there(&mut self, channel: Id, ids: &[u64], came: &pb::Messages) {
@@ -724,7 +716,7 @@ impl Engine {
             }
             (Pending::Commit { slot }, Reply::CommitAccepted(_)) => {
                 let started = self.groups.commit_accepted(&self.device, slot)?;
-                self.own_step_linked(slot);
+                self.check_links(slot, None);
                 self.own_change_ordered(slot, started);
                 self.added_anew(slot);
                 self.change_taken(slot);
@@ -774,11 +766,15 @@ impl Engine {
             (Pending::LinksLookedAt { channel, through }, Reply::KeyLinks(came)) => {
                 let (groups, around, _) = self.groups_parts();
                 if let Some(put) = groups.links_to_put(&around, channel, through, &came) {
-                    self.request(Pending::LinksPut, put);
+                    self.request(Pending::LinksPut { channel }, put);
                 }
                 self.keep(Keep::Soon);
             }
-            (Pending::LinksPut, Reply::Ok(_)) => {}
+            (Pending::LinksPut { channel }, Reply::Ok(_)) => {
+                let now = self.out.clock.now_ms;
+                self.groups.links_were_put(channel, true, now);
+                self.keep(Keep::Soon);
+            }
             _ => return Err(ClientError::Malformed),
         }
         Ok(())
@@ -823,8 +819,11 @@ impl Engine {
                 let for_good = refuses_for_good(code);
                 self.groups.not_looked_at(channel, through, for_good, now);
             }
-            // Somebody else puts them there.
-            Pending::LinksPut => {}
+            Pending::LinksPut { channel } => {
+                let now = self.out.clock.now_ms;
+                let for_good = refuses_for_good(code);
+                self.groups.links_were_put(channel, for_good, now);
+            }
             Pending::Claim { slot, device } => {
                 self.found_unclaimable(device, code == ErrorCode::NotFound);
                 self.claimed(slot, device, Vec::new())?;

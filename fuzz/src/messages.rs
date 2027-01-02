@@ -217,7 +217,7 @@ pub fn key_link(data: &[u8]) {
 fn walks(small: &mut Small, link: &pb::KeyLink) {
     let (held, all) = (confirmed(small), small.seconds.channel_keys(OLDER).len());
     let given = std::slice::from_ref(link);
-    let found = small.seconds.walk(0, OLDER, given);
+    let found = small.seconds.walk(0, OLDER, given, 0);
     assert!(confirmed(small) == held, "a link confirmed a key");
     assert!(found.iter().all(|epoch| *epoch < HISTORY_START), "no past");
     let more = small.seconds.channel_keys(OLDER).len() - all;

@@ -353,7 +353,7 @@ impl Engine {
             | Pending::AddAnew
             | Pending::LinksWalked { .. }
             | Pending::LinksLookedAt { .. }
-            | Pending::LinksPut => self.groups_answered(pending, reply),
+            | Pending::LinksPut { .. } => self.groups_answered(pending, reply),
             Pending::ReportKey
             | Pending::Reports
             | Pending::CloseReport
@@ -380,7 +380,7 @@ impl Engine {
             | Pending::Welcome { .. }
             | Pending::LinksWalked { .. }
             | Pending::LinksLookedAt { .. }
-            | Pending::LinksPut
+            | Pending::LinksPut { .. }
             | Pending::Claim { .. }
             | Pending::Claims { .. }
             | Pending::Commit { .. }

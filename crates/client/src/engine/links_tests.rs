@@ -10,10 +10,12 @@ use moose_e2ee::links::{self, Step};
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::set_overwrite::{Subject, Target};
 
-use super::groups_tests::{gives, in_step, pass, said, sealed, set_at, two_channels};
+use super::groups_tests::{gives, grouped, in_step, pass, said, sealed, set_at, two_channels};
 use crate::groups::links::MENDED_WITHIN_MS;
-use crate::groups::opened::tests::private;
+use crate::groups::opened::tests::{private, sight};
+use crate::groups::place::tests::four;
 use crate::names::names_keys::Read;
+use crate::signing::me_of;
 use crate::*;
 use moose_core::permissions::Permissions;
 
@@ -73,6 +75,14 @@ fn shows(r: &mut Read, links: &[pb::KeyLink]) {
     r.answer(
         |p| matches!(p, Pending::LinksLookedAt { .. }),
         Reply::KeyLinks(came),
+    );
+}
+
+/// The server takes the links put there.
+fn takes(r: &mut Read) {
+    r.answer(
+        |p| matches!(p, Pending::LinksPut { .. }),
+        Reply::Ok(Default::default()),
     );
 }
 
@@ -179,7 +189,7 @@ fn four_false_links_then_keys_wanted() {
 
 #[test]
 fn false_link_is_mended() {
-    for (standing, puts) in [(0, true), (1, true), (3, true), (4, false)] {
+    for (standing, puts) in [(0, true), (1, true), (5, true), (6, false)] {
         let (mut r, channel, [then, now], ..) = behind(9, 8);
         let group = r.e.slots_mut().get_mut(&channel).unwrap();
         let group = group.group_mut().as_mut().unwrap();
@@ -187,7 +197,7 @@ fn false_link_is_mended() {
         group.adopt_channel_keys(channel, vec![kept]);
         let falses = (1..=standing).map(|k| link(channel, (8, 9), [k; 32], now));
         let falses: Vec<_> = falses.collect();
-        r.e.check_links(channel, 1, Some(&falses));
+        r.e.check_links(channel, Some(&falses));
         assert_eq!(looks_after(&mut r, 0), NOTHING);
         // Each app at a moment of its own.
         assert_eq!(
@@ -197,6 +207,9 @@ fn false_link_is_mended() {
         shows(&mut r, &falses);
         let put: &[&str] = if puts { &["PutKeyLinks [(8, 9)]"] } else { &[] };
         assert_eq!(asked(&mut r), put);
+        if puts {
+            takes(&mut r);
+        }
         assert_eq!(looks_after(&mut r, 2 * MENDED_WITHIN_MS), NOTHING);
     }
 }
@@ -212,9 +225,9 @@ fn a_good_link_is_left_alone_and_one_put_meanwhile_is_enough() {
     let kept = HeldKey::confirmed(8, then);
     group.adopt_channel_keys(channel, vec![kept]);
     let good = [link(channel, (8, 9), then, now)];
-    r.e.check_links(channel, 1, Some(&good));
+    r.e.check_links(channel, Some(&good));
     assert_eq!(looks_after(&mut r, MENDED_WITHIN_MS), NOTHING);
-    r.e.check_links(channel, 1, Some(&[]));
+    r.e.check_links(channel, Some(&[]));
     assert_eq!(looks_after(&mut r, MENDED_WITHIN_MS).len(), 1);
     shows(&mut r, &good);
     assert_eq!(asked(&mut r), NOTHING);
@@ -230,7 +243,9 @@ fn links_after_restore() {
     let group = r.e.slots_mut().get_mut(&channel).unwrap();
     let group = group.group_mut().as_mut().unwrap();
     group.adopt_channel_keys(channel, (3..=8).map(old).collect());
-    r.e.check_links(channel, 1, None);
+    let ch = r.e.groups.keys_mut(channel);
+    ch.groups_mut().took(3..=8);
+    r.e.check_links(channel, None);
     assert_eq!(
         looks_after(&mut r, MENDED_WITHIN_MS),
         ["GetKeyLinks 1 1000 above 936"]
@@ -245,6 +260,7 @@ fn links_after_restore() {
     ];
     shows(&mut r, &stand);
     assert_eq!(asked(&mut r), ["PutKeyLinks [(7, 8), (6, 7), (5, 6)]"]);
+    takes(&mut r);
     assert_eq!(looks_after(&mut r, 2 * MENDED_WITHIN_MS), NOTHING);
 }
 
@@ -291,7 +307,7 @@ fn no_links_without_history_right() {
         asked(&mut r);
         r.e.walk_back(channel, BTreeSet::new());
         assert_eq!(asked(&mut r).len(), usize::from(may));
-        r.e.check_links(channel, 1, None);
+        r.e.check_links(channel, None);
         let looks = looks_after(&mut r, MENDED_WITHIN_MS);
         assert_eq!(looks.iter().any(|s| s.contains("above")), may);
     }
@@ -320,23 +336,163 @@ fn a_step_taken_while_somebody_saw_the_channel_by_no_right_gets_no_link() {
     for (as_open, looks) in [(0, 1), (1, 0), (2, 1)] {
         let (mut r, by, mallory) = private();
         let channel = r.channel;
-        alone(&mut r, 9);
-        let mut heads = vec![r.log().head_sequence];
-        for (who, allow) in [(&mallory, Permissions::VIEW_CHANNEL.0), (&by, 0)] {
-            let sees = Change::SetOverwrite(pb::SetOverwrite {
-                target: Some(Target::Channel(channel)),
-                subject: Some(Subject::Member(mallory.id().to_vec())),
-                allow,
-                deny: 0,
-            });
-            r.write(who, sees, None);
-            heads.push(r.log().head_sequence);
+        for (n, (who, allow)) in [(&mallory, true), (&by, false)].into_iter().enumerate() {
+            if n == as_open {
+                alone(&mut r, 9);
+            }
+            let whom = Subject::Member(mallory.id().to_vec());
+            r.write(who, sight(channel, whom, allow), None);
         }
-        r.e.check_links(channel, heads[as_open], Some(&[]));
+        if as_open == 2 {
+            alone(&mut r, 9);
+        }
+        r.e.check_links(channel, Some(&[]));
         assert_eq!(looks_after(&mut r, MENDED_WITHIN_MS).len(), looks);
         let withheld = if looks == 0 { vec![9] } else { vec![] };
-        assert_eq!(r.e.groups.links_saved(channel).1, withheld);
+        assert_eq!(r.e.groups.links_saved(channel).withheld, withheld);
         let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
-        assert_eq!(kept.groups.links_saved(channel).1, withheld);
+        let kept = kept.groups.links_saved(channel);
+        assert_eq!((kept.withheld, kept.taken), (withheld, vec![9, 9]));
     }
+}
+
+/// The server says of the change that lets them in that it came before.
+#[test]
+fn a_server_that_names_an_older_entry_gets_no_link_for_who_was_let_in() {
+    for older in [false, true] {
+        let (mut r, them) = four();
+        let (channel, by, mallory) = (r.channel, r.owner_key(), me_of(&them[0]));
+        let role = Change::CreateRole(pb::CreateRole {
+            name: "Keepers".into(),
+            permissions: Permissions::MANAGE_ROLES.0,
+            ..Default::default()
+        });
+        r.write(&by, role, None);
+        let given = Change::SetMemberRoles(pb::SetMemberRoles {
+            member: mallory.id().to_vec(),
+            roles: vec![r.log().head_sequence],
+        });
+        r.write(&by, given, None);
+        let member = |who: &Engine| Subject::Member(who.identity().to_vec());
+        r.write(&by, sight(channel, Subject::Role(0), false), None);
+        r.write(&by, sight(channel, member(&them[1]), true), None);
+        let (log, me) = (r.log().clone(), r.e.identity());
+        r.e.groups.start_openings(Some(&log), &me);
+        let mut theirs = grouped(&mut r, channel, &[channel], &them);
+        let before = r.log().head_sequence;
+        r.write(&mallory, sight(channel, member(&them[0]), true), None);
+        let readers = r.e.current_readers(channel).unwrap();
+        let package = them[0].device().key_package().unwrap();
+        let commit = them[1]
+            .device()
+            .reconcile(&mut theirs, &readers, &|_| Some(package.clone()), false)
+            .unwrap()
+            .unwrap();
+        said(&mut r);
+        r.e.sync_slot(channel);
+        said(&mut r);
+        let epoch = theirs.epoch();
+        let page = pb::Commits {
+            epoch: epoch + 1,
+            head_sequence: readers.head.sequence,
+            commits: vec![pb::GroupCommit {
+                epoch,
+                commit: commit.commit,
+                head_sequence: if older { before } else { readers.head.sequence },
+                has_welcome: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        r.answer(
+            |p| matches!(p, Pending::Commits { .. }),
+            Reply::Commits(page),
+        );
+        let links = r.e.groups.links_saved(channel);
+        assert_eq!((links.due, links.withheld), (vec![], vec![epoch + 1]));
+    }
+}
+
+/// With nobody else there, a link that was on its way as the connection was
+/// lost would be lacking for good.
+#[test]
+fn a_link_is_put_again_until_the_server_has_it() {
+    let mut r = Read::joined();
+    let channel = r.channel;
+    alone(&mut r, 9);
+    r.e.check_links(channel, None);
+    let (look, put) = (["GetKeyLinks 1 9 above 0"], ["PutKeyLinks [(8, 9)]"]);
+    assert_eq!(looks_after(&mut r, MENDED_WITHIN_MS), look);
+    shows(&mut r, &[]);
+    assert_eq!(asked(&mut r), put);
+    let due = |e: &Engine| e.groups.links_saved(channel).due;
+    let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+    assert_eq!((due(&r.e), due(&kept)), (vec![9], vec![9]));
+    r.e.disconnected();
+    r.e.set_signed_in(true);
+    let ch = r.e.channels_mut().entry(channel).or_default();
+    ch.set_ready(true);
+    assert_eq!(looks_after(&mut r, 0), look);
+    shows(&mut r, &[]);
+    assert_eq!(asked(&mut r), put);
+    // Nor where it had too many to take just then.
+    r.e.groups.links_were_put(channel, false, r.e.now_ms());
+    r.e.clear_inflight_requests();
+    assert_eq!(looks_after(&mut r, 0), NOTHING);
+    assert_eq!(looks_after(&mut r, MENDED_WITHIN_MS), look);
+    shows(&mut r, &[]);
+    assert_eq!(asked(&mut r), put);
+    takes(&mut r);
+    assert_eq!(due(&r.e), [0; 0]);
+    assert_eq!(looks_after(&mut r, 2 * MENDED_WITHIN_MS), NOTHING);
+}
+
+/// Of steps that others were there for alone this device doesn't know whether
+/// they have a link for good reason.
+#[test]
+fn a_step_this_device_was_not_there_for_gets_no_link_from_it() {
+    for there in [false, true] {
+        let (mut r, channel, [_, now], ..) = behind(1_000, 8);
+        let old = |at: u8| HeldKey::confirmed(at.into(), [at; 32]);
+        let group = r.e.slots_mut().get_mut(&channel).unwrap();
+        let group = group.group_mut().as_mut().unwrap();
+        group.adopt_channel_keys(channel, (7..=8).map(old).collect());
+        if there {
+            r.e.groups.keys_mut(channel).groups_mut().took(8..=8);
+        }
+        r.e.check_links(channel, None);
+        looks_after(&mut r, MENDED_WITHIN_MS);
+        shows(&mut r, &[link(channel, (8, 1_000), [8; 32], now)]);
+        looks_after(&mut r, 0);
+        shows(&mut r, &[]);
+        let put: &[&str] = if there {
+            &["PutKeyLinks [(7, 8)]"]
+        } else {
+            &[]
+        };
+        assert_eq!(asked(&mut r), put);
+    }
+}
+
+/// A link that leads past the right way gives a key that leads nowhere: after a
+/// while the way is walked again from where a key is sure.
+#[test]
+fn a_false_key_that_a_link_led_to_does_not_end_the_walk_for_good() {
+    let (mut r, channel, keys, ..) = behind(20, 3);
+    let asks = ["GetKeyLinks 1 20 above 0"];
+    assert_eq!(asked(&mut r), asks);
+    let mut all = chain(channel, (3, 20), keys);
+    let lacking = all.remove(20 - 3 - 2);
+    assert_eq!(lacking.to_epoch, 19);
+    let false_one = link(channel, (10, 20), [99; 32], keys[1]);
+    let given = [&all[..], &[false_one]].concat();
+    gives(&mut r, channel, given.clone());
+    asked(&mut r);
+    pass(&mut r, 15 * 60 * 1000);
+    r.e.missing_keys_tick();
+    let again = asked(&mut r);
+    assert!(again.contains(&asks[0].to_owned()), "{again:?}");
+    gives(&mut r, channel, [given, vec![lacking]].concat());
+    let group = r.e.slots()[&channel].group().as_ref().unwrap();
+    assert!(group.has_key_for(channel, 3));
 }

@@ -75,8 +75,7 @@ impl Engine {
                 let told = group.take_names_keys();
                 self.groups.joined(slot, group, &candidate);
                 // One that was here before may be who holds the key before.
-                let head = self.groups.group_of(slot).and_then(Group::head);
-                self.check_links(slot, head.map_or(0, |h| h.sequence), Some(&[]));
+                self.check_links(slot, Some(&[]));
                 self.outside_ended(slot);
                 for channel in self.groups.slot_carries(slot) {
                     self.stands_in_another(slot, channel);

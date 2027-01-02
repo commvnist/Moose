@@ -497,7 +497,7 @@ impl Groups {
                 .set_out_ms(g.waited_seconds.saturating_mul(1000));
             channel
                 .groups
-                .restore_links(&g.links_due, &g.links_withheld);
+                .restore_links(&g.links_due, &g.links_withheld, &g.links_taken);
             self.channels.insert(g.channel, channel);
         }
         // After the channels the loop above makes anew.
@@ -508,8 +508,8 @@ impl Groups {
         }
     }
 
-    pub(crate) fn start_openings(&mut self, head: u64) {
-        self.openings.start(head);
+    pub(crate) fn start_openings(&mut self, community: Option<&Community>, me: &PublicKey) {
+        self.openings.start(community, me);
     }
 
     pub(crate) fn replay_openings(&mut self) {
@@ -560,6 +560,11 @@ impl ChannelGroups {
 
     pub(crate) fn missing_note(&mut self, id: u64, epoch: u64, failed: bool) {
         self.missing.note(id, epoch, failed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn took(&mut self, steps: impl Iterator<Item = u64>) {
+        steps.for_each(|to| self.links.take(to));
     }
 
     pub(crate) fn missing_done_with(&mut self, id: u64) {

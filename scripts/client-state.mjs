@@ -54,6 +54,7 @@ const PINNED = {
     [92, "singular bool keys_checked"],
     [93, "repeated uint64 links_due"],
     [94, "repeated uint64 links_withheld"],
+    [95, "repeated uint64 links_taken"],
   ],
   "ChannelStay": [
     [1, "singular uint64 channel"],
@@ -88,6 +89,7 @@ const PINNED = {
     [72, "repeated UnansweredChange unanswered"],
     [73, "singular uint64 names_lacked_since_ms"],
     [74, "singular uint64 judged_first"],
+    [75, "repeated SeenOpen seen_open"],
     [80, "repeated uint64 changes_landed"],
     [81, "repeated bytes names_keys_from"],
     [90, "repeated OpenedBody opened"],
@@ -231,6 +233,11 @@ const PINNED = {
     [3, "singular bytes tip"],
     [4, "repeated fixed64 leave"],
     [5, "repeated fixed64 undo"],
+  ],
+  "SeenOpen": [
+    [1, "singular uint64 channel"],
+    [2, "singular uint64 from"],
+    [3, "singular uint64 to"],
   ],
   "StatusSeen": [
     [1, "singular bytes member"],

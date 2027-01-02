@@ -7671,6 +7671,7 @@ async fn a_community_takes_every_kind_of_request_from_its_owner_and_none_from_th
             Request::GetKeyLinks(pb::GetKeyLinks {
                 channel,
                 through: 1,
+                look: true,
                 ..Default::default()
             }),
         ),

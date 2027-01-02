@@ -46,7 +46,24 @@ impl Reader {
         }
         Ok(Self {
             channel,
-            older: true,
+            older: community.reads_older(channel, &session.device),
+        })
+    }
+
+    /// Somebody on their connection who asks for links: in a conversation, or in
+    /// the community to `look` whether they are good, as every app there does.
+    /// Who goes back along them shows a pass.
+    pub(crate) fn of_links(
+        community: &CommunityService,
+        session: &Session,
+        g: &pb::GetKeyLinks,
+    ) -> Result<Self, ApiError> {
+        if g.pass.is_some() || !(g.look || community.is_conversation()) {
+            return Err(ApiError::malformed());
+        }
+        Ok(Self {
+            channel: g.channel,
+            older: community.reads_older(g.channel, &session.device),
         })
     }
 

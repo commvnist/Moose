@@ -61,7 +61,7 @@ pub(crate) fn goes_again(
         | Pending::Claim { .. }
         | Pending::LinksWalked { .. }
         | Pending::LinksLookedAt { .. }
-        | Pending::LinksPut
+        | Pending::LinksPut { .. }
         | Pending::Claims { .. }
         | Pending::Lease { .. }
         | Pending::ControlRows { .. }

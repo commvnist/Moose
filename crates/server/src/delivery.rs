@@ -1918,6 +1918,7 @@ impl Delivery {
             .into());
         }
         let _turn = self.turn(community).await;
+        let manages = links::managed(community, session, &c.links).await;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         let row = group_state(community, &mut tx, group, "FOR UPDATE").await?;
         let (epoch, head, start) = row.unwrap_or_default();
@@ -2016,7 +2017,8 @@ impl Delivery {
             c.head_sequence,
         )
         .await?;
-        self.keep_links(community, session, (group, epoch + 1), &c.links, &mut tx)
+        let linked = (&c.links[..], &manages);
+        self.keep_links(community, session, (group, epoch + 1), linked, &mut tx)
             .await?;
         // The change it carried is done: whoever held it, holds it no more.
         sqlx::query("DELETE FROM commit_leases WHERE space = $1 AND group_name = $2")
@@ -2493,12 +2495,12 @@ impl Delivery {
             .collect(),
             _ => std::collections::BTreeMap::new(),
         };
-        let mut links = match (rows.first(), rows.last()) {
+        let (mut links, linked) = match (rows.first(), rows.last()) {
             (Some(first), Some(last)) => {
                 let of = (u(first.get(0)), u(last.get(0)));
                 self.links_of_commits(community, session, group, of).await?
             }
-            _ => std::collections::BTreeMap::new(),
+            _ => (std::collections::BTreeMap::new(), 0),
         };
         // They count with their commits, of which one is given all the same.
         let mut bytes = 0;
@@ -2506,7 +2508,7 @@ impl Delivery {
             let first = bytes == 0;
             let of_it = links.get(&u(r.get(0))).map_or(0, |l| links::bytes(l));
             bytes += r.get::<&[u8], _>(1).len() + of_it;
-            first || bytes <= MAX_COMMITS_PAGE_BYTES
+            first || bytes <= MAX_COMMITS_PAGE_BYTES && u(r.get(0)) <= linked
         });
         let fit = fit.count();
         let commits = rows[..fit]

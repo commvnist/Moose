@@ -433,15 +433,13 @@ pub(super) async fn handle(
                 }
             }
         }
-        Request::GetKeyLinks(g) => {
-            match Reader::in_conversation(community, session, g.channel, g.pass.as_ref()) {
-                Err(e) => to.error(id, &e, "key links on a connection"),
-                Ok(reader) => match app.delivery.links(community, &reader, &g).await {
-                    Ok(links) => to.reply(id, Reply::KeyLinks(links)),
-                    Err(f) => to.failure(id, f),
-                },
-            }
-        }
+        Request::GetKeyLinks(g) => match Reader::of_links(community, session, &g) {
+            Err(e) => to.error(id, &e, "key links on a connection"),
+            Ok(reader) => match app.delivery.links(community, &reader, &g).await {
+                Ok(links) => to.reply(id, Reply::KeyLinks(links)),
+                Err(f) => to.failure(id, f),
+            },
+        },
         Request::PutKeyLinks(p) => match app.delivery.put_links(community, session, &p).await {
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),

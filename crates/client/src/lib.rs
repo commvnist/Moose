@@ -1166,7 +1166,9 @@ enum Pending {
         channel: Id,
         through: u64,
     },
-    LinksPut,
+    LinksPut {
+        channel: Id,
+    },
     Call(call::PendingCall),
     Upload {
         handle: u64,

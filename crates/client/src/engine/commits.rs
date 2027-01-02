@@ -86,7 +86,7 @@ impl Engine {
             match sent {
                 Some(Sent::Merged { started }) => {
                     moved = true;
-                    self.own_step_linked(slot);
+                    self.check_links(slot, None);
                     self.own_change_ordered(slot, started);
                     self.added_anew(slot);
                     came.extend(self.hand_on_left(slot));
@@ -184,7 +184,7 @@ impl Engine {
                 self.unready(slot);
                 break;
             }
-            self.check_links(slot, commit.head_sequence, Some(&commit.links));
+            self.check_links(slot, Some(&commit.links));
             self.stepped(slot);
             self.added_anew(slot);
             came.extend(self.hand_on_left(slot));

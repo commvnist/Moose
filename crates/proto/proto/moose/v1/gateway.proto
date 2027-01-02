@@ -927,14 +927,18 @@ message KeyLink {
 
 // The links of `channel` that lead from its epochs up to `through` and above
 // `above`, the latest first, at most `limit` (0 or more: 10,000). For devices
-// that may read the channel's history: in a community by a READ_OLDER token,
-// in a conversation signed in.
+// that may read the channel's history: in a community by a READ_OLDER token, or
+// signed in for a `look`; in a conversation signed in.
 message GetKeyLinks {
   uint64 channel = 1;
   uint64 through = 2;
   uint64 above = 3;
   uint32 limit = 4;
   TokenPayment pass = 5;
+  // To see whether they are good, as every app does that holds the keys: this
+  // is followed by PutKeyLinks, which is signed in, and so never by a pass, or
+  // it would show whose that is.
+  bool look = 6;
 }
 
 message KeyLinks {
@@ -945,8 +949,10 @@ message KeyLinks {
 
 // Puts links where none that stands opens the key it should: at most 64, of one
 // channel whose history the device may read. Each epoch has room for four, one
-// from each account; one there is no room for, or that leads nowhere, is left
-// out.
+// from each account, and for two more from who may manage the channel, which
+// are given out first; one there is no room for, or that leads nowhere, is left
+// out. It leads to the epoch right before, or, where the channel's run in a
+// group begins, to one of the run before.
 message PutKeyLinks {
   repeated KeyLink links = 1;
 }

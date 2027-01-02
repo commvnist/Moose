@@ -19,12 +19,11 @@ impl Engine {
             .filter_map(|channel| {
                 let kept = self.groups.kept(channel);
                 let waited = self.waited_ms(channel) / 1000;
-                let (links_due, links_withheld) = self.groups.links_saved(channel);
+                let links = self.groups.links_saved(channel);
                 if self.outbox.in_channel(channel).next().is_none()
                     && kept.keys.is_empty()
                     && waited == 0
-                    && links_due.is_empty()
-                    && links_withheld.is_empty()
+                    && links.is_empty()
                 {
                     return None;
                 }
@@ -40,8 +39,9 @@ impl Engine {
                     inherited: kept.inherited,
                     left_out: kept.left_out,
                     waited_seconds: waited,
-                    links_due,
-                    links_withheld,
+                    links_due: links.due,
+                    links_withheld: links.withheld,
+                    links_taken: links.taken,
                     ..Default::default()
                 })
             })

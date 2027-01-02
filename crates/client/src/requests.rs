@@ -326,7 +326,9 @@ impl Requests {
 pub(crate) fn by_pass(request: &Request) -> Option<Id> {
     match request {
         Request::GetHistory(g) => Some(g.channel),
-        Request::GetKeyLinks(g) => Some(g.channel),
+        // Not to look at them: it would be seen whose pass that is, as what is
+        // put right is put signed in.
+        Request::GetKeyLinks(g) if !g.look => Some(g.channel),
         Request::GetSets(g) => Some(g.channel),
         Request::DropSet(d) => Some(d.channel),
         Request::GetProfiles(_) => Some(ANY_CHANNEL),
@@ -339,7 +341,7 @@ pub(crate) fn by_pass(request: &Request) -> Option<Id> {
 pub(crate) fn pass_in(request: &mut Request) -> Option<&mut Option<pb::TokenPayment>> {
     match request {
         Request::GetHistory(g) => Some(&mut g.pass),
-        Request::GetKeyLinks(g) => Some(&mut g.pass),
+        Request::GetKeyLinks(g) if !g.look => Some(&mut g.pass),
         Request::GetSets(g) => Some(&mut g.pass),
         Request::DropSet(d) => Some(&mut d.pass),
         Request::GetProfiles(p) => Some(&mut p.pass),

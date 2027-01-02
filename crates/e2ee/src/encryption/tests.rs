@@ -866,12 +866,12 @@ fn a_new_reader_goes_back_along_the_links_and_reads_older_messages() {
     ));
     let name = bob_group.name();
     // Those of the steps nearest to him first, and another space's not at all.
-    assert!(bob_group.walk(1, name, &links).is_empty());
+    assert!(bob_group.walk(1, name, &links, 0).is_empty());
     let (older, newer) = links.split_at(3);
-    assert!(bob_group.walk(0, name, older).is_empty());
-    assert_eq!(bob_group.walk(0, name, newer).len(), 3);
+    assert!(bob_group.walk(0, name, older, 0).is_empty());
+    assert_eq!(bob_group.walk(0, name, newer, 0).len(), 3);
     assert_eq!(
-        bob_group.walk(0, name, older),
+        bob_group.walk(0, name, older, 0),
         (*first..first + 3).collect::<BTreeSet<_>>()
     );
     for (n, (epoch, sealed)) in texts.iter().enumerate() {
@@ -983,7 +983,7 @@ impl Newcomers {
     fn bob_walks(&mut self, keys: &[[u8; 32]]) {
         let links: Vec<_> = keys.iter().map(|key| self.link_to(*key)).collect();
         let name = self.bob_group.name();
-        let found = self.bob_group.walk(0, name, &links);
+        let found = self.bob_group.walk(0, name, &links, 0);
         assert_eq!(found, BTreeSet::from([self.old_epoch]));
     }
 
@@ -1121,7 +1121,7 @@ fn a_false_link_does_not_keep_out_the_right_one_nor_spread() {
     };
     let name = n.dave_group.name();
     let all = [stands[0].clone(), link];
-    n.dave_group.walk(0, name, &all);
+    n.dave_group.walk(0, name, &all, 0);
     let opened = n.dave_group.open_history(&n.before, n.old_epoch, |_| true);
     assert_eq!(body(&opened.unwrap()), "before bob");
     assert!(matches!(
@@ -1165,9 +1165,9 @@ fn after_however_many_false_links_a_told_key_is_tried_and_held() {
     for made_up in 1..=20 {
         let link = n.link_to([made_up; 32]);
         let name = n.bob_group.name();
-        n.bob_group.walk(0, name, &[link]);
+        n.bob_group.walk(0, name, &[link], 0);
     }
-    assert_eq!(held_keys(&n.bob_group, old).len(), MAX_HELD);
+    assert_eq!(held_keys(&n.bob_group, old).len(), MAX_WITH_NEXT);
     assert!(n.bob_group.open_history(&n.before, old, |_| true).is_err());
     let carol = n.carol.identity();
     let opened = n
@@ -1519,10 +1519,10 @@ fn the_links_of_one_channel_open_its_history_and_not_its_neighbours() {
     };
     assert!(
         carol_group
-            .walk(0, 10, &[as_ten, links[1].clone()])
+            .walk(0, 10, &[as_ten, links[1].clone()], 0)
             .is_empty()
     );
-    assert_eq!(carol_group.walk(0, 20, &links), BTreeSet::from([1]));
+    assert_eq!(carol_group.walk(0, 20, &links, 0), BTreeSet::from([1]));
     assert_eq!(body(&carol_group.open(&old_20).unwrap()), "twenty");
     assert!(matches!(
         carol_group.open(&old_10),
@@ -1549,7 +1549,7 @@ fn moved_channel_keeps_its_past_along_its_links() {
         LinkFound::Unknown
     ));
     assert_eq!(
-        group.walk(0, 20, std::slice::from_ref(&link)),
+        group.walk(0, 20, std::slice::from_ref(&link), 0),
         BTreeSet::from([7])
     );
     assert!(group.holds_key(20, 7, &old) && !group.holds_confirmed_key(20, 7));
@@ -1601,7 +1601,7 @@ fn a_link_to_an_epoch_not_yet_reached_gives_no_key_to_seal_with() {
             to,
         };
         let link = links::seal(step, &[0x42; 32], &now);
-        assert!(carol_group.walk(0, name, &[link]).is_empty());
+        assert!(carol_group.walk(0, name, &[link], 0).is_empty());
     }
     assert!(held_keys(&carol_group, next).is_empty());
     // Planted all the same, the derived key wins.
@@ -1886,7 +1886,7 @@ fn a_link_cannot_replace_a_key_the_device_already_holds() {
     let (old, now, right) = (n.old_epoch, n.carol_group.epoch(), n.right());
     let name = n.carol_group.name();
     let falses: Vec<_> = (1..=9).map(|k| n.link_to([k; 32])).collect();
-    n.carol_group.walk(0, name, &falses);
+    n.carol_group.walk(0, name, &falses, 0);
     assert_eq!(n.carol_group.own_keys(name, old), [right]);
     assert_eq!(held_keys(&n.carol_group, old)[0], right);
     assert_eq!(body(&n.carol_group.open(&n.before).unwrap()), "before bob");
@@ -1897,6 +1897,58 @@ fn a_link_cannot_replace_a_key_the_device_already_holds() {
     ));
     let later = n.owner.seal(&n.owner_group, text("now"), None, 2).unwrap();
     assert_eq!(body(&n.carol_group.open(&later).unwrap()), "now");
+}
+
+/// Somebody puts a link to a false key of step 5 at each of many steps where a
+/// run of the channel began. The way down one by one finds the right key all
+/// the same, whichever of them came first.
+#[test]
+fn links_over_many_steps_leave_room_for_the_right_way() {
+    for all_at_once in [true, false] {
+        let (device, hash) = (Person::new().device(), [0; 32]);
+        let head = Head { sequence: 1, hash };
+        let mut group = device.create_group(7, 0, head).unwrap();
+        group.uncarry(7).unwrap();
+        group.carry(7, 30, 0, Vec::new());
+        let (_, now) = group.key_now(7).unwrap();
+        let key = |at: u64| match at {
+            30 => now,
+            at => [at as u8; 32],
+        };
+        let link = |from: u64, to: u64, key: [u8; 32], under: [u8; 32]| {
+            let (space, channel) = (0, 7);
+            let step = Step {
+                space,
+                channel,
+                from,
+                to,
+            };
+            links::seal(step, &key, &under)
+        };
+        let good: Vec<_> = (1..=30)
+            .map(|to| link(to - 1, to, key(to - 1), key(to)))
+            .collect();
+        let jumps = (0..2 * MAX_HELD as u8).map(|n| {
+            let to = 29 - u64::from(n);
+            link(5, to, [100 + n; 32], key(to))
+        });
+        let jumps: Vec<_> = jumps.collect();
+        if all_at_once {
+            group.walk(0, 7, &[jumps, good].concat(), 0);
+        } else {
+            let (below, above) = good.split_at(8);
+            // Of the steps down to the one it leads to not all are there yet.
+            group.walk(0, 7, &[&jumps[..], above].concat(), 9);
+            assert!(!group.has_key_for(7, 5) && group.has_key_for(7, 8));
+            // Also where a server says they were.
+            group.walk(0, 7, &jumps, 0);
+            assert_eq!(held_keys(&group, 5).len(), MAX_HELD);
+            group.walk(0, 7, below, 0);
+        }
+        for at in 0..30 {
+            assert!(held_keys(&group, at).contains(&key(at)), "step {at}");
+        }
+    }
 }
 
 #[test]
@@ -5684,15 +5736,17 @@ fn keys_one_member_planted_hold_one_place_and_never_keep_the_right_key_unheld() 
 
 #[test]
 fn a_key_that_opens_another_members_text_takes_an_unconfirmed_place_in_a_full_epoch() {
-    // Four members each have a key of their own held for epoch 5, as
-    // keys only they vouch for; a fifth tells the right one.
-    let members: Vec<PublicKey> = (0..5).map(|_| SigningKey::generate().public()).collect();
+    // Members each have a key of their own held for epoch 5, as keys only
+    // they vouch for; one more tells the right one.
+    let members: Vec<PublicKey> = (0..=MAX_HELD)
+        .map(|_| SigningKey::generate().public())
+        .collect();
     let mut carried = Carried {
         channel_start: 0,
         group_start: 0,
         keys: BTreeMap::new(),
     };
-    for (i, m) in members[..4].iter().enumerate() {
+    for (i, m) in members[..MAX_HELD].iter().enumerate() {
         carried.keep(HeldKey {
             epoch: 5,
             key: [i as u8; 32],
@@ -5701,11 +5755,11 @@ fn a_key_that_opens_another_members_text_takes_an_unconfirmed_place_in_a_full_ep
         });
     }
     // Its own text opening with it proves nothing.
-    assert!(!carried.hold_told(5, &[9; 32], members[4], &members[4]));
+    assert!(!carried.hold_told(5, &[9; 32], members[MAX_HELD], &members[MAX_HELD]));
     assert_eq!(carried.keys[&5].len(), MAX_HELD);
     assert!(!carried.keys[&5].iter().any(|h| *h.key == [9; 32]));
     // Another member's confirms it, in a place an unconfirmed key held.
-    assert!(carried.hold_told(5, &[9; 32], members[4], &members[0]));
+    assert!(carried.hold_told(5, &[9; 32], members[MAX_HELD], &members[0]));
     let held = &carried.keys[&5];
     assert_eq!(held.len(), MAX_HELD);
     assert_eq!(*held[0].key, [9; 32]);

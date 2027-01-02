@@ -1575,10 +1575,13 @@ impl Held {
     }
 }
 
-/// The most keys held for one epoch: the right key, and a few that links led
-/// to or that members vouched for, at most one unconfirmed key per member. As
-/// many as the links that stand for one step.
-const MAX_HELD: usize = 4;
+/// The most keys held for one epoch: the right key, and a few that members
+/// vouched for, at most one unconfirmed key per member, or that links led to
+/// over several steps. As many as the links that stand for one step.
+const MAX_HELD: usize = 6;
+/// With those that links led to from the step right after: as many again, so
+/// that whatever was held before, there is room for each of these.
+const MAX_WITH_NEXT: usize = 2 * MAX_HELD;
 
 impl Carried {
     /// The key sealed under at `epoch`, and kept when the channel moves.
@@ -1590,10 +1593,9 @@ impl Carried {
     }
 
     /// Holds `k` as kept elsewhere: a key held already is confirmed if `k`
-    /// is. An unconfirmed key is held only while fewer than [`MAX_HELD`]
+    /// is. An unconfirmed key is held only while fewer than [`MAX_WITH_NEXT`]
     /// are and no other unconfirmed key the same member vouches for is; a
-    /// confirmed one, when [`MAX_HELD`] are, takes an unconfirmed key's
-    /// place.
+    /// confirmed one, when so many are, takes an unconfirmed key's place.
     fn keep(&mut self, k: HeldKey) {
         let confirmed = k.is_confirmed();
         let held = self.keys.entry(k.epoch).or_default();
@@ -1609,10 +1611,10 @@ impl Carried {
         } else if !confirmed {
             let by_same = |h: &Held| !h.is_own() && h.vouched_by == new.vouched_by;
             let crowded = !new.is_own() && held.iter().any(by_same);
-            if held.len() < MAX_HELD && !crowded {
+            if held.len() < MAX_WITH_NEXT && !crowded {
                 held.push(new);
             }
-        } else if held.len() < MAX_HELD {
+        } else if held.len() < MAX_WITH_NEXT {
             held.push(new);
         } else if let Some(last) = held.iter().rposition(|h| !h.is_confirmed()) {
             held[last] = new;
@@ -2156,6 +2158,15 @@ impl Group {
         carried.keys.range(after..).next().map(|(&held, _)| held)
     }
 
+    /// The first step of `channel` from `epoch` on whose key is confirmed: what
+    /// links led to before it may be false, and lead nowhere.
+    pub fn surely_held_from(&self, channel: Id, epoch: u64) -> Option<u64> {
+        let carried = self.channels.get(&channel)?;
+        let mut held = carried.keys.range(epoch..);
+        held.find(|(_, held)| held.iter().any(Held::is_confirmed))
+            .map(|(&epoch, _)| epoch)
+    }
+
     /// For each channel, the key it has now sealed under the one that this
     /// device's commit, not yet merged, gives it. None for a channel whose
     /// key before isn't held: whoever holds it puts that link
@@ -2231,7 +2242,19 @@ impl Group {
     /// with every key held of the epoch it leads from, and what it opens is
     /// held, as unchecked as whoever made it is unknown. Answers the epochs
     /// that have a key they hadn't.
-    pub fn walk(&mut self, space: u64, channel: Id, links: &[pb::KeyLink]) -> BTreeSet<u64> {
+    ///
+    /// Where a run of the channel in a group begins, a link may lead over steps
+    /// that had no key, and so, if somebody made it to mislead, past the way
+    /// that is right. It fills no more than its own room, and is taken only
+    /// where `links` are all there are from the step after the one it leads to:
+    /// `whole_from` is the first of which they are.
+    pub fn walk(
+        &mut self,
+        space: u64,
+        channel: Id,
+        links: &[pb::KeyLink],
+        whole_from: u64,
+    ) -> BTreeSet<u64> {
         let mut found = BTreeSet::new();
         let now = self.channel_epoch(channel);
         let Some(carried) = self.channels.get_mut(&channel) else {
@@ -2244,13 +2267,16 @@ impl Group {
             if now.is_none_or(|now| link.from_epoch >= now) || link.from_epoch >= link.to_epoch {
                 continue;
             }
+            let count = |c: &Carried| c.keys.get(&link.from_epoch).map_or(0, Vec::len);
+            let (next, before) = (link.from_epoch + 1, count(carried));
+            if next < link.to_epoch && (next < whole_from || before >= MAX_HELD) {
+                continue;
+            }
             let held = carried.keys.get(&link.to_epoch).into_iter().flatten();
             let opened = held.filter_map(|h| links::open(space, link, &h.key)).next();
             let Some(key) = opened else {
                 continue;
             };
-            let count = |c: &Carried| c.keys.get(&link.from_epoch).map_or(0, Vec::len);
-            let before = count(carried);
             carried.keep(HeldKey::unchecked(link.from_epoch, *key));
             if count(carried) > before {
                 found.insert(link.from_epoch);
