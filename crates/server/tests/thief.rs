@@ -126,7 +126,7 @@ impl Town {
     async fn takes(&self, who: &Person, entry: &Signed) -> bool {
         let (id, device) = (who.id(), who.device.public());
         let log = &self.server.app.community;
-        let taken = log.submit(&id, &device, entry, "", None, None, None, now());
+        let taken = log.submit(&id, &device, entry, &[], "", None, None, None, now());
         taken.await.is_ok()
     }
 
@@ -556,7 +556,10 @@ async fn thief_with_root_strong_never_owns() {
     let entries = attempts.into_iter().map(|(_, _, entry)| entry);
     let events = chains.chain(entries.map(pb::event::Event::EntryAppended));
     for event in events.collect::<Vec<_>>() {
-        let event = pb::Event { event: Some(event) };
+        let event = pb::Event {
+            event: Some(event),
+            names: Vec::new(),
+        };
         let frame = pb::ServerFrame {
             frame: Some(Frame::Event(event)),
             space: 0,
