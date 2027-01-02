@@ -188,11 +188,13 @@ fn an_item_over_the_size_limit_is_refused_before_anything_else() {
     let at_limit = Signed {
         body: vec![0xff; MAX_ITEM_BYTES],
         signature: vec![],
+        second: Vec::new(),
     };
     assert_eq!(open_item(&at_limit), Err(InboxError::Malformed));
     let over = Signed {
         body: vec![0xff; MAX_ITEM_BYTES + 1],
         signature: vec![],
+        second: Vec::new(),
     };
     assert_eq!(open_item(&over), Err(InboxError::TooLarge));
 }

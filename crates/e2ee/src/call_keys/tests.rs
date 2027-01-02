@@ -115,6 +115,7 @@ fn an_ask_counts_only_from_the_device_and_to_the_device_it_names() {
     let forged = Signed {
         body: swapped.encode_to_vec(),
         signature: sent.signature.clone(),
+        second: Vec::new(),
     };
     assert_eq!(read(&forged, l.party, g.party), Refused::Signature);
     let by_m = m.key.sign(Purpose::CallAsk, swapped.encode_to_vec());

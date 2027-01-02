@@ -29,6 +29,20 @@ pub fn agreement_key(public: &PublicKey) -> Option<[u8; KEY]> {
     public.agreement_key()
 }
 
+/// The X25519 public key in `bytes`, if something can be sealed to it: none of
+/// another length, written in another way than the usual one, or of small
+/// order, whose boxes anybody opens.
+pub fn seal_key(bytes: &[u8]) -> Option<[u8; KEY]> {
+    let key: [u8; KEY] = bytes.try_into().ok()?;
+    // The prime is 2^255 - 19: what is as high stands for a lower number too.
+    let high = key[31] & 0x80 != 0
+        || key[31] == 0x7f && key[1..31].iter().all(|b| *b == 0xff) && key[0] >= 0xed;
+    // Any secret is a multiple of 8, so a point of small order gives zero.
+    let shared = x25519_dalek::StaticSecret::from([1; KEY])
+        .diffie_hellman(&x25519_dalek::PublicKey::from(key));
+    (!high && shared.was_contributory()).then_some(key)
+}
+
 /// Seals `plaintext` to `recipient` under `label`, or None when the key has
 /// no usable X25519 half.
 pub fn seal_to(label: &[u8], recipient: &PublicKey, plaintext: &[u8]) -> Option<Vec<u8>> {
@@ -151,6 +165,45 @@ mod tests {
             open(b"label a", &secret, &empty[..KEY + NONCE + TAG - 1]),
             Err(Unopened::Short)
         );
+    }
+
+    #[test]
+    fn seal_key_refuses_what_anybody_opens() {
+        let secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let good = *x25519_dalek::PublicKey::from(&secret).as_bytes();
+        assert_eq!(seal_key(&good), Some(good));
+        let number = |low: u8| {
+            let mut key = [0; KEY];
+            key[0] = low;
+            key
+        };
+        let prime = |low: u8| {
+            let mut key = [0xff; KEY];
+            (key[0], key[31]) = (low, 0x7f);
+            key
+        };
+        let order_8 = [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ];
+        // The prime less one, the prime, and nine in another way of writing.
+        for bad in [
+            number(0),
+            number(1),
+            order_8,
+            prime(0xec),
+            prime(0xed),
+            prime(0xf6),
+        ] {
+            assert_eq!(seal_key(&bad), None, "{bad:?}");
+        }
+        assert_eq!(seal_key(&number(9)), Some(number(9)));
+        let mut high = good;
+        high[31] |= 0x80;
+        assert_eq!(seal_key(&high), None);
+        assert_eq!(seal_key(&good[..31]), None);
+        assert_eq!(seal_key(&[good.as_slice(), &[0]].concat()), None);
     }
 
     #[test]

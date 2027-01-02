@@ -102,6 +102,7 @@ pub fn unsigned(body: &impl Message) -> Signed {
     Signed {
         body: body.encode_to_vec(),
         signature: vec![],
+        second: Vec::new(),
     }
 }
 

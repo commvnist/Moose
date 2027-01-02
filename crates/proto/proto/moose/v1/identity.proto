@@ -12,6 +12,10 @@ package moose.v1;
 message Signed {
   bytes body = 1;
   bytes signature = 2;
+  // A second signature over the same body, by another key and with a context
+  // string of its own. Only an `AccountStep` may have one, and a
+  // `CommunityEntry`; whoever reads anything else refuses it.
+  bytes second = 3;
 }
 
 // Issued by an identity key for one device key.
