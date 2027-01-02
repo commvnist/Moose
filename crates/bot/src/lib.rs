@@ -466,7 +466,7 @@ pub struct Config {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Incoming {
-    /// Signed in; `member` once an admin has added it.
+    /// Signed in as a member, or still waiting for an admin to add it.
     #[serde(rename_all = "camelCase")]
     Ready {
         member: bool,
@@ -671,6 +671,8 @@ async fn run_connected(
     // history, however old a message it opens late.
     let mut before = state.handed.clone();
     let mut pause = RECONNECT_FIRST;
+    // Said once, however often the server is asked until then.
+    let mut awaits_adding = false;
     loop {
         let mut within = CONNECT_WITHIN;
         if let Some(post) = post.as_deref_mut() {
@@ -684,6 +686,7 @@ async fn run_connected(
             incoming: &incoming,
             forward: forward.as_ref(),
             waiting: BTreeMap::new(),
+            awaits_adding: &mut awaits_adding,
             post: post.as_deref_mut(),
         };
         let door = state.saved.door.as_deref().filter(|_| by_door);
@@ -922,6 +925,8 @@ struct Session<'a> {
     forward: Option<&'a Forward>,
     /// The channels it was said of that posts wait there, by what for.
     waiting: BTreeMap<Id, u64>,
+    /// Whether it was said that nobody added the bot yet.
+    awaits_adding: &'a mut bool,
     /// The one text this run is for; `None` for a run that hands on.
     post: Option<&'a mut Post>,
 }
@@ -1110,7 +1115,14 @@ impl Session<'_> {
         handed: &mut BTreeMap<Id, Handed>,
     ) {
         match event {
+            // The server lets a bot in once its community added it.
+            Event::NoAccount { .. } => {
+                if !std::mem::replace(self.awaits_adding, true) {
+                    let _ = self.incoming.send(Incoming::Ready { member: false }.into());
+                }
+            }
             Event::SignedIn { member } => {
+                *self.awaits_adding = !member;
                 let _ = self.incoming.send(Incoming::Ready { member }.into());
             }
             Event::Failed { message, .. }

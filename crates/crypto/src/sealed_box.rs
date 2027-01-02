@@ -43,21 +43,6 @@ pub fn seal_key(bytes: &[u8]) -> Option<[u8; KEY]> {
     (!high && shared.was_contributory()).then_some(key)
 }
 
-/// Seals `plaintext` to `recipient` under `label`, or None when the key has
-/// no usable X25519 half.
-pub fn seal_to(label: &[u8], recipient: &PublicKey, plaintext: &[u8]) -> Option<Vec<u8>> {
-    Some(seal(label, &recipient.agreement_key()?, plaintext))
-}
-
-/// Opens a box sealed to the signing key `secret`'s agreement half.
-pub fn open_for(
-    label: &[u8],
-    secret: &SigningKey,
-    sealed: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, Unopened> {
-    open(label, &secret.agreement_secret(), sealed)
-}
-
 /// The X25519 shared secret between `secret` and `public`, or None when
 /// `public` has no usable agreement half.
 pub fn agree(secret: &SigningKey, public: &PublicKey) -> Option<Zeroizing<[u8; KEY]>> {

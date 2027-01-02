@@ -1,13 +1,12 @@
 //! Inbox items and identity documents for the app: signing the items it
-//! posts to another account's home inbox, opening those its own inbox
-//! holds, and reading identity documents fetched from a home server.
+//! posts to another account's inbox, opening those its own inbox
+//! holds, and reading identity documents fetched from the server.
 //!
 //! Space ids are 63-bit, past what a JavaScript number holds exactly, so
 //! they cross as decimal strings.
 
-use moose_core::address::Host;
 use moose_core::identity::{Held, verify_document};
-use moose_core::inbox::{ID_BYTES, Kind, open_item, sign_item_with_door};
+use moose_core::inbox::{ID_BYTES, Kind, open_item, sign_item};
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_proto::Message as _;
 use moose_proto::v1 as pb;
@@ -18,16 +17,14 @@ use wasm_bindgen::prelude::*;
 use crate::held::held_json;
 use crate::{b64, err, hex, key32, unb64};
 
-/// `kind` as the app writes it: `{type: "friendRequest" | "friendAccept",
-/// dmsAtHome}` or `{type: "conversationInvite", host, space, root,
+/// `kind` as the app writes it: `{type: "friendRequest" | "friendAccept"}`
+/// or `{type: "conversationInvite", space, root,
 /// inviteCode, kind: "direct" | "group", name}`.
 fn kind_of(kind: &Value) -> Result<Kind, JsError> {
-    let flag = kind["dmsAtHome"].as_bool().unwrap_or(false);
     Ok(match kind["type"].as_str() {
-        Some("friendRequest") => Kind::FriendRequest { dms_at_home: flag },
-        Some("friendAccept") => Kind::FriendAccept { dms_at_home: flag },
+        Some("friendRequest") => Kind::FriendRequest,
+        Some("friendAccept") => Kind::FriendAccept,
         Some("conversationInvite") => Kind::ConversationInvite {
-            host: Host::parse(kind["host"].as_str().unwrap_or_default()).map_err(err)?,
             space: kind["space"]
                 .as_str()
                 .and_then(|s| s.parse().ok())
@@ -51,14 +48,9 @@ pub(crate) fn space_kind(kind: &str) -> Result<pb::SpaceKind, JsError> {
 
 fn kind_json(kind: &Kind) -> Value {
     match kind {
-        Kind::FriendRequest { dms_at_home } => {
-            json!({"type": "friendRequest", "dmsAtHome": dms_at_home})
-        }
-        Kind::FriendAccept { dms_at_home } => {
-            json!({"type": "friendAccept", "dmsAtHome": dms_at_home})
-        }
+        Kind::FriendRequest => json!({"type": "friendRequest"}),
+        Kind::FriendAccept => json!({"type": "friendAccept"}),
         Kind::ConversationInvite {
-            host,
             space,
             root,
             invite_code,
@@ -66,7 +58,6 @@ fn kind_json(kind: &Kind) -> Value {
             name,
         } => json!({
             "type": "conversationInvite",
-            "host": host.to_string(),
             "space": space.to_string(),
             "root": b64(root),
             "inviteCode": b64(invite_code),
@@ -76,12 +67,11 @@ fn kind_json(kind: &Kind) -> Value {
     }
 }
 
-/// An item to post to `recipient`'s home inbox (`recipient` its identity
+/// An item to post to `recipient`'s inbox (`recipient` its identity
 /// key, base64url), from the identity `identity` holds (the JSON a
 /// [`crate::Session`] takes), sent now. `id` is 16 random bytes
 /// (base64url) kept across retries. Returns the encoded `Signed`,
-/// base64url, as the inbox's `item` field takes it. `door` is that of this
-/// account's home, for the recipient alone, where the home is private.
+/// base64url, as the inbox's `item` field takes it.
 #[wasm_bindgen]
 pub fn inbox_item(
     identity: &str,
@@ -89,7 +79,6 @@ pub fn inbox_item(
     recipient: &str,
     now_ms: f64,
     kind: &str,
-    door: Option<String>,
 ) -> Result<String, JsError> {
     let identity: Value = serde_json::from_str(identity).map_err(err)?;
     let seed = key32(identity["identitySeed"].as_str().unwrap_or_default())?;
@@ -101,28 +90,24 @@ pub fn inbox_item(
         .map_err(|_| JsError::new("an item id is 16 bytes"))?;
     let recipient = PublicKey::from_bytes(&unb64(recipient)?).map_err(err)?;
     let kind = kind_of(&serde_json::from_str(kind).map_err(err)?)?;
-    let signed = sign_item_with_door(
+    let signed = sign_item(
         &SigningKey::from_seed(&seed),
         document,
         id,
         recipient,
         (now_ms / 1000.0) as u64,
         kind,
-        door.as_deref(),
     );
     Ok(b64(&signed.encode_to_vec()))
 }
 
 /// An item from the inbox listing (base64url `Signed`), checked, as JSON:
-/// `{id, sender, senderHex, address, name, sentAt, recipient, kind, door}`,
+/// `{id, sender, senderHex, address, name, sentAt, recipient, kind}`,
 /// `sender` and `recipient` base64url identity keys and `kind` as
-/// [`inbox_item`] takes it. `door`, or null, is that of the sender's home,
-/// which only `identity` (as [`inbox_item`] takes it) opens. The sender's address is only its claim until
-/// [`identity_of`] reads the same key from the home it names.
+/// [`inbox_item`] takes it. The sender's address is only its claim until
+/// [`identity_of`] reads the same key from what the server serves for it.
 #[wasm_bindgen]
-pub fn open_inbox_item(identity: &str, item: &str) -> Result<String, JsError> {
-    let identity: Value = serde_json::from_str(identity).map_err(err)?;
-    let seed = key32(identity["identitySeed"].as_str().unwrap_or_default())?;
+pub fn open_inbox_item(item: &str) -> Result<String, JsError> {
     let signed = Signed::decode(unb64(item)?.as_slice()).map_err(err)?;
     let item = open_item(&signed).map_err(err)?;
     let sender = &item.sender;
@@ -135,7 +120,6 @@ pub fn open_inbox_item(identity: &str, item: &str) -> Result<String, JsError> {
         "sentAt": item.sent_at,
         "recipient": b64(item.recipient.as_bytes()),
         "kind": kind_json(&item.kind),
-        "door": item.door(&SigningKey::from_seed(&seed)),
     })
     .to_string())
 }
@@ -158,7 +142,7 @@ pub fn server_card(card: &[u8]) -> Result<String, JsError> {
     .to_string())
 }
 
-/// An identity document as a home server's `/.well-known/moose/id/{name}`
+/// An identity document as the server's `/.well-known/moose/id/{name}`
 /// serves it, checked, as JSON `{identity, hex, address, name, version,
 /// held}`, `held` as [`crate::held`] compares it.
 #[wasm_bindgen]

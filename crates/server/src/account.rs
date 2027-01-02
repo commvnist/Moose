@@ -898,11 +898,11 @@ async fn name_taken(db: impl sqlx::PgExecutor<'_>, name: &str) -> Result<bool, F
 
 /// Refuses a member who has an account here: the identity key alone never
 /// gets anybody into one (a stolen device holds it).
-async fn has_none(pool: &PgPool, known: &KnownIdentity) -> Result<(), Failure> {
+async fn has_none(db: impl sqlx::PgExecutor<'_>, known: &KnownIdentity) -> Result<(), Failure> {
     let held: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
             .bind(known.document().identity_key.to_vec())
-            .fetch_one(pool)
+            .fetch_one(db)
             .await?;
     match held {
         true => Err(Failure::new(
@@ -1004,7 +1004,7 @@ async fn create_account(
         .await?;
     match &admitted {
         Admitted::Member(known) => {
-            has_none(&mut tx, known).await?;
+            has_none(&mut *tx, known).await?;
             if name_taken(&mut *tx, name).await? {
                 return Err(name_taken_failure());
             }

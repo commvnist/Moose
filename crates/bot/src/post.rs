@@ -74,6 +74,7 @@ impl Post {
                 message,
                 ..
             } if unsent.send_id == self.send_id => self.outcome = Some(Err(message)),
+            Event::NoAccount { .. } => self.outcome = Some(Err(NOT_ADDED.into())),
             Event::Failed { message, .. } => self.trouble = Some(message),
             _ => {}
         }

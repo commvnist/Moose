@@ -44,10 +44,7 @@ pub fn requests() -> Seeds {
         sender_document: Some(unsigned(&me.document(1))),
         recipient: people()[1].id(),
         sent_at: NOW,
-        kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {
-            dms_at_home: true,
-        })),
-        sealed_door: vec![7; 160],
+        kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {})),
     };
     let packages = pb::PublishKeyPackages {
         packages: vec![vec![1; 40]],
@@ -115,7 +112,7 @@ pub fn requests() -> Seeds {
             "settings",
             bodies(
                 18,
-                &[r#"{"friend_requests":"nobody","dms_at_home":true}"#.into()],
+                &[r#"{"friend_requests":"nobody"}"#.into()],
             ),
         ),
         (

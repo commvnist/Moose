@@ -4172,6 +4172,7 @@ fn event_json(event: &Event) -> Value {
         Event::ChangeLost { message } => json!({"type": "changeLost", "message": message}),
         Event::HostState(state) => host_state_json(state),
         Event::DeviceRevoked => json!({"type": "deviceRevoked"}),
+        Event::NoAccount { message } => json!({"type": "noAccount", "message": message}),
         Event::MemberKeysChanged { old, new } => json!({
             "type": "memberKeysChanged",
             "old": b64(old.as_bytes()),

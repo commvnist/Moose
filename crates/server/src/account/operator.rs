@@ -332,8 +332,8 @@ pub(crate) async fn erase(
 }
 
 /// Every key of the people whom the keys `banned` name: those they changed
-/// to since. Asked for each
-/// conversation someone opens, so it reads nobody else's.
+/// to since. Asked for each conversation someone opens, so it reads nobody
+/// else's.
 pub(crate) async fn all_keys_of(
     pool: &PgPool,
     banned: Vec<Vec<u8>>,

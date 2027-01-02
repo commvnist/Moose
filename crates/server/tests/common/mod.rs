@@ -880,11 +880,14 @@ impl Log {
 
 /// Makes the person of `document` an account with a name of its own, as
 /// open sign-up would, unless they have one, had one that is closed, or
-/// changed this key for another.
+/// changed this key for another. A bot gets none.
 pub async fn account_for(pool: &PgPool, document: &Signed) {
     let Ok(known) = moose_core::identity::verify_document(document) else {
         return;
     };
+    if known.address.host().as_str() == "bot.invalid" {
+        return;
+    }
     let key = known.identity_key.to_vec();
     let name: String = key[..12].iter().map(|b| format!("{b:02x}")).collect();
     sqlx::query(

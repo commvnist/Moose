@@ -290,7 +290,7 @@ fn plain(event: &Incoming) -> String {
     match event {
         Incoming::Ready { member: true } => "Connected.".into(),
         Incoming::Ready { member: false } => {
-            "Connected; waiting for an admin to add the bot by its card.".into()
+            "Waiting for an admin to add the bot by its card.".into()
         }
         Incoming::Message {
             channel_name,

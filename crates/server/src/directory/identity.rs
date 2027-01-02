@@ -246,8 +246,8 @@ pub async fn publish(
 /// the open connections of the devices it newly revokes, wherever they
 /// are.
 ///
-/// `device` is the device that signed for the request, if one did. One that gives an account here another address is answered
-/// for, and not stored.
+/// `device` is the device that signed for the request, if one did. A document
+/// that gives an account here another address is answered for, and not stored.
 pub async fn accept_document(
     pool: &PgPool,
     events: &Arc<Events>,

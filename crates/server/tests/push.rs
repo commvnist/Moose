@@ -214,13 +214,14 @@ async fn an_inbox_item_pushes_a_signed_content_free_wake() {
         .await;
     assert_eq!(status, 204);
 
+    account_for(&server.pool, &bea.document(1, vec![])).await;
     let item = sign_item(
         &bea.identity,
         bea.document(1, vec![]),
         [1; 16],
         erin.id(),
         now(),
-        Kind::FriendRequest { dms_at_home: false },
+        Kind::FriendRequest,
     );
     let (status, body) = http
         .call(
@@ -281,8 +282,11 @@ async fn an_answer_from_who_is_a_friend_already_is_kept_and_wakes_nobody() {
     };
     put("/v1/push/subscription", subscription).await;
     let contact = |who: &Person| format!("/v1/inbox/contacts/{}", B64.encode(who.id().as_bytes()));
+    for who in [&bea, &cal] {
+        account_for(&server.pool, &who.document(1, vec![])).await;
+    }
     let answer = async |who: &Person, id: u8| {
-        let kind = Kind::FriendAccept { dms_at_home: false };
+        let kind = Kind::FriendAccept;
         let item = sign_item(
             &who.identity,
             who.document(1, vec![]),
@@ -310,8 +314,20 @@ async fn an_answer_from_who_is_a_friend_already_is_kept_and_wakes_nobody() {
     assert_eq!(inbox["items"].as_array().unwrap().len(), 2);
 }
 
+/// Wakes the devices of `wakes`, tokens as their devices were given them.
+/// Answers with the places of those this server doesn't know.
+async fn wake(server: &TestServer, wakes: &[(&Value, moose_server::push::Kind)]) -> Vec<usize> {
+    let wakes: Vec<_> = wakes
+        .iter()
+        .map(|(token, kind)| (B64.decode(token.as_str().unwrap()).unwrap(), *kind))
+        .collect();
+    let unwoken = moose_server::push::wake_tokens(&server.app, &wakes).await;
+    unwoken.unwrap().gone
+}
+
 #[tokio::test]
 async fn wakes_by_token_push_once_per_30_seconds_and_report_unknown_tokens() {
+    use moose_server::push::Kind;
     let server = push_server().await;
     let http = Http::new(&server);
     let erin = Person::new();
@@ -329,27 +345,19 @@ async fn wakes_by_token_push_once_per_30_seconds_and_report_unknown_tokens() {
         .call(reqwest::Method::POST, "/v1/push/tokens", Some(&token), None)
         .await;
     assert_eq!(status, 200);
-    let wake_token = made["token"].as_str().unwrap().to_owned();
-    let unknown = B64.encode([7u8; 40]);
+    let known = &made["token"];
+    let unknown = json!(B64.encode([7u8; 40]));
     // The token's id with another secret: a guess at a known id.
-    let mut forged = B64.decode(&wake_token).unwrap();
+    let mut forged = B64.decode(known.as_str().unwrap()).unwrap();
     forged[39] ^= 1;
-    let forged = B64.encode(forged);
+    let forged = json!(B64.encode(forged));
 
-    let (status, answer) = http
-        .call(
-            reqwest::Method::POST,
-            "/v1/push/wake",
-            None,
-            Some(json!({ "wakes": [
-                { "token": unknown, "kind": "mention" },
-                { "token": forged, "kind": "mention" },
-                { "token": wake_token, "kind": "all" },
-            ]})),
-        )
-        .await;
-    assert_eq!(status, 200);
-    assert_eq!(answer, json!({ "gone": [0, 1] }));
+    let wakes = [
+        (&unknown, Kind::Mention),
+        (&forged, Kind::Mention),
+        (known, Kind::All),
+    ];
+    assert_eq!(wake(&server, &wakes).await, [0, 1]);
     let push = next(&mut pushes).await;
     assert_eq!(push.headers["urgency"], "normal");
     assert_eq!(
@@ -359,33 +367,14 @@ async fn wakes_by_token_push_once_per_30_seconds_and_report_unknown_tokens() {
 
     // Another "all" within 30 seconds is taken and dropped; a mention
     // still goes, and then nothing more within the 30 seconds.
-    let wake = |kind: &str| json!({ "wakes": [{ "token": wake_token, "kind": kind }] });
-    http.call(
-        reqwest::Method::POST,
-        "/v1/push/wake",
-        None,
-        Some(wake("all")),
-    )
-    .await;
+    wake(&server, &[(known, Kind::All)]).await;
     none(&mut pushes).await;
-    http.call(
-        reqwest::Method::POST,
-        "/v1/push/wake",
-        None,
-        Some(wake("mention")),
-    )
-    .await;
+    wake(&server, &[(known, Kind::Mention)]).await;
     assert_eq!(
         payload(&browser.open(&next(&mut pushes).await.body))["k"],
         "mention"
     );
-    http.call(
-        reqwest::Method::POST,
-        "/v1/push/wake",
-        None,
-        Some(wake("message")),
-    )
-    .await;
+    wake(&server, &[(known, Kind::Message)]).await;
     none(&mut pushes).await;
 
     // A token whose session ended is gone.
@@ -393,15 +382,7 @@ async fn wakes_by_token_push_once_per_30_seconds_and_report_unknown_tokens() {
         .execute(&server.pool)
         .await
         .unwrap();
-    let (_, answer) = http
-        .call(
-            reqwest::Method::POST,
-            "/v1/push/wake",
-            None,
-            Some(wake("message")),
-        )
-        .await;
-    assert_eq!(answer, json!({ "gone": [0] }));
+    assert_eq!(wake(&server, &[(known, Kind::Message)]).await, [0]);
 }
 
 /// One place's wakes keep none of another's from going, and all of them
@@ -429,14 +410,12 @@ async fn each_place_pushes_on_its_own_and_all_together_20_times_a_minute() {
         places.push(made);
     }
     // Each twice: one dropped as too soon takes none of the 20.
-    let wakes: Vec<Value> = places
+    let wakes: Vec<_> = places
         .iter()
         .flat_map(|p| [p, p])
-        .map(|p| json!({ "token": p["token"], "kind": "message" }))
+        .map(|p| (&p["token"], moose_server::push::Kind::Message))
         .collect();
-    let body = json!({ "wakes": wakes });
-    http.call(reqwest::Method::POST, "/v1/push/wake", None, Some(body))
-        .await;
+    wake(&server, &wakes).await;
     // They arrive in any order.
     let ids = |of: &[Value], key: &str| -> BTreeSet<String> {
         of.iter().map(|v| v[key].as_str().unwrap().into()).collect()
@@ -622,15 +601,8 @@ async fn subscriptions_must_be_https_and_well_formed() {
         None,
     )
     .await;
-    let (_, answer) = http
-        .call(
-            reqwest::Method::POST,
-            "/v1/push/wake",
-            None,
-            Some(json!({ "wakes": [{ "token": made["token"], "kind": "message" }] })),
-        )
-        .await;
-    assert_eq!(answer, json!({ "gone": [0] }));
+    let ended = [(&made["token"], moose_server::push::Kind::Message)];
+    assert_eq!(wake(&server, &ended).await, [0]);
 }
 
 #[tokio::test]
@@ -737,30 +709,8 @@ async fn a_push_is_not_sent_on_to_where_its_answer_points() {
     none(&mut reached).await;
 }
 
-#[tokio::test]
-async fn wakes_are_limited_by_the_request_and_by_the_network() {
-    let server = push_server().await;
-    let http = Http::new(&server);
-    let wake = async |wakes: usize| {
-        let one = json!({ "token": B64.encode([7u8; 40]), "kind": "message" });
-        let body = json!({ "wakes": vec![one; wakes] });
-        http.call(reqwest::Method::POST, "/v1/push/wake", None, Some(body))
-            .await
-            .0
-    };
-    assert_eq!(wake(100).await, 200);
-    assert_eq!(wake(101).await, 400);
-    // The network's requests spent as of a minute from now, so that none
-    // comes back meanwhile.
-    let later = std::time::Instant::now() + Duration::from_secs(60);
-    let limits = &server.app.push.wake_limits;
-    while limits.take([127, 0, 0, 1].into(), later).is_ok() {}
-    assert_eq!(wake(1).await, 429);
-}
-
 /// While someone doesn't want to be disturbed, no device of theirs is
-/// woken, whichever server asks, and none of those is told. What is about
-/// the account's safety goes. It ends by itself, with no device open.
+/// woken. What is about the account's safety goes. It ends by itself, with no device open.
 #[tokio::test]
 async fn a_quiet_account_is_pushed_only_what_is_about_its_safety() {
     use moose_server::push::Kind;
@@ -784,12 +734,8 @@ async fn a_quiet_account_is_pushed_only_what_is_about_its_safety() {
         places.push(made.await.1);
     }
     let wake = async |place: &Value| {
-        let body = json!({ "wakes": [{ "token": place["token"], "kind": "mention" }] });
-        let path = "/v1/push/wake";
-        let answer = http
-            .call(reqwest::Method::POST, path, None, Some(body))
-            .await;
-        assert_eq!(answer, (200, json!({ "gone": [] })));
+        let gone = wake(&server, &[(&place["token"], Kind::Mention)]).await;
+        assert!(gone.is_empty());
     };
     let quiet = async |until: Value| {
         let body = Some(json!({ "until": until }));

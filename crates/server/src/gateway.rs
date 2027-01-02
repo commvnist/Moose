@@ -98,10 +98,10 @@ pub const SOCKETS_PER_IDENTITY: usize = 32;
 /// a frame arriving on each holds at most 4 GiB per network.
 pub const SOCKETS_PER_NETWORK: usize = 256;
 pub const SOCKETS_PER_SITE: usize = 512;
-/// Of those, sockets of identities that are neither a member of this
-/// server's community nor an account here ([`SocketHeld::recount`]). Such
-/// an identity costs nothing to make, so these get far fewer: a network's
-/// hold at most 128 MiB in frames.
+/// Of those, sockets of accounts made by open sign-up that aren't a member
+/// of this server's community ([`SocketHeld::recount`]). Such an account
+/// costs no more than waiting, so these get far fewer: a network's hold at
+/// most 128 MiB in frames.
 pub const NON_MEMBER_SOCKETS_PER_NETWORK: usize = 8;
 pub const NON_MEMBER_SOCKETS_PER_SITE: usize = 16;
 
@@ -765,7 +765,7 @@ async fn opened_ready(
         key_packages_held,
         message_timer: true,
         server_time: now_seconds(),
-        door: door_for(app, community, member, &session.identity).await,
+        door: door_for(app, member, &session.identity).await,
         statuses: true,
         hidden: crate::status::opened(app, community, &session.identity).await,
         max_file: app.media.max_file(),
@@ -791,18 +791,12 @@ async fn tokens_ended(app: &App) -> u64 {
 
 /// This server's door, for a member: also where it isn't private, so that
 /// apps have it before they need it. None for someone banned from this
-/// server's community, in any conversation, and for nobody in one that no
-/// one of this server's own is in.
-async fn door_for(
-    app: &App,
-    space: &CommunityService,
-    member: bool,
-    identity: &PublicKey,
-) -> String {
+/// server's community, in any conversation.
+async fn door_for(app: &App, member: bool, identity: &PublicKey) -> String {
     let Some(door) = app.config.door.as_ref().filter(|_| member) else {
         return String::new();
     };
-    match crate::doors::tell_in(app, space, identity).await {
+    match crate::doors::tell_for(app, identity).await {
         crate::doors::Tell::Door => door.as_str().to_owned(),
         crate::doors::Tell::Nothing => String::new(),
     }
@@ -1036,7 +1030,7 @@ async fn run(
             key_packages_held,
             message_timer: true,
             server_time: now_seconds(),
-            door: door_for(&app, &app.community, member, &session.identity).await,
+            door: door_for(&app, member, &session.identity).await,
             statuses: true,
             hidden: crate::status::opened(&app, &app.community, &session.identity).await,
             max_file: app.media.max_file(),

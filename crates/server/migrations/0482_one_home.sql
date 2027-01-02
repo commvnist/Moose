@@ -8,3 +8,6 @@ ALTER TABLE push_wakes DROP COLUMN home;
 
 -- Only asked as an account was to move.
 ALTER TABLE listed_devices DROP COLUMN left_itself;
+
+-- Every conversation is on this server.
+ALTER TABLE account_settings DROP COLUMN dms_at_home;

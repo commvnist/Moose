@@ -117,7 +117,6 @@ pub enum FriendRequests {
 #[derive(Deserialize, Serialize, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub friend_requests: FriendRequests,
-    pub dms_at_home: bool,
 }
 
 fn refused(code: ErrorCode, message: &str) -> Failure {
@@ -234,8 +233,7 @@ pub async fn post(
     .fetch_optional(&mut *tx)
     .await?;
     let contact = friend.is_some();
-    // Says something to the app, as the sender's new door, and nothing to
-    // the person.
+    // A friend who accepts again tells the person nothing.
     let quiet = friend == Some(true) && matches!(item.kind, Kind::FriendAccept { .. });
     let tell = {
         let (app, name, recipient) = (app.clone(), name.clone(), item.recipient);
@@ -475,19 +473,17 @@ pub async fn settings(
     headers: HeaderMap,
 ) -> Result<Json<Settings>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    let row: Option<(String, bool)> =
-        sqlx::query_as("SELECT friend_requests, dms_at_home FROM account_settings WHERE name = $1")
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT friend_requests FROM account_settings WHERE name = $1")
             .bind(&name)
             .fetch_optional(&app.pool)
             .await?;
-    let (friend_requests, dms_at_home) = row.unwrap_or(("everyone".into(), false));
     Ok(Json(Settings {
-        friend_requests: if friend_requests == "nobody" {
+        friend_requests: if row.as_deref() == Some("nobody") {
             FriendRequests::Nobody
         } else {
             FriendRequests::Everyone
         },
-        dms_at_home,
     }))
 }
 
@@ -503,13 +499,11 @@ pub async fn put_settings(
         FriendRequests::Nobody => "nobody",
     };
     sqlx::query(
-        "INSERT INTO account_settings (name, friend_requests, dms_at_home) VALUES ($1, $2, $3)
-         ON CONFLICT (name) DO UPDATE SET friend_requests = EXCLUDED.friend_requests,
-                                          dms_at_home = EXCLUDED.dms_at_home",
+        "INSERT INTO account_settings (name, friend_requests) VALUES ($1, $2)
+         ON CONFLICT (name) DO UPDATE SET friend_requests = EXCLUDED.friend_requests",
     )
     .bind(&name)
     .bind(friend_requests)
-    .bind(body.dms_at_home)
     .execute(&app.pool)
     .await?;
     Ok(StatusCode::NO_CONTENT)

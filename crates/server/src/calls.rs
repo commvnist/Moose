@@ -245,7 +245,7 @@ impl Calls {
         let permissions = self
             .entitlement(community, (identity, device), channel, now)
             .await?;
-        let tell = crate::doors::tell_in(app, community, &session.identity).await;
+        let tell = crate::doors::tell_for(app, &session.identity).await;
         let livekit_url = crate::doors::address_for(
             &app.config,
             &livekit.config.public_url,

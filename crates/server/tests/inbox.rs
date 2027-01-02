@@ -1,4 +1,4 @@
-//! Home inboxes end to end: posting signed items, the recipient reading
+//! Inboxes end to end: posting signed items, the recipient reading
 //! and clearing them, contacts, settings and limits, against a real
 //! PostgreSQL (MOOSE_TEST_DATABASE_URL, as for the gateway tests).
 
@@ -8,12 +8,12 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::unanswered::{Unanswered, told, ways};
 use common::*;
-use moose_core::address::Host;
 use moose_core::inbox::{Kind, open_item, sign_item};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 struct Http {
+    pool: sqlx::PgPool,
     base: String,
     client: reqwest::Client,
 }
@@ -34,6 +34,7 @@ impl Reply {
 impl Http {
     fn new(server: &TestServer) -> Self {
         Self {
+            pool: server.pool.clone(),
             base: format!("http://{}", server.addr),
             client: reqwest::Client::new(),
         }
@@ -58,7 +59,18 @@ impl Http {
         format!("{}{path}", self.base)
     }
 
+    /// Posts `item`, whose sender has an account.
     async fn post_item(&self, name: &str, item: &Signed) -> Reply {
+        self.sender_has_account(item).await;
+        self.post_as_it_is(name, item).await
+    }
+
+    async fn sender_has_account(&self, item: &Signed) {
+        let body = pb::InboxItem::decode(item.body.as_slice()).unwrap();
+        account_for(&self.pool, &body.sender_document.unwrap()).await;
+    }
+
+    async fn post_as_it_is(&self, name: &str, item: &Signed) -> Reply {
         let body = json!({ "item": B64.encode(item.encode_to_vec()) });
         self.send(
             self.client
@@ -70,6 +82,7 @@ impl Http {
 
     /// As [`Http::post_item`], as a trusted proxy forwards it for `from`.
     async fn post_item_from(&self, name: &str, item: &Signed, from: &str) -> Reply {
+        self.sender_has_account(item).await;
         let body = json!({ "item": B64.encode(item.encode_to_vec()) });
         self.send(
             self.client
@@ -117,7 +130,7 @@ impl Http {
     }
 }
 
-/// Makes `person` a home account `name` of `server`, signed in on the
+/// Makes `person` an account `name` of `server`, signed in on the
 /// gateway (whose client is returned), with an account session token.
 async fn home(server: &TestServer, person: &Person, name: &str) -> (Client, String) {
     let (client, _) = Client::login(server, person).await;
@@ -155,28 +168,15 @@ fn item_at(sender: &Person, recipient: &Person, id: u8, sent_at: u64, kind: Kind
 }
 
 fn request(sender: &Person, recipient: &Person, id: u8) -> Signed {
-    item_at(
-        sender,
-        recipient,
-        id,
-        now(),
-        Kind::FriendRequest { dms_at_home: false },
-    )
+    item_at(sender, recipient, id, now(), Kind::FriendRequest)
 }
 
 fn accept(sender: &Person, recipient: &Person, id: u8) -> Signed {
-    item_at(
-        sender,
-        recipient,
-        id,
-        now(),
-        Kind::FriendAccept { dms_at_home: true },
-    )
+    item_at(sender, recipient, id, now(), Kind::FriendAccept)
 }
 
 fn invite(sender: &Person, recipient: &Person, id: u8) -> Signed {
     let kind = Kind::ConversationInvite {
-        host: Host::parse("chat.example").unwrap(),
         space: 7,
         root: [1; 32],
         invite_code: vec![2; 16],
@@ -229,10 +229,7 @@ async fn a_request_is_kept_once_however_often_retried_and_its_recipient_told() {
     let waiting = http.inbox(&bob_token).await;
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].1.sender_key(), alice.id());
-    assert_eq!(
-        waiting[0].1.kind,
-        Kind::FriendRequest { dms_at_home: false }
-    );
+    assert_eq!(waiting[0].1.kind, Kind::FriendRequest);
 
     // Sent again while it waits: its sender never heard that it was stored,
     // so nor may the recipient have.
@@ -242,13 +239,7 @@ async fn a_request_is_kept_once_however_often_retried_and_its_recipient_told() {
 
     // A retry, signed again later, is the same item. The name's case is
     // not significant.
-    let retry = item_at(
-        &alice,
-        &bob,
-        1,
-        now() + 1,
-        Kind::FriendRequest { dms_at_home: false },
-    );
+    let retry = item_at(&alice, &bob, 1, now() + 1, Kind::FriendRequest);
     assert_eq!(http.post_item("Bob", &retry).await.status, 204);
     assert_eq!(http.inbox(&bob_token).await.len(), 1);
 
@@ -314,7 +305,7 @@ async fn an_item_is_refused_unless_signed_by_its_sender_for_this_account_and_rec
 
     // 5 minutes either way is allowed; the margins cover the test's own
     // seconds.
-    let kind = Kind::FriendRequest { dms_at_home: false };
+    let kind = Kind::FriendRequest;
     let t = now();
     for (offset, ok) in [(-296i64, true), (296, true), (-305, false), (305, false)] {
         let at = t.checked_add_signed(offset).unwrap();
@@ -446,11 +437,8 @@ async fn closed_to_requests_refuses_strangers_but_not_those_asked() {
     let http = Http::new(&server);
 
     let settings = http.get("/v1/account/settings", &bob_token).await;
-    assert_eq!(
-        settings.body,
-        json!({ "friend_requests": "everyone", "dms_at_home": false })
-    );
-    let closed = json!({ "friend_requests": "nobody", "dms_at_home": true });
+    assert_eq!(settings.body, json!({ "friend_requests": "everyone" }));
+    let closed = json!({ "friend_requests": "nobody" });
     assert_eq!(
         http.put("/v1/account/settings", &bob_token, closed.clone())
             .await
@@ -482,7 +470,7 @@ async fn closed_to_requests_refuses_strangers_but_not_those_asked() {
         204
     );
 
-    let bad = json!({ "friend_requests": "some", "dms_at_home": true });
+    let bad = json!({ "friend_requests": "some" });
     assert_eq!(
         http.put("/v1/account/settings", &bob_token, bad)
             .await
@@ -677,6 +665,31 @@ async fn an_account_keeps_10000_live_contacts_and_may_still_change_one() {
         .put(&contact_path(&carol), &bob_token, json!({ "friend": true }))
         .await;
     assert_eq!(reply.status, 204, "{:?}", reply.body);
+}
+
+/// Nor does one whose account was deleted.
+#[tokio::test]
+async fn nobody_without_an_account_writes_to_anybody() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let (alice, bob) = (Person::new(), Person::new());
+    let (_bob_client, bob_token) = home(&server, &bob, "bob").await;
+    home(&server, &alice, "alice").await;
+    let http = Http::new(&server);
+    http.put(&contact_path(&alice), &bob_token, json!({ "friend": true }))
+        .await;
+    let here = server.app.config.domain.clone();
+    moose_server::operator::delete(&server.pool, &here, "alice", false)
+        .await
+        .unwrap();
+    for item in [
+        request(&alice, &bob, 1),
+        invite(&alice, &bob, 2),
+        request(&Person::new(), &bob, 3),
+    ] {
+        let reply = http.post_as_it_is("bob", &item).await;
+        assert_eq!((reply.status, reply.code()), (403, "NOT_PERMITTED"));
+    }
+    assert!(http.inbox(&bob_token).await.is_empty());
 }
 
 #[tokio::test]

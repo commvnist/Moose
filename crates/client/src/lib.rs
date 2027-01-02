@@ -482,6 +482,9 @@ pub enum Event {
     /// signed document can show that (the app reads its home's), so it is
     /// a reason to look, not proof.
     DeviceRevoked,
+    /// The server knows no account of this identity, nor a bot its community
+    /// added, and let nobody in.
+    NoAccount { message: String },
     /// The server made an empty space for a conversation; found it with
     /// [`Engine::in_space`] and [`Intent::Start`].
     SpaceCreated { space: u64 },

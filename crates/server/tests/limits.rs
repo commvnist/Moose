@@ -1034,7 +1034,8 @@ async fn one_account_s_devices_never_hold_up_another_s_pushes() {
             .json()
             .await
             .unwrap();
-        wakes.push(json!({ "token": wake["token"], "kind": "message" }));
+        let token = B64.decode(wake["token"].as_str().unwrap()).unwrap();
+        wakes.push((token, moose_server::push::Kind::Message));
     }
     let (kept, asks_still): (i64, bool) = sqlx::query_as(
         "SELECT count(*), bool_or(token_hash = $1) FROM account_sessions WHERE name = 'many'",
@@ -1047,13 +1048,9 @@ async fn one_account_s_devices_never_hold_up_another_s_pushes() {
 
     let (fast, mut asked) = push_service(Duration::ZERO).await;
     subscribe(&server, &session(&server, "one", None).await, &fast).await;
-    let answer = http
-        .post(url(&server, "/v1/push/wake"))
-        .json(&json!({ "wakes": wakes }))
-        .send()
+    moose_server::push::wake_tokens(&server.app, &wakes)
         .await
         .unwrap();
-    assert_eq!(answer.status(), 200);
     tokio::time::timeout(Duration::from_secs(5), slow_asked.recv())
         .await
         .expect("the slow service is asked too");
@@ -1146,9 +1143,12 @@ async fn documents_and_report_keys_go_only_of_those_nobody_lists() {
         Client::login(&server, person).await;
     }
     make_home_account(&server, &homed, "homed").await;
-    // Bob, at home elsewhere, is in a conversation of Alice's here.
+    for person in [&stranger, &returning, &recent] {
+        without_account(&server, person).await;
+    }
+    // Bob is in a conversation of Alice's.
     let (mut alices, _) = own_conversation(&server, &alice, "alice").await;
-    join_by_invite(&server, &mut alices, &alice, &bob, "bob@elsewhere.example").await;
+    join_by_invite(&server, &mut alices, &alice, &bob, &format!("bob@{DOMAIN}")).await;
     for person in people.into_iter().chain([&owner]) {
         sqlx::query(
             "INSERT INTO report_keys (device, signed, updated_at)
@@ -1175,6 +1175,7 @@ async fn documents_and_report_keys_go_only_of_those_nobody_lists() {
     }
     age(&recent, 80).await;
     Client::login(&server, &returning).await;
+    without_account(&server, &returning).await;
 
     moose_server::forget_unlisted(&sweeps.app).await.unwrap();
     for person in [&owner, &homed, &alice, &bob, &returning, &recent] {
@@ -1190,17 +1191,25 @@ async fn documents_and_report_keys_go_only_of_those_nobody_lists() {
     assert_eq!(keys, listed.into_iter().collect());
 }
 
-#[tokio::test]
-async fn invented_people_sign_in_but_few_of_their_documents_are_kept() {
-    let server = TestServer::start_on(fresh_database().await).await;
-    for _ in 0..120 {
-        Client::login(&server, &Person::new()).await;
-    }
-    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM identities")
-        .fetch_one(&server.pool)
+/// Deletes `person`'s account, and nothing else of them.
+async fn without_account(server: &TestServer, person: &Person) {
+    sqlx::query("DELETE FROM home_accounts WHERE identity_key = $1")
+        .bind(person.id().to_vec())
+        .execute(&server.pool)
         .await
         .unwrap();
-    assert!((100..=102).contains(&kept), "{kept} are kept");
+}
+
+#[tokio::test]
+async fn nothing_is_kept_of_people_without_an_account() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    for _ in 0..3 {
+        let person = Person::new();
+        let document = person.document(1, vec![]);
+        let (_, refused) = Client::login_without_account(&server, &person, document).await;
+        refused.unwrap_err();
+        assert!(!held(&server, &person).await);
+    }
 }
 
 // -- Open sign-up -------------------------------------------------------------
