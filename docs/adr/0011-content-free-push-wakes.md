@@ -6,6 +6,8 @@ decision-makers: Nick (project owner; 2026-12-15: "Go with your recommendation")
 
 # Content-free push wakes: Web Push from the home, woken by other servers with per-server tokens
 
+> **An account belongs to one server since 0.19.0.** A server wakes only devices of its own accounts, and takes no wakes from others: `POST /v1/push/wake` is gone ([record 0025](0025-an-account-belongs-to-one-server.md)). What follows on other servers is how it was.
+
 ## Status and changes
 
 - 2027-01-01: a device's wake also names the channels it chose a level for and the threads it follows or not (design 0022), so that the same notifies with the app closed. This gives up part of driver 3: a community server learns these choices. Threads followed only because the member wrote in them are not told, outside libraries, as that would undo record 0006; with the app closed their replies wake a device only once its member turned that on for the thread. Closing or solving a forum post is sent quiet and wakes nobody; the server takes other headlines, such as a library's new version, for replies.

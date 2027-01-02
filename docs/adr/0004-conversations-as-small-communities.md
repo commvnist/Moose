@@ -6,6 +6,8 @@ decision-makers: Nick (project owner; delegated open questions to the recommende
 
 # Direct and group conversations as small communities hosted on a server
 
+> **An account belongs to one server since 0.19.0.** Everybody in a conversation has an account on the server it is on ([record 0025](0025-an-account-belongs-to-one-server.md)). What follows on people from other servers is how it was.
+
 ## Context and Problem Statement
 
 Friends text and call each other end-to-end encrypted, whether or not they share a server (R3), in direct messages and group conversations of up to 10 people (R11). A conversation is hosted on one participant's home server (the design's DM-host rule). The server must not be able to add a reader, as for community channels (R8), and history should reach a member's new device as it does in channels.

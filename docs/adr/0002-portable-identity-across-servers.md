@@ -12,6 +12,8 @@ decision-makers: Nick (project owner; chose this option on 2026-12-09; record te
 
 > **No server speaks to another about a conversation.** Record 0005 had replaced item 7 and the rule of item 6 that a conversation stays on one server. Since [record 0024](0024-a-server-stands-alone.md) both hold again.
 
+> **An account belongs to one server since 0.19.0.** It takes part on no other, moves to none, and two people write to each other only where both have one ([record 0025](0025-an-account-belongs-to-one-server.md)). The identity key, its signed document and the vault stay. What follows on other servers and on moving is how it was.
+
 ## Context and Problem Statement
 
 Moose servers are self-hosted by different people, and the owner wants users to "join self hosted servers, and save their lists of servers", and to be "p2p friends and call/text with e2e encryption" (request, 2026-12-09). A user therefore needs one identity that works on many servers no one coordinates, friends who live on other servers, and direct messages and calls between them.

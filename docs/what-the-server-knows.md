@@ -31,11 +31,8 @@ such as your network address and who sends each message signed in.
 
 ## How to read the tables
 
-- **A person's key** is the public key of their identity. Someone whose account
-  is on another server joins a community under a *member key*, made for that
-  community alone. The server sees that key and not whose it is. People at
-  home on the community's server, its founder, and everybody in a direct or
-  group conversation take part under their own identity.
+- **A person's key** is the public key of their identity, under which they take
+  part in the community and in every conversation.
 - **A space** is a community or a conversation, by number. Space 0 is the
   server's own community.
 - **A hash** of something lets the server recognise it, but not read it back.
@@ -53,7 +50,7 @@ such as your network address and who sends each message signed in.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `home_accounts` | `name`, `identity_key`, `created_at`, `open_signup` | Who has an account here: the name, the person's public key, when it was made, and whether by open sign-up. | The account is deleted, also if the person has moved to another server. |
+| `home_accounts` | `name`, `identity_key`, `created_at`, `open_signup` | Who has an account here: the name, the person's public key, when it was made, and whether by open sign-up. | The account is deleted. |
 | `home_accounts` | `opaque_record` | A record that checks the password. It isn't the password. Whoever has it and the server's secret can test guesses only of the password and the account code together, and the code can't be guessed. | The account is renewed, as with each new password or recovery key and each removal of a device, or with the account. |
 | `home_accounts` | `suspended_at`, `suspended_by_ban` | Since when the account is suspended, and whether that came from a ban in the server's community. | The suspension ends, or with the account. |
 | `home_accounts` | `quiet_until` | Until when the person wants no notifications. | That time is over or the person ends it, or with the account. |
@@ -79,7 +76,7 @@ such as your network address and who sends each message signed in.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `identities` | `identity_key`, `document`, `version`, `recovery_key`, `address`, `updated_at`, `door_known` | The signed document of each person who has an account here or signed in: public keys, address, display name, devices with the day each was added, and devices that were removed. The names of devices are sealed in it. Also when it was stored, and a hash of the private link the person last came in by. For a member key it has no address or display name. | For people with an account or a place in a space here, as long as that lasts. For others 90 days after it was last stored. |
+| `identities` | `identity_key`, `document`, `version`, `recovery_key`, `address`, `updated_at`, `door_known` | The signed document of each person who has an account here or signed in: public keys, address, display name, devices with the day each was added, and devices that were removed. The names of devices are sealed in it. Also when it was stored, and a hash of the private link the person last came in by. | For people with an account or a place in a space here, as long as that lasts. For others 90 days after it was last stored. |
 | `identity_rotations` | `old_identity_key`, `statement`, `created_at` | That a person changed their keys: the old one, the new one and when. | With the account. |
 | `listed_devices` | `identity_key`, `device_key`, `turn`, `listed_at` | Every device the account has ever had, in which order and since when. | With the account. |
 | `signed_out_devices` | `identity_key`, `device_key`, `at` | Devices that are no longer on the account, and since when. | With the account. |
@@ -102,7 +99,7 @@ also holds who was a member once.
 Each entry says who made the change, when, and what it was. Readable in it
 are: founding, joining and leaving, kicks, bans and time-outs; each member's
 signed document, with their address and display name unless they joined under a
-member key; members' roles, and what each role may do; each channel's kind,
+key made for that community, as apps before 0.19 did; members' roles, and what each role may do; each channel's kind,
 place and settings; invites, as hashes, with their limits; the numbers of
 messages that moderators deleted; bots with their names and commands; the rules of automatic moderation, with their words and links; and the
 name of the server's own community. Other names, topics and reasons are sealed.
@@ -185,7 +182,7 @@ is closed. What is pushed doesn't say who wrote or what.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `push_subscriptions` | `session`, `endpoint`, `p256dh`, `auth`, `updated_at` | Where a signed-in device gets its notifications: the address at its push service, which shows whose service it is, and the keys to encrypt them for it. | Notifications are turned off, the push service says that it is gone, or with the sign-in. |
-| `push_tokens` | `id`, `hash`, `session`, `created_at` | That a device let other servers wake it through this one, and since when, but not which servers. | With the sign-in. Only the last 2,000 are kept. |
+| `push_tokens` | `id`, `hash`, `session`, `created_at` | That a device has itself woken for a community or conversation here, and since when. | With the sign-in. Only the last 2,000 are kept. |
 | `push_waiting` | `session`, `place`, `kind`, `id`, `at` | That a notification waits for an Android phone that connects to this server itself, of which kind, and since when. | The phone has it, or a day. |
 | `push_wakes` | `space`, `device`, `token`, `level`, `places`, `updated_at` | Which devices to wake for a space: the server their account is on, what they want to hear of, and which channels and threads they chose, muted or follow. | They turn it off, or 30 days after the device last connected. |
 | `push_vapid` | `id`, `secret` | The server's own key towards push services. | For ever. It names nobody. |

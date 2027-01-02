@@ -4,6 +4,8 @@
 
 > **Servers stand alone since 0.19.0.** No conversation or community moves to another server, is copied there or goes on there ([record 0024](../adr/0024-a-server-stands-alone.md)). What follows on that is how it was.
 
+> **An account belongs to one server since 0.19.0.** Nobody signs in to a server without an account there, other than its bots, and no account moves ([record 0025](../adr/0025-an-account-belongs-to-one-server.md)). The app keeps one connection, and a server's invite opens that server's own page. Moving home, member keys, friends on other servers, a private server's door in their items and wakes from other servers are gone. What follows on these is how it was.
+
 - **Status:** approved (2026-12-13, by the owner's standing delegation: build it autonomously, open questions settled by recommendation, then merge and release)
 - **Owner:** Nick (project owner)
 - **Approvers:** Nick
@@ -164,7 +166,6 @@ All client contracts are Protocol Buffers messages in package `moose.v1`; fields
 | `home_accounts` | name | identity_key, user_handle, OPAQUE record or null | home only; name canonical lowercase; identity_key unique (`account`) | name, user_handle | one per home user; `suspended_at` while the operator suspends it; `quiet_until` while its devices get no pushes, cleared once over | account deletion |
 | `closed_names` | name | closed_at | names of deleted accounts, never registered again (`account`) | name | one per deleted account | never |
 | `closed_identities` | SHA-256 of an identity key | closed_at | the keys deleted accounts had, never let in again (`account`) | key_hash | one per key | never |
-| `account_member_keys` | member key | name | a member key that the account's person showed on making this server their home; suspending and deleting go for it too (`account`) | name | ≤ 1 per move here | account deletion |
 | `passkeys` | credential_id | name, public key, sign count | (`account`) | name | ~2 per user | account deletion |
 | `vault_versions` | name | version | increments by one with each change (`account`) | PK | one row per user | account deletion |
 | `vault_pieces` | (name, piece) | sealed, version | ≤ 256 pieces of exactly 16,424 bytes under random names of 16 bytes (`account`) | PK | about 20 per user | replaced, or account deletion |
