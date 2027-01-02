@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import { useBlocked } from "../Blocking";
 import { CallBack, CallButton, placeOf } from "../calls/CallStart";
 import { letBe, stillThereOf } from "../TakenOver";
@@ -22,9 +23,10 @@ import { Part, Row } from "../ErrorBoundary";
 import { ask } from "../ui/ask";
 import { Dialog } from "../ui/Dialog";
 import { Notice, Told, orSay, quietly, say } from "../ui/Notice";
+import { SignedSending } from "./SignedSending";
 import { NoticeWhileWriting } from "../NoticeBar";
 import { act } from "../community";
-import { ChevronLeftIcon, ForumIcon, HashIcon, EllipsisIcon, LockIcon, PinIcon, SearchIcon, ShieldCheckIcon, ThreadIcon, UsersIcon } from "../icons/index";
+import { ChevronLeftIcon, ForumIcon, HashIcon, LibraryIcon, EllipsisIcon, LockIcon, PinIcon, SearchIcon, ShieldCheckIcon, ThreadIcon, UsersIcon } from "../icons/index";
 import { play } from "../sounds";
 import { PeerStatus } from "../Status";
 import { PlaceBell, type Target } from "../PlaceMenu";
@@ -41,9 +43,13 @@ import { PostStateBar } from "../log/PostStateBar";
 import { ForumTags, TagChips } from "../log/PostTags";
 import { tagsShown } from "../shared/tags";
 import { Composer, type ComposerHandle, type Written } from "../log/Composer";
+import { pollWords, type MadePoll } from "../log/MakePoll";
 import { deliver, forget, ownOf, useOwn, useOwnFiles, type Adding, type Own } from "../log/own";
 import { failureOf, type RowActions } from "../log/MessageRow";
 import { Posts } from "../log/Posts";
+import { ItemView } from "../library/ItemView";
+import { Library } from "../library/Library";
+import { holdsVersion, itemsOf } from "../shared/library";
 import { pinnedPosts } from "../log/postList";
 import { setForumSort, useForumSort } from "../forumSort";
 import { LoneMessage, Messages, ownWords, webhookName, type Common, type Entry, type Fetching, type MessagesHandle, type ThreadNotes } from "../log/Messages";
@@ -140,7 +146,7 @@ export function Conversation({
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
   webhooks?: Webhook[];
-  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "threadSpan" | "notice" | "connection">;
+  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "threadSpan" | "publishing" | "notice" | "connection" | "unopened">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -238,11 +244,12 @@ export function Conversation({
   const root = found ?? (rootId === null ? null : stood.current);
   const threadGone = rootId !== null && !found && community!.gone;
   const forum = channel.forum && !root;
+  const isLibrary = !!channel.library;
   const threaded = !!community;
-  const posts = forum ? (screen.spans[channel.id]?.posts ?? null) : null;
+  const posts = forum || (isLibrary && !root) ? (screen.spans[channel.id]?.posts ?? null) : null;
   const { threadSpan } = screen;
   const inSpan = root && threadSpan?.channel === channel.id && threadSpan.root === numberOf(root) ? threadSpan : null;
-  const span = root ? inSpan : forum ? null : (screen.spans[channel.id] ?? null);
+  const span = root ? inSpan : forum || isLibrary ? null : (screen.spans[channel.id] ?? null);
   const messages = useMemo(() => listing.listed(shownAll, root, threaded, span), [listing, shownAll, root, threaded, span]);
 
   const bell: Target | null = conversation
@@ -256,6 +263,7 @@ export function Conversation({
           channel: channel.id,
           root: numberOf(root),
           follows: root.sender === me || folding.wroteIn(root),
+          library: isLibrary,
         }
       : community
         ? { kind: "channel", where, channel: channel.id, name: channel.name, community: communityName ?? "the community" }
@@ -318,7 +326,7 @@ export function Conversation({
     };
   }, [inThread, messages, inSpan?.given, root?.id]);
   // Written, and not going out until a notice below is answered.
-  const waitsHere = !!channel.opened || !!channel.ownerAway;
+  const waitsHere = !!channel.opened || !!channel.ownerAway || !!channel.signedAsks;
   const unanswered = !!channel.awaitsServer;
   const entries = useMemo<Entry[]>(() => {
     const quoted = (id: number | undefined) => (id === undefined ? undefined : byId(shownAll, id, shownId));
@@ -371,6 +379,20 @@ export function Conversation({
   const writes = channel.canSend && !readOnly && !held && (rootId === null || !!found?.hash);
   const maySend = writes && !shut;
   const mayAttach = maySend && channel.canAttach;
+  // -- A library ------------------------------------------------------------------
+
+  const items = useMemo(() => {
+    if (!isLibrary) return [];
+    const publishes = (who: string) => channel.publishers?.includes(who) ?? false;
+    // An item's page shows it even with no version.
+    return itemsOf(shownAll, root?.sender ?? me ?? "", publishes).filter((i) => !blocked.has(i.by));
+  }, [isLibrary, shownAll, root?.sender, me, channel.publishers, blocked]);
+  const item = root && isLibrary ? items.find((i) => i.root === numberOf(root)) : undefined;
+  /// Reports an item or a version as it shows now, as a message in a chat is.
+  const reportItem = (id: number, what: string) => {
+    const s = shownAll.find((s) => numberOf(s.message) === id);
+    if (s) reportMessage(s.current, label(members.get(s.message.sender)), what);
+  };
   const ready = screen.ready.includes(channel.id);
   const awaits = screen.awaits[channel.id];
   const settingUp = typeof awaits === "object"
@@ -474,7 +496,8 @@ export function Conversation({
     // One folded away since its post was closed shows.
     if (later.hidden > 0 && !later.listed.some((m) => m.message.id === id)) setUnfolded(postKey);
     // What a thread lists as it opens isn't settled yet.
-    if ((!root || inSpan) && messages.some((m) => m.message.id === id)) {
+    // A library's list shows items, not messages: a match opens its item.
+    if ((!root || inSpan) && !(isLibrary && !root) && messages.some((m) => m.message.id === id)) {
       setFocused(id);
       list.current?.reveal(id, "middle");
       return;
@@ -495,7 +518,7 @@ export function Conversation({
     of
       .then(async (thread) => {
         if (thread !== null) community!.onThread(thread, id);
-        else if (!forum && (await client.request<boolean>({ op: "showFrom", ...place, id }))) awaited();
+        else if (!forum && !isLibrary && (await client.request<boolean>({ op: "showFrom", ...place, id }))) awaited();
         else lost();
       })
       .catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -507,7 +530,8 @@ export function Conversation({
   }, [messages, focused]);
   const asked = useRef<Focus | null>(null);
   useEffect(() => {
-    if (!focus || asked.current === focus || (messages.length === 0 && !forum)) return;
+    // An item's page brings a match into view itself.
+    if (!focus || asked.current === focus || (messages.length === 0 && !forum && !isLibrary) || (isLibrary && rootId !== null)) return;
     asked.current = focus;
     goTo(focus.id);
   }, [focus, messages]);
@@ -532,7 +556,7 @@ export function Conversation({
   useLayoutEffect(() => {
     if (opened.current || messages.length === 0) return;
     opened.current = true;
-    if (forum) return;
+    if (forum || isLibrary) return;
     let left = unreadAtOpen;
     for (let i = pages.length - 1; i >= 0 && left > 0; i--) {
       if (!others(pages[i])) continue;
@@ -583,6 +607,12 @@ export function Conversation({
 
   // -- Writing --------------------------------------------------------------------------------
 
+  /// A poll goes as a message of its own, and leaves what is in the field.
+  function sendPoll({ question, options, several, lasts }: MadePoll) {
+    const endsAt = lasts ? Math.floor(Date.now() / 1000 + (screen.view?.serverAhead ?? 0)) + lasts : null;
+    send({ text: question, title: "", tags: [], files: [], clean: true, adding: [], emoji: [], previews: [], replyTo: null, poll: { options, several, endsAt } });
+  }
+
   function send(w: Written) {
     play("messageOut");
     const key = crypto.randomUUID();
@@ -602,6 +632,7 @@ export function Conversation({
         at: Math.floor(Date.now() / 1000),
         files: w.files.map((f) => ({ name: f.name, type: f.type, size: f.size, ...(f.room ? { room: f.room } : {}) })),
         ...(replyTo ? { replyTo: replyTo.id } : {}),
+        ...(w.poll ? { poll: w.poll } : {}),
         emoji: w.emoji,
         previews: w.previews,
         failed: false,
@@ -617,6 +648,7 @@ export function Conversation({
         ...(w.title ? { title: w.title } : {}),
         ...(w.tags.length ? { tags: w.tags } : {}),
         ...(replyTo ? { replyTo } : {}),
+        ...(w.poll ? { poll: w.poll } : {}),
         ...(w.emoji.length ? { emoji: w.emoji } : {}),
         ...(w.previews.length ? { previews: w.previews } : {}),
       },
@@ -627,17 +659,25 @@ export function Conversation({
   /// Puts a message back in the field it was written in, with those of its
   /// files that are here still.
   function backInField(p: PendingMessage, back: TakenBack & { adding?: Adding[] }) {
+    // A poll goes back to its dialog, where that field is shown.
+    if (p.poll && composer.current && (p.thread ?? null) === rootId) {
+      const { options, several, endsAt } = p.poll;
+      return composer.current.poll({ question: p.text, options, several, lasts: endsAt === null ? 0 : endsAt - p.at });
+    }
     const to = all.find((m) => m.id === p.replyTo);
     const words: Draft = {
-      text: p.text,
+      // Elsewhere its options stay as lines under the question.
+      text: p.poll ? pollWords(p.text, p.poll.options) : p.text,
       ...(p.title ? { title: p.title } : {}),
       ...(p.tags ? { tags: p.tags } : {}),
       ...(to ? { replyTo: answered(to) } : {}),
       ...(back.files.length < p.files.length ? { files: p.files.length } : {}),
     };
-    if (composer.current) return composer.current.write(words, back);
-    // The person went to another channel meanwhile.
-    const at = draftKey(where, channel.id, rootId);
+    // One written in a thread goes back to that thread's field.
+    const thread = p.thread ?? null;
+    if (composer.current && thread === rootId) return composer.current.write(words, back);
+    // The person went to another channel meanwhile, or it is another field's.
+    const at = draftKey(where, channel.id, thread);
     const { draft, lost } = backTo(keptDraft(at), words);
     keepDraft(at, draft);
     if (lost) say(ANSWERS_ANOTHER);
@@ -659,6 +699,17 @@ export function Conversation({
         remove,
         ...(m.message.thread ? { thread: m.message.thread } : {}),
       }),
+    );
+  }
+
+  function vote(m: Shown, choices: number[]): Promise<boolean> {
+    const { id, ref, thread: its } = m.message;
+    if (!ref) return Promise.resolve(false);
+    const sent = client.request({ op: "vote", ...place, target: id, targetRef: ref, choices, ...(its ? { thread: its } : {}) });
+    orSay(sent);
+    return sent.then(
+      () => true,
+      () => false,
     );
   }
 
@@ -697,7 +748,7 @@ export function Conversation({
   }
 
   function editLast(): boolean {
-    const mine = messages.findLast((m) => m.message.sender === me && ownWords(m.message) && m.text && m.message.ref && !m.message.call);
+    const mine = messages.findLast((m) => m.message.sender === me && ownWords(m.message) && m.text && m.message.ref && !m.message.call && !m.message.poll);
     if (!mine) return false;
     setEditing(rowKey(mine.message));
     list.current?.reveal(mine.message.id, "least");
@@ -709,6 +760,7 @@ export function Conversation({
   const latest = useRef<RowActions>(null!);
   latest.current = {
     react,
+    vote,
     reply: (m) => composer.current?.reply(m),
     openThread: (id) => {
       setShowPins(false);
@@ -748,14 +800,16 @@ export function Conversation({
       } else if (mine) hand(mine);
       else orSay(client.request({ op: "sendAgain", key, conversation }));
     },
+    // Shown at once each time: of several taken back, the next adds to what
+    // the field holds by then.
     takeBack: (key) => {
       const row = pending.find((p) => p.key === key);
       if (!row) return;
       const mine = ownOf(key);
       if (mine?.pending.waits) {
         forget(key);
-        backInField(row, { files: mine.request.files ?? [], adding: mine.adding });
-      } else orSay(client.request<TakenBack>({ op: "takeBack", key, clean: composer.current?.cleans() ?? true, conversation }).then((back) => backInField(row, back)));
+        flushSync(() => backInField(row, { files: mine.request.files ?? [], adding: mine.adding }));
+      } else orSay(client.request<TakenBack>({ op: "takeBack", key, clean: composer.current?.cleans() ?? true, conversation }).then((back) => flushSync(() => backInField(row, back))));
     },
     asIs: (key, files) => orSay(client.request({ op: "sendAsIs", key, files })),
     discard: (key) => {
@@ -767,13 +821,16 @@ export function Conversation({
   };
   const actions = useMemo(() => {
     const call = (name: keyof RowActions) => (...args: unknown[]) =>
-      (latest.current[name] as (...a: unknown[]) => void)(...args);
+      (latest.current[name] as (...a: unknown[]) => unknown)(...args);
     return Object.fromEntries(Object.keys(latest.current).map((n) => [n, call(n as keyof RowActions)])) as unknown as RowActions;
   }, []);
   const mayThread = threaded && !root && !readOnly;
   const people = !!onPerson;
   const canDelete = channel.canManageMessages;
   const stillThere = canDelete && !conversation ? screen.view?.stillThere : undefined;
+  const serverAhead = screen.view?.serverAhead ?? 0;
+  // A list that stops short of the newest may lack a poll's votes.
+  const partialBelow = inThread && (lacks.more || lacks.breaks.length > 0) ? Infinity : (span?.gap?.before ?? 0);
   const common = useMemo<Common>(
     () => ({
       members,
@@ -793,15 +850,17 @@ export function Conversation({
       pinned: threaded ? pinnedIds : undefined,
       counts,
       blocked,
+      ahead: serverAhead,
+      partialBelow,
       actions,
     }),
-    [blocked, members, roleById, webhooks, where, me, online, maySend, canDelete, stillThere, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
+    [serverAhead, partialBelow, blocked, members, roleById, webhooks, where, me, online, maySend, canDelete, stillThere, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
   );
 
   // A file dragged anywhere over the window can be dropped here.
   const [dragging, setDragging] = useState(false);
   useEffect(() => {
-    if (!mayAttach) return;
+    if (!mayAttach || isLibrary) return;
     let timer = 0;
     const none = (e: globalThis.DragEvent) => !e.dataTransfer?.types.includes("Files") || !!document.querySelector("dialog[open]");
     const over = (e: globalThis.DragEvent) => {
@@ -826,9 +885,18 @@ export function Conversation({
       removeEventListener("dragover", over);
       removeEventListener("drop", drop);
     };
-  }, [mayAttach]);
+  }, [mayAttach, isLibrary]);
 
   const here = title ?? (isUnread(channel.name) ? "this channel" : `#${channel.name}`);
+  const libraryPlace = {
+    client,
+    channel: channel.id,
+    me: me ?? "",
+    online,
+    ready,
+    running: (screen.publishing ?? []).filter((p) => p.channel === channel.id),
+    nameOf: (id: string) => label(members.get(id)),
+  };
   const pinCommon = { ...common, maySend: false, canDelete: false, stillThere: undefined, takesBack: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined, blocked: undefined };
 
   const lock = (
@@ -873,7 +941,7 @@ export function Conversation({
                 <h1>
                   {!title && (
                     <span className="sigil" aria-hidden="true">
-                      {channel.forum ? <ForumIcon size={20} /> : <HashIcon size={20} />}
+                      {isLibrary ? <LibraryIcon size={20} /> : channel.forum ? <ForumIcon size={20} /> : <HashIcon size={20} />}
                     </span>
                   )}
                   <span className="channel-name">
@@ -895,7 +963,7 @@ export function Conversation({
           )}
         </div>
         <div className="channel-tools">
-          {community && !root && (
+          {community && !root && !isLibrary && (
             <button
               type="button"
               className="icon-button"
@@ -943,7 +1011,30 @@ export function Conversation({
         </div>
       </header>
       {banners}
-      {forum && community ? (
+      {isLibrary && community ? (
+        !root ? (
+          <Library place={libraryPlace} name={title ?? channel.name} items={items} span={posts} mayPublish={mayAttach} moderates={canDelete} onOpen={community.onThread} />
+        ) : threadGone || !item ? (
+          <p className="empty">{threadGone || root.deleted ? THREAD_GONE : THREAD_OPENS}</p>
+        ) : (
+          <ItemView
+            key={item.root}
+            place={libraryPlace}
+            where={where}
+            item={item}
+            mayPublish={mayAttach}
+            moderates={canDelete}
+            loading={!ready || !inSpan || inSpan.asking === "asking" || (!online && item.versions.length === 0)}
+            more={lacks.older || lacks.more}
+            unseen={lacks.breaks.length > 0 || holdsVersion(all, item.root)}
+            focus={focus?.id}
+            first={!items.some((i) => i.versions.some((v) => v.by === me))}
+            onMore={() => ask(lacks.older ? "earlier" : "later", { from: 0, to: 0 })}
+            onDelete={() => orSay(root.sender === me ? takeBack(client, root, where, false) : deleteMessage(root, label(members.get(root.sender))))}
+            onReport={reportAs === undefined ? undefined : reportItem}
+          />
+        )
+      ) : forum && community ? (
         <Posts
           key={posts?.sort ?? "activity"}
           forum={channelKey}
@@ -1038,6 +1129,9 @@ export function Conversation({
       {!channel.opened && !readOnly && (
         <OwnerAwayNotice client={client} conversation={conversation} channel={channel} community={screen.view?.community ?? null} />
       )}
+      {community && !conversation && (
+        <SignedSending client={client} channel={channel} view={screen.view} unopened={rootId === null ? screen.unopened?.[channel.id] : undefined} onKeep={(keys) => keys.forEach(actions.takeBack)} />
+      )}
       <Told notice={screen.notice} />
       {messages.length + pending.length > 0 && (ready ? screen.lacking.includes(channel.id) : channel.id in screen.awaits) && (
         <p className="timer-line muted" role="status">
@@ -1059,7 +1153,7 @@ export function Conversation({
           onSet={(closed, solved) => orSay(client.request({ op: "setPostState", channel: channel.id, post: numberOf(root), closed, solved }))}
         />
       )}
-      {!shut && <MentionOptions value={options}>
+      {!shut && !isLibrary && <MentionOptions value={options}>
         <Part what="the message field">
           <Composer
             ref={composer}
@@ -1108,6 +1202,7 @@ export function Conversation({
             label={root ? "Reply in thread" : forum ? "New post" : `Message ${here}`}
             nameOf={(m) => webhookName(m, webhooks) ?? label(members.get(m.sender))}
             onSend={send}
+            onPoll={forum && rootId === null ? undefined : sendPoll}
             onCommand={(c, args) => {
               list.current?.toEnd();
               play("messageOut");
@@ -1175,7 +1270,7 @@ export function Conversation({
       {heldBack === "approval" && !channel.canSend && (
         <p className="slowmode muted">You can read now, and write once a moderator approves you. They can see that you're waiting.</p>
       )}
-      {maySend && channel.slowmode > 0 && (
+      {maySend && !isLibrary && channel.slowmode > 0 && (
         <p className="slowmode muted" role="status">
           {ahead
             ? "Slow mode: your next message goes once those before it have gone."

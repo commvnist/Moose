@@ -67,6 +67,80 @@ pub enum Library {
     Edit(State),
 }
 
+/// What a report shows a moderator of a library's message, as its author
+/// signed it: nothing that fetches or opens a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReportedNote {
+    Item(pb::LibraryKind),
+    Version {
+        /// The root of its item's thread.
+        item: u64,
+        /// A document's version, from 1; 0 for a release.
+        number: u32,
+        files: Vec<ReportedFile>,
+        /// Its files are listed in a file of their own, which the report
+        /// doesn't open.
+        listed: bool,
+        /// Set in a version sent again that was withdrawn by then.
+        state: State,
+    },
+    /// An edit of one of them, which says its words now and names no files:
+    /// what it says of a version, or `None` for an item.
+    Edit(Option<State>),
+}
+
+/// A file as a report names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedFile {
+    pub name: String,
+    pub size: u64,
+    pub sha256: Vec<u8>,
+}
+
+/// What a report shows of `t`: an item or a version where it may stand,
+/// read within the same bounds as on the library's pages.
+pub(crate) fn reported(t: &pb::Text) -> Option<ReportedNote> {
+    match of_text(t).filter(|said| said.stands(t.thread != 0))? {
+        Library::Item(kind) => Some(ReportedNote::Item(kind)),
+        Library::Version {
+            number,
+            files,
+            state,
+            ..
+        } => Some(ReportedNote::Version {
+            item: t.thread,
+            state,
+            number,
+            listed: files.list.is_some() || files.unopened,
+            files: files
+                .files
+                .into_iter()
+                .filter_map(|f| {
+                    let a = f.file?;
+                    Some(ReportedFile {
+                        name: a.name,
+                        size: a.size,
+                        sha256: f.sha256,
+                    })
+                })
+                .collect(),
+        }),
+        _ => None,
+    }
+}
+
+/// What a report shows of the edit `e`; `None` for a deletion, or one that
+/// names no message.
+pub(crate) fn reported_edit(e: &pb::Edit) -> Option<ReportedNote> {
+    if e.deleted || e.target == 0 || e.target_ref.len() != 16 {
+        return None;
+    }
+    let of_version = e.library.as_ref();
+    Some(ReportedNote::Edit(
+        of_version.map(|l| state(l.pre_release, l.withdrawn, &l.reason)),
+    ))
+}
+
 impl Library {
     /// Whether it may stand where it was sent: an item at the top, versions
     /// and additions in its thread.
@@ -312,6 +386,106 @@ mod tests {
         let long = shown(&list(MAX_LIST as u64 + 1));
         assert!(long.unopened && long.list.is_none());
         assert!(check(&list(MAX_LIST as u64 + 1)).is_err());
+    }
+
+    #[test]
+    fn a_report_shows_a_versions_files_without_what_opens_them() {
+        let mut short = file("short");
+        short.sha256.pop();
+        let long = file(&"n".repeat(MAX_NAME + 1));
+        let mut t = inline(vec![file("a"), short, long, file("A"), file("b")]);
+        t.thread = 7;
+        t.library_version.as_mut().unwrap().number = 2;
+        let said = |name: &str| ReportedFile {
+            name: name.into(),
+            size: 5,
+            sha256: vec![4; 32],
+        };
+        assert_eq!(
+            reported(&t),
+            Some(ReportedNote::Version {
+                item: 7,
+                number: 2,
+                files: vec![said("a"), said("b")],
+                listed: false,
+                state: State::default(),
+            })
+        );
+        // No more than an app shows of any version.
+        t = inline((0..=MAX_FILES).map(|i| file(&i.to_string())).collect());
+        t.thread = 7;
+        assert!(matches!(
+            reported(&t),
+            Some(ReportedNote::Version { files, .. }) if files.len() == MAX_FILES
+        ));
+        // A list of its own is said to be there, and no more.
+        let mut listed = version(pb::LibraryFiles {
+            files: Vec::new(),
+            list: file("list").file,
+        });
+        listed.thread = 7;
+        assert!(matches!(
+            reported(&listed),
+            Some(ReportedNote::Version { files, listed: true, .. }) if files.is_empty()
+        ));
+        // A version outside a thread shows nowhere, so not in a report either.
+        listed.thread = 0;
+        assert_eq!(reported(&listed), None);
+    }
+
+    #[test]
+    fn a_report_shows_an_item_as_the_kind_it_is() {
+        let mut t = pb::Text {
+            library_item: Some(pb::LibraryItem {
+                kind: pb::LibraryKind::Document as i32,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            reported(&t),
+            Some(ReportedNote::Item(pb::LibraryKind::Document))
+        );
+        t.thread = 7;
+        assert_eq!(reported(&t), None);
+        assert_eq!(reported(&pb::Text::default()), None);
+    }
+
+    #[test]
+    fn a_report_of_an_edit_says_whether_it_is_of_an_item_or_a_version() {
+        let mut e = pb::Edit {
+            target: 7,
+            target_ref: vec![1; 16],
+            title: "Kit".into(),
+            ..Default::default()
+        };
+        assert_eq!(reported_edit(&e), Some(ReportedNote::Edit(None)));
+        e.library = Some(pb::LibraryEdit {
+            pre_release: true,
+            withdrawn: true,
+            reason: "r".repeat(MAX_REASON + 1),
+        });
+        let state = State {
+            pre_release: true,
+            withdrawn: Some("r".repeat(MAX_REASON)),
+        };
+        assert_eq!(reported_edit(&e), Some(ReportedNote::Edit(Some(state))));
+        // One that names no message, and a deletion, are shown as any edit.
+        for bad in [
+            pb::Edit {
+                target: 0,
+                ..e.clone()
+            },
+            pb::Edit {
+                target_ref: vec![1; 15],
+                ..e.clone()
+            },
+            pb::Edit {
+                deleted: true,
+                ..e.clone()
+            },
+        ] {
+            assert_eq!(reported_edit(&bad), None);
+        }
     }
 
     #[test]

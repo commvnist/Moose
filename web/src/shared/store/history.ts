@@ -63,7 +63,7 @@ const SHUT_AGAIN_MS = 1_000;
 
 /// Whether `edit` gives `target` the text it shows (web/src/shared/rich.ts
 /// `editsMessage`), newer than any edit it already shows.
-type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "was" | "targetRef" | "edit" | "reaction" | "postState" | "deleted" | "shown">;
+type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "was" | "targetRef" | "edit" | "reaction" | "vote" | "postState" | "poll" | "deleted" | "shown">;
 export function edits(edit: Editing, target: Editing): boolean {
   return changes(target) === undefined && !target.deleted && editsMessage(edit, target) && (target.shown?.by ?? 0) <= edit.id;
 }

@@ -6,7 +6,7 @@ import { client } from "../session";
 import { ask } from "../ui/ask";
 import { Centered, Logo } from "../ui/Card";
 import { Told, orSay } from "../ui/Notice";
-import { ForumIcon, HashIcon } from "../icons/index";
+import { ForumIcon, HashIcon, LibraryIcon } from "../icons/index";
 import { MutedMark, placeRow } from "../PlaceMenu";
 import { serverName } from "../shared/links";
 import type { Channel, Screen, ServerTab } from "../shared/protocol";
@@ -36,6 +36,7 @@ export const TextChannel = memo(function TextChannel({
   id,
   name,
   forum,
+  library = false,
   host,
   community,
   active,
@@ -48,6 +49,7 @@ export const TextChannel = memo(function TextChannel({
   id: number;
   name: string;
   forum: boolean;
+  library?: boolean;
   host: string;
   /// The community's name.
   community: string;
@@ -67,12 +69,13 @@ export const TextChannel = memo(function TextChannel({
       aria-current={active ? "page" : undefined}
     >
       <span className="sigil" aria-hidden="true">
-        {forum ? <ForumIcon size={16} /> : <HashIcon size={16} />}
+        {library ? <LibraryIcon size={16} /> : forum ? <ForumIcon size={16} /> : <HashIcon size={16} />}
       </span>
       <span className="channel-name">
         <NameHere name={name} />
       </span>
       {forum && <span className="visually-hidden"> (forum)</span>}
+      {library && <span className="visually-hidden"> (library)</span>}
       {says && (
         <>
           <span className="visually-hidden">{says}</span>

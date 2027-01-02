@@ -19,9 +19,17 @@ and Caddy (for HTTPS).
 - **One account, many servers.** Your account lives on a home server. Join
   communities on other servers from an invite link with the same account;
   your list of servers is saved and appears on every device you sign in on.
-- **Communities.** Text and voice channels, forum channels, categories
-  that group them, roles, per-channel permissions by role and member, and
-  a member list grouped by role that shows who is online.
+- **Communities.** Text and voice channels, forum and library channels,
+  categories that group them, roles, per-channel permissions by role and
+  member, and a member list grouped by role that shows who is online.
+- **Libraries.** A lasting place for releases and documents, with versions.
+  A release has a name, notes and up to 100 files, of up to 2,000 MB each;
+  a document gets a new number with each upload. Each file shows its SHA-256.
+  The server's owner can change both limits.
+- **Forums.** Posts can be tagged, pinned, closed and marked solved, sorted
+  by latest activity or newest, and their titles changed.
+- **Polls.** A question with up to 10 options, in any channel or
+  conversation; everyone there sees who voted for what.
 - **Messages.** Replies, reactions and edits; formatting (bold, italic,
   spoilers, code, quotes, lists); custom emoji; @mentions of members and
   roles; pinned messages and threads; link previews, if the sender turns them
@@ -37,8 +45,10 @@ and Caddy (for HTTPS).
   from everyone's devices; what someone kept elsewhere stays theirs.
 - **Moderation.** Invite links with an optional expiry and use limit, kick,
   ban, timeout, deleting others' messages, and an audit log. Automod rules
-  and slow mode, verification levels for new members, and reports to
-  moderators, all without the server reading messages.
+  and slow mode, verification levels for new members, reports to
+  moderators, limits on how much one member sends in an hour, and signed
+  sending for a channel that is misused, all without the server reading
+  messages.
 - **Bots and webhooks.** Bots are members with keys of their own, so they
   read and post encrypted messages only in the channels they are granted;
   other services post into a channel by webhook, and a member's app or a
@@ -63,8 +73,9 @@ and Caddy (for HTTPS).
   limit); images show in the message. For photos, videos and recordings a box,
   ticked unless you untick it, removes hidden data such as the place and time;
   a file it can't be removed from can go as it is without unticking the box for
-  the others. Songs (MP3, FLAC) keep their title, artist, album, track number
-  and cover.
+  the others. Large files are uploaded piece by piece and saved straight to
+  the disk. Files in a library are published as they are. Songs (MP3, FLAC)
+  keep their title, artist, album, track number and cover.
 - **Sign-up in one step.** A new user opens an invite link, types a display
   name and chooses a password, or a passkey instead where the browser
   supports one. A server's owner can also let anyone sign up without an
@@ -441,8 +452,17 @@ machines they can run at once.
   app closed are on, a community's server is also told which channels a
   device chose a level for or muted, and which threads it follows or turned
   off by choice. Of threads followed only because you wrote in them it is told
-  nothing, but in a library, where it knows who publishes. Turned off, nothing
+  nothing, but in a library, where it knows who publishes: there it is also
+  told the items you made or wrote in. Turned off, nothing
   of it is sent, and the server forgets what it had. LiveKit sees who is in which call.
+- **Libraries, forums and polls.** Everything people write in them is sealed:
+  names, notes, reasons, tags, options and hashes, as the files are. The
+  server of a library learns who publishes there and when, which files form
+  one release, how many they are and their sizes sealed, and keeps that as
+  long as the files. It learns which messages change how a post or item is
+  listed (a new version, a new title or tags, a post closed or solved), not
+  what they change. A poll and each vote are sealed messages: to the server a
+  vote looks like a reaction. Servers that keep copies learn the same.
 - **When you speak in a call.** Neither the call server nor anyone watching
   the network can tell from your voice's packets when you speak, how loudly
   or what: your app sends as many of one size in silence as in speech, and
@@ -456,7 +476,8 @@ machines they can run at once.
   and messages that mention someone. The server does learn which members
   and roles a message names, so that it can notify them, and how large
   its files are, roughly. It is told the sender in a channel with slow
-  mode, of what is published to a library, files included, of a pin, of a
+  mode, of everything written in a library and every file published there
+  (kept with each), of a pin, of a
   webhook's message that an app passes on, when an app
   asks for a channel's keys or a part of the member list's log or passes them
   on (which it keeps no record of), and where it gives the app no way to
@@ -467,12 +488,14 @@ machines they can run at once.
   A moderator can also have one channel's texts sent signed in for 1, 8 or 24
   hours, when somebody misuses it: the server then sees who writes there for
   that time, not what, and nothing written before. The app sends a text signed
-  in also when it is over its limit or the server gives it no other way. Of
-  such a text, sent with signed sending on or not, the server keeps who sent
-  it for 7 days and then forgets it, and copies on other servers never get it.
-  Channels with slow mode and libraries keep it as before. Whoever runs the
-  server can have noted it meanwhile, and what time and network address tell
-  stays as above.
+  in also when it is over its hourly limit or the server gives it no other
+  way. Of every ordinary text a member's app sends signed in, also one over
+  the limit, and with signed sending on or not, the server keeps who sent it
+  for 7 days and then forgets it. Copies on other servers never get it;
+  backups made in those days hold it. Texts in channels with slow mode and in
+  libraries, pin lists, and what bots and webhooks post keep their sender as
+  before. Whoever runs the server can have noted it meanwhile, and what time
+  and network address tell stays as above.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't

@@ -654,6 +654,7 @@ impl Names {
         let shows = match &text.content.kind {
             Some(Kind::Text(_)) => true,
             Some(Kind::Reaction(r)) => !r.remove,
+            Some(Kind::PollVote(v)) => !v.choices.is_empty(),
             _ => false,
         };
         if by_itself || !shows || offline == Some(false) {

@@ -652,8 +652,8 @@ export function NotificationSettings({ client }: { client: Client }) {
       )}
       {!blocked && <NotifyWay client={client} />}
       <p className="fine">
-        To notify you while the app is closed, this server is told which channels and threads you chose. It isn't told which
-        threads you write in: to hear of replies there with the app closed, turn that on in the thread's own notifications.
+        To notify you while the app is closed, this server is told which channels and threads you chose. Outside libraries it isn't
+        told which threads you write in: to hear of replies there with the app closed, turn that on in the thread's own notifications.
       </p>
       {notify?.on && notify.push?.on && notify.refused.length > 0 && (
         <p className="fine">No pushes come from {notify.refused.join(", ")}: the server refused this device's push setting.</p>

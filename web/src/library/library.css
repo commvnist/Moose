@@ -1,0 +1,102 @@
+/* A library's list of items, and an item's page with its versions. */
+
+.library {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-16);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+  overflow-wrap: anywhere;
+}
+
+.library > * {
+  flex: none;
+}
+
+.library ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.library-tools,
+.library-buttons,
+.library-drop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.library-item {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-8);
+  text-align: start;
+}
+
+.library-versions > li,
+.library-underway {
+  border: 1px solid var(--line);
+  border-radius: var(--corner-8);
+  padding: var(--space-12);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.library h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.library-files > li,
+.library-chosen > li,
+.library-progress > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.library-files .library-name,
+.library-chosen > li > span:first-child {
+  flex: 1;
+  min-width: 10rem;
+  overflow-wrap: anywhere;
+}
+
+.library-files details {
+  flex-basis: 100%;
+}
+
+.library-chosen,
+.library-progress {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A reported version's files, in the reports dialog. */
+.reported .library-files {
+  list-style: none;
+  padding: 0;
+  margin: var(--space-8) 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.report-hash {
+  flex-basis: 100%;
+}

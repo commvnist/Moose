@@ -13304,8 +13304,11 @@ test("moderators set automod and slow mode, members report a message, and modera
     await expect(rewriting).toHaveValue("bring yours");
     await rewriting.fill("bring your seeds");
     await rewriting.press("Enter");
+    // An edit says the title too, which the rule takes.
+    await expect(ben.getByText(/matches this server's rule "No swaps"/).first()).toBeVisible();
     await forum(ada).click();
-    await expect(posts(ada).getByText("bring your seeds")).toBeVisible({ timeout: 30_000 });
+    await expect(posts(ada).getByText("bring yours")).toBeVisible({ timeout: 30_000 });
+    await expect(posts(ada).getByText("bring your seeds")).toHaveCount(0);
     await ben.reload();
     await forum(ben).click({ timeout: 60_000 });
     await expect(posts(ben).getByText("Hidden post")).toBeVisible({ timeout: 30_000 });

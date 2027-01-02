@@ -454,7 +454,7 @@ export class Reading {
     return found.length > 0;
   }
 
-  private remember(messages: Pick<ChatMessage, "id" | "reaction" | "edit" | "postState" | "thread" | "serverTime" | "deleted">[]) {
+  private remember(messages: Pick<ChatMessage, "id" | "reaction" | "edit" | "vote" | "postState" | "thread" | "serverTime" | "deleted">[]) {
     for (const m of messages) {
       if (m.deleted) continue;
       const target = changes(m);

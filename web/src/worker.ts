@@ -81,6 +81,7 @@ import init, {
 } from "./wasm/moose_wasm.js";
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { paddedSize } from "./files";
+import { changeOf } from "./worker/changes";
 import { FilesGone, FilesService, TIDY_AFTER_MS, type Upload } from "./worker/files";
 import { personName, thingName, visible } from "./shared/clean";
 import { createPrivate, keepClosed } from "./shared/privateChannel";
@@ -145,6 +146,7 @@ import {
 import { forumAsks, ForumReading, type Answer as PostsAnswer } from "./forum";
 import { rich, setPostState } from "./worker/posts";
 import { Publishing } from "./worker/publishing";
+import { noteSigned, signed, signedOn } from "./worker/signed";
 import { ThreadReading, type ThreadAnswer } from "./thread";
 import { isRow, Reading } from "./shared/reading";
 import { deletionKey, disappeared, emptied } from "./shared/deletions";
@@ -709,7 +711,7 @@ class HandedAway extends Error {}
 
 /// What is refused while storing fails: it has no words to give back, and
 /// would seem done.
-const needsStoring = (request: Request) => request.op === "react" || request.op === "deleteMessage";
+const needsStoring = (request: Request) => request.op === "react" || request.op === "vote" || request.op === "deleteMessage";
 
 /// Takes back from the engines what was written here and couldn't be stored,
 /// for one entry the storage service gave up: it would be gone without a word
@@ -2657,7 +2659,7 @@ async function redeemTicket(where: string, event: { channel: number; via: string
 /// What a community's session tells of the community: none comes from a
 /// session that only signs in.
 const COMMUNITY_EVENTS = new Set([
-  "message",
+  "message", "unopened",
   "readAnew",
   "postsRead",
   "threadRead",
@@ -2674,7 +2676,7 @@ const COMMUNITY_EVENTS = new Set([
   "failed",
   "admissionRefused",
   "uploadReady",
-  "uploadRefused", "setOpened", "setRefused", "setsRead",
+  "uploadRefused", "setOpened", "setRefused", "setsRead", "headlinesRead",
   "memberKeysChanged",
   "statusesChanged",
 ]);
@@ -2702,6 +2704,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       // Only signing in here: the community is followed elsewhere.
       continue;
     }
+    changed = noteSigned(screen, event) || changed;
     switch (event.type) {
       case "moved":
         followCommunity(c, event.domain, event.space);
@@ -2901,7 +2904,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "uploadRefused":
         fileSvc.uploadAnswered(c.host, event);
         break;
-      case "setOpened": case "setRefused": case "setsRead": publishingSvc.heard(c.host, event); break;
+      case "setOpened": case "setRefused": case "setsRead": case "headlinesRead": publishingSvc.heard(c.host, event); break;
       case "message":
         {
           const kept = received(c.host, c, event);
@@ -4386,7 +4389,7 @@ function deletingTells(where: string, k: Emptying, channel: number, id: number):
   if (where.includes("/")) return false;
   const named = withEdits(k, channel, id);
   const m = named[0];
-  if (!m?.ref || named.every((x) => x.known)) return false;
+  if (!m?.ref || m.library || named.every((x) => x.known)) return false;
   return tellsServer.has(deletionKey(m.sender, m.ref)) || sessionIn(k)?.seals_deletions(channel) === false;
 }
 
@@ -6860,6 +6863,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     ...(u.replyTo !== null ? { replyTo: u.replyTo } : {}),
     ...(u.emoji.length ? { emoji: u.emoji } : {}),
     ...(u.previews.length ? { previews: u.previews } : {}),
+    ...(u.poll ? { poll: u.poll } : {}),
     failed: false,
   };
   const request: SendRequest = {
@@ -6874,6 +6878,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     ...(u.replyTo !== null && u.targetRef ? { replyTo: { id: u.replyTo, ref: u.targetRef } } : {}),
     ...(u.emoji.length ? { emoji: u.emoji } : {}),
     ...(u.previews.length ? { previews: u.previews } : {}),
+    ...(u.poll ? { poll: u.poll } : {}),
     sendId: u.sendId,
     disappearsAfter: u.disappearsAfter,
   };
@@ -7209,10 +7214,12 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
     targetRef: request.replyTo?.ref,
     emoji: request.emoji ?? [],
     previews: request.previews ?? [],
+    poll: request.poll,
     thread: request.thread ? { id: request.thread.id, hash: request.thread.hash } : null,
     title: request.title?.trim() ?? "",
     tags: request.tags,
     disappearsAfter: request.disappearsAfter,
+    sawSigned: request.sawSigned,
   };
   // Tried again, it stays as long as it was to at first.
   request.disappearsAfter ??= placeKnown(where)?.screen.view?.community?.messageTimer;
@@ -15821,6 +15828,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         ...(request.replyTo ? { replyTo: request.replyTo.id } : {}),
         ...(request.emoji?.length ? { emoji: request.emoji } : {}),
         ...(request.previews?.length ? { previews: request.previews } : {}),
+        ...(request.poll ? { poll: request.poll } : {}),
         failed: false,
       };
       // One refused before, which another tab may have had since. A new one
@@ -15830,6 +15838,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         throw new Problem("Another tab of the app has already sent or removed this message.", "ELSEWHERE");
       }
       const target = sessionOf(where);
+      request.sawSigned ??= signedOn(placeKnown(where)?.screen.view, request.channel);
       const others = target?.screen.pending.filter((p) => p.key !== request.key) ?? [];
       const foreign = (u: Upload) => u.where !== where || u.channel !== request.channel || u.root !== request.thread?.id;
       try {
@@ -15920,6 +15929,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     }
     case "react":
+    case "vote":
     case "edit": {
       const where = writtenAt(request);
       const target = sessionOf(where);
@@ -15929,26 +15939,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const old = request.op === "edit" && k ? withEdits(k, request.channel, request.target)[0] : undefined;
       if (old && old.sender !== k?.screen.view?.me) throw new Problem(EDIT_OLD_KEYS);
       if (old?.deleted || old?.deleting) throw new Problem("That message was deleted.");
-      const message =
-        request.op === "react"
-          ? {
-              kind: "reaction",
-              target: request.target,
-              targetRef: request.targetRef,
-              emoji: request.emoji,
-              custom: request.custom ?? null,
-              remove: request.remove,
-            }
-          : {
-              kind: "edit",
-              target: request.target,
-              targetRef: request.targetRef,
-              ...(request.title ? { title: request.title.trim() } : {}),
-              tags: request.tags,
-              text: request.text.trim(),
-              emoji: request.emoji ?? [],
-              previews: request.previews ?? [], library: request.library,
-            };
+      const message = changeOf(request);
       const thread = request.thread ? { id: request.thread.id, hash: request.thread.hash } : null;
       // It goes with its message, on every device and server.
       const its = k ? withEdits(k, request.channel, request.target)[0] : undefined;
@@ -15997,7 +15988,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       target.flush();
       return null;
     }
-    case "createItem": case "publishVersion": case "addFiles": case "editVersion": case "deleteVersion":
+    case "createItem": case "publishVersion": case "addFiles": case "editVersion": case "deleteVersion": case "editItem":
     case "loadItems": case "unfinished": case "dropUnfinished": case "versionFiles":
       return publishingSvc.asked(writtenAt(request), request);
     case "openThread": {
@@ -16149,8 +16140,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const place = placeOf(active, c);
       const [kept] = m || !place || !history ? [m] : await history.some(place, request.channel, [request.id]);
       if (!kept) return null;
-      const forum = c.screen.view?.community?.channels.find((x) => x.id === request.channel)?.forum;
-      return kept.thread?.id ?? (forum ? kept.id : null);
+      const its = c.screen.view?.community?.channels.find((x) => x.id === request.channel);
+      return kept.thread?.id ?? (its?.forum || its?.library ? kept.id : null);
     }
     case "showAt":
       return (await (await reading(request))?.jump({ rank: request.rank })) ?? null;
@@ -16623,6 +16614,15 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       flush(c);
       push();
       return c.screen.failures === failures;
+    }
+    case "answerSigned":
+    case "removeUnopened": {
+      const c = shown(on);
+      if (cantTake(c)) return null;
+      const done = signed(engineOf(c)!, c.screen, (key) => unsent.get(key)?.request.sendId, request);
+      flush(c);
+      push();
+      return done;
     }
     case "letBe": {
       const c = conns.get(request.host);

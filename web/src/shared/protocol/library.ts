@@ -13,6 +13,9 @@ export type LibraryRequest = { community?: string; channel: number } & (
   | { op: "publishVersion"; item: number; name: string; number: number; notes: string; preRelease: boolean; madeFrom: string | null; files: File[]; goOn?: string }
   /// Adds files to the version `version` (its message id).
   | { op: "addFiles"; item: number; version: number; files: File[]; goOn?: string }
+  /// Gives item `item` (its root's id) another name and description; by its
+  /// maker alone, as with any message.
+  | { op: "editItem"; item: number; name: string; about: string }
   /// Says anew all an edit may change of a version.
   | { op: "editVersion"; item: number; version: number; name: string; notes: string; preRelease: boolean; withdrawn: string | null }
   | { op: "deleteVersion"; item: number; version: number }

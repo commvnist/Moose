@@ -681,6 +681,75 @@ div.replied {
   font-weight: var(--strong);
 }
 
+.poll {
+  max-width: 26rem;
+  margin-top: var(--space-4);
+}
+
+.poll p {
+  margin: var(--space-4) 0;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
+.poll ul {
+  display: grid;
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.poll-option {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-4) var(--space-8);
+  width: 100%;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.poll-option > span:first-child {
+  min-width: 0;
+}
+
+.poll-option[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--chosen);
+}
+
+.poll-bar {
+  flex-basis: 100%;
+  height: var(--space-4);
+  border-radius: var(--corner-full);
+  background: var(--line);
+}
+
+.poll-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+
+.poll-voters {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.poll-field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.poll-field > input {
+  flex: 1;
+  min-width: 0;
+}
+
 .link-preview {
   display: flex;
   gap: var(--space-8);
@@ -865,6 +934,12 @@ div.replied {
   justify-content: flex-end;
   gap: var(--space-8);
   padding: var(--space-4) var(--space-16) 0;
+}
+
+.posts-sort > label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
 }
 
 /* Never so high that the list below is lost, however many are pinned. */
@@ -1257,9 +1332,17 @@ div.replied {
   }
 }
 
-/* Its buttons, which grow with a finger, leave it no 9 letters beside them. */
-@container conversation (max-width: 20rem) {
+/* Side by side, its buttons leave room for a few letters more. */
+@container conversation (max-width: 24rem) {
   .composer {
+    gap: 0;
+  }
+}
+
+/* Its buttons, which grow with a finger, leave it no 9 letters beside them. */
+@container conversation (max-width: 22.1rem) {
+  .composer {
+    gap: var(--space-4);
     flex-wrap: wrap;
     justify-content: flex-end;
     margin: var(--space-4);

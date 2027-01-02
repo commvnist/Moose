@@ -23,6 +23,8 @@ export const OWN_EMOJI = "moose.emoji";
 export const EMOJI_TONE = "moose.emoji.tone";
 /// Which notices were put off, and until when.
 export const NOTICES = "moose.notices";
+/// The forums that are sorted by when their posts were sent.
+export const FORUM_SORT = "moose.forumSort";
 /// Since when this browser was to say that it deletes what isn't visited, and
 /// whether that was ever in sight.
 export const FORGETS_TOLD = "moose.forgetsTold";

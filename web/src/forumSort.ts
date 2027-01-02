@@ -2,9 +2,10 @@
 
 import { localSettings } from "./localSettings";
 import type { PostSort } from "./shared/protocol";
+import { FORUM_SORT } from "./shared/storageNames";
 
 /// The forums, by a name of their own, that are sorted by when posts were sent.
-const newest = localSettings<Record<string, true>>("moose.forumSort", (saved) =>
+const newest = localSettings<Record<string, true>>(FORUM_SORT, (saved) =>
   Object.fromEntries(Object.keys((saved as object | null) ?? {}).map((forum) => [forum, true as const])),
 );
 

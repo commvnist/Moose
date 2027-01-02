@@ -29,7 +29,7 @@ export interface PublishingHost {
   /// Serves a request as one of the page's.
   ask(request: Request): Promise<unknown>;
   /// The reading of a channel's list (forum.ts), where there is one.
-  reading(where: string, channel: number): Pick<ForumReading, "count" | "up"> | null;
+  reading(where: string, channel: number): Pick<ForumReading, "count" | "up" | "headlinesRead"> | null;
   /// Shows message `id` with `library` from now on, and keeps it so.
   noted(where: string, channel: number, id: number, library: LibraryNote): void;
 }
@@ -71,6 +71,13 @@ export class Publishing {
       case "publishVersion":
       case "addFiles":
         return this.publish(where, request);
+      case "editItem": {
+        const root = this.item(where, channel, request.item);
+        if (!request.name.trim()) throw new Problem("Give it a name.");
+        // In the item's own thread, as an edit of a forum post's title goes.
+        const thread = { id: request.item, hash: root.hash! };
+        return this.host.ask({ op: "edit", community: where, channel, target: request.item, targetRef: root.ref!, thread, title: request.name, text: request.about });
+      }
       case "editVersion": {
         const m = this.version(where, channel, request.version);
         const { name: title, notes: text, preRelease, withdrawn } = request;
@@ -145,7 +152,10 @@ export class Publishing {
     return true;
   }
 
-  heard(where: string, event: Extract<EngineEvent, { type: "setOpened" | "setRefused" | "setsRead" }>) {
+  heard(where: string, event: Extract<EngineEvent, { type: "setOpened" | "setRefused" | "setsRead" | "headlinesRead" }>) {
+    // A list says it is loading until these came. A channel listed no longer
+    // has a reading of another kind.
+    if (event.type === "headlinesRead") return this.host.reading(where, event.channel)?.headlinesRead?.(event.roots);
     if (event.type === "setsRead") {
       const key = `${where}#${event.channel}`;
       for (const done of this.listing.get(key) ?? []) done(event.sets);
@@ -238,7 +248,7 @@ export class Publishing {
     if (files.length + already > most) throw new Problem(`A release holds up to ${most.toLocaleString("en")} files here.`);
     const size = view?.maxLibraryFile;
     const large = size ? files.find((f) => f.size > size) : undefined;
-    if (large) throw new Problem(`${large.name} is too large. Files can be up to ${Math.floor(size! / 1_000_000)} MB here.`);
+    if (large) throw new Problem(`${large.name} is too large. Files here can be up to ${Math.floor(size! / 1_000_000)} MB.`);
   }
 
   private publish(where: string, request: Publish): Promise<null> {

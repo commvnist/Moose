@@ -1,4 +1,4 @@
-//! Edits and reactions one person makes on several devices.
+//! Edits, reactions and votes one person makes on several devices.
 //!
 //! What a server took last stands. One that takes over may lack the newest,
 //! and no clock tells a device whether its own came after another's. So none
@@ -39,6 +39,9 @@ pub(crate) fn says_the_same(one: &pb::Content, other: &pb::Content) -> bool {
     match (&one.kind, &other.kind) {
         (Some(pb::content::Kind::Reaction(a)), Some(pb::content::Kind::Reaction(b))) => {
             (a.remove, &a.emoji) == (b.remove, &b.emoji)
+        }
+        (Some(pb::content::Kind::PollVote(a)), Some(pb::content::Kind::PollVote(b))) => {
+            a.choices == b.choices
         }
         _ => words(one).is_some_and(|said| words(other) == Some(said)),
     }

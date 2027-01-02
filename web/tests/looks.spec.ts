@@ -61,7 +61,7 @@ async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeo
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",
-      body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)}, invites: [] };
+      body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)}, invites: [], unfinished: [] };
         onmessage = ({ data: { id, request } }) => {
           postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
           if (request.op === "init") postMessage({ type: "screen", change: { set: ${JSON.stringify(screen)} } });
@@ -451,3 +451,60 @@ for (const hasTouch of [false, true])
       expect(await sweep(page)).toEqual([]);
     });
   });
+
+test("a library and an item's page keep within a narrow window, and say that a list can't be opened", async ({ page }) => {
+  const title = `${"An item with a long name ".repeat(3)}of a tool`;
+  const file = `${"a-very-long-file-name-".repeat(5)}.bin`;
+  const inItem = { thread: { id: 1, hash: "hash1" } };
+  const message = (id: number, more: object) => ({ id, channel: 1, sender: who(1), sentAt: id, serverTime: id, text: "", attachments: [], ref: `ref${id}`, hash: `hash${id}`, ...more });
+  const version = (id: number, more: object, said: object = {}) =>
+    message(id, { ...inItem, title: `${id}.0`, text: "What is new.", library: { version: { preRelease: false, withdrawn: null, number: 0, madeFrom: null, ...said }, ...more } });
+  const files = [{ name: file, size: 84_000_000, sha256: "ab".repeat(32) }];
+  await page.setViewportSize({ width: 360, height: 740 });
+  await open(page, {
+    view: view("Book club", [{ ...channel(1, "downloads"), library: true, publishers: [who(1)] }], [ada]),
+    messages: {
+      1: [
+        message(1, { title, text: "About it.", library: { item: "releases" } }),
+        version(2, { files }, { withdrawn: "crashes at start" }),
+        version(3, { list: true, unopened: true }, { preRelease: true }),
+        version(4, { files }),
+      ],
+    },
+    spans: { 1: { from: 0, before: 0, gap: null, posts: { until: null, total: 1, given: [[0, Number.MAX_SAFE_INTEGER]], asking: null, sort: "activity", headlined: true } } },
+  } as unknown as Partial<Screen>);
+
+  /// Nothing is wider than the window, and no button is out of it.
+  const fits = async (what: string) => {
+    const out = await page.locator(".library, dialog[open]").evaluateAll((boxes) =>
+      boxes.flatMap((box) => [
+        ...(box.scrollWidth > box.clientWidth ? [box.className] : []),
+        ...[...box.querySelectorAll("button")].filter((b) => b.getBoundingClientRect().right > innerWidth).map((b) => b.textContent),
+      ]),
+    );
+    expect(out, what).toEqual([]);
+  };
+  const list = page.getByRole("region", { name: "Library downloads" });
+  const back = page.getByRole("button", { name: "Channels" });
+  await expect(list.or(page.getByRole("button", { name: /^downloads \(library\)/ })).first()).toBeVisible();
+  if (!(await list.isVisible())) await page.getByRole("button", { name: /^downloads \(library\)/ }).click();
+  await expect(back).toBeVisible();
+  await expect(list.getByRole("button", { name: /latest 4\.0/ })).toBeVisible();
+  for (const size of SIZES) {
+    await textSize(page, size);
+    await fits(`the list, ${size}`);
+  }
+  await list.getByRole("button", { name: /latest 4\.0/ }).click();
+  const unopened = page.getByRole("listitem", { name: "3.0", exact: true });
+  await expect(unopened.getByText("This version's list of files couldn't be opened.")).toBeVisible();
+  await expect(unopened.getByRole("button", { name: "Try again" })).toBeVisible();
+  await expect(unopened.getByRole("button", { name: /^Download/ })).toHaveCount(0);
+  await expect(page.getByRole("listitem", { name: "2.0", exact: true })).toContainText("Withdrawn: crashes at start");
+  for (const size of SIZES) {
+    await textSize(page, size);
+    await fits(`the item, ${size}`);
+  }
+  await page.getByRole("button", { name: "New release" }).click();
+  await page.getByLabel("Files to publish").setInputFiles({ name: file, mimeType: "application/octet-stream", buffer: Buffer.from("x") });
+  await fits("the form");
+});

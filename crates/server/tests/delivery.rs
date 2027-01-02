@@ -2968,7 +2968,7 @@ fn libraries_full(err: &pb::Error) {
         (code(err), err.message.as_str()),
         (
             ErrorCode::Unavailable,
-            "The libraries here are full. Delete old versions, or ask this server's owner for more room."
+            "There is no room for more in the libraries here. Delete old versions, or ask this server's owner for more room."
         )
     );
 }
@@ -6143,8 +6143,9 @@ async fn a_timed_out_member_stores_little_that_nobody_sees() {
 async fn tokens_past_the_free_batches_spend_the_store_allowance() {
     let (_server, owner, mut client) = founded().await;
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
+    // Of a class that the hourly limit of texts doesn't count.
     // 64 MiB an hour is 16,384 tokens of 4 KiB; the first 4 are free.
-    let batch = [(Class::Send, channel, 64); 8];
+    let batch = [(Class::Control, channel, 64); 8];
     let mut issued = 0;
     for _ in 0..33 {
         let (_, tokens) = fetch_tokens(&mut client, &batch).await;
@@ -6153,7 +6154,7 @@ async fn tokens_past_the_free_batches_spend_the_store_allowance() {
     assert!(issued >= 16_384, "{issued}");
     assert!(issued < 33 * 8 * 64, "{issued}");
     // Spent: the next batch is refused.
-    let (_, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 64)]).await;
+    let (_, tokens) = fetch_tokens(&mut client, &[(Class::Control, channel, 64)]).await;
     assert!(tokens[0].is_empty());
 }
 

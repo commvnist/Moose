@@ -8,23 +8,53 @@ doesn't exist.
 
 ## [Unreleased]
 
+**If you run a server:** run `sudo moose update`, then update the apps.
+Libraries, the notification choices for a closed app, sending limits and
+signed sending need both.
+
+- Libraries keep every version until someone deletes it, so they take room,
+  also in your backups. They may fill half of `MOOSE_MEDIA_MAX_GB`, and
+  **Settings › Your server** shows how much they use.
+- Two new settings, neither of which you need to set:
+  `MOOSE_MAX_LIBRARY_FILE_MB` (2,000), the largest file in a library, and
+  `MOOSE_MAX_RELEASE_FILES` (100), how many files one release may have.
+- Your server now learns more where your members use these:
+  [README.md](README.md#security-model) says what.
+
 ### Added
 
-- **The title of a forum post can be changed** by whoever wrote it, as they edit
-  the post. The list shows the new title to everyone, also to those who haven't
-  opened the post, and search finds the post by it.
-- **Pinned posts show at the top of a forum,** whatever is answered below them.
-- **A forum can be sorted by newest posts** instead of by latest activity. Each
-  device remembers the choice for each forum.
+- **Library channels,** for releases and documents. A release has a version
+  name, notes and many files, and files can be added to it later. A document
+  gets its next number with each upload, and two made at once are both kept.
+  Every file shows its SHA-256, and is published as it is: hidden data in a
+  photo or document stays in it. A version can be withdrawn, and the
+  withdrawal undone later, or deleted. Whoever made an item can change its
+  name and description. Search finds items and versions, and you can follow an
+  item to hear of its new versions. Somebody else's version or item can be
+  reported to the moderators. Only the roles picked when the library is made,
+  and administrators, publish there; making one takes Manage Roles too. What
+  you publish is sealed, but the server can tell that you published.
+- **Polls,** in channels, threads and conversations: a question with 2 to 10
+  options, one choice or several, and an end if you like. Everyone there sees
+  who voted for what. The server can read neither the poll nor the votes.
 - **A forum post can be closed and marked solved** by whoever wrote it, or with
   Manage Messages. The list says so. In a closed post only moderators write, and
   what others write after it was closed is folded away.
 - **Forum posts can have tags,** up to five of the twenty a forum may have,
   made in its settings. The list shows them and can be filtered by one. Like
   other names, the server can't read them.
-- **Two settings for libraries:** `MOOSE_MAX_LIBRARY_FILE_MB` (2,000) and
-  `MOOSE_MAX_RELEASE_FILES` (100). Libraries may fill half of the room for
-  files, and **Settings › Your server** shows how much of it they use.
+- **The title of a forum post can be changed** by whoever wrote it, as they edit
+  the post. The list shows the new title to everyone, also to those who haven't
+  opened the post, and search finds the post by it.
+- **Pinned posts show at the top of a forum,** whatever is answered below them.
+- **A forum can be sorted by newest posts** instead of by latest activity. Each
+  device remembers the choice for each forum.
+- **Signed sending for a while,** for when a channel is misused. Somebody with
+  Manage Messages can require it in one channel for 1, 8 or 24 hours. Until
+  then the server sees who writes there. Everybody who reads the channel sees
+  that it is on, and what was written before asks before it goes. Moderators
+  are also told when many messages there can't be opened, and can then remove
+  them and time out whom the server says sent them.
 
 ### Changed
 
@@ -32,26 +62,26 @@ doesn't exist.
   while the app is closed too.** For that, where you have such notifications
   on, the community's server is told which channels you chose a level for and
   which threads you chose to follow or turned off. It isn't told which threads
-  you write in: to hear of replies there with the app closed, turn on **Also
-  while the app is closed** in the thread's notifications. Servers need the update for this.
-- **A member may send 600 texts an hour in a community, and a new one 200:**
-  one who joined less than a day ago and has no role. A long text counts as
-  several, and one that changes how a post is listed as five. A new member may
-  send 5 messages with mentions an hour beyond the first few. A text over the
-  limit waits and goes by itself. Bots, webhooks and conversations have no such
-  limit. Counting tells the server nothing about who writes, but it sees who
-  sent a text that is over the limit. It keeps that for 7 days, then forgets
-  it, and copies on other servers never get it. The same holds for any other
-  text an app sends signed in where neither slow mode nor a library asks who
-  sent it; before, the server kept the sender for good. Servers need the update
-  for this.
-- **A file over 50 MB is saved straight to the disk**, without being held in
-  memory first, with its progress shown and a button to cancel.
+  you write in, except in a library: to hear of replies elsewhere with the app
+  closed, turn on **Also while the app is closed** in the thread's
+  notifications.
 - **A large file is uploaded piece by piece.** One cut off goes on where it
   stood, and one that changes on your device meanwhile isn't sent.
+- **A file over 50 MB is saved straight to the disk,** without being held in
+  memory first, with its progress shown and a button to cancel.
+- **A member may send 600 texts an hour in a community, and a new one 200:**
+  one who joined less than a day ago and has no role. A long text counts as
+  several, and one that changes how a post or item is listed as five. A new
+  member may send 5 messages with mentions an hour beyond the first few. A text
+  over the limit waits and goes by itself. Bots, webhooks and conversations
+  have no such limit.
+- **The server forgets after 7 days who sent a text that had to go signed in,**
+  as one over the limit does. Before, it kept the sender for good. Copies on
+  other servers never get it. In channels with slow mode and in libraries the
+  sender is kept, as before for slow mode.
 - **A server that keeps a copy of a conversation takes large files piece by
-  piece.** A copy cut off goes on where it stopped, and a slow server is waited
-  for as long as it keeps sending.
+  piece.** A copy cut off goes on where it stopped. A slow server takes turns
+  with the others, so that it doesn't hold them up.
 
 ### Fixed
 
@@ -61,45 +91,45 @@ doesn't exist.
 - **An Android link can no longer open a stranger's page inside the app.** One
   with a server's address written in an unusual way could do that. The app now
   never shows a page that comes from the network.
-- **A role taken away during a takeover now really goes.** Where it was kept
-  because a channel still denied it something, the member held on to it, and to
-  all it allows, after that was lifted. It is now taken then, also if the
-  community has since moved on purpose.
-- **Tab no longer throws you out of a long list,** such as its banned people:
-  going through it quickly, on a slow device or after scrolling away, the next
-  press could land at the other end of the list.
-- **A photo taken back can no longer look as if it will go with its hidden
-  data.** Where only the server still has it, without that data, unticking
-  "Remove hidden data" now says under the photo that it is already removed.
 - **Somebody removed has less chance to take a conversation or community with
   them.** A server that followed one takeover moves on to another only once the
   server it followed gave way to it, and after a restore a move waits like any
   other change.
-- **Two takeovers at once no longer leave a conversation that no server takes
-  messages for.**
-- **A file waiting to be uploaded is no longer mixed up with the next one you
-  attach** when a conversation or community goes on at another server in
-  between.
-- **A copy kept by a server of several processes is up to date at all of them
-  at once.** For up to five seconds after a change, some could show it as it
-  was before and refuse to take over for a server that fails.
-- **A ban made after a takeover now stays.** Where somebody banned during the
-  takeover was banned again since, an unban from the other side, brought over
-  later, lifted the new ban too.
-- **After a restore, an invite that was used up is named among what is
-  missing,** once everybody who came by one since is back. Where the server
-  still had it open, it let somebody new in, and nothing said so.
-- **A server that takes over now gives way only to the server the
-  conversation's own record names,** not to whatever another server answers.
 - **A removed member's takeover no longer stands where the other side had
   removed them,** when two servers take over at once: a server taking over now
   tells the others what it did since.
+- **A role taken away during a takeover now really goes.** Where it was kept
+  because a channel still denied it something, the member held on to it, and to
+  all it allows, after that was lifted. It is now taken then, also if the
+  community has since moved on purpose.
+- **A ban made after a takeover now stays.** Where somebody banned during the
+  takeover was banned again since, an unban from the other side, brought over
+  later, lifted the new ban too.
+- **Two takeovers at once no longer leave a conversation that no server takes
+  messages for.**
+- **A server that takes over now gives way only to the server the
+  conversation's own record names,** not to whatever another server answers.
+- **After a restore, an invite that was used up is named among what is
+  missing,** once everybody who came by one since is back. Where the server
+  still had it open, it let somebody new in, and nothing said so.
+- **A copy kept by a server of several processes is up to date at all of them
+  at once.** For up to five seconds after a change, some could show it as it
+  was before and refuse to take over for a server that fails.
 - **A long list of reports no longer fails to load.** With many reports of long
   messages it was too large to send. The newest open ones are now listed, and
   older ones follow as those are closed.
+- **A file waiting to be uploaded is no longer mixed up with the next one you
+  attach** when a conversation or community goes on at another server in
+  between.
+- **A photo taken back can no longer look as if it will go with its hidden
+  data.** Where only the server still has it, without that data, unticking
+  "Remove hidden data" now says under the photo that it is already removed.
 - **Signing out with a full disk no longer removes your account from the
   device at the next start** when your home server refused the sign-out and the
   app closed.
+- **Tab no longer throws you out of a long list,** such as its banned people:
+  going through it quickly, on a slow device or after scrolling away, the next
+  press could land at the other end of the list.
 
 ## [0.18.0] - 2026-12-28
 

@@ -85,7 +85,7 @@ const LOST: &str =
 const UNSURE: &str = "The server this was sent to failed, and it can't be told here whether the one that took over has it.";
 const EDIT_LOST: &str = "The server failed, and the one that took over doesn't have it. Save it again if the message should say this.";
 const EDIT_OLDER: &str = "The server failed, and the message was changed since. Look at what it says now before you save this again.";
-const REACTIONS_LOST: &str = "Reactions you added or took away just before the server failed may be lost. Look whether they are as you want them.";
+const REACTIONS_LOST: &str = "Reactions and votes of yours from just before the server failed may be lost. Look whether they are as you want them.";
 const QUOTE_LOST: &str = "The server that took over doesn't have the message you replied to, or it can't be told here. Your reply goes without it.";
 const PINS_LOST: &str =
     "The server failed before your change to the pinned messages reached it. Make it again.";
@@ -792,11 +792,16 @@ impl Unsettled {
     }
 }
 
-/// The message an edit or reaction is of, by its ref, and the emoji.
+/// Stands for the emoji of a vote, so that it counts as a reaction does and
+/// never as an edit. No emoji is like it.
+const VOTE: &str = "\u{1}vote";
+
+/// The message an edit, reaction or vote is of, by its ref, and the emoji.
 pub(crate) fn names(content: &pb::Content) -> Option<Named> {
     let (of, emoji) = match content.kind.as_ref()? {
         pb::content::Kind::Edit(e) if !e.deleted => (&e.target_ref, String::new()),
         pb::content::Kind::Reaction(r) => (&r.target_ref, r.emoji.clone()),
+        pb::content::Kind::PollVote(v) => (&v.target_ref, VOTE.into()),
         _ => return None,
     };
     Some((of.as_slice().try_into().ok()?, emoji))
@@ -807,6 +812,7 @@ pub(crate) fn target(content: &pb::Content) -> Option<u64> {
     match &content.kind {
         Some(pb::content::Kind::Edit(e)) => Some(e.target),
         Some(pb::content::Kind::Reaction(r)) => Some(r.target),
+        Some(pb::content::Kind::PollVote(v)) => Some(v.target),
         _ => None,
     }
 }
@@ -1229,6 +1235,7 @@ fn named_by(text: &Queued) -> Vec<(u64, Name)> {
     let other = match &text.content.kind {
         Some(pb::content::Kind::Edit(e)) if !e.deleted => of(e.target, &e.target_ref),
         Some(pb::content::Kind::Reaction(r)) => of(r.target, &r.target_ref),
+        Some(pb::content::Kind::PollVote(v)) => of(v.target, &v.target_ref),
         Some(pb::content::Kind::PostState(s)) => of(s.target, &s.target_ref),
         _ => rich::shown(&text.content)
             .and_then(|s| s.reply_to)
@@ -4017,7 +4024,9 @@ impl Divergence {
                 }
                 // Its files went with the server.
                 let files = !body.attachments.is_empty();
-                if body.body.is_empty() && files {
+                // So did a version's, which is nothing without them.
+                let version = body.library_version.is_some() || body.library_addition.is_some();
+                if version || body.body.is_empty() && files {
                     host.unsent(self, channel, &text, LOST);
                     continue;
                 }
@@ -4141,7 +4150,8 @@ impl Divergence {
         why: &str,
         told: &mut Told,
     ) {
-        if let Some(pb::content::Kind::Reaction(_)) = &text.content.kind {
+        use pb::content::Kind;
+        if let Some(Kind::Reaction(_) | Kind::PollVote(_)) = &text.content.kind {
             told.reactions = true;
         } else {
             host.unsent(self, channel, text, why);
@@ -4299,6 +4309,7 @@ impl Divergence {
             match &mut text.content.kind {
                 Some(pb::content::Kind::Edit(e)) => e.target = id,
                 Some(pb::content::Kind::Reaction(r)) => r.target = id,
+                Some(pb::content::Kind::PollVote(v)) => v.target = id,
                 Some(pb::content::Kind::PostState(s)) => s.target = id,
                 Some(pb::content::Kind::Text(t)) => t.reply_to = id.to_be_bytes().to_vec(),
                 _ => {}
@@ -4909,7 +4920,9 @@ impl Queued {
         let Some(pb::content::Kind::Text(t)) = &self.content.kind else {
             return false;
         };
-        t.body.is_empty() && t.attachments.is_empty() && t.command.is_none()
+        let of_library =
+            t.library_item.is_some() || t.library_version.is_some() || t.library_addition.is_some();
+        t.body.is_empty() && t.attachments.is_empty() && t.command.is_none() && !of_library
     }
 
     /// When the time it stays began, taken by a server at `taken_at`; 0 where
@@ -9606,6 +9619,32 @@ mod tests {
             let events = hub.read(&mut r);
             assert!(waiting(&r).is_empty());
             assert_eq!(given_back(&events), ["lost"]);
+        }
+    }
+
+    #[test]
+    fn a_lost_version_is_given_back_and_a_lost_item_goes_again() {
+        for mut hub in both() {
+            let mut r = with_copies();
+            let now = r.e.now();
+            // Neither has notes, and the version names its files.
+            let (mut item, mut version) = (Queued::text(""), Queued::text(""));
+            if let Some(pb::content::Kind::Text(t)) = &mut item.content.kind {
+                t.title = "Kit".into();
+                t.library_item = Some(Default::default());
+            }
+            if let Some(pb::content::Kind::Text(t)) = &mut version.content.kind {
+                t.title = "1.0".into();
+                t.library_version = Some(Default::default());
+            }
+            note(&mut r, 96, item, now - 60);
+            note(&mut r, 97, version, now - 60);
+            fails_over(&mut r, HOME);
+            hub.takes(&mut r, 90, text("there"), now - HOUR);
+            let events = hub.read(&mut r);
+            assert_eq!(given_back(&events), [""]);
+            let again = waiting(&r);
+            assert_eq!(again.len(), 1);
         }
     }
 

@@ -30,13 +30,15 @@ export function rich(m: {
   reaction?: ChatMessage["reaction"] | null;
   edit?: ChatMessage["edit"] | null;
   postState?: Omit<NonNullable<ChatMessage["postState"]>, "byModerator"> | null;
+  poll?: ChatMessage["poll"] | null;
+  vote?: ChatMessage["vote"] | null;
   byModerator?: boolean;
   tags?: number[] | null;
   disappearsAfter?: number;
   received?: number;
   disappeared?: boolean;
   library?: ChatMessage["library"] | null;
-}): Partial<Pick<ChatMessage, "library" | "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit" | "postState" | "byModerator" | "tags" | "disappearsAfter" | "received" | "disappeared">> {
+}): Partial<Pick<ChatMessage, "library" | "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit" | "postState" | "poll" | "vote" | "byModerator" | "tags" | "disappearsAfter" | "received" | "disappeared">> {
   const out: ReturnType<typeof rich> = {};
   if (m.ref) out.ref = m.ref;
   if (m.replyTo != null) out.replyTo = m.replyTo;
@@ -48,6 +50,8 @@ export function rich(m: {
     out.reaction = { target, emoji, remove, ...(custom ? { custom } : {}) };
   }
   if (m.edit) out.edit = { target: m.edit.target };
+  if (m.poll) out.poll = m.poll;
+  if (m.vote) out.vote = m.vote;
   if (m.postState) {
     const { target, closed, solved } = m.postState;
     out.postState = { target, closed, solved, byModerator: !!m.byModerator };

@@ -1,8 +1,10 @@
 //! Reading what the server keeps: history, deletions and pins, and opening
 //! what comes back.
 
+use super::arriving::told_unopened;
 use crate::messages::deletions::{self, Answered, Waited};
 use crate::messages::pages::{self, ReadBack};
+use crate::messages::polls;
 use crate::*;
 
 impl Engine {
@@ -365,6 +367,9 @@ impl Engine {
                 if !m.control {
                     unopened = true;
                     shown += 1;
+                    if !m.pins && !m.deletion {
+                        self.out.tell(told_unopened(channel, &m));
+                    }
                 }
                 continue;
             }
@@ -431,15 +436,23 @@ impl Engine {
                 }
                 _ => group.open_history(&m.envelope, m.epoch),
             };
-            match marked {
-                Some(text) if opened.is_err() => _ = notes.stays_unopened(m.id, text, reads),
-                _ => notes.stays_done_with(m.id),
-            }
+            // One kept for a key is counted once that key is given up.
+            let kept = match marked {
+                Some(text) if opened.is_err() => notes.stays_unopened(m.id, text, reads),
+                _ => {
+                    notes.stays_done_with(m.id);
+                    false
+                }
+            };
+            let counts = !kept && !m.pins && !m.deletion;
             let o = match opened {
                 // Sealed in another channel of the same group: the server
                 // moved it.
                 Ok(o) if o.channel != channel || !sent_by_member(community, &o, m.server_time) => {
                     notes.missing_done_with(m.id);
+                    if counts {
+                        self.out.tell(told_unopened(channel, &m));
+                    }
                     continue;
                 }
                 Ok(o) => o,
@@ -473,6 +486,9 @@ impl Engine {
                     } else {
                         // No key a keyring brings opens it.
                         notes.missing_done_with(m.id);
+                        if counts {
+                            self.out.tell(told_unopened(channel, &m));
+                        }
                     }
                     unopened = true;
                     shown += 1;
@@ -483,6 +499,9 @@ impl Engine {
                         .read_unsettled(&m, None, &own, &self.replay.log);
                     unopened = true;
                     shown += 1;
+                    if counts {
+                        self.out.tell(told_unopened(channel, &m));
+                    }
                     continue;
                 }
             };
@@ -525,8 +544,9 @@ impl Engine {
                 if message.sender == me && message.counts_for_slow_mode(&m) {
                     self.sent_at(channel, m.server_time);
                 }
+                let words = polls::judged(&message.text, message.poll.as_ref());
                 message.held =
-                    self.automod_hold_post(&message.sender, channel, &message.title, &message.text);
+                    self.automod_hold_post(&message.sender, channel, &message.title, &words);
                 self.seen_from(&message.sender);
                 shown += 1;
                 self.out.tell(Event::Message(Box::new(message)));

@@ -4,6 +4,7 @@
 // The worker keeps the choices with the account (worker.ts, `choosePlace`).
 
 import { useId, useRef, useState, useSyncExternalStore, type MouseEvent, type PointerEvent } from "react";
+import { askSignedSending, SignedDialog } from "./conversation/SignedSending";
 import { time } from "./shared/dates";
 import { BellIcon, BellOffIcon } from "./icons/index";
 import { channelPlace, FOR_GOOD, threadPlace } from "./shared/levels";
@@ -19,8 +20,9 @@ import { Popover } from "./ui/Popover";
 export type Target =
   | { kind: "community" | "direct" | "group"; where: string; name: string }
   | { kind: "channel"; where: string; channel: number; name: string; community: string }
-  /// `follows`: as it is where nothing was chosen.
-  | { kind: "thread"; where: string; channel: number; root: number; follows: boolean };
+  /// `follows`: as it is where nothing was chosen. `library`: the thread is a
+  /// library's item, whose replies are its new versions.
+  | { kind: "thread"; where: string; channel: number; root: number; follows: boolean; library?: boolean };
 
 const placeOf = (t: Target) =>
   t.kind === "channel" ? channelPlace(t.where, t.channel) : t.kind === "thread" ? threadPlace(t.where, t.channel, t.root) : t.where;
@@ -98,13 +100,14 @@ export function PlaceBell({ target }: { target: Target }) {
   const shown = useSyncExternalStore(subscribe, () => open);
   const button = useRef<HTMLButtonElement>(null);
   const off = target.kind === "thread" ? !(own?.level ? own.level !== "none" : target.follows) : own != null && own.muted !== null;
-  const name = target.kind === "thread" ? (off ? "Replies here don't notify you" : "Replies here notify you") : off ? "Muted" : "Notifications";
+  const item = target.kind === "thread" && !!target.library;
+  const name = item ? (off ? "Not followed" : "Followed") : target.kind === "thread" ? (off ? "Replies here don't notify you" : "Replies here notify you") : off ? "Muted" : "Notifications";
   return (
     <button
       ref={button}
       type="button"
       className="icon-button"
-      aria-label={target.kind === "thread" ? "Notifications of this thread" : `Notifications${off ? ", muted" : ""}`}
+      aria-label={item ? "Follow this item" : target.kind === "thread" ? "Notifications of this thread" : `Notifications${off ? ", muted" : ""}`}
       title={name}
       aria-haspopup="dialog"
       aria-expanded={shown?.from === button.current && shown !== null}
@@ -134,8 +137,12 @@ const HOUR = 3_600_000;
 /// The one panel open, once beside the app's pages.
 export function PlaceMenu({ screen }: { screen: Screen }) {
   const shown = useSyncExternalStore(subscribe, () => open);
-  if (!shown) return null;
-  return <Panel key={placeOf(shown.target)} {...shown} screen={screen} />;
+  return (
+    <>
+      {shown && <Panel key={placeOf(shown.target)} {...shown} screen={screen} />}
+      <SignedDialog view={screen.view} />
+    </>
+  );
 }
 
 function Panel({ target, from, screen }: { target: Target; from: HTMLElement; screen: Screen }) {
@@ -159,7 +166,13 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
   const whole = screen.places[target.where]?.level ?? screen.notify?.levels[target.where] ?? "mentions";
   const otherwise = target.kind === "community" ? (screen.notify?.levels[target.where] ?? "mentions") : "all";
   const muted = own?.muted ?? null;
-  const name = target.kind === "thread" ? "This thread" : target.kind === "channel" ? `#${target.name}` : target.name;
+  const item = target.kind === "thread" && !!target.library;
+  const name = item ? "This item" : target.kind === "thread" ? "This thread" : target.kind === "channel" ? `#${target.name}` : target.name;
+  // Of a channel of the community shown, where signed sending can be asked for.
+  // A library's server knows who publishes anyway.
+  const channel =
+    target.kind === "channel" && target.where === screen.host ? screen.view?.community?.channels.find((c) => c.id === target.channel) : undefined;
+  const maySign = channel?.canManageMessages && channel.kind === "text" && !channel.library && (channel.signedUntil ?? 0) <= Date.now() / 1000 + (screen.view?.serverAhead ?? 0);
   const pick = (next: WakeLevel | null) => {
     setChosen(next);
     void choose({ level: next });
@@ -176,12 +189,12 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
               onChange={(e) => pick(e.target.checked ? (target.follows ? null : "all") : "none")}
             />
             <span>
-              <strong>Notify me of replies</strong>
-              <small className="muted">On by itself in threads you start or write in.</small>
+              <strong>{item ? "Follow" : "Notify me of replies"}</strong>
+              <small className="muted">{item ? "You're told of new versions. On by itself for items you made or published in." : "On by itself in threads you start or write in."}</small>
             </span>
           </label>
-          {/* Followed by itself, the server isn't told: it would learn who wrote here. */}
-          {target.follows && level !== "none" && screen.notify?.on && screen.notify.push?.on && (
+          {/* Followed by itself, the server isn't told: it would learn who wrote here. In a library it knows. */}
+          {!item && target.follows && level !== "none" && screen.notify?.on && screen.notify.push?.on && (
             <label className="toggle">
               <input type="checkbox" checked={level !== null} onChange={(e) => pick(e.target.checked ? "all" : null)} />
               <span>
@@ -249,6 +262,17 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
               : !platform.inPhoneApp && " Until a timed mute ends, what arrives while the app is closed is listed without a sound."}
           </p>
         </>
+      )}
+      {maySign && (
+        <button
+          type="button"
+          onClick={() => {
+            close();
+            askSignedSending(channel.id);
+          }}
+        >
+          Require signed sending…
+        </button>
       )}
       {!screen.notify?.on && (
         <p className="fine">

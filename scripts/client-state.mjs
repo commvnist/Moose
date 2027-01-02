@@ -245,6 +245,7 @@ const PINNED = {
     [63, "singular uint64 edited_in"],
     [64, "singular uint64 tried_at"],
     [65, "singular bytes set"],
+    [66, "singular bool saw_signed"],
   ],
   "SavedGroup": [
     [1, "singular uint64 name"],

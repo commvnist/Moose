@@ -8,7 +8,7 @@ decision-makers: Nick (project owner; 2026-12-15: "Go with your recommendation")
 
 ## Status and changes
 
-- 2027-01-01: a device's wake also names the channels it chose a level for and the threads it follows or not (design 0022), so that the same notifies with the app closed. This gives up part of driver 3: a community server learns these choices. Threads followed only because the member wrote in them are not told, outside libraries, as that would undo record 0006; with the app closed their replies wake a device only once its member turned that on for the thread. A headline is sent quiet and still wakes nobody.
+- 2027-01-01: a device's wake also names the channels it chose a level for and the threads it follows or not (design 0022), so that the same notifies with the app closed. This gives up part of driver 3: a community server learns these choices. Threads followed only because the member wrote in them are not told, outside libraries, as that would undo record 0006; with the app closed their replies wake a device only once its member turned that on for the thread. Closing or solving a forum post is sent quiet and wakes nobody; the server takes other headlines, such as a library's new version, for replies.
 - 2026-12-25: the Android app can keep a line of its own to its home for the same pushes, and new set-ups do (record 0018). A UnifiedPush app stays a choice.
 - 2026-12-24: the Android app's half is built (0.11), as Web Push to a UnifiedPush app the person installs, such as ntfy. There is no FCM fallback: a phone without such an app is notified only while Moose is open. A home sends pushes only to public addresses over HTTPS.
 

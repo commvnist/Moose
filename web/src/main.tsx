@@ -14,6 +14,7 @@ import { watchPresses } from "./ui/presses";
 import { watchWriting } from "./ui/writing";
 import "./styles.css";
 import "./log/log.css";
+import "./library/library.css";
 import "./ui/ui.css";
 
 /// Offers a reload once a new release has taken over this tab's page.

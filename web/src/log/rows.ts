@@ -63,6 +63,7 @@ export function pendingShown(p: PendingMessage, me: string, quoted: Shown | unde
   const made = drafts.get(p);
   if (made) return made;
   const message: ChatMessage = {
+    ...(p.poll ? { poll: p.poll } : {}),
     id: 0,
     channel: p.channel,
     sender: me,

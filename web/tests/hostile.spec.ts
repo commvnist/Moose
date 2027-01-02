@@ -206,8 +206,8 @@ test("every address of a picture is made in one place", () => {
   const makes = readdirSync(src, { recursive: true, encoding: "utf8" })
     .map((f) => f.replaceAll("\\", "/"))
     .filter((f) => /\.tsx?$/.test(f) && /createObjectURL\(|createImageBitmap\(|data:image\/(?!svg\+xml;charset=utf-8,\$\{encodeURIComponent\((own|shown)\.qr\)\})/.test(readFileSync(src + f, "utf8")));
-  // opened.ts: sounds, videos and files being saved. pictures.ts: videos.
-  expect(makes.sort()).toEqual(["log/opened.ts", "paint.ts", "pictures.ts"]);
+  // opened.ts: sounds, videos and files being saved. save.ts: a large file being saved. pictures.ts: videos.
+  expect(makes.sort()).toEqual(["log/opened.ts", "log/save.ts", "paint.ts", "pictures.ts"]);
 });
 
 // -- On the page ---------------------------------------------------------------------

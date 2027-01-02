@@ -39,13 +39,14 @@ pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
 pub use messages::timer::{Lasting, ServerClock};
 pub use messages::{library, mentions, rich};
-use messages::{moderation, timer};
+use messages::{moderation, polls, timer};
 pub use moose_core::status::Status;
 pub use outbox::renewing::RENEWED;
 pub use outbox::sealed::Signing;
 use outbox::sealed::{DeletionPlan, Pay, TextPlan};
 pub use presence::{Source, Wish};
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub use divergence::lacking::{Again, MissingChange, WentOn};
@@ -632,6 +633,17 @@ pub enum Event {
     Message(Box<Message>),
     /// A moderator deleted a message: it is no longer shown or kept.
     MessageDeleted { channel: Id, id: u64 },
+    /// Message `message` opens with nothing and no key for it is awaited:
+    /// whoever moderates is told when there are many. Told again where it is
+    /// read again.
+    Unopened {
+        channel: Id,
+        message: u64,
+        server_time: u64,
+        /// The server's word for which device sent it; none for one that
+        /// went sealed.
+        device: Option<PublicKey>,
+    },
     /// The message that roots a thread was deleted by its sender, and its
     /// replies remain: what the server keeps of it, in history. Its word
     /// alone, so a device holding the message goes on showing it until
@@ -870,6 +882,8 @@ pub struct Message {
     pub command: Option<pb::Command>,
     /// The call it stands for, if any; `text` says the same in words.
     pub call: pb::CallNote,
+    /// The poll it is, its question being `text`.
+    pub poll: Option<pb::Poll>,
     /// The server knows its sender: this device sent it signed in. Not set
     /// on what comes from the server, whose word on it would have a later
     /// deletion tell what the server didn't know.
@@ -925,6 +939,9 @@ pub struct Sending {
     /// The release set it publishes ([`Engine::open_set`]): a version of a
     /// library, or files added to one.
     pub set: Option<Vec<u8>>,
+    /// Whether it was written knowing that signed sending is on, so that it
+    /// goes signed in without asking. `None`: as it is when queued.
+    pub saw_signed: Option<bool>,
 }
 
 impl Sending {
@@ -936,6 +953,7 @@ impl Sending {
             again: false,
             lasting: None,
             set: None,
+            saw_signed: None,
         }
     }
 }
@@ -1021,6 +1039,7 @@ impl Message {
             previews: shown.previews,
             profile_key: shown.profile_key,
             call: shown.call,
+            poll: shown.poll,
             history,
             thread: None,
             title: shown.title,
@@ -1424,6 +1443,10 @@ struct Queued {
     quiet: bool,
     /// How long it stays, fixed as it was queued.
     lasting: Lasting,
+    /// Whether it may go signed in where signed sending asks for that: the
+    /// person wrote it knowing it is on, or agreed since. `None` until it is
+    /// queued.
+    saw_signed: Option<bool>,
     /// The attach secret of each of its files, empty for one uploaded signed
     /// in; none where all were.
     secrets: Vec<Vec<u8>>,
@@ -1453,6 +1476,7 @@ impl Queued {
             pay: Pay::Control,
             quiet: false,
             lasting: Lasting::default(),
+            saw_signed: None,
             secrets: Vec::new(),
             set: Vec::new(),
         }
@@ -1493,6 +1517,7 @@ impl Queued {
             pay: Pay::Control,
             quiet: false,
             lasting: Lasting::default(),
+            saw_signed: None,
             secrets: Vec::new(),
             set: Vec::new(),
         }
@@ -1544,6 +1569,15 @@ impl Queued {
     /// edit's new one. Automod judges these.
     fn said(&self) -> &str {
         said(&self.content)
+    }
+
+    /// [`Queued::said`], with a poll's options: all that automod judges.
+    fn judged(&self) -> Cow<'_, str> {
+        let poll = match &self.content.kind {
+            Some(pb::content::Kind::Text(t)) => t.poll.as_ref(),
+            _ => None,
+        };
+        polls::judged(self.said(), poll)
     }
 
     fn thread(&self) -> Option<ThreadRef> {
@@ -1600,6 +1634,7 @@ impl Queued {
             edited_in: self.edited_in,
             attach_secrets: self.secrets.clone(),
             set: self.set.clone(),
+            saw_signed: self.saw_signed == Some(true),
         }
     }
 
@@ -1633,6 +1668,7 @@ impl Queued {
                 after: timer::counted(q.disappears_after),
                 since: q.target_time,
             },
+            saw_signed: Some(q.saw_signed),
             secrets: q.attach_secrets,
             set: q.set,
         }

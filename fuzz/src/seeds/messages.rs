@@ -217,6 +217,20 @@ pub fn messages() -> Seeds {
         }),
         ..Default::default()
     });
+    let poll = Kind::Text(pb::Text {
+        body: "where to?".into(),
+        poll: Some(pb::Poll {
+            options: vec!["north".into(), "south".into()],
+            several: true,
+            ends_at: 200_000,
+        }),
+        ..Default::default()
+    });
+    let vote = Kind::PollVote(pb::PollVote {
+        target: 5,
+        target_ref: vec![6; 16],
+        choices: vec![1],
+    });
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
     vec![
         ("item", one(LIVE, holding(item))),
@@ -227,6 +241,8 @@ pub fn messages() -> Seeds {
         ("thread", one(LIVE + KINDS, holding(thread))),
         ("reaction", one(LIVE + KINDS, holding(reaction))),
         ("edit", one(LIVE, holding(edit))),
+        ("poll", one(LIVE, holding(poll))),
+        ("vote", one(LIVE + KINDS, holding(vote))),
         ("pins", one(LIVE, holding(pins))),
         ("command", one(LIVE, holding(command))),
         ("carrying", one(LIVE + KINDS, carrying)),

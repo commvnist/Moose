@@ -11,6 +11,8 @@ import { watchConsole } from "./console";
 watchConsole();
 
 const VIEW = Number(P.viewChannel);
+const SEND = Number(P.sendMessages);
+const PUBLISH = Number(P.sendMessages | P.attachFiles);
 const EVERYONE = 0;
 
 /// A community with a category "Projects" (5), on a server that takes `takes`
@@ -23,6 +25,7 @@ function community(takes: number, permissions: number, refuses = "") {
   const channels = new Map<number, Chan>();
   const log: string[] = [];
   let everOpen = false;
+  let everWritable = false;
   let next = 10;
   const limit = { takes };
   let queue: Action[] = [];
@@ -48,7 +51,10 @@ function community(takes: number, permissions: number, refuses = "") {
       c.category = a.category || null;
       if (c.category === null) c.synced = false;
     }
-    for (const c of channels.values()) everOpen ||= !of(c).some((o) => o.role === EVERYONE && (o.deny & VIEW) !== 0);
+    for (const c of channels.values()) {
+      everOpen ||= !of(c).some((o) => o.role === EVERYONE && (o.deny & VIEW) !== 0);
+      everWritable ||= !of(c).some((o) => o.role === EVERYONE && (o.deny & SEND) !== 0);
+    }
   };
   const hands: Pick<Hands, "view" | "act" | "settled"> = {
     view: () =>
@@ -69,7 +75,7 @@ function community(takes: number, permissions: number, refuses = "") {
       return { refused, waiting: queue.length > 0 };
     },
   };
-  return { hands, log, channels, categories, of, limit, open: () => everOpen };
+  return { hands, log, channels, categories, of, limit, open: () => everOpen, writable: () => everWritable };
 }
 
 const wanted = { name: "plans", voice: false, forum: false, category: 5 };
@@ -122,3 +128,32 @@ for (const [where, category] of [["an open category", 5], ["no category", 0]] as
     expect(c.open()).toBe(false);
   });
 }
+
+test("a library is closed to publishing before it is there, but to the roles picked", async () => {
+  const c = community(100, Number(P.manageChannels | P.manageRoles | P.viewChannel));
+  expect(await createPrivate(c.hands, { ...wanted, library: { publishers: [7], private: false } })).toBeNull();
+  const [made] = c.channels.values();
+  expect(made).toMatchObject({ category: 5, synced: false });
+  expect(c.of(made)).toEqual([{ allow: PUBLISH, deny: 0, role: 7 }, { allow: 0, deny: SEND, role: EVERYONE }]);
+  expect(c.writable()).toBe(false);
+});
+
+test("a private library is hidden too, from all but its maker and those who publish", async () => {
+  const c = community(100, Number(P.manageChannels | P.manageRoles | P.viewChannel));
+  expect(await createPrivate(c.hands, { ...wanted, library: { publishers: [7], private: true } })).toBeNull();
+  const [made] = c.channels.values();
+  expect(c.of(made)).toEqual([
+    { allow: PUBLISH + VIEW, deny: 0, role: 7 },
+    { allow: VIEW, deny: 0, member: "me" },
+    { allow: 0, deny: VIEW + SEND, role: EVERYONE },
+  ]);
+  expect([c.open(), c.writable()]).toEqual([false, false]);
+});
+
+test("a library cut off while it is made is never open to publishing", async () => {
+  for (let takes = 0; takes < 6; takes += 1) {
+    const c = community(takes, Number(P.administrator), "Too many changes today.");
+    await createPrivate(c.hands, { ...wanted, library: { publishers: [], private: false } }).catch(() => {});
+    expect(c.writable(), `${takes}`).toBe(false);
+  }
+});

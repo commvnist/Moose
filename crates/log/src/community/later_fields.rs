@@ -12,13 +12,20 @@ use moose_proto::v1::CommunityEntry;
 
 /// `CommunityEntry.set_community`.
 const SET_COMMUNITY: u32 = 11;
+/// `CommunityEntry.create_channel`.
+const CREATE_CHANNEL: u32 = 15;
+/// `CommunityEntry.edit_channel`.
+const EDIT_CHANNEL: u32 = 16;
 /// The fields added to the log since 0.9.2: the change they are in, or
 /// none for the entry's own, and their number. One added later belongs
 /// here from the release that first knows it.
-const LATER: [(Option<u32>, u32); 3] = [
-    (None, 90),                // names_key
-    (None, 91),                // identity_commitment
-    (Some(SET_COMMUNITY), 24), // message_timer_seconds
+const LATER: [(Option<u32>, u32); 6] = [
+    (None, 90),                 // names_key
+    (None, 91),                 // identity_commitment
+    (Some(SET_COMMUNITY), 24),  // message_timer_seconds
+    (Some(CREATE_CHANNEL), 60), // library
+    (Some(EDIT_CHANNEL), 60),   // tags
+    (Some(EDIT_CHANNEL), 70),   // signed_until
 ];
 /// A number no field has.
 const UNKNOWN: u32 = 1000;

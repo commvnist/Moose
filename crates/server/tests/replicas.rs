@@ -2377,14 +2377,16 @@ async fn a_copy_that_took_over_still_counts_and_deletes_a_release_as_one() {
         message_id: version.to_be_bytes().to_vec(),
     });
     change(&mut at_b, &shelf.owner.identity, delete).await;
-    let deleted: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM messages WHERE space = $1 AND deleted_hash IS NOT NULL ORDER BY id",
+    // The newest of a space keeps its emptied row.
+    let left: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE space = $1 AND deleted_hash IS NULL AND id = ANY($2)",
     )
     .bind(copy as i64)
+    .bind([version as i64, addition as i64])
     .fetch_all(&b.pool)
     .await
     .unwrap();
-    assert_eq!(deleted, [version as i64, addition as i64]);
+    assert!(left.is_empty(), "{left:?}");
     b.app.media.sweep(now()).await.unwrap();
     let (files, bytes): (i64, i64) =
         sqlx::query_as("SELECT (SELECT count(*) FROM blobs), (SELECT bytes FROM media_usage)")

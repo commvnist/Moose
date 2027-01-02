@@ -372,6 +372,15 @@ copies. Each server takes a copy only up to a tenth of its
 `MOOSE_MEDIA_MAX_GB`, messages and files together; the settings say whether
 it has one, which the app of whoever opens them asks that server itself. "Keep copies" also adds servers that joined the network later.
 
+A copy holds the community's libraries too, every version and file, and they
+count toward that tenth. The server keeping it learns what the community's
+server does of them: who published what, when, which files form one release,
+their number and sealed sizes. It also learns which messages change how a post
+or item is listed. It is not told who sent a text whose sender the community's
+server keeps only for 7 days, nor which channels and threads members chose
+notifications for. Large files are copied piece by piece: a copy cut off goes
+on where it stopped.
+
 **With copies on, the community moves by itself when its server is gone.**
 Once the server has been out of reach for 15 minutes, the app of a member with
 "Manage community" moves the community to the copy it reads (see

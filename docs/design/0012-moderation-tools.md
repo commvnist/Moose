@@ -131,6 +131,16 @@ Migration `0100_moderation.sql`:
 
 No new crates or npm packages: X25519 sealing, HKDF and Ed25519 are already in `moose-core`.
 
+## Added since
+
+Design [0022](0022-library-and-forum-improvements.md) gives moderators more:
+
+- **Signed sending for a while.** Somebody with Manage Messages or Manage Channels in a text channel can have its texts sent signed in for 1, 8 or 24 hours, so that the server sees who writes there ([record 0023](../adr/0023-signed-sending-for-a-while.md)).
+- **Messages that can't be opened.** Once 10 of the last 10 minutes can't be, whoever has Manage Messages is told, can require signed sending, and then remove them and time out whom the server says sent them. That is the server's word alone.
+- **Sending limits.** A member may send 600 texts an hour in a community and a new one 200, counted by the server.
+- **Closing a forum post,** kept by the apps.
+- **Libraries.** Only who a channel lets publish can. Somebody else's version or item can be reported; Manage Messages deletes a version, and an item that has none.
+
 ## Risks and threat model
 
 Failures without an attacker:
