@@ -19,6 +19,8 @@
 mod common;
 #[path = "community_size/token_costs.rs"]
 mod token_costs;
+#[path = "community_size/wake_tags.rs"]
+mod wake_tags;
 
 use common::*;
 use std::collections::HashMap;
