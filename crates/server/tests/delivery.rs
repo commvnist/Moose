@@ -5573,7 +5573,7 @@ async fn a_sealed_message_is_paid_once_with_tokens_and_stored_with_no_sender() {
     .unwrap();
     send.clear();
 
-    // A control message pays with control tokens; pins go signed in.
+    // A control message pays with control tokens, and pins don't.
     let control_message = Request::SendMessage(pb::SendMessage {
         channel,
         epoch,
@@ -5592,7 +5592,7 @@ async fn a_sealed_message_is_paid_once_with_tokens_and_stored_with_no_sender() {
         ..Default::default()
     });
     let err = sealed(&server, pins).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::SendSignedIn);
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
     // Signed-in requests carry no payment.
     let err = client
         .request(sealed_text(
@@ -7887,7 +7887,7 @@ async fn a_community_takes_every_kind_of_request_from_its_owner_and_none_from_th
         ("SetReportKey", Request::SetReportKey(Default::default())),
         (
             "GetReportKeys",
-            Request::GetReportKeys(pb::GetReportKeys { channel }),
+            Request::GetReportKeys(pb::GetReportKeys {}),
         ),
         (
             "SubmitReport",

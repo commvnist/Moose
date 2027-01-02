@@ -217,6 +217,8 @@ const HISTORICAL_SQL = new Set([
   // Lets go of the senders that were kept for a while only, and of copies
   // of other servers' conversations.
   "messages",
+  // Lets go of the reports whose body isn't stored once.
+  "reports",
   "senders_forgotten",
   "server_settings",
   "sign_in_places",

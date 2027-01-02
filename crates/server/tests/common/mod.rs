@@ -666,11 +666,23 @@ impl Client {
     }
 
     /// Sends a request as a member's app does, and returns its reply: messages
-    /// of the community are asked for with a pass and no session.
+    /// of the community are asked for with a pass and no session, and its pins
+    /// and reports go with a token.
     pub async fn request(&mut self, request: Request) -> Result<Reply, pb::Error> {
         match request {
             Request::GetHistory(h) if self.space == 0 && h.pass.is_none() => {
                 Box::pin(self.read_by_pass(h)).await
+            }
+            Request::SendMessage(mut m) if self.space == 0 && m.pins && m.payment.is_none() => {
+                let of = (tokens::Class::Pin, m.channel);
+                m.payment = Some(Box::pin(tokens::paid_by(self, of)).await?);
+                tokens::post_to(self.addr, 0, Request::SendMessage(m)).await
+            }
+            Request::SubmitReport(mut r) if self.space == 0 && r.payment.is_none() => {
+                r.payment =
+                    Some(Box::pin(tokens::paid_by(self, (tokens::Class::Report, 0))).await?);
+                r.pass = Box::pin(tokens::pass_for(self, r.channel)).await.ok();
+                tokens::post_to(self.addr, 0, Request::SubmitReport(r)).await
             }
             request => self.ask(request).await,
         }

@@ -2,7 +2,7 @@
 // for each meaning, wherever it is shown.
 
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { REPORTED } from "../shared/protocol";
+import { REPORT_WAITS, REPORTED } from "../shared/protocol";
 import { useClear } from "./clear";
 import { isPoppedUp } from "./Popover";
 
@@ -51,7 +51,7 @@ export function Told({ notice, fresh, failures }: { notice: string | null; fresh
   const same = before !== null && notice === before.notice && failures === before.failures;
   if (before !== null && !same) setBefore(null);
   if (!notice || same) return null;
-  return <Notice kind={notice.startsWith(REPORTED) ? "info" : "error"}>{notice}</Notice>;
+  return <Notice kind={notice === REPORT_WAITS || notice.startsWith(REPORTED) ? "info" : "error"}>{notice}</Notice>;
 }
 
 let told: { text: string } | null = null;

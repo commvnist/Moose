@@ -13,6 +13,7 @@ impl Engine {
         self.sealing_tick();
         self.line_tick();
         self.start_uploads();
+        self.file_reports();
         self.start_publishing();
         let now_ms = self.out.clock.now_ms;
         self.out.requests.refill(now_ms);

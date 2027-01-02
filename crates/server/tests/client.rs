@@ -332,11 +332,17 @@ impl Hours {
 
     /// The pass that the server takes now for what `shown` is.
     fn pass(&self, shown: &pb::TokenPayment) -> pb::TokenPayment {
-        use moose_core::tokens::{Blinded, Class, info, period};
+        use moose_core::tokens::Class;
         let class = match shown.older {
             true => Class::ReadOlder,
             false => Class::Read,
         };
+        self.paid(shown, class)
+    }
+
+    /// The same for one token of `class`.
+    fn paid(&self, shown: &pb::TokenPayment, class: moose_core::tokens::Class) -> pb::TokenPayment {
+        use moose_core::tokens::{Blinded, info, period};
         let period = period(now_ms() / 1000);
         let what = info(0, class, shown.channel, (shown.rights, shown.ended), period);
         let blinded = Blinded::new(1);
@@ -583,6 +589,14 @@ impl Peer {
                     continue;
                 }
                 self.double.sealed_posts += 1;
+                if let (Some(hours), Some(Request::SubmitReport(r))) =
+                    (&self.double.hours, &mut decoded.request)
+                {
+                    r.pass = r.pass.as_ref().map(|p| hours.pass(p));
+                    let class = moose_core::tokens::Class::Report;
+                    r.payment = r.payment.as_ref().map(|p| hours.paid(p, class));
+                    frame = decoded.encode_to_vec();
+                }
             }
             if self.double.sealed_not_found {
                 self.engine.sealed_not_served(id, self.clock());
@@ -1070,6 +1084,36 @@ impl Peer {
                 }
             }
         }
+    }
+
+    /// Pins `pins` in `channel`, as an app that sends without a name.
+    fn set_pins(&mut self, channel: u64, pins: Vec<ThreadRef>) {
+        self.engine.set_sealed_sending(true);
+        self.engine.set_pins(channel, pins, self.clock());
+    }
+
+    /// Reports message `id` of `channel`, and goes on through the minutes that
+    /// this may take, until the server has the report.
+    async fn report(
+        &mut self,
+        server: &TestServer,
+        (channel, id): (u64, u64),
+        reason: pb::ReportReason,
+        comment: &str,
+    ) -> Event {
+        self.double.hours = Hours::of(server).await;
+        self.engine.set_sealed_sending(true);
+        let now = self.clock();
+        self.engine.report(channel, id, reason, comment, now);
+        let of = |e: &Event| matches!(e, Event::Reported { message, .. } if *message == id);
+        for _ in 0..30 {
+            self.run_for(Duration::from_millis(50)).await;
+            if let Some(at) = self.events.iter().position(of) {
+                return self.events.remove(at);
+            }
+            self.clock_ahead_ms += 30_000;
+        }
+        panic!("the report didn't go: {:?}", self.events);
     }
 
     /// This device's clock (Unix ms).
@@ -9761,13 +9805,13 @@ async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
     alongside(&mut alice_peer, owner_peer.until(reaction)).await;
 
     // The owner pins the root; Alice, who may not manage messages, can't.
-    owner_peer.engine.set_pins(general, vec![root], now_ms());
+    owner_peer.set_pins(general, vec![root]);
     let pinned = [root];
     tokio::join!(
         owner_peer.pins(general, &pinned),
         alice_peer.pins(general, &pinned)
     );
-    alice_peer.engine.set_pins(general, vec![], now_ms());
+    alice_peer.set_pins(general, vec![]);
     alice_peer
         .until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general))
         .await;
@@ -10050,7 +10094,7 @@ async fn a_server_without_the_thread_index_still_shows_replies_in_their_thread_a
         .engine
         .send_placed(general, Some(root), "", "reply", vec![], now_ms());
     owner_peer.text(general, "reply").await;
-    owner_peer.engine.set_pins(general, vec![root], now_ms());
+    owner_peer.set_pins(general, vec![root]);
     owner_peer.pins(general, &[root]).await;
 
     // Listed in the channel by such a server, the reply still names its
@@ -10081,7 +10125,7 @@ async fn a_pin_list_counts_only_while_its_sender_may_manage_messages() {
     alongside(&mut owner_peer, alice_peer.ready(general)).await;
     owner_peer.engine.send_text(general, "pinned", now_ms());
     let root = root_of(&owner_peer.text(general, "pinned").await);
-    owner_peer.engine.set_pins(general, vec![root], now_ms());
+    owner_peer.set_pins(general, vec![root]);
     owner_peer.pins(general, &[root]).await;
 
     // Alice, made a moderator of the channel, clears the pins.
@@ -10097,7 +10141,7 @@ async fn a_pin_list_counts_only_while_its_sender_may_manage_messages() {
     assert!(owner_peer.engine.change(overwrite(manage), now_ms()));
     owner_peer.run_for(Duration::from_secs(1)).await;
     alongside(&mut owner_peer, alice_peer.run_for(Duration::from_secs(1))).await;
-    alice_peer.engine.set_pins(general, vec![], now_ms());
+    alice_peer.set_pins(general, vec![]);
     alongside(&mut owner_peer, alice_peer.pins(general, &[])).await;
 
     // Once she may no longer, her list no longer counts: a member reading
@@ -10124,7 +10168,7 @@ async fn a_pin_change_queued_when_the_connection_drops_is_sent_on_the_next() {
     owner_peer.engine.send_text(general, "pinned", now_ms());
     let root = root_of(&owner_peer.text(general, "pinned").await);
     // The change is queued, and the connection drops before it goes.
-    owner_peer.engine.set_pins(general, vec![root], now_ms());
+    owner_peer.set_pins(general, vec![root]);
     owner_peer.engine.disconnected();
     let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
         .await
@@ -10137,23 +10181,13 @@ async fn a_pin_change_queued_when_the_connection_drops_is_sent_on_the_next() {
 
 #[tokio::test]
 async fn a_report_reaches_the_moderator_who_sees_the_message_as_its_author_sent_it() {
-    let (_server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     bob_peer.send(general, "buy cheap watches").await;
     let text = alongside(&mut bob_peer, owner_peer.text(general, "buy cheap watches")).await;
 
-    let now = owner_peer.clock();
-    owner_peer.engine.report(
-        general,
-        text.id,
-        pb::ReportReason::Spam,
-        "posted everywhere",
-        now,
-    );
-    let reported = alongside(
-        &mut bob_peer,
-        owner_peer.until(|e| matches!(e, Event::Reported { .. })),
-    )
-    .await;
+    let of = (general, text.id);
+    let (spam, why) = (pb::ReportReason::Spam, "posted everywhere");
+    let reported = alongside(&mut bob_peer, owner_peer.report(&server, of, spam, why)).await;
     assert_eq!(
         reported,
         Event::Reported {
@@ -10395,18 +10429,9 @@ async fn a_forum_posts_title_is_judged_by_automod_and_reported_and_a_thread_repl
     // Carol reports the post and the reply in its thread: the moderator
     // gets both, the post with its title.
     for id in [post.id, reply.id] {
-        carol_peer.engine.report(
-            forum,
-            id,
-            pb::ReportReason::Harassment,
-            "",
-            carol_peer.clock(),
-        );
-        alongside(
-            &mut owner_peer,
-            carol_peer.until(|e| matches!(e, Event::Reported { message, .. } if *message == id)),
-        )
-        .await;
+        let why = pb::ReportReason::Harassment;
+        let reported = carol_peer.report(&server, (forum, id), why, "");
+        alongside(&mut owner_peer, reported).await;
     }
     let Event::Reports(reports) = owner_peer
         .until(|e| matches!(e, Event::Reports(r) if r.len() == 2))
@@ -12047,15 +12072,8 @@ async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelop
     assert_eq!(sealed_texts(&server).await, 1);
     let text = alongside(&mut bob_peer, owner_peer.text(general, "sealed spam")).await;
 
-    let now = owner_peer.clock();
-    owner_peer
-        .engine
-        .report(general, text.id, pb::ReportReason::Spam, "", now);
-    alongside(
-        &mut bob_peer,
-        owner_peer.until(|e| matches!(e, Event::Reported { .. })),
-    )
-    .await;
+    let reported = owner_peer.report(&server, (general, text.id), pb::ReportReason::Spam, "");
+    alongside(&mut bob_peer, reported).await;
     let Event::Reports(reports) = owner_peer
         .until(|e| matches!(e, Event::Reports(r) if !r.is_empty()))
         .await
@@ -12125,30 +12143,35 @@ async fn a_moderator_on_a_new_device_doesnt_see_the_report_of_their_own_message(
         (owner_peer.engine.community().unwrap()).lists_device(&alice.id(), &alice.device.public())
     );
 
-    let now = owner_peer.clock();
-    owner_peer
-        .engine
-        .report(general, text.id, pb::ReportReason::Spam, "", now);
-    let reported = owner_peer.until(|e| matches!(e, Event::Reported { .. }));
+    let reported = owner_peer.report(&server, (general, text.id), pb::ReportReason::Spam, "");
     alongside(&mut alice_peer, reported).await;
-    let copies: Vec<(i64, i64, Vec<u8>, Vec<u8>)> =
-        sqlx::query_as("SELECT space, report, device, sealed FROM report_copies")
-            .fetch_all(&server.pool)
-            .await
-            .unwrap();
-    let [(space, id, to, sealed)] = copies.as_slice() else {
+    type Copy = (i64, i64, Vec<u8>, Vec<u8>, Vec<u8>);
+    let copies: Vec<Copy> = sqlx::query_as(
+        "SELECT c.space, report, device, sealed, body
+         FROM report_copies c JOIN reports r ON r.id = report",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    let [(space, id, to, sealed, body)] = copies.as_slice() else {
         panic!("one copy expected, got {}", copies.len())
     };
     assert_eq!(*to, owner.device.public().to_vec());
 
-    let body = report::open(&owner.device, sealed).unwrap();
+    let body = report::open(&owner.device, sealed, body).unwrap();
+    let (body, copies) = report::seal(&[(device, seal)], &body);
+    sqlx::query("UPDATE reports SET body = $1")
+        .bind(body)
+        .execute(&server.pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO report_copies (space, report, device, sealed) VALUES ($1, $2, $3, $4)",
     )
     .bind(space)
     .bind(id)
     .bind(device.to_vec())
-    .bind(report::seal(&seal, &body))
+    .bind(&copies[0].sealed)
     .execute(&server.pool)
     .await
     .unwrap();
@@ -16056,15 +16079,9 @@ async fn a_version_with_the_longest_list_is_reported_and_goes_when_deleted() {
             .unwrap();
     assert_eq!(signed_in, 0, "whose it is stays with those who read it");
 
-    let now = owner_peer.clock();
-    owner_peer
-        .engine
-        .report(library, version.id, pb::ReportReason::Harmful, "look", now);
-    alongside(
-        &mut bob_peer,
-        owner_peer.until(|e| matches!(e, Event::Reported { .. })),
-    )
-    .await;
+    let of = (library, version.id);
+    let reported = owner_peer.report(&server, of, pb::ReportReason::Harmful, "look");
+    alongside(&mut bob_peer, reported).await;
     let Event::Reports(reports) = owner_peer
         .until(|e| matches!(e, Event::Reports(r) if !r.is_empty()))
         .await

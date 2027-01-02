@@ -462,7 +462,7 @@ message ReportKey {
   bytes seal_key = 2; // 32 bytes
 }
 
-// What a reporter seals to each moderator device. `sealed_message` is the
+// What a reporter seals for the moderators' devices. `sealed_message` is the
 // reported message's Sealed exactly as it opened, so its author's device
 // signature verifies for any moderator.
 message ReportBody {

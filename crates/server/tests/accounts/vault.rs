@@ -275,15 +275,14 @@ async fn put_profile(http: &Http, token: &str, sealed: Vec<u8>) -> u16 {
 }
 
 #[tokio::test]
-async fn a_sealed_profile_is_stored_by_its_account_and_served_to_anyone() {
+async fn a_sealed_profile_is_stored_and_read_by_its_account() {
     let server = server().await;
     let (http, owner, token) = owner_at(&server).await;
-    let get = |id: &PublicKey| {
-        let id = b64(id.to_vec());
-        let url = http.url(&format!("/.well-known/moose/profile/{id}"));
-        http.client.get(url).send()
+    let get = |token: &str| {
+        let url = http.url("/v1/account/profile");
+        http.client.get(url).bearer_auth(token).send()
     };
-    let none = get(&owner.id()).await.unwrap();
+    let none = get(&token).await.unwrap();
     assert_eq!(none.status(), 404);
     assert!(!none.bytes().await.unwrap().is_empty());
     assert_eq!(put_profile(&http, "AAAA", vec![1; 10]).await, 401);
@@ -293,8 +292,12 @@ async fn a_sealed_profile_is_stored_by_its_account_and_served_to_anyone() {
 
     assert_eq!(put_profile(&http, &token, vec![1; 64 * 1024]).await, 204);
     assert_eq!(put_profile(&http, &token, vec![2; 100]).await, 204);
-    let served = get(&owner.id()).await.unwrap();
+    let served = get(&token).await.unwrap();
     assert_eq!(served.status(), 200);
     assert_eq!(served.bytes().await.unwrap().as_ref(), &[2; 100]);
-    assert_eq!(get(&Person::new().id()).await.unwrap().status(), 404);
+    assert_eq!(get("AAAA").await.unwrap().status(), 401);
+    // Nobody is given it by the account's id.
+    let id = b64(owner.id().to_vec());
+    let old = http.url(&format!("/.well-known/moose/profile/{id}"));
+    assert_eq!(http.client.get(old).send().await.unwrap().status(), 404);
 }

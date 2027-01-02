@@ -3,31 +3,24 @@
 //! Slow mode and verification pacing belong to [`crate::outbox`].
 //!
 //! Automod rules are in the community's log, sealed under its names key, so
-//! every member's device applies the same ones and the server reads none. A report is sealed to each moderator device's
-//! report key; the server stores it without knowing who filed it, and the
-//! moderator's device checks the message it carries against the server's
-//! record of that message.
-
-use std::collections::BTreeMap;
+//! every member's device applies the same ones and the server reads none. A report
+//! is sealed to the moderators' devices and goes as [`super::filing`] says; the
+//! server stores it without knowing who filed it, and the moderator's device
+//! checks the message it carries against the server's record of that message.
 
 use moose_core::community::{Community, Id};
-use moose_core::encryption::{VerifiedSealed, verify_sealed};
+use moose_core::encryption::VerifiedSealed;
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::permissions::Permissions;
-use moose_core::report::{self, Listed, MAX_COMMENT, MAX_COPIES};
+use moose_core::report::{self, Listed, MAX_COMMENT};
 use moose_e2ee::encryption::Opened;
 use moose_proto::v1::{self as pb, client_frame::Request};
 
+use super::filing::{Filing, Filings};
 use super::library::ReportedNote;
 use super::{Around, Messages};
 use crate::out::Out;
-use crate::{Event, Pending, Whose};
-
-/// The member who wrote the sealed message `sealed`.
-fn author_of(c: &Community, sealed: &[u8]) -> Option<PublicKey> {
-    let written = verify_sealed(sealed).ok()?;
-    c.is_member(&written.identity).then_some(written.identity)
-}
+use crate::{Event, Pending};
 
 /// Moderation state of one engine.
 #[derive(Debug, Default)]
@@ -36,28 +29,7 @@ pub(crate) struct Moderation {
     key_sent: bool,
     /// Open reports were asked for on this connection.
     reports_asked: bool,
-}
-
-/// A report being filed: the message, and what the reporter said.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Filing {
-    pub(crate) channel: Id,
-    message: u64,
-    reason: pb::ReportReason,
-    comment: String,
-}
-
-#[cfg(test)]
-impl Filing {
-    /// A report of some message of `channel`.
-    pub(crate) fn on(channel: Id) -> Self {
-        Self {
-            channel,
-            message: 1,
-            reason: pb::ReportReason::Other,
-            comment: String::new(),
-        }
-    }
+    pub(crate) filings: Filings,
 }
 
 /// A report as a moderator sees it.
@@ -81,7 +53,10 @@ pub struct Report {
 /// The message a report carries, verified as its author signed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reported {
+    /// Who the log shows with the device that signed it.
     pub sender: PublicKey,
+    /// Whoever reported it named somebody else as its sender.
+    pub misnamed: bool,
     pub device: PublicKey,
     pub sent_at: u64,
     /// A forum post's title; empty for none.
@@ -97,7 +72,7 @@ pub struct Reported {
 
 /// What moderation reads: rules and roles by the log.
 impl Around<'_> {
-    fn community(&self) -> Option<&Community> {
+    pub(super) fn community(&self) -> Option<&Community> {
         self.seen.replay.community.as_ref()
     }
 
@@ -155,117 +130,6 @@ impl Around<'_> {
         })
     }
 
-    /// The moderators' report keys came: the report is sealed to those
-    /// this device's own replay shows are moderators' devices here, one
-    /// device per moderator first (their newest), then more up to 50.
-    /// Who wrote the message isn't one of them.
-    pub(crate) fn report_to(
-        &self,
-        out: &mut Out,
-        filing: Filing,
-        sealed: Vec<u8>,
-        keys: Vec<pb::Signed>,
-    ) {
-        let Some(c) = self.community() else { return };
-        let author = author_of(c, &sealed);
-        let whose = Whose {
-            log: Some(c),
-            accounts: self.accounts,
-        };
-        let mut by_moderator: BTreeMap<PublicKey, Vec<(u64, PublicKey, [u8; 32])>> =
-            BTreeMap::new();
-        for signed in &keys {
-            let Ok((device, seal)) = report::verify_report_key(signed) else {
-                continue;
-            };
-            let owner = (c.members.iter())
-                .find_map(|(id, m)| Some((*id, m.account.known()?.device(&device)?.added_at)))
-                .filter(|(id, _)| whose.lists(id, &device));
-            let Some((member, added)) = owner else {
-                continue;
-            };
-            if Some(member) != author
-                && c.channel_permissions(&member, filing.channel, self.seen.now)
-                    .contains(Permissions::MANAGE_MESSAGES)
-            {
-                by_moderator
-                    .entry(member)
-                    .or_default()
-                    .push((added, device, seal));
-            }
-        }
-        if by_moderator.is_empty() {
-            let alone = author.is_some_and(|a| {
-                c.channel_permissions(&a, filing.channel, self.seen.now)
-                    .contains(Permissions::MANAGE_MESSAGES)
-            });
-            return out.fail(
-                Some(filing.channel),
-                if alone { "No moderator but who wrote this message can receive reports here yet, so this wasn't sent." } else { "No moderator here can receive reports yet, so this wasn't sent." },
-            );
-        }
-        // Every moderator the replay shows here, key or none, so a report
-        // that reached only some of them says so.
-        let moderators = c
-            .members
-            .keys()
-            .filter(|m| {
-                Some(**m) != author
-                    && c.channel_permissions(m, filing.channel, self.seen.now)
-                        .contains(Permissions::MANAGE_MESSAGES)
-            })
-            .count();
-        for devices in by_moderator.values_mut() {
-            devices.sort_by_key(|d| std::cmp::Reverse(d.0));
-        }
-        let mut chosen = Vec::new();
-        let mut round = 0;
-        while chosen.len() < MAX_COPIES {
-            let before = chosen.len();
-            for devices in by_moderator.values() {
-                if let Some(d) = devices.get(round)
-                    && chosen.len() < MAX_COPIES
-                {
-                    chosen.push((d.1, d.2));
-                }
-            }
-            if chosen.len() == before {
-                break;
-            }
-            round += 1;
-        }
-        // One device per moderator comes first, so up to 50 are reached.
-        let reached = by_moderator.len().min(MAX_COPIES);
-        let body = pb::ReportBody {
-            channel: filing.channel,
-            message: filing.message,
-            sealed_message: sealed,
-            reason: filing.reason.into(),
-            comment: filing.comment.clone(),
-        };
-        let copies = chosen
-            .iter()
-            .map(|(device, seal)| pb::ReportCopy {
-                device: device.to_vec(),
-                sealed: report::seal(seal, &body),
-            })
-            .collect();
-        let (channel, message) = (filing.channel, filing.message);
-        out.ask(
-            Pending::Report {
-                channel,
-                message,
-                reached,
-                moderators,
-            },
-            Request::SubmitReport(pb::SubmitReport {
-                channel,
-                message,
-                copies,
-            }),
-        );
-    }
-
     /// The open reports came: each is opened with this device's key and
     /// checked against the server's record of the message it names. One of
     /// this member's own message is left out: an older app may have sealed
@@ -293,26 +157,36 @@ impl Around<'_> {
                     closed: (r.closed_at > 0)
                         .then(|| (r.closed_at, PublicKey::from_bytes(&r.closed_by).ok())),
                 };
-                let body = match report::open(device, &r.sealed) {
+                let body = match report::open(device, &r.sealed, &r.body) {
                     Ok(body) => body,
                     Err(e) => {
                         report.problem = Some(e.to_string());
                         return Some(report);
                     }
                 };
-                let c = self.community();
-                let copy = verify_sealed(&body.sealed_message).ok();
-                // Whoever reports it could name another author: it is theirs
-                // only where the log shows them with that device, now or
-                // while they were a member, as a report outlives a ban.
-                let strange = copy.as_ref().is_some_and(|copy| {
-                    !c.is_some_and(|c| c.ever_listed(&copy.identity, &copy.device))
-                });
-                if !strange && copy.is_some_and(|copy| copy.identity == me) {
-                    return None;
-                }
                 report.reason = body.reason();
                 report.comment = body.comment.clone();
+                let c = self.community();
+                let written = c
+                    .ok_or(report::ReportError::Nobody)
+                    .and_then(|c| report::written(c, &body.sealed_message));
+                let written = match written {
+                    Ok(written) => written,
+                    Err(report::ReportError::Nobody) => {
+                        report.problem = Some(
+                            "Who sent this can't be confirmed: nobody who is or was a member here holds the device that signed it."
+                                .into(),
+                        );
+                        return Some(report);
+                    }
+                    Err(e) => {
+                        report.problem = Some(e.to_string());
+                        return Some(report);
+                    }
+                };
+                if written.signer == me {
+                    return None;
+                }
                 let listed = Listed {
                     channel: r.channel,
                     message: r.message,
@@ -321,21 +195,14 @@ impl Around<'_> {
                 };
                 // A message stored sealed has no sending device on record:
                 // this device opens the stored envelope itself.
+                let checked = &written.message;
                 let verified = if r.sender_device.is_empty() {
-                    self.verify_sealed_report(&body, &r, &opens)
+                    same_as_stored(&body, checked, &r, &opens)
                 } else {
-                    c.ok_or(report::ReportError::Mismatch)
-                        .and_then(|c| report::verify(c, &body, &listed))
-                        .map_err(|e| e.to_string())
+                    report::verify(&body, checked, &listed).map_err(|e| e.to_string())
                 };
                 match verified {
-                    _ if strange => {
-                        report.problem = Some(
-                            "Who sent this can't be confirmed: nobody who is or was a member here holds the device that signed it."
-                                .into(),
-                        );
-                    }
-                    Ok(checked) => {
+                    Ok(()) => {
                         // A reported edit shows its new text.
                         let title = match &checked.content.kind {
                             Some(pb::content::Kind::Text(t)) => super::rich::titled(&t.title),
@@ -366,7 +233,8 @@ impl Around<'_> {
                             _ => None,
                         };
                         report.reported = Some(Reported {
-                            sender: checked.identity,
+                            sender: written.signer,
+                            misnamed: written.misnamed(),
                             device: checked.device,
                             sent_at: checked.sent_at,
                             title,
@@ -382,42 +250,39 @@ impl Around<'_> {
             .collect();
         out.tell(Event::Reports(reports));
     }
+}
 
-    /// Checks a report of a message stored sealed (decision record 0006):
-    /// the body names the listed message, and its copy is the message this
-    /// device opens from the stored envelope, word for word, from the same
-    /// device at the same epoch.
-    fn verify_sealed_report(
-        &self,
-        body: &pb::ReportBody,
-        listed: &pb::Report,
-        opens: impl Fn(Id, &[u8]) -> Option<Opened>,
-    ) -> Result<VerifiedSealed, String> {
-        if body.channel != listed.channel || body.message != listed.message {
-            return Err(report::ReportError::Mismatch.to_string());
-        }
-        let copy = verify_sealed(&body.sealed_message).map_err(|e| e.to_string())?;
-        if listed.envelope.is_empty() {
-            return Err(
-                "The server didn't send the reported message with this report (too many large ones are open), so who sent it can't be confirmed. Close older reports to see it."
-                    .into(),
-            );
-        }
-        let opened = opens(listed.channel, &listed.envelope).ok_or(
-            "This device can't read the reported message, so who sent it can't be confirmed.",
-        )?;
-        let same = opened.channel == listed.channel
-            && copy.channel == listed.channel
-            && opened.identity == copy.identity
-            && opened.device == copy.device
-            && opened.epoch == copy.epoch
-            && opened.sent_at == copy.sent_at
-            && opened.content == copy.content;
-        if !same {
-            return Err(report::ReportError::Mismatch.to_string());
-        }
-        Ok(copy)
+/// Checks a report of a message stored sealed (decision record 0006):
+/// the body names the listed message, and its copy is the message this
+/// device opens from the stored envelope, word for word, from the same
+/// device at the same epoch.
+fn same_as_stored(
+    body: &pb::ReportBody,
+    copy: &VerifiedSealed,
+    listed: &pb::Report,
+    opens: impl Fn(Id, &[u8]) -> Option<Opened>,
+) -> Result<(), String> {
+    if body.channel != listed.channel || body.message != listed.message {
+        return Err(report::ReportError::Mismatch.to_string());
     }
+    if listed.envelope.is_empty() {
+        return Err(
+            "The server didn't send the reported message with this report (too many large ones are open), so who sent it can't be confirmed. Close older reports to see it."
+                .into(),
+        );
+    }
+    let opened = opens(listed.channel, &listed.envelope)
+        .ok_or("This device can't read the reported message, so who sent it can't be confirmed.")?;
+    let same = opened.channel == listed.channel
+        && copy.channel == listed.channel
+        && opened.device == copy.device
+        && opened.epoch == copy.epoch
+        && opened.sent_at == copy.sent_at
+        && opened.content == copy.content;
+    if !same {
+        return Err(report::ReportError::Mismatch.to_string());
+    }
+    Ok(())
 }
 
 impl Messages {
@@ -425,6 +290,17 @@ impl Messages {
     pub(crate) fn reports_disconnected(&mut self) {
         self.moderation.key_sent = false;
         self.moderation.reports_asked = false;
+        self.moderation.filings.disconnected();
+    }
+
+    /// The reports this device files.
+    pub(crate) fn filings(&mut self) -> &mut Filings {
+        &mut self.moderation.filings
+    }
+
+    /// The channel of a report that waits to go.
+    pub(crate) fn report_waits_in(&self) -> Option<Id> {
+        self.moderation.filings.waits_in()
     }
 
     /// Publishes this device's report key, once per connection.
@@ -500,8 +376,9 @@ pub(crate) fn report(
 }
 
 /// The reported message came: its sealed bytes are opened with the
-/// channel's keys (`plain`), then the moderators' keys asked for.
+/// channel's keys (`plain`), and the report waits for its turn.
 pub(crate) fn report_message(
+    filings: &mut Filings,
     out: &mut Out,
     filing: Filing,
     messages: Vec<pb::StoredMessage>,
@@ -517,9 +394,5 @@ pub(crate) fn report_message(
             "This message can't be reported from this device: it isn't stored here any more, or this device can't open it.",
         );
     };
-    let channel = filing.channel;
-    out.ask(
-        Pending::ReportKeys(filing, sealed),
-        Request::GetReportKeys(pb::GetReportKeys { channel }),
-    );
+    filings.push(filing, sealed);
 }

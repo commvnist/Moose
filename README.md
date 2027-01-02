@@ -457,7 +457,7 @@ machine, and a full disk; with their names it runs only those
   and messages that mention someone. The server does learn which members
   and roles a message names, so that it can notify them, and how large
   its files are, roughly. It is told the sender in a channel with slow
-  mode, of a pin, when an app
+  mode, when an app
   asks for a channel's keys or a part of the member list's log or passes them
   on (which it keeps no record of), and where it gives the app no way to
   send without. By the time and the
@@ -471,8 +471,9 @@ machine, and a full disk; with their names it runs only those
   slow mode the server notes until when somebody can't write again in that
   channel, under a hash, and deletes that once the time is over. The app says
   so where slow mode is on. A server that wants to see who writes where it is
-  off gets nothing until you say so. Pin lists and what bots post keep their
-  sender.
+  off gets nothing until you say so. What bots post keeps its
+  sender. Who pins or reports a message, and whose profiles an app fetches, goes
+  to the server without a name too.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't
