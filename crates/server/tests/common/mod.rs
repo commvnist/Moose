@@ -750,6 +750,25 @@ impl Client {
         self.submit_with_token(entry, "").await
     }
 
+    /// As [`Self::submit`], with the sealed names whose hashes it holds.
+    pub async fn submit_naming(
+        &mut self,
+        entry: Signed,
+        names: Vec<Vec<u8>>,
+    ) -> Result<pb::EntryAccepted, pb::Error> {
+        let submit = pb::SubmitEntry {
+            entry: Some(entry),
+            names,
+            ..Default::default()
+        };
+        self.request(Request::SubmitEntry(submit))
+            .await
+            .map(|r| match r {
+                Reply::EntryAccepted(a) => a,
+                other => panic!("unexpected reply {other:?}"),
+            })
+    }
+
     pub async fn submit_with_token(
         &mut self,
         entry: Signed,
@@ -760,6 +779,7 @@ impl Client {
             claim_token: token.into(),
             relay: None,
             key_packages: None,
+            names: Vec::new(),
         });
         self.request(request).await.map(|r| match r {
             Reply::EntryAccepted(a) => a,
@@ -779,6 +799,7 @@ impl Client {
             claim_token: String::new(),
             relay: Some(relay),
             key_packages: None,
+            names: Vec::new(),
         });
         self.request(request).await.map(|r| match r {
             Reply::EntryAccepted(a) => a,

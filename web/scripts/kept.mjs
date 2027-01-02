@@ -20,7 +20,7 @@ const PROTOCOL = [
     .concat(",vault-renewed,vault-wrap device,account seal")
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
     .concat(",vault-wrap password,vault-piece,account-code,vault-wrap recovery,recovery sign")
-    .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive")
+    .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive,sealed-name")
     .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name automod,name reason,name older-key,name status,name tag")
     .concat(",bot command,invite code key,report seal,report,send-token,shared-pass,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id,allowances")
     // Giving frame keys in a call (crates/e2ee/src/call_keys.rs).

@@ -14,11 +14,13 @@
 use std::collections::BTreeSet;
 
 use moose_crypto::keys::PublicKey;
+use moose_log::community::hashed::placed;
 use moose_log::community::{Hash, entry_hash, open_entry};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use sqlx::PgPool;
 
+use super::names::{names_of, place_of};
 use super::{CommunityService, Failure, not_founded};
 use crate::Outgoing;
 use crate::error::{ApiError, ServerError};
@@ -41,8 +43,14 @@ fn full() -> ApiError {
 }
 
 impl CommunityService {
-    /// Keeps `entries`, which this log lacks, as handed in by `giver`.
-    pub async fn give_lost(&self, giver: &PublicKey, entries: &[Signed]) -> Result<(), Failure> {
+    /// Keeps `entries`, which this log lacks, as handed in by `giver`, and of
+    /// `names` those they hold the hashes of.
+    pub async fn give_lost(
+        &self,
+        giver: &PublicKey,
+        entries: &[Signed],
+        names: &[pb::SealedName],
+    ) -> Result<(), Failure> {
         if entries.len() > AT_ONCE || entries.iter().any(|e| e.encoded_len() > LONGEST) {
             return Err(ApiError::new(ErrorCode::TooLarge, "That is too much at once.").into());
         }
@@ -74,7 +82,7 @@ impl CommunityService {
                 return Err(ApiError::malformed().into());
             }
             follow.insert(hash);
-            given.push((before + 1, hash, signed.encode_to_vec()));
+            given.push((before + 1, hash, signed, names_of(signed, names)));
         }
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         // One after another, so that the limits hold, and not beside the
@@ -89,19 +97,21 @@ impl CommunityService {
             return Err(not_founded().into());
         }
         let mut new = false;
-        for (sequence, hash, entry) in given {
+        for (sequence, hash, entry, names) in given {
             let kept = sqlx::query(
-                "INSERT INTO lost_entries (space, hash, sequence, entry, giver)
-                 SELECT $1, $2, $3, $4, $5
+                "INSERT INTO lost_entries (space, hash, sequence, entry, giver, names)
+                 SELECT $1, $2, $3, $4, $5, $6
                  WHERE NOT EXISTS (SELECT 1 FROM governance_log
                          WHERE space = $1 AND sequence = $3 AND hash = $2)
-                 ON CONFLICT DO NOTHING",
+                 ON CONFLICT (space, hash) DO UPDATE SET names = EXCLUDED.names
+                     WHERE cardinality(lost_entries.names) < cardinality(EXCLUDED.names)",
             )
             .bind(space)
             .bind(&hash[..])
             .bind(sequence)
-            .bind(entry)
+            .bind(entry.encode_to_vec())
             .bind(giver.as_bytes().as_slice())
+            .bind(names)
             .execute(&mut *tx)
             .await
             .map_err(ServerError::from)?;
@@ -128,10 +138,12 @@ impl CommunityService {
         Ok(())
     }
 
-    /// What members handed in, after the first `skip`.
-    pub async fn lost(&self, skip: u32) -> Result<pb::Entries, Failure> {
-        let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT entry FROM lost_entries WHERE space = $1
+    /// What members handed in, after the first `skip`. Who sees everything here
+    /// is given the names too.
+    pub async fn lost(&self, reader: &PublicKey, skip: u32) -> Result<pb::Entries, Failure> {
+        let all = self.inspect(|c| c.may_read_all_names(reader)).await;
+        let rows: Vec<(Vec<u8>, i64, Vec<Vec<u8>>)> = sqlx::query_as(
+            "SELECT entry, sequence, names FROM lost_entries WHERE space = $1
              ORDER BY sequence, hash LIMIT $2 OFFSET $3",
         )
         .bind(self.sql_space())
@@ -140,12 +152,22 @@ impl CommunityService {
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        let entries = rows
-            .iter()
-            .map(|b| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string())));
+        let entries = rows.iter().map(|(entry, ..)| {
+            Signed::decode(entry.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))
+        });
+        let entries: Vec<Signed> = entries.collect::<Result<_, _>>()?;
+        let mut names = Vec::new();
+        for (entry, (.., sealed)) in entries.iter().zip(rows) {
+            if all == Some(true)
+                && let Some(place) = place_of(entry)
+            {
+                names.extend(sealed.into_iter().map(|sealed| (place, sealed)));
+            }
+        }
         Ok(pb::Entries {
-            entries: entries.collect::<Result<_, _>>()?,
+            entries,
             head: None,
+            names: placed(names),
         })
     }
 

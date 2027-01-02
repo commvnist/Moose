@@ -38,6 +38,21 @@ which browsers send to no server, so that who joins can read the names and seal
 their own. Somebody who runs the server and gets hold of such a link, as where
 it is posted in public, can open the names with it.
 
+The names of channels, categories and tags, topics, and the reasons of bans,
+kicks and time-outs are kept beside the log, and the server gives each only to
+members who may see it now: a channel's to who sees the channel, a category's
+to who sees a channel in it or manages channels, a reason to who may open the
+audit log and a ban's also to who may ban. Every other member gets only a hash,
+by which they can't find the name, not even by trying names: each is sealed with
+a random part that the hash covers. That a hidden channel exists, when it
+changed and who changed it stays visible to every member.
+
+This rests on the server. All names of a community are sealed under one key, and
+every member has it. So **a member who also controls the server, or gets at its
+database or a backup, can read the names of channels hidden from them,** and the
+reasons. What is written in those channels they can't read: that has keys of its
+own. Who saw a name once may have kept it.
+
 Someone who controls the server while you use it can see more than is stored,
 such as your network address, who sends each message signed in, and what is read
 (see [Reading](#reading)).
@@ -114,15 +129,18 @@ member's account, which hold no name; that a member got another name, when, and
 from whom; members' roles, and what
 each role may do; each channel's kind, place and settings; invites, as hashes, with their limits; the numbers of
 messages that moderators deleted; bots with their names and commands; and the
-name of the server's own community. Other names, topics and reasons are sealed.
-What each person is called takes the same room for everybody. The rules of
+name of the server's own community. What people are called and the names of roles
+and conversations are sealed in it. The names of channels, categories and tags,
+topics and reasons aren't in it: an entry holds a hash of each, and the sealed
+name itself is in `log_names`. What each person is called takes the same room for everybody. The rules of
 automatic moderation are sealed as one piece: that they were changed, when and
 by whom can be seen, and roughly how long they are.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `governance_log` | `space`, `sequence`, `hash`, `entry`, `appended_at` | The log: every change, as described above, and when it was stored. | With the space. An entry is never deleted alone. |
-| `lost_entries` | `space`, `hash`, `sequence`, `entry`, `giver`, `given_at` | After the server was put back to an older backup: changes of the log that it lost and that members' apps handed in, with who handed each in and when. | 30 days, or with the space or the account that handed it in. |
+| `log_names` | `space`, `hash`, `place`, `sealed` | The names of channels, categories and tags, topics, and the reasons of bans, kicks and time-outs, each sealed, with the channel, category or entry it is of. Roughly how long each is can be seen. | Another takes its place, or what it is of is deleted; a ban's reason goes with the ban. Reasons of kicks and time-outs stay. All go with the space. |
+| `lost_entries` | `space`, `hash`, `sequence`, `entry`, `names`, `giver`, `given_at` | After the server was put back to an older backup: changes of the log that it lost and that members' apps handed in, with the sealed names that go with each, who handed each in and when. | 30 days, or with the space or the account that handed it in. |
 | `attestations` | `space`, `signer`, `head_sequence`, `created_at`, `attestation` | How far into the log each member's app last said it was, when, and on which device. | A newer one takes its place, the member leaves, or with the space. |
 | `member_statuses` | `space`, `member`, `joined`, `hidden`, `sealed`, `tag` | Whether a member appears offline, and the status they set, sealed. | It is changed, the member leaves, or with the space. |
 | `member_presence` | `space`, `identity_key`, `prefix`, `last_seen` | Only where `MOOSE_NETWORK_BANS` is on: from which network each member last signed in or joined, as an IPv4 address or the first half of an IPv6 one, and when. Else the table is empty. | The network for 30 days. The member's key and the time stay after that, also when they have left, until their account here or the space is deleted. All of it goes when the setting is turned off and the server starts. |

@@ -18,6 +18,7 @@ impl Engine {
             .chain(self.missing_keys_wakeup())
             .chain(self.told_keys_wakeup())
             .chain(self.names.names_ask_wakeup())
+            .chain(self.names.gives_names_at())
             .chain(self.trust_wakeup())
             .chain(self.statuses_wakeup())
             .chain(self.calls.calls_wakeup(self.out.clock.now_ms))
@@ -51,6 +52,7 @@ impl Engine {
         self.missing_keys_tick();
         self.told_keys_tick();
         self.ask_for_names();
+        self.give_names_tick();
         self.attest_if_due();
         self.history.asking_tick(&mut self.out);
         self.calls_tick();

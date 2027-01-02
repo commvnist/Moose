@@ -79,57 +79,6 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             at_most(given(names_key_id), KEY_ID_BYTES, "names key id")?;
             sealed(given(sealed_name), Field::CommunityName)
         }
-        C::CreateCategory(pb::CreateCategory {
-            name: _,
-            position: _,
-            sealed_name,
-        }) => sealed(sealed_name, Field::CategoryName),
-        C::EditCategory(pb::EditCategory {
-            category: _,
-            name: _,
-            position: _,
-            sealed_name,
-        }) => sealed(given(sealed_name), Field::CategoryName),
-        C::CreateChannel(pb::CreateChannel {
-            kind: _,
-            name: _,
-            category: _,
-            topic: _,
-            position: _,
-            slowmode_seconds: _,
-            forum: _,
-            library: _,
-            sealed_name,
-            sealed_topic,
-        }) => {
-            sealed(sealed_name, Field::ChannelName)?;
-            sealed(sealed_topic, Field::ChannelTopic)
-        }
-        C::EditChannel(pb::EditChannel {
-            channel: _,
-            name: _,
-            topic: _,
-            category: _,
-            position: _,
-            synced_with_category: _,
-            slowmode_seconds: _,
-            sealed_name,
-            sealed_topic,
-            tags,
-            signed_until: _,
-        }) => {
-            sealed(given(sealed_name), Field::ChannelName)?;
-            sealed(given(sealed_topic), Field::ChannelTopic)?;
-            for pb::ForumTag {
-                id: _,
-                name: _,
-                sealed_name,
-            } in tags.iter().flat_map(|t| &t.tags)
-            {
-                sealed(sealed_name, Field::TagName)?;
-            }
-            Ok(())
-        }
         C::CreateRole(pb::CreateRole {
             name: _,
             color: _,
@@ -162,21 +111,20 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             at_most(invite_code, INVITE_CODE_BYTES, "invite code")?;
             at_most(code_hash, 32, "invite code hash")
         }
-        C::Ban(pb::Ban {
-            suspend: _,
-            member: _,
-            reason: _,
-            sealed_reason,
-        }) => sealed(sealed_reason, Field::BanReason),
         C::SetNickname(pb::SetNickname {
             member: _,
             nickname: _,
             sealed_nickname,
         }) => sealed(sealed_nickname, Field::Nickname),
         // Nothing of any length that replay takes: ids, keys, an account's
-        // steps, a card or lists it checks item by item; or a kind no log takes.
+        // steps, a card or lists it checks item by item, hashes of names
+        // (`hashed`); or a kind no log takes.
         C::SetMemberRoles(_)
+        | C::CreateCategory(_)
+        | C::EditCategory(_)
         | C::DeleteCategory(_)
+        | C::CreateChannel(_)
+        | C::EditChannel(_)
         | C::DeleteChannel(_)
         | C::DeleteRole(_)
         | C::MoveRole(_)
@@ -185,6 +133,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
         | C::RevokeInvite(_)
         | C::Leave(_)
         | C::Kick(_)
+        | C::Ban(_)
         | C::Unban(_)
         | C::Timeout(_)
         | C::DeleteMessage(_)

@@ -2010,7 +2010,14 @@ impl Session {
             kind,
             limit: limit as usize,
         };
-        audit::read(self.engine.log(), self.engine.names_keys(), &query).to_string()
+        let c = self.engine.community();
+        let me = self.engine.identity();
+        let sees = |place| {
+            let c = c?;
+            let there = c.channels.contains_key(&place) || c.categories.contains_key(&place);
+            there.then(|| c.may_read_names(&me, place))
+        };
+        audit::read(self.engine.log(), self.engine.names_keys(), &sees, &query).to_string()
     }
 
     /// The newest 200 entries by kind, as JSON (see [`manage::audit`]), for
@@ -2188,7 +2195,7 @@ impl Session {
     /// canView, canSend, canMentionEveryone, canManageMessages, canConnect, canSpeak, canVideo,
     /// canShareScreen, overwrites, synced, viewers, voice: [{identity, device}],
     /// callStarted: Unix ms the call was seen to begin, or null}],
-    /// categories: [{id, name, position}], members: [{id, name, named, owner,
+    /// categories: [{id, name, canRead, position}], members: [{id, name, named, owner,
     /// roles, timeoutUntil, online}], roles,
     /// bans: [{id, name, reason}], `name` null where nothing gives one,
     /// permissions (this member's, across the community)}}`; `community` is
@@ -2289,7 +2296,7 @@ impl Session {
             let categories: Vec<Value> = c
                 .categories
                 .iter()
-                .map(|(id, cat)| json!({"id": id, "name": cat.name, "position": cat.position, "overwrites": manage::overwrites(&cat.overwrites)}))
+                .map(|(id, cat)| json!({"id": id, "name": cat.name, "canRead": c.may_read_names(&me, *id), "position": cat.position, "overwrites": manage::overwrites(&cat.overwrites)}))
                 .collect();
             let members: Vec<Value> = c
                 .members
@@ -3674,7 +3681,7 @@ mod tests {
             90,
             Category {
                 name: String::new(),
-                sealed_name: Vec::new(),
+                name_hash: None,
                 position: 0,
                 overwrites: rules[1].clone(),
             },
@@ -3686,8 +3693,8 @@ mod tests {
                 kind: ChannelKind::Text,
                 name: String::new(),
                 topic: String::new(),
-                sealed_name: Vec::new(),
-                sealed_topic: Vec::new(),
+                name_hash: None,
+                topic_hash: None,
                 category: synced.then_some(90),
                 position: 0,
                 forum: false,

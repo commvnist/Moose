@@ -80,6 +80,7 @@ const OWNERS = {
   keyring_answers: "delivery",
   link_messages: "account",
   link_relays: "account",
+  log_names: "community",
   lost_entries: "community",
   media_usage: "media",
   member_presence: "community",
