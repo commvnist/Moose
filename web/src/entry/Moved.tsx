@@ -1,18 +1,10 @@
 // The server of this page went on at another address.
 
-import { appServers } from "../appServers";
 import { APP } from "../shared/name";
 import { behindDoor, originOf, serverName } from "../shared/links";
 import { arrivedWith, openedAt } from "../arrive";
 import { Centered, Logo } from "../ui/Card";
-import { SignedOut } from "./SignedOut";
-
-/// Goes to `page`, one of the server at the new address: in the apps by their
-/// first page, where the person says that they want to add it.
-export function goThere(page: string) {
-  if (appServers) appServers.show(page);
-  else location.assign(page);
-}
+import { goThere, SignedOut } from "./SignedOut";
 
 /// Shown in place of the app once this device saw that its server is at
 /// `page` now, until the person goes there or looks at what is here. Nothing is

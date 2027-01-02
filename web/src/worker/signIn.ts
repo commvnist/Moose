@@ -447,11 +447,12 @@ export async function signInNew(device: PendingDevice, of: { account: string; va
   const host = location.host;
   const list = held<ListEntry[]>("servers");
   const entries = (list ?? []).filter((e) => e.server);
-  const root = entries.find((e) => e.server === host)?.root;
-  const profileKey = held<{ key: string }>("profile")?.key;
-  const last = lastRenewalIn(textOf("last-renewal"));
   // From before the server moved, where nobody is left online to hand them on.
   const carried = held<Partial<Carried>>("carried");
+  // The list of who founded it may not say.
+  const root = entries.find((e) => e.server === host)?.root ?? carried?.places?.[""]?.root;
+  const profileKey = held<{ key: string }>("profile")?.key;
+  const last = lastRenewalIn(textOf("last-renewal"));
   const { inviteCode, seen, anyway, byPassword, newCode } = how;
   // Another device, which has seen newer lists than these, says so itself
   // (`lookAtStarts`): the person is asked only where there is none.
@@ -473,7 +474,8 @@ export async function signInNew(device: PendingDevice, of: { account: string; va
         // this server's invite page, joining with that invite.
         intent: JSON.stringify(inviteCode ? hands.joinIntent(inviteCode) : root ? { root } : {}),
         inviteLink: null,
-        ...inheriting(carried, "", root),
+        // An invite may lead to another community, which gets none of them.
+        ...(inviteCode ? {} : inheriting(carried, "", root)),
       },
     }),
     list: entries.filter((e) => e.server === host),

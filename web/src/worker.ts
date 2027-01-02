@@ -220,7 +220,7 @@ import { ASK_AGAIN_MS, blocked, strict, formerly, formersOf, peopleOf, shownFrie
 import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, storeKeptProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
 import { block, blockedChanged, blockedIn, unblock } from "./worker/blocking";
 import { nameOf, setVerified, contacts, contactKey } from "./worker/verifying";
-import { closedServerSays, keepsAway, lookWhere, movedTo, tendMove } from "./worker/moving";
+import { closedServerSays, keepsAway, lookWhere, movedTo, setRoads, tendMove } from "./worker/moving";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
 import { noteCode, ownCode, ownLogin, ticketByPassword, type PasswordMade } from "./worker/password";
 import { isOpenedBy, isVaultKeyOf, isVaultOwn, openVault, ownVault, saveItem, sealItems, vaultOf } from "./worker/vault";
@@ -10650,6 +10650,7 @@ function plainly(error: unknown): string {
 /// The transport service: sockets, reconnect waits, connection closing and
 /// the private server's door probe. Its state lives in the service, not in
 /// this router.
+setRoads({ through: fetch, plain: (url, how) => globalThis.fetch(url, how), door: () => way.door });
 const transport = new TransportService({
   storageOffline: () => storageSvc.warning !== null,
   keepsAway: (c) => keepsAway(c, () => transport.connect(c)),

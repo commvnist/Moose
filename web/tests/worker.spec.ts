@@ -52,7 +52,7 @@ import * as stores from "./shared/store";
 import { readProfile } from "./worker/profiles";
 globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, get conn() { return conn; }, way, saver, finishAccount, readyForAccount, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, sealItems, lookAtHome, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, enqueue, flushOutbox, setFriend, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, learnProfileKey, syncInbox, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait.
-Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: () => requests });
+Object.assign(inside, { movedTo, rejoin, fail, waits: (r) => setRequests(r), requests: () => requests });
 /// Whether a founding invite of this secret is shown, and signing in with a
 /// recovery key.
 Object.assign(inside, { invitesOf, signInRecovery, made: (key) => (unsaved = key), showsKey: () => unsavedRecovery(), invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret) });
@@ -8339,30 +8339,29 @@ test("an app keeps the old address until the new one proves itself, and an old s
           const at = url.pathname === "/v1/moved" && url.host === g.location.host ? "here" : `${url.host}${url.pathname}`;
           g.asked.push(at);
           const answer = said[at];
-          return answer === undefined || answer === null ? Promise.reject(new TypeError("offline")) : Promise.resolve(new Response(answer));
+          return answer === undefined || answer === null ? Promise.reject(new TypeError("offline")) : Promise.resolve(new Response(answer, { headers: { "content-type": answer === "a page" ? "text/html" : "application/x-protobuf" } }));
         };
       },
       [said, movesTo] as const,
     );
   /// Has the connection that is tried end before this device is signed in.
   const notLetIn = () => worker.evaluate(() => (globalThis as any).sockets.at(-1).onclose({ code: 1006, reason: "" }));
-  const shown = () => worker.evaluate(() => (globalThis as any).inside.saved() && (globalThis as any).moved);
+  const shown = () => worker.evaluate(() => (globalThis as any).inside.movedTo(false));
   const kept = () => worker.evaluate(() => (globalThis as any).inside.saved().moved ?? null);
   const tried = () => connections(app, HOME);
-  await worker.evaluate(() => {
-    const g = globalThis as any;
-    const tell = g.postMessage;
-    g.postMessage = (m: any, ...more: []) => {
-      if (m?.type === "screen") g.moved = m.screen.moved ?? null;
-      tell(m, ...more);
-    };
-  });
   const again = async () => {
     const before = await tried();
     await ask(app, { op: "door", door: null }).catch(() => {});
     await expect.poll(tried, { timeout: 20_000 }).toBeGreaterThan(before);
   };
   const to = (address: string, sequence: number) => ({ address, sequence, asks: ["AAAA", "AAAA"] });
+
+  // A network that answers everything with its own page.
+  await answers({ here: "a page" }, null);
+  await notLetIn();
+  await expect.poll(() => worker.evaluate(() => (globalThis as any).asked)).toEqual(["here"]);
+  expect(await shown()).toBeNull();
+  await again();
 
   // Closed, and the owner signed nothing that this device can follow.
   await answers({ here: "evil.example" }, null);

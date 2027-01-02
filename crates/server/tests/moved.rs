@@ -8,7 +8,6 @@ mod common;
 
 use common::*;
 use moose_core::community::{address, entry_hash};
-use sqlx::ConnectOptions as _;
 
 const NEW: &str = "chat.new.example";
 

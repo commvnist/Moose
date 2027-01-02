@@ -12,7 +12,6 @@ import { unb64 } from "../shared/bytes";
 import { carriedWith, placeFrom, type Carried } from "../shared/carried";
 import { behindDoor, originOf, serverName } from "../shared/links";
 import type { Saved } from "../shared/store";
-import { fetch, way } from "../shared/ways";
 import { is_there, says_it_moved } from "../wasm/moose_wasm.js";
 import type { Conn } from "./conn";
 import { hub } from "./hub";
@@ -28,15 +27,32 @@ const CARRY_AGAIN_MS = 10 * 60_000;
 
 type Shown = Screen["moved"];
 
+/// How requests go out: through this device's door, or by the browser alone.
+export interface Roads {
+  through(url: string, how: RequestInit): Promise<Response>;
+  plain(url: string, how: RequestInit): Promise<Response>;
+  door(): string | null;
+}
+let roads: Roads;
+/// Said once as the worker starts.
+export function setRoads(to: Roads) {
+  roads = to;
+}
+
 /// What a closed server's word came to, until a connection says otherwise.
 let found: Shown = null;
 let askedAt = -Infinity;
 
 const isHere = (address: string) => address === location.host || address === serverName(location.host);
 
+const behindDoorHere = (url: string): string => {
+  const door = roads.door();
+  return door ? behindDoor(url, door) : url;
+};
+
 /// The address of a page of the server at `address`, through the door this
 /// device knows, where it knows one.
-export const pageAt = (address: string): string => (way.door ? behindDoor(`${originOf(address)}/`, way.door) : `${originOf(address)}/`);
+export const pageAt = (address: string): string => behindDoorHere(`${originOf(address)}/`);
 
 /// What the page is to say of a move that was made.
 export function movedTo(signedIn: boolean): Shown {
@@ -44,11 +60,12 @@ export function movedTo(signedIn: boolean): Shown {
   return moved ? { address: moved.address, there: true, page: pageAt(moved.address) } : signedIn ? null : found;
 }
 
-/// What `url` answers; null for nothing, or no good answer.
-async function answerOf(url: string, ask: typeof fetch, body?: Uint8Array<ArrayBuffer>): Promise<Uint8Array | null> {
+/// What `url` answers; null for nothing, or no good answer, as the page that a
+/// network puts before everything until somebody signs in to it.
+async function answerOf(url: string, ask: Roads["plain"], body?: Uint8Array<ArrayBuffer>): Promise<Uint8Array | null> {
   try {
     const answer = await ask(url, { method: body ? "POST" : "GET", body, cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(ANSWER_MS) });
-    return answer.ok ? new Uint8Array(await answer.arrayBuffer()) : null;
+    return answer.ok && answer.headers.get("content-type") === "application/x-protobuf" ? new Uint8Array(await answer.arrayBuffer()) : null;
   } catch {
     return null;
   }
@@ -58,8 +75,8 @@ async function answerOf(url: string, ask: typeof fetch, body?: Uint8Array<ArrayB
 /// device knows or not.
 async function answerAt(address: string, path: string, body?: Uint8Array<ArrayBuffer>): Promise<Uint8Array | null> {
   const plain = `${originOf(address)}${path}`;
-  const ask = globalThis.fetch.bind(globalThis);
-  return (way.door && (await answerOf(behindDoor(plain, way.door), ask, body))) || answerOf(plain, ask, body);
+  const hidden = behindDoorHere(plain);
+  return (hidden !== plain && (await answerOf(hidden, roads.plain, body))) || answerOf(plain, roads.plain, body);
 }
 
 /// Where the closed server went, by an answer of its own that the owner
@@ -81,7 +98,7 @@ async function judged(c: Conn, said: Uint8Array): Promise<(NonNullable<Saved["mo
 export async function lookWhere(c: Conn) {
   if (saved?.moved || performance.now() - askedAt < AGAIN_MS) return;
   askedAt = performance.now();
-  const said = await answerOf("/v1/moved", fetch);
+  const said = await answerOf("/v1/moved", roads.through);
   const before = JSON.stringify(found);
   const there = said && (await judged(c, said));
   if (!saved || c.closed) return;
@@ -120,7 +137,7 @@ export function keepsAway(c: Conn, back: () => void): boolean {
 /// Where a closed server says that it went, for somebody who has no account
 /// here to hold that against.
 export async function closedServerSays(): Promise<string | null> {
-  const said = await answerOf("/v1/moved", fetch);
+  const said = await answerOf("/v1/moved", roads.through);
   return (said && says_it_moved(said)) ?? null;
 }
 

@@ -3,7 +3,7 @@
 
 import { useState } from "react";
 import { act, type Community } from "./community";
-import { goThere } from "./entry/Moved";
+import { goThere } from "./entry/SignedOut";
 import { useNotice } from "./notices";
 import { client } from "./session";
 import { parseHost, serverName } from "./shared/links";

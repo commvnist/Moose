@@ -4638,7 +4638,8 @@ test("a device closed as soon as it has signed in writes when it is back, and re
 });
 
 test("a server moves to another address, and its people sign in there to all they had", async ({ browser }) => {
-  test.setTimeout(180_000);
+  test.skip(!CHROMIUM, "only Chromium can be told where a name without a port leads");
+  test.setTimeout(60_000);
   const old = { domain: "was.localhost", port: PORT + 76, db: `${DB}_was` };
   const there = { domain: "now.localhost", port: PORT + 77 };
   const back = `${old.db}_back`;
@@ -4649,12 +4650,9 @@ test("a server moves to another address, and its people sign in there to all the
   freshDatabase(old.db);
   let server = await startServer(old.db, old.domain, old.port);
   let closed: ChildProcess | null = null;
-  const { context, page } = await person(browser);
   // Its address names no port.
-  await context.route(
-    (url) => url.host === there.domain,
-    (route) => route.continue({ url: route.request().url().replace(`http://${there.domain}/`, `http://${there.domain}:${there.port}/`) }),
-  );
+  const knowing = await browser.browserType().launch({ args: [`--host-resolver-rules=MAP ${there.domain}:80 127.0.0.1:${there.port}`] });
+  const { page } = await person(knowing);
   try {
     await enters(page, setupLink(old.db, old.domain, origin), "Quilting", "Quinn");
     const code = await keptCode(page);
@@ -4711,9 +4709,9 @@ test("a server moves to another address, and its people sign in there to all the
     await signInCode(page, code);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
-    await expect(log(page).getByText("from before the move")).toBeVisible({ timeout: 30_000 });
+    await expect(log(page).getByText("from before the move")).toBeVisible({ timeout: 20_000 });
   } finally {
-    await context.close();
+    await knowing.close();
     await stop(server);
     if (closed) await stop(closed);
   }
