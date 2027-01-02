@@ -169,6 +169,25 @@ fn is_grave(log: &Log, author: &Person, change: &PbChange) -> bool {
     grave
 }
 
+/// Whatever `change` does or fails at, it can be taken back as though it had
+/// never been.
+fn comes_back(log: &Log, author: &Person, change: &PbChange) {
+    let mut state = log.state.clone();
+    let (before, was) = (format!("{state:?}"), state.begin());
+    let time = log.time + 10;
+    let context = Context {
+        author: author.id(),
+        device: author.device.public(),
+        sequence: state.head_sequence + 1,
+        time,
+        approver: Some(author.password.public()),
+        brings: state.brings(&author.id(), change, time).unwrap_or(None),
+    };
+    let _ = state.change(&context, change.clone());
+    state.undo(was);
+    assert_eq!(format!("{state:?}"), before, "{change:?}");
+}
+
 #[test]
 fn gives_power_says_of_every_kind_of_entry_whether_it_does() {
     use pb::set_overwrite::Target;
@@ -597,6 +616,7 @@ fn gives_power_says_of_every_kind_of_entry_whether_it_does() {
     ];
     let mut kinds = BTreeSet::from(["found"]);
     for (what, log, author, change, grave) in &all {
+        comes_back(log, author, change);
         // The entry `steps(&renewed)` is signed by ways that it replaces.
         if let PbChange::Account(_) = change {
             let mut log = (*log).clone();
@@ -623,14 +643,14 @@ fn gives_power_by_no_overwrite_at_all() {
                 assert!(matches!(refused, Err(EntryError::Invalid(_))));
                 // Were one to, the function would say so.
                 let mut after = t.log.state.clone();
+                let was = after.begin();
                 let set = Overwrite {
                     allow: right,
                     deny: Permissions::NONE,
                 };
                 let rooms = &mut after.categories.get_mut(&t.group).unwrap().overwrites;
                 rooms.insert(whose, set);
-                let stood = t.log.state.standing(None);
-                assert!(gives_power(&stood, &after.standing(Some(&stood))));
+                assert!(after.gave_power(&was));
             }
         }
     }
@@ -640,14 +660,16 @@ fn gives_power_by_no_overwrite_at_all() {
 #[test]
 fn gives_power_to_somebody_new_where_they_have_more_than_everybody() {
     let t = Town::new();
-    let stood = t.log.state.standing(None);
     let mut log = t.log.clone();
     let new = Person::new();
     log.by(&new, join(&new, b"open"));
     for (role, more) in [(t.crew, false), (t.idle, true), (t.admins, true)] {
-        let mut after = log.state.clone();
-        after.members.get_mut(&new.id()).unwrap().roles = [role].into();
-        assert_eq!(gives_power(&stood, &after.standing(Some(&stood))), more);
+        let mut comes = log.state.members[&new.id()].clone();
+        comes.roles = [role].into();
+        let mut after = t.log.state.clone();
+        let was = after.begin();
+        after.members.insert(new.id(), comes);
+        assert_eq!(after.gave_power(&was), more);
     }
 }
 
@@ -995,6 +1017,7 @@ fn gives_power_to_nobody_without_a_second_signature_in_a_random_search() {
                 0 => people.iter().find(|p| p.id() == log.state.owner).unwrap(),
                 _ => *dice.of(&people),
             };
+            comes_back(&log, author, &change);
             let before = log.state.clone();
             let way = (dice.below(4) == 0).then_some(&author.password);
             let said = format!("seed {seed}, step {step}: {change:?}");

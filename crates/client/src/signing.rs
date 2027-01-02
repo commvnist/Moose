@@ -124,6 +124,29 @@ fn submitted(r: &mut Read) -> Option<pb::CommunityEntry> {
     entry
 }
 
+/// The password was changed a moment ago and the log doesn't know it yet: the
+/// steps go there before what it approves.
+#[test]
+fn a_new_password_hands_the_community_over_at_once() {
+    let mut r = Read::owned();
+    let (mut me, eve, now) = (r.owner_key(), Person::new(), r.e.now_ms());
+    r.admit(&eve);
+    r.requests();
+    me.renew(&[]);
+    goes_to(&mut r.e, &me);
+    let offer = moose_core::community::offer_to(&eve.id());
+    assert!(r.e.takes_approval(&offer));
+    let way = SigningKey::from_seed(&me.password.to_seed());
+    assert!(r.e.change_approved(offer.clone(), way, now, false));
+    let first = submitted(&mut r).expect("its steps go");
+    assert!(matches!(first.change, Some(Change::Account(_))));
+    assert!(first.approver.is_empty());
+    let then = submitted(&mut r).expect("the offer goes");
+    assert_eq!(then.change, Some(offer));
+    assert_eq!(then.approver, me.password.public().to_vec());
+    assert_eq!(r.log().offered_to, Some(eve.id()));
+}
+
 /// What a device signs counts from where the log lists it. A phone let it in,
 /// and nobody told this log.
 #[test]

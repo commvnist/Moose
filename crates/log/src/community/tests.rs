@@ -3572,3 +3572,15 @@ fn no_new_entry_asks_who_sends() {
         }
     }
 }
+
+/// A large community's log, replayed.
+#[test]
+#[ignore = "a measurement: run it with --release --nocapture"]
+fn measure_replay_with_10_000_members() {
+    let from = std::time::Instant::now();
+    let now = || from.elapsed().as_secs_f64() * 1000.0;
+    for _ in 0..2 {
+        let took = benchmark::benchmark_replay(9_990, 40_000, &now).unwrap();
+        println!("{took:?}");
+    }
+}

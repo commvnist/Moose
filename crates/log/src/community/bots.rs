@@ -282,7 +282,7 @@ impl Community {
         }
         let grants = self.grants(&cx.author, c.grants, cx.time)?;
         self.removed_bots.remove(&bot);
-        self.been_members.insert(bot);
+        self.been_members.insert(bot, ());
         self.members.insert(
             bot,
             Member {
@@ -379,17 +379,21 @@ impl Community {
         if let Some(m) = self.remove_member(&member, time)
             && m.bot.is_some()
         {
-            self.removed_bots.insert(member);
+            self.removed_bots.insert(member, ());
         }
         Effect::MemberRemoved { member, banned }
     }
 
     /// Forgets grants on a channel that is gone.
     pub(super) fn drop_grants(&mut self, channel: Id) {
-        for m in self.members.values_mut() {
-            if let Some(bot) = m.bot.as_mut() {
-                bot.grants.remove(&channel);
-            }
-        }
+        let granted = |bot: &Bot| bot.grants.contains_key(&channel);
+        self.members.change_each(
+            |_, member| member.bot.as_ref().is_some_and(granted),
+            |member| {
+                if let Some(bot) = &mut member.bot {
+                    bot.grants.remove(&channel);
+                }
+            },
+        );
     }
 }

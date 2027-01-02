@@ -344,7 +344,7 @@ pub struct Community {
     /// The keys named after the first, by their check. No permission and no
     /// entry's validity hangs on them, so a release that skips them agrees
     /// on everything else.
-    pub names_steps: BTreeMap<names::Check, NamesStep>,
+    pub names_steps: Tracked<names::Check, NamesStep>,
     /// The ids of all of them, the first key's too, in the order they were
     /// named.
     pub names_ids: Vec<KeyId>,
@@ -384,27 +384,27 @@ pub struct Community {
     /// When the owner took the community over, by their `TakeOver`'s own
     /// time; `None` for its founder.
     pub taken_over_at: Option<u64>,
-    pub roles: BTreeMap<Id, Role>,
+    pub roles: Tracked<Id, Role>,
     /// Role ids from lowest to highest; @everyone is always first.
     pub role_order: Vec<Id>,
-    pub categories: BTreeMap<Id, Category>,
-    pub channels: BTreeMap<Id, Channel>,
-    pub members: BTreeMap<PublicKey, Member>,
-    pub bans: BTreeMap<PublicKey, String>,
+    pub categories: Tracked<Id, Category>,
+    pub channels: Tracked<Id, Channel>,
+    pub members: Tracked<PublicKey, Member>,
+    pub bans: Tracked<PublicKey, String>,
     /// Ban reasons sealed under the names key, beside `bans`.
-    pub sealed_ban_reasons: BTreeMap<PublicKey, Vec<u8>>,
-    pub invites: BTreeMap<Hash, Invite>,
+    pub sealed_ban_reasons: Tracked<PublicKey, Vec<u8>>,
+    pub invites: Tracked<Hash, Invite>,
     /// Bots removed since they were last added: none of them may join as a
     /// person; only another `AddBot` brings one back.
-    pub removed_bots: BTreeSet<PublicKey>,
+    pub removed_bots: Tracked<PublicKey, ()>,
     /// Every account that has been a member here, the members now included.
-    pub been_members: BTreeSet<PublicKey>,
+    pub been_members: Tracked<PublicKey, ()>,
     /// Whose each device is, of the members'. None is two members': as a
     /// device agrees to each account that lists it, only its holder could
     /// make that so.
-    listed: Arc<BTreeMap<PublicKey, PublicKey>>,
+    listed: Arc<Tracked<PublicKey, PublicKey>>,
     /// Every account that was a member's and is no longer.
-    pub gone: BTreeMap<PublicKey, Gone>,
+    pub gone: Tracked<PublicKey, Gone>,
     /// The sequence of the newest entry that may narrow what someone may
     /// send or read (a kick, ban, timeout, role or overwrite change, a
     /// channel's edit or deletion, a community setting or a device's
@@ -531,7 +531,7 @@ impl Community {
             sealed_name: found.sealed_name,
             names_key_id: found.names_key_id.as_slice().try_into().ok(),
             names_key_newest: found.names_key_id.as_slice().try_into().ok(),
-            names_steps: BTreeMap::new(),
+            names_steps: Tracked::holding(BTreeMap::new()),
             names_ids: KeyId::try_from(found.names_key_id.as_slice())
                 .into_iter()
                 .collect(),
@@ -551,18 +551,18 @@ impl Community {
             deputy: None,
             deputy_changed: 0,
             taken_over_at: None,
-            roles,
+            roles: Tracked::holding(roles),
             role_order: vec![EVERYONE],
-            categories: BTreeMap::new(),
-            channels: BTreeMap::new(),
-            members,
-            bans: BTreeMap::new(),
-            sealed_ban_reasons: BTreeMap::new(),
-            invites: BTreeMap::new(),
-            removed_bots: BTreeSet::new(),
-            been_members: BTreeSet::from([author]),
-            listed: Arc::default(),
-            gone: BTreeMap::new(),
+            categories: Tracked::holding(BTreeMap::new()),
+            channels: Tracked::holding(BTreeMap::new()),
+            members: Tracked::holding(members),
+            bans: Tracked::holding(BTreeMap::new()),
+            sealed_ban_reasons: Tracked::holding(BTreeMap::new()),
+            invites: Tracked::holding(BTreeMap::new()),
+            removed_bots: Tracked::holding(BTreeMap::new()),
+            been_members: Tracked::holding(BTreeMap::from([(author, ())])),
+            listed: Arc::new(Tracked::holding(BTreeMap::new())),
+            gone: Tracked::holding(BTreeMap::new()),
             rights: 0,
             begun: Arc::default(),
             masks,
@@ -636,7 +636,6 @@ impl Community {
         };
         // Nobody has power over an account where members go by masks.
         let unapproved = context.approver.is_none() && !foreseen && self.masks.is_none();
-        let unapproved = unapproved.then(|| (self.standing(None), self.kept(&change)));
         let before = match &change {
             PbChange::Account(c) => self.members.get(&key(&c.account)?),
             _ => None,
@@ -644,13 +643,20 @@ impl Community {
         let before = before.map(|member| member.account.clone());
         let narrows = narrows_rights(&change);
         let was_member = self.is_member(&author);
-        let effect = self.change(&context, change)?;
-        if let Some((stood, kept)) = unapproved
-            && gives_power(&stood, &self.standing(Some(&stood)))
-        {
-            self.put_back(kept);
-            return Err(EntryError::NeedsSecond);
-        }
+        let was = self.begin();
+        let done = self.change(&context, change).and_then(|effect| {
+            match unapproved && self.gave_power(&was) {
+                true => Err(EntryError::NeedsSecond),
+                false => Ok(effect),
+            }
+        });
+        let effect = match done {
+            Ok(effect) => effect,
+            Err(e) => {
+                self.undo(was);
+                return Err(e);
+            }
+        };
         if let Some(before) = before
             && let Some(member) = self.members.get(before.id())
             && !before.devices().all(|device| member.account.lists(device))
@@ -670,6 +676,7 @@ impl Community {
         self.head_sequence = entry.sequence;
         self.head_hash = hash;
         self.head_time = entry.created_at;
+        self.settle();
         Ok(Applied {
             sequence: entry.sequence,
             hash,
@@ -913,6 +920,7 @@ mod parted;
 mod places;
 mod roles;
 mod shadow;
+mod undo;
 use apply::{check_text, level_of};
 pub use beginning::{Begun, Word};
 pub use benchmark::*;
@@ -924,6 +932,7 @@ use masks::{Masks, approved_by};
 pub use onward::{By, Onward, Stands, Undue};
 pub use parted::{Lack, Lacked};
 pub use shadow::{Joined, LetIn, OpenedBy, Shadow, moves_sight};
+pub use undo::Tracked;
 
 mod bots;
 pub use bots::{
