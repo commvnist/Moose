@@ -630,10 +630,11 @@ impl Run {
                 .filter(|_| choice.is_multiple_of(2))
                 .unwrap_or(&people()[choice / 2 % 4]);
             let place = (newest.channel, newest.id, newest.epoch);
-            let sealed = reported(author, place, &to, bytes);
+            let (body, sealed) = reported(author, place, &to, bytes);
             let to = me.public().to_vec();
             let hub = &mut self.world.hub;
-            hub.report(to, newest.channel, newest.id, sealed, now / 1000);
+            let of = (newest.channel, newest.id);
+            hub.report(to, of, (body, sealed), now / 1000);
         }
         self.world.sides[0].engine.fetch_reports(true);
         self.world.sides[0].hear_back();
@@ -836,6 +837,7 @@ fn answers(request: &Request, answer: &Answer) -> bool {
             | (Request::JoinVoice(_), Answer::VoiceToken(_))
             | (Request::GetReports(_), Answer::Reports(_))
             | (Request::GetReportKeys(_), Answer::ReportKeys(_))
+            | (Request::GetProfiles(_), Answer::Profiles(_))
             | (Request::GetSendTokens(_), Answer::SendTokens(_))
             | (Request::CreateUpload(_), Answer::UploadReady(_))
             | (Request::SetStatus(_), Answer::StatusKept(_))

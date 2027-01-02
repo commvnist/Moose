@@ -301,7 +301,6 @@ async fn a_page_at_another_origin_reads_the_servers_card_and_nothing_else() {
     for (path, open) in [
         ("/.well-known/moose/server", true),
         ("/.well-known/moose/account/AAAA", false),
-        ("/.well-known/moose/profile/AAAA", false),
         ("/v1/signup", false),
     ] {
         let asked = http.client.get(http.url(path));

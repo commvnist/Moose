@@ -186,6 +186,11 @@ class Engine {
   }
   set_sealed_sending() {}
   set_profile_key() {}
+  /// Whose profiles were asked for, a list a request.
+  profilesAsked: string[][] = [];
+  load_profiles(ids: string[]) {
+    this.profilesAsked.push(ids);
+  }
   set_own_name() {}
   set_secrets() {}
   /// The channel said to be open last, and how often the machine's state was

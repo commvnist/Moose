@@ -25,6 +25,11 @@ impl Reader {
         Self { channel, older }
     }
 
+    /// Whether they may read what was sent at `sent_at`.
+    pub(crate) fn reaches(&self, sent_at: u64, now: u64) -> bool {
+        self.older || sent_at >= now.saturating_sub(RECENT_SECONDS)
+    }
+
     /// Somebody on their connection, in a conversation: the community is read
     /// by a pass alone, whoever asks.
     pub(crate) fn in_conversation(

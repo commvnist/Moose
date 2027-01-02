@@ -263,7 +263,15 @@ or before isn't carried over by it: install anew.
 - **The server no longer keeps who wrote a community's text,** also where it was
   sent signed in: in slow mode, over the hourly limit, or for want of another
   way. It kept that for 7 days before, and in slow mode as long as the message.
-  Pin lists and bots are as they were.
+  Bots are as they were.
+- **The server isn't told any more who pins or reports a message, or whose
+  profile you look at.** The app does all three without your name. By the time
+  and the network address somebody who controls the server can still guess:
+  [What the server knows](docs/what-the-server-knows.md#reports) says how.
+- **Pictures and descriptions are for members of the community alone.** Friends
+  and people in a conversation who aren't in it see your name without them.
+- **A moderator sees who really signed a reported message,** and is told where
+  the message claims to be somebody else's.
 - **The server no longer knows who publishes in a library.** Releases are opened,
   uploaded and published without saying who does it, and the server keeps no
   name with them. By the time and the network address whoever runs it can often

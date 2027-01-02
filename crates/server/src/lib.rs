@@ -526,11 +526,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/.well-known/moose/account/{id}", get(changes::by_id))
         .route(
             "/v1/account/profile",
-            put(profile::put).layer(axum::extract::DefaultBodyLimit::max(
-                profile::MAX_PROFILE_BYTES,
-            )),
+            put(profile::put)
+                .get(profile::own)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    profile::MAX_PROFILE_BYTES,
+                )),
         )
-        .route("/.well-known/moose/profile/{id}", get(profile::get))
         .route("/v1/invite", post(making::invite_preview))
         // Sealed files: uploads by a one-time token, fetches by the file's
         // read secret.

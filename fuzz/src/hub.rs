@@ -492,7 +492,8 @@ impl Hub {
             }),
             Request::SubmitReport(r) => {
                 for copy in r.copies {
-                    self.report(copy.device, r.channel, r.message, copy.sealed, now);
+                    let sealed = (r.body.clone(), copy.sealed);
+                    self.report(copy.device, (r.channel, r.message), sealed, now);
                 }
                 events.push(Event::ReportsChanged(Default::default()));
                 done()
@@ -581,8 +582,14 @@ impl Hub {
     }
 
     /// Keeps a report of `message` for the moderator's device `to`, with what
-    /// is on record of it.
-    pub fn report(&mut self, to: Vec<u8>, channel: u64, message: u64, sealed: Vec<u8>, now: u64) {
+    /// is on record of it: its body, and the key to that.
+    pub fn report(
+        &mut self,
+        to: Vec<u8>,
+        (channel, message): (u64, u64),
+        (body, sealed): (Vec<u8>, Vec<u8>),
+        now: u64,
+    ) {
         let stored = self.messages.iter().find(|m| m.id == message);
         let stored = stored.cloned().unwrap_or_default();
         // Without who sent it on record, the message goes along.
@@ -594,6 +601,7 @@ impl Hub {
             message,
             created_at: now,
             sealed,
+            body,
             epoch: stored.epoch,
             sender_device: if unnamed {
                 vec![]

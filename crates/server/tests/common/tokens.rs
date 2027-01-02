@@ -78,6 +78,23 @@ pub fn payment(answer: &pb::SendTokens, tokens: &[Token]) -> pb::TokenPayment {
     }
 }
 
+/// A payment of one token for `of`; NOT_PERMITTED where the server gives
+/// `client` none.
+pub async fn paid_by(
+    client: &mut Client,
+    (class, channel): (Class, u64),
+) -> Result<pb::TokenPayment, pb::Error> {
+    let (answer, tokens) = asked_tokens(client, &[(class, channel, 1)]).await?;
+    if tokens[0].is_empty() {
+        return Err(pb::Error {
+            code: ErrorCode::NotPermitted.into(),
+            message: "no token for it".into(),
+            ..Default::default()
+        });
+    }
+    Ok(payment(&answer, &tokens[0]))
+}
+
 /// The best pass for `channel` of the community that `client` is given now;
 /// NOT_PERMITTED where it is given none.
 pub async fn pass_for(client: &mut Client, channel: u64) -> Result<pb::TokenPayment, pb::Error> {

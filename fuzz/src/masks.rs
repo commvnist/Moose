@@ -7,8 +7,8 @@ use std::sync::{Arc, OnceLock};
 use moose_crypto::keys::{PublicKey, Purpose, Signer, SigningKey};
 use moose_identity::chain::AccountState;
 use moose_identity::proof::{DAY, ProofError, Seat, Told, check_proof, whose};
+use moose_log::community::Lacked;
 use moose_log::community::masks::MAX_MASK_KEYS;
-use moose_log::community::parted::Lacked;
 use moose_log::community::{
     Community, Mask, invite_code_hash, invite_code_key, invite_proof, mask_consent, sign_approved,
     sign_founding,

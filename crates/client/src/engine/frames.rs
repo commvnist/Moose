@@ -356,8 +356,9 @@ impl Engine {
             | Pending::Reports
             | Pending::CloseReport
             | Pending::ReportMessage(..)
-            | Pending::ReportKeys(..)
-            | Pending::Report { .. }
+            | Pending::ReportKeys
+            | Pending::Report
+            | Pending::Profiles(..)
             | Pending::History { .. }
             | Pending::Posts { .. }
             | Pending::Thread { .. }
@@ -425,8 +426,9 @@ impl Engine {
             | Pending::Reports
             | Pending::CloseReport
             | Pending::ReportMessage(..)
-            | Pending::ReportKeys(..)
-            | Pending::Report { .. }
+            | Pending::ReportKeys
+            | Pending::Report
+            | Pending::Profiles(..)
             | Pending::History { .. }
             | Pending::Posts { .. }
             | Pending::Thread { .. }

@@ -24,7 +24,7 @@ use crate::media::sets;
 pub const MAX_BODY_BYTES: usize = crate::delivery::MAX_ENVELOPE_BYTES + 16 * 1024;
 /// `POST /v1/sealed`: one encoded `ClientFrame` in the community (`SendMessage`,
 /// `CreateUpload`, `RemoveUpload`, `GetHistory`, `OpenSet`, `GetSets`,
-/// `DropSet` or `WakeTags`) paid with tokens or a pass,
+/// `DropSet`, `SubmitReport`, `GetProfiles` or `WakeTags`) paid with tokens or a pass,
 /// answered with an encoded `ServerFrame` holding its `Response`, from the app
 /// at any origin. Of its headers only the network it came from is looked at,
 /// for the limits: no cookie and no session, should an app send one.
@@ -40,7 +40,12 @@ pub async fn post(
     use pb::client_frame::Request;
     // What shows a pass, which has a limit of its own.
     let reads = frame.as_ref().is_ok_and(|f| match &f.request {
-        Some(Request::GetHistory(_) | Request::GetSets(_) | Request::DropSet(_)) => true,
+        Some(
+            Request::GetHistory(_)
+            | Request::GetSets(_)
+            | Request::DropSet(_)
+            | Request::GetProfiles(_),
+        ) => true,
         Some(Request::CreateUpload(c)) => !c.set.is_empty(),
         _ => false,
     });
@@ -148,6 +153,18 @@ pub async fn post(
         Some(Request::WakeTags(w)) => {
             let asker = crate::tags::Asker::Sealed(&app.tokens);
             match crate::tags::wake(&app, community, asker, &w, now).await {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Some(Request::GetProfiles(g)) => {
+            match super::pass::profiles(&app, community, &g, now).await {
+                Ok(profiles) => to.reply(id, Reply::Profiles(profiles)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Some(Request::SubmitReport(r)) => {
+            match app.reports.submit(&app.tokens, community, &r, now).await {
                 Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
                 Err(f) => to.failure(id, f),
             }

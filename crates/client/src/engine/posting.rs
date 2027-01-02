@@ -189,8 +189,27 @@ impl Engine {
             Some(Outgoing::Text(t)) if !t.deletes.is_empty() => Some((t.pay, t.signing)),
             _ => None,
         };
+        let pins = match self.outbox.front(channel) {
+            Some(Outgoing::Pins(content, _)) => Some(self.sealed_bytes(content)),
+            _ => None,
+        };
         let seal = if self.history.hiding() {
             None
+        } else if let Some(bytes) = pins {
+            let count = moose_core::tokens::tokens_for_message(bytes, false);
+            match self.pins_plan(channel, count) {
+                PinsPlan::Sealed => Some(Class::Pin),
+                PinsPlan::Signed => None,
+                PinsPlan::Wait => {
+                    self.idle(slot);
+                    return Ok(());
+                }
+                PinsPlan::Never => {
+                    self.outbox.pop(channel);
+                    self.fail(Some(channel), NOT_PINNED);
+                    return self.send_next(slot);
+                }
+            }
         } else if let Some((mut pay, signing)) = deletion {
             let plan = self.deletion_plan(channel, &mut pay, signing);
             if let Some(t) = self.outbox.front_text_mut(channel) {
@@ -251,7 +270,7 @@ impl Engine {
         }
         let next = self.outbox.front(channel).expect("checked above");
         let control = matches!(next, Outgoing::Control(_) | Outgoing::NamesKey);
-        let pins = matches!(next, Outgoing::Pins(_));
+        let is_pins = matches!(next, Outgoing::Pins(..));
         let thread = match next {
             Outgoing::Text(text) => text.thread().map_or(0, |t| t.id),
             _ => 0,
@@ -276,22 +295,23 @@ impl Engine {
                 }
                 (content, text.send_id.to_vec())
             }
-            Outgoing::Control(content) | Outgoing::Pins(content) => (content.clone(), vec![]),
+            Outgoing::Pins(content, send_id) => (content.clone(), send_id.to_vec()),
+            Outgoing::Control(content) => (content.clone(), vec![]),
             Outgoing::NamesKey => (pb::Content::default(), vec![]),
         };
         let attachments = match next {
             Outgoing::Text(text) => text.files().iter().map(|a| a.blob.clone()).collect(),
-            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => vec![],
+            Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => vec![],
         };
         let attach_secrets = match next {
             Outgoing::Text(text) => text.secrets.clone(),
-            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => vec![],
+            Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => vec![],
         };
         // One tried before keeps the secret its first try named.
         let secrets = &self.keys.secrets;
         let account = match next {
             Outgoing::Text(text) => secrets.numbered(text.secret),
-            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
+            Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => None,
         };
         let account = account.unwrap_or(secrets.newest());
         let (delete_tag, deletes) = match next {
@@ -313,7 +333,7 @@ impl Engine {
                 };
                 (vec![], text.deletes.iter().map(deletion).collect())
             }
-            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => (vec![], vec![]),
+            Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => (vec![], vec![]),
         };
         let epoch = group.channel_epoch(channel).expect("checked above");
         let account = account.number();
@@ -323,7 +343,7 @@ impl Engine {
         // or a pin list is never timed.
         let lasting = match next {
             Outgoing::Text(text) => text.lasting,
-            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => Lasting::default(),
+            Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => Lasting::default(),
         };
         let disappears_after =
             Some(lasting.told(self.session.server_clock().at(self.out.clock.now)));
@@ -339,7 +359,7 @@ impl Engine {
                 self.out.clock.now,
                 text.send_id,
             ),
-            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => {
+            Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => {
                 self.device
                     .seal_in(group, channel, content, gossip, self.out.clock.now)
             }
@@ -370,6 +390,12 @@ impl Engine {
             }
             return self.send_next(slot);
         }
+        if pins.is_some() && seal.is_some() && payment.is_none() {
+            // Signed in it would tell who pinned.
+            self.outbox.pop(channel);
+            self.fail(Some(channel), NOT_PINNED);
+            return self.send_next(slot);
+        }
         let sealed = payment.is_some();
         let paid = seal.filter(|_| sealed).map(|class| (channel, class));
         let paid = paid.into_iter().collect();
@@ -397,7 +423,7 @@ impl Engine {
                 names_key: carried_names_key,
             },
             Request::SendMessage(pb::SendMessage {
-                pins,
+                pins: is_pins,
                 thread,
                 channel,
                 epoch,

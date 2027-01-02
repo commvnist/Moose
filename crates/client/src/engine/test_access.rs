@@ -13,6 +13,10 @@ impl Engine {
         &self.outbox
     }
 
+    pub(crate) fn filings(&mut self) -> &mut crate::messages::filing::Filings {
+        self.messages.filings()
+    }
+
     pub(crate) fn outbox_mut(&mut self) -> &mut crate::outbox::Outbox {
         &mut self.outbox
     }

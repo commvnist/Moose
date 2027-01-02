@@ -22,6 +22,10 @@ const WAKES_HERE: f64 = 2.0 * TEXTS;
 const MENTIONS: f64 = 30.0;
 const NEW_MENTIONS: f64 = 5.0;
 
+/// PIN tokens a member gets an hour beyond the free ones: each is a list that
+/// stays until the channel goes.
+const PINS: f64 = 60.0;
+
 /// Texts an account sends in an hour in all its conversations together, and how
 /// many conversations it starts and items it puts into inboxes in a day.
 const TALKS: f64 = 600.0;
@@ -56,6 +60,11 @@ pub(crate) fn texts(space: u64, new: bool) -> Allowance {
 /// Times a member may have others woken in `space`, by tokens or signed in.
 pub(crate) fn wakes_here(space: u64) -> Allowance {
     Allowance::in_space(What::WakesHere, space, WAKES_HERE)
+}
+
+/// The same for the lists of pinned messages of somebody who may pin.
+pub(crate) fn pins(space: u64) -> Allowance {
+    Allowance::in_space(What::Pins, space, PINS)
 }
 
 /// The same for mention tokens.

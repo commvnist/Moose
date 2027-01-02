@@ -46,3 +46,11 @@ pub fn boxed(label: &[u8], recipient: &[u8; 32], msg: &[u8]) -> Vec<u8> {
         .expect("32 bytes is a valid HKDF length");
     [&ephemeral.as_bytes()[..], &with_nonce(&key, &[], msg)].concat()
 }
+
+/// A report's body holding `bytes`, and the key to it for the report key `to`.
+pub fn report_boxed(to: &[u8; 32], bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let key = StaticSecret::from([5; 32]);
+    let public = PublicKey::from(&key);
+    let body = boxed(b"moose.v1 report body", public.as_bytes(), bytes);
+    (body, boxed(b"moose.v1 report key", to, key.as_bytes()))
+}

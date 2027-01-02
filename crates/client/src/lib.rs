@@ -42,12 +42,12 @@ pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
 pub use line::{LineSaid, LineSeat};
 pub use messages::timer::{Lasting, ServerClock};
+use messages::{filing, polls, timer};
 pub use messages::{library, mentions, rich};
-use messages::{moderation, polls, timer};
 pub use moose_core::status::Status;
 pub use outbox::passes::ReadPass;
 pub use outbox::sealed::Signing;
-use outbox::sealed::{DeletionPlan, Pay, TextPlan};
+use outbox::sealed::{DeletionPlan, Pay, PinsPlan, TextPlan};
 pub use presence::{Source, Wish};
 
 use std::borrow::Cow;
@@ -349,6 +349,10 @@ const UNREADABLE: &str =
     "You can't see that channel any more, so what you wrote there wasn't sent.";
 /// Why an edit or reaction isn't sent once its message is due.
 const DISAPPEARED: &str = "That message has disappeared.";
+/// Why a pin list isn't sent: the server gives no tokens for it.
+const NOT_PINNED: &str = "The pins couldn't be changed just now. Try again in a few minutes.";
+/// Accounts that [`Engine::load_profiles`] takes at a time, as the server does.
+pub const MAX_PROFILES_ASKED: usize = 50;
 /// Why nothing is sent once the server refuses changes other members hold.
 const HIDING: &str = "This server may be keeping something from you, so what you write isn't sent.";
 
@@ -678,6 +682,14 @@ pub enum Event {
     /// The open reports this device holds, newest first, each opened and
     /// checked ([`Engine::fetch_reports`]).
     Reports(Vec<Report>),
+    /// A report waits for what it goes with, for some minutes: told once.
+    ReportWaits { channel: Id },
+    /// What was asked with [`Engine::load_profiles`]: the sealed profiles of
+    /// those members of `asked` who have one, or `None` where it was refused.
+    Profiles {
+        asked: Vec<PublicKey>,
+        came: Option<Vec<(PublicKey, Vec<u8>)>>,
+    },
     /// A report was filed, reaching `reached` of the channel's
     /// `moderators` ([`Engine::report`]).
     Reported {
@@ -1184,17 +1196,14 @@ enum Pending {
     Reports,
     CloseReport,
     /// The stored message a report being filed names.
-    ReportMessage(moderation::Filing),
-    /// The moderators' report keys, for a report whose message's sealed
-    /// bytes are held.
-    ReportKeys(moderation::Filing, Vec<u8>),
-    /// A report sealed to `reached` of the channel's `moderators`.
-    Report {
-        channel: Id,
-        message: u64,
-        reached: usize,
-        moderators: usize,
-    },
+    ReportMessage(filing::Filing),
+    /// The report keys of everybody who moderates here, which come with each
+    /// hour's tokens.
+    ReportKeys,
+    /// The oldest of this device's reports ([`filing::Filings`]).
+    Report,
+    /// Profiles of `accounts`.
+    Profiles(Vec<PublicKey>),
     /// Deletions in a channel after message `after`; `stuck`: pages read
     /// from the first that held one this device couldn't open, 0 for none.
     /// `from`: those after this message, up to where
@@ -1271,8 +1280,9 @@ enum Outgoing {
     Text(Queued),
     /// A keyring request or answer, never shown.
     Control(pb::Content),
-    /// A pin list (`Content.pins`), sent marked as one.
-    Pins(pb::Content),
+    /// A pin list (`Content.pins`), sent marked as one, and the id that makes
+    /// every try of it one message.
+    Pins(pb::Content, [u8; 16]),
     /// Nothing but the names key being told (telling.rs).
     NamesKey,
 }

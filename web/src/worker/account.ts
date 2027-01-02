@@ -154,7 +154,7 @@ export type AtHome = { is: "here"; account: string; signsIn: boolean } | { is: "
 
 export async function atHome(id: string): Promise<AtHome> {
   try {
-    const response = await hub.published("account", id);
+    const response = await hub.published(id);
     if (response.status === 410) return { is: "deleted" };
     if (response.status === 404) return { is: "none" };
     if (!response.ok) return { is: "away" };

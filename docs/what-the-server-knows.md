@@ -155,8 +155,16 @@ is stored apart from it, and only for some:
 - **Not stored:** messages in direct and group conversations, and texts in a
   community, those of a library too, also those the app sent signed in, as it
   does in slow mode or after very many messages.
-- **Stored as long as the message:** what bots write, lists of pinned messages,
-  and messages from an app that gives them no mark to delete them by.
+- **Not stored either:** who pinned a message. The app sends a channel's list of
+  pinned messages with an anonymous token.
+- **Stored as long as the message:** what bots write, and messages from an app
+  that gives them no mark to delete them by.
+
+Somebody who controls the server while it happens can still guess who pinned.
+Only who may manage the channel's messages can, and the members' log names
+them. An app gets two tokens for pins an hour for each channel where its person
+may pin, whether or not they do. It asks for more, by name, only as they pin a
+third time. And a list comes from a network address, as all else does.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
@@ -195,6 +203,20 @@ it happens:
 Who was removed, banned or suspended gets no pass any more, and the ones they
 had end. Someone who may not see what was sent before they came gets a pass for
 the last 31 days alone, whose older part their app can't open.
+
+### Profiles
+
+Apps ask for members' pictures and descriptions as they ask for messages: with
+a pass and no name, up to 50 members at a time. An app asks when it has learnt
+the key to somebody's profile, which comes with their messages, and again after
+10 minutes or more for every member whose key it has. Where fewer than eight are
+wanted, it adds other members at random. Nobody gets a profile without a pass, so nobody
+outside the community does. What is left to see:
+
+- The same pass is used for messages, so the profiles asked for with it belong
+  together with what was read, though not with a name.
+- Whose profile is asked for hints at whose messages that app has opened.
+- An app asks for its own person's profile signed in, and saves it so.
 
 ## Files
 
@@ -306,10 +328,32 @@ is closed. What is pushed doesn't say who wrote or what.
 
 ## Reports
 
+A report comes with an anonymous token and no name. What it says, and the
+message it is about, are sealed for the moderators of that channel. They aren't
+told who reported either. Whoever is banned right after can't send one any more,
+as all tokens end with a ban; one that came before stays.
+
+The server sees which message is reported, and when. Somebody who controls it
+while that happens can see more:
+
+- **Getting tokens and the moderators' keys** is done signed in, and says
+  nothing of a report: every app asks for both each hour, at a random moment.
+- **A second report within the hour** needs a new token. The app then asks for
+  all its tokens anew within 5 minutes, and not for that one alone. Who compares
+  the times can guess who it was.
+- **The network address** a report comes from is the one the app reads from.
+  Where the app is signed in from the same one, that points at the person.
+- **Before a report the app fetches that one message once more,** with its pass,
+  and the report shows the pass too. So the report ties to what else was read
+  with that pass within the hour.
+- **Of few people it is easy to tell.** In a channel that three people read, the
+  reporter is one of two.
+
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `reports` | `space`, `id`, `channel`, `message`, `created_at`, `closed_at`, `closed_by` | Which message was reported and when, and which moderator closed the report and when. Who reported it isn't stored here. | 30 days after it was made, or with the message. |
-| `report_copies` | `space`, `report`, `device`, `sealed` | The report itself, sealed for each moderator's device. | With the report. |
+| `reports` | `space`, `id`, `channel`, `message`, `created_at`, `closed_at`, `closed_by` | Which message was reported and when, and which moderator closed the report and when. Who reported it isn't stored anywhere. | 30 days after it was made, or with the message. |
+| `reports` | `body` | What the report says and the message, sealed, so that its rough length shows. | With the report. |
+| `report_copies` | `space`, `report`, `device`, `sealed` | The key to a report, sealed for each moderator's device, and so how many it went to. | With the report. |
 | `report_keys` | `device`, `signed`, `updated_at` | The public key that reports are sealed to, for each moderator's device. | About a day after the device is in no space here any more. |
 
 ## Limits
@@ -321,7 +365,7 @@ nobody more.
 |---|---|---|---|
 | `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads, a library's files or people joining by their invites, and when it will be whole again. Not what they did, though of a library's files it means that they asked to upload some, in whichever library. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining a day. |
 | `sent_sums` | `mark`, `period`, `goes`, `megabytes` | How many whole megabytes of files someone sent in conversations hosted here, lately. `mark` is made as `allowances.member` is; `goes` is about when, for files that disappear. No file, message or conversation. | It counts no more: 30 to 60 days, or when what it counts goes. |
-| `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens and passes somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send, publish and read without a name, so this tells where they may, not that they did. Tokens for a library's files are never free and aren't listed. Also how many passes for a connection that names nobody. | The hour is over. |
+| `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens and passes somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send, pin, report, publish and read without a name, so this tells where they may, not that they did. Of reports one is fetched each hour; more means that somebody reported more than once, or that tokens ended and were fetched anew. Tokens for a library's files are never free and aren't listed. Also how many passes for a connection that names nobody. | The hour is over. |
 | `places_given` | `member`, `week`, `asked` | That somebody who may publish in a library, named by the same hash, was given their places for a week, and a hash of what they asked with. Every such app asks each week, whether it publishes or not. | The week after is over. |
 | `slow_turns` | `mark`, `space`, `channel`, `wrote_at`, `ends_at` | That somebody wrote in a channel with slow mode, when, and when they may again. Not which message, though while it is kept the time can point at one. `mark` is a hash of the member and the channel under the same key, so the database alone doesn't tell who. | The channel's interval is over: 6 hours at most. |
 | `spent_tokens` | `hash`, `period` | That a sending token was used, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |

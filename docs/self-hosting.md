@@ -1333,8 +1333,8 @@ come and go, for its log, and for the apps of everybody who reads the channel.
 Moose names nobody to them, as that can point at the wrong person.
 
 Who wrote a community's message it normally doesn't know (README.md, "Who
-wrote a message"). It keeps the sender of a pin list and of a bot's
-post. Of a library it keeps which files form one release, and not who published
+wrote a message"). It keeps the sender of a bot's
+post, and not who pinned or reported a message. Of a library it keeps which files form one release, and not who published
 them. Of any text sent signed in,
 in slow mode or over the sending limit, say, it sees the sender as it arrives
 and doesn't keep it. In slow mode it notes until when a member can't write
