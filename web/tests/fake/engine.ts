@@ -277,7 +277,6 @@ class Engine {
   root_hash() {
     return `root ${this.space}`;
   }
-  relay_through() {}
   /// The threads asked for, by their first message, each time.
   threads: number[] = [];
   load_thread(_channel: number, root: number, before: number) {

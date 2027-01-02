@@ -565,8 +565,6 @@ const PINS = {
     "worker.ts -> shared/ways.ts": 1,
     "worker/files.ts -> shared/ways.ts": 1,
     "worker/openSignUp.ts -> shared/ways.ts": 1,
-    "worker/placing.ts -> shared/ways.ts": 1,
-    "worker/probe.ts -> shared/ways.ts": 1,
     "worker/profiles.ts -> shared/ways.ts": 1,
     "worker/state.ts -> shared/ways.ts": 1,
     "worker/storage.ts -> shared/disk.ts": 1,

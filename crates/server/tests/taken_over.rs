@@ -1286,7 +1286,7 @@ async fn a_community_taken_over_keeps_sealed_sending_and_voice_channels() {
 
     // A call is held in the voice channel and in no other.
     for (at, here) in [(channel, false), (voice, true)] {
-        s.bob.engine.join_call(at, B, clock());
+        s.bob.engine.join_call(at, clock());
         let (_, events) = s.bob.engine.take();
         let refused = events.iter().any(
             |e| matches!(e, Event::Failed { message, .. } if message == "There's no call here."),

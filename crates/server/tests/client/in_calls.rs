@@ -418,45 +418,6 @@ async fn a_call_goes_on_through_a_restart_of_the_server() {
     }
 }
 
-/// A conversation is held at another server than bob's, which passes on for him.
-#[tokio::test]
-async fn a_call_in_a_conversation_reached_through_the_home_is_heard() {
-    let all = servers_with(&[HOME_A, HOME_B], |config| {
-        config.livekit = Some(moose_server::config::LiveKitConfig {
-            public_url: "ws://127.0.0.1:9".into(),
-            api_url: "http://127.0.0.1:9".into(),
-            api_key: "moose".into(),
-            api_secret: "a-test-secret-of-at-least-32-chars".into(),
-        });
-    })
-    .await;
-    let (all, _alice, mut alice_a, bob, mut bob_a, space, chat) = conversation_across(all).await;
-    let mut engine = bob_a.take_space(space);
-    drop(bob_a);
-    let mut bob_b = Peer::at(&all[1], HOME_B, &bob, "bob@b.example").await;
-    make_home_account(&all[1], &bob, "bob").await;
-    let root = engine.root_hash().unwrap();
-    let replica = bob_b.replica_ready(HOME_A, space, root).await;
-    engine.relay_through(HOME_B, replica).unwrap();
-    engine.open_space(bob_b.clock());
-    bob_b.spaces.push(engine);
-    bob_b
-        .until_in(replica, |e| *e == Event::SignedIn { member: true })
-        .await;
-    let room = [
-        alice_a.in_space(space).device_key(),
-        bob_b.in_space(replica).device_key(),
-    ];
-    for (peer, space) in [(&mut alice_a, space), (&mut bob_b, replica)] {
-        let now = peer.clock();
-        peer.in_space(space).join_call(chat, "", now);
-        peer.in_space(space).call_room(chat, &room, now);
-    }
-    let took = all_hear(&mut [&mut alice_a, &mut bob_b]).await;
-    println!("they hear each other after {took:?}");
-    assert!(took < Duration::from_secs(5));
-}
-
 /// So many others' devices send everybody as much as the server takes of them,
 /// of what an app sends and of anything at all, while five talk.
 async fn flooded_by(attackers: usize) {

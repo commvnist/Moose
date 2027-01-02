@@ -6,6 +6,8 @@ decision-makers: project owner
 
 # Finding swapped keys without comparing numbers
 
+> **Parts removed since 0.19.0.** The statement is read at the person's home only where the device deals with that server anyway, no longer through one's own home. What follows on these is how it was.
+
 ## Context and Problem Statement
 
 An app learns someone's identity key from their home server (record 0002). A home that answered with a key of its own could pose as that person to whoever looks them up. Only a safety number compared by hand found that out, and hardly anybody compares one. How does an app find it out by itself, without alarming people when somebody changes their keys, moves home or is away?

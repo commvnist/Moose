@@ -183,7 +183,7 @@ pub async fn status(config: &Config) -> bool {
     part("database", counts(config).await);
     part("conversations", conversations(config).await);
     part("calls", {
-        let calls = crate::calls::Calls::new(config.livekit.clone(), config.federated_calls);
+        let calls = crate::calls::Calls::new(config.livekit.clone());
         if calls.available() {
             calls
                 .check()

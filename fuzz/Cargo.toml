@@ -26,6 +26,7 @@ moose-identity = { path = "../crates/identity" }
 moose-log = { path = "../crates/log" }
 moose-mls-wire = { path = "../crates/mls-wire" }
 moose-e2ee = { path = "../crates/e2ee" }
+moose-host = { path = "../crates/host" }
 moose-client = { path = "../crates/client" }
 moose-proto = { path = "../crates/proto" }
 moose-server = { path = "../crates/server", features = ["fuzzing"] }
@@ -162,6 +163,13 @@ bench = false
 [[bin]]
 name = "saved"
 path = "fuzz_targets/saved.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "releases"
+path = "fuzz_targets/releases.rs"
 test = false
 doc = false
 bench = false

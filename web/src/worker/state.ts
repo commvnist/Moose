@@ -2,7 +2,7 @@
 // things up in them: what the worker and its features all read. A `let` is set
 // only through its setter. Nothing runs as this loads.
 
-import { domainOf, hostNaming, parseHost, serverName } from "../shared/links";
+import { domainOf, hostNaming, parseHost } from "../shared/links";
 import type { ChatMessage, FriendRequest } from "../shared/protocol";
 import type { PendingMessage } from "../shared/protocol/files";
 import { present } from "../shared/standing";
@@ -177,14 +177,6 @@ export function homeOfFriend(domain: string): boolean {
 
 export function homeOfAsked(domain: string): boolean {
   return Object.values(saved?.asked ?? {}).some((a) => domainOf(a.address) === domain);
-}
-
-/// Whether this device times its round trips to `domain`'s server, which
-/// shows that server its network address: this account's own home, a
-/// friend's, or one this device deals with. A group's other members named
-/// theirs themselves.
-export function mayTime(domain: string): boolean {
-  return domain === serverName(saved!.home) || homeOfFriend(domain) || knownHost(domain) !== null;
 }
 
 /// The community or conversation known by `where`, as the page names it.

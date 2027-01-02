@@ -1,6 +1,7 @@
 //! What else tells of a log: whole signed entries, attestations, vouches,
 //! reports of a hub out of reach, and what members and servers pass on.
 
+use moose_crypto::keys::{PublicKey, Purpose};
 use moose_log::community::{
     Attested, Community, entry_hash, equivocation, open_entry, sign_attestation,
     verify_attestation, verify_reachability, verify_vouch, winning_side,
@@ -8,7 +9,6 @@ use moose_log::community::{
 use moose_log::gossip::{
     Heard, MemberChain, answer, catch_up, moderator_last_seen, need, sending_paused, trust,
 };
-use moose_crypto::keys::{PublicKey, Purpose};
 use moose_proto::Message;
 use moose_proto::encoding::{WireType, encode_key, encode_varint};
 use moose_proto::v1::community_entry::Change;

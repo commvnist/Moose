@@ -48,6 +48,20 @@ fn judge_opening(name: &str, ending: &Ending) -> Done {
     })
 }
 
+/// A tar that can't be read isn't whole, unless it is the disk that is full.
+fn judge_tar(name: &str, ending: &Ending) -> Done {
+    well(name, ending).map_err(|fault| {
+        if fault.is(Kind::Full) {
+            fault
+        } else {
+            Fault {
+                kind: Kind::Damaged,
+                ..fault
+            }
+        }
+    })
+}
+
 pub(super) fn is_public(key: &str) -> bool {
     key.starts_with("age1")
         && key
@@ -146,22 +160,31 @@ impl Programs for RealPrograms {
             "--keep-old-files",
             "--directory",
         ];
-        Program::new("tar", safe).args([folder.as_os_str()]).taking(
-            &self.stop,
-            None,
-            |name, ending| {
-                well(name, ending).map_err(|fault| {
-                    if fault.is(Kind::Full) {
-                        fault
-                    } else {
-                        Fault {
-                            kind: Kind::Damaged,
-                            ..fault
-                        }
-                    }
-                })
-            },
-        )
+        Program::new("tar", safe)
+            .args([folder.as_os_str()])
+            .taking(&self.stop, None, judge_tar)
+    }
+    fn take_out(&self, folder: &Path, names: &[&str]) -> Done<Box<dyn Out>> {
+        let safe = [
+            "--extract",
+            "--gzip",
+            "--file=-",
+            "--no-same-owner",
+            "--no-same-permissions",
+            "--keep-old-files",
+            "--directory",
+        ];
+        Program::new("tar", safe)
+            .args([folder.as_os_str()])
+            .args(["--"])
+            .args(names)
+            .taking(&self.stop, None, judge_tar)
+    }
+    fn starts(&self, program: &Path) -> Done {
+        Program::new(program, ["--version"])
+            .limit(SOON)
+            .text(&self.stop, 1_000)
+            .map(drop)
     }
     fn version_of(&self, program: &Path) -> Done<String> {
         let said = Program::new(program, ["version"])

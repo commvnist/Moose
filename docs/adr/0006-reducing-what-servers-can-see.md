@@ -8,6 +8,8 @@ decision-makers: Nick (project owner; approved the four changes on 2026-12-15, c
 
 *Before 1.0 no version older than the last is supported. What this record says of older apps and servers is its history.*
 
+> **Parts removed since 0.19.0.** A home no longer reads identity documents, sealed profiles or key changes on other servers for its accounts, and passes no requests on (`ToHub`). The app asks only servers it deals with anyway, and nobody is found on any other. It times no round trips. What follows on these is how it was.
+
 ## Context and Problem Statement
 
 Message content, call media and attachments are end-to-end encrypted, but every server still learns a great deal around them. Before this record, a community's server:

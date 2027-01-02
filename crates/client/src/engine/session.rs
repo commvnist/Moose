@@ -87,34 +87,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Reaches this conversation's hub through this device's home,
-    /// `server_name`, which keeps its replica `space`: every request goes
-    /// signed for the hub in a `ToHub` frame on the replica's space there,
-    /// and the hub's answers and events come back, so the device needs no
-    /// connection of its own to the hub. Call [`Engine::open_space`] on the
-    /// home's connection next; [`Event::RelayEnded`] says when the relay
-    /// ends, and [`Engine::back_to_hub`] returns. Refused as
-    /// [`Engine::read_at`] is.
-    pub fn relay_through(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
-        let (session, around, _) = self.session_parts();
-        session.may_relay(&around)?;
-        self.read_at(server_name, space)?;
-        self.session.starts_relaying(&mut self.out);
-        Ok(())
-    }
-
-    /// Whether this engine reaches its hub through its home
-    /// ([`Engine::relay_through`]).
-    pub fn is_relayed(&self) -> bool {
-        self.session.relaying()
-    }
-
-    /// Stops reading a replica ([`Engine::read_at`]) or relaying through
-    /// the home ([`Engine::relay_through`]) and returns to the
+    /// Stops reading a replica ([`Engine::read_at`]) and returns to the
     /// conversation's hub: call [`Engine::open_space`] on its connection
-    /// next. A relay's end goes out first: send this engine's frames on
-    /// the home's connection before opening it at the hub. False when
-    /// neither.
+    /// next. False when it reads none.
     pub fn back_to_hub(&mut self) -> bool {
         let Some(left) = self.session.leaves_copy(&mut self.out) else {
             return false;
@@ -199,17 +174,9 @@ impl Engine {
     /// Signs and submits the move of this conversation to `domain`, where
     /// a copy is ready as `space` ([`Engine::ask_move`]). Once it lands,
     /// [`Event::Moved`] follows; a refusal raises [`Event::MoveRefused`].
-    /// `reason` is `Manual` for a person's choice, `Placement` for
-    /// [`Engine::hub_choice`]'s.
-    pub fn move_hub(
-        &mut self,
-        domain: &str,
-        space: u64,
-        reason: pb::MoveReason,
-        now_ms: u64,
-    ) -> bool {
+    pub fn move_hub(&mut self, domain: &str, space: u64, now_ms: u64) -> bool {
         let (_, around, _) = self.session_parts();
-        let change = around.hub_move(domain, space, reason);
+        let change = around.hub_move(domain, space);
         self.change(change, now_ms)
     }
 
@@ -362,10 +329,6 @@ impl Engine {
         self.session.removed()
     }
 
-    pub(crate) fn relaying(&self) -> bool {
-        self.session.relaying()
-    }
-
     #[cfg(test)]
     pub(crate) fn packages_dated(&self) -> Option<(u64, u64)> {
         self.session.packages_dated()
@@ -462,9 +425,6 @@ impl Engine {
             Pending::LeaveReport => {}
             // The next one is sent a minute later.
             Pending::KeepOpen => {}
-            // The home or the hub refused the relay: the app reaches the
-            // hub another way.
-            Pending::Auth if self.relaying() => self.relay_ended(e.message),
             // Being moved here: opened once its move lands.
             Pending::Auth if code == ErrorCode::SpaceMoving => {
                 let at = self.out.clock.now_ms + MOVING_RETRY_MS;

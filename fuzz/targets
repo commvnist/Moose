@@ -20,3 +20,4 @@ pages 8192 8
 peer 8192 7
 http_in 8192 5
 client_frame 8192 5
+releases 2048 10

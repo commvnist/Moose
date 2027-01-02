@@ -153,14 +153,6 @@ pub fn messages() -> Seeds {
         tokens_ended: Some(3),
         ..Default::default()
     });
-    let measured = Kind::Measurements(pb::Measurements {
-        at: 100_000,
-        round_trips: vec![pb::RoundTrip {
-            domain: "home.example".into(),
-            ms: 20,
-        }],
-        activity_weight: 3,
-    });
     let file = pb::LibraryFile {
         file: Some(pb::Attachment {
             blob: vec![1; 16],
@@ -246,7 +238,6 @@ pub fn messages() -> Seeds {
         ("pins", one(LIVE, holding(pins))),
         ("command", one(LIVE, holding(command))),
         ("carrying", one(LIVE + KINDS, carrying)),
-        ("measurements", one(LIVE + KINDS, holding(measured))),
         ("history", one(HISTORY, holding(full))),
         ("plain", one(PLAIN, vec![10, 2, 10, 0])),
         (

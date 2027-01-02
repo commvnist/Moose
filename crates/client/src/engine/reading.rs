@@ -363,14 +363,6 @@ impl Engine {
                         Some(pb::content::Kind::KeyringDelivery(d)) => {
                             answered.push((d.clone(), o.identity));
                         }
-                        Some(pb::content::Kind::Measurements(r)) => {
-                            self.presence.measured.take(
-                                o.device,
-                                r,
-                                m.server_time,
-                                self.out.clock.now,
-                            );
-                        }
                         Some(
                             kind @ (pb::content::Kind::KeysTold(_)
                             | pb::content::Kind::KeysWanted(_)),

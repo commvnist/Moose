@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use moose_identity::identity::{RecoveryKey, issue_device_certificate};
 use moose_crypto::keys::{Purpose, SigningKey};
+use moose_identity::identity::{RecoveryKey, issue_device_certificate};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 

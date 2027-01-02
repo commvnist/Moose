@@ -25,7 +25,6 @@ test("a call through the hub names what was called too early, and reaches the wo
     close: () => void called.push("close"),
     returnCommunity: () => void called.push("returnCommunity"),
     readFrom: () => void called.push("readFrom"),
-    unrelay: () => void called.push("unrelay"),
     published: async () => null,
     tellFriends: async () => void called.push("tellFriends"),
     syncInbox: async () => void called.push("syncInbox"),

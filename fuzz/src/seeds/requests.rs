@@ -8,31 +8,12 @@ use super::{Seeds, input};
 use crate::people::{people, unsigned};
 use crate::requests::{
     BODY, GROUPS, HERE, IDS, INVITE, ITEM, KINDS, MESSAGES, NONCE, OTHER, PACKAGES, PAGE_KINDS,
-    PASSWORD, PAYMENT, POSTED, REFUSED, SIGN_IN, STATUSES, TICKET, TOLD, VAULT,
+    PASSWORD, PAYMENT, POSTED, REFUSED, SIGN_IN, STATUSES, TOLD, VAULT,
 };
 use crate::server::NOW;
 
 pub fn requests() -> Seeds {
     let me = &people()[0];
-    let ticket = pb::CallTicket {
-        issuer: "other.example".into(),
-        via: HERE.into(),
-        identity: me.id(),
-        device: me.device.public().to_vec(),
-        space: 5,
-        channel: 7,
-        publish: vec!["microphone".into()],
-        expires: NOW + 60,
-    };
-    let redeem = pb::RedeemTicket {
-        presentation: Some(unsigned(&pb::TicketPresentation {
-            ticket: Some(unsigned(&ticket)),
-            via: HERE.into(),
-            time: NOW,
-            nonce: vec![5; 16],
-        })),
-        identity_document: Some(unsigned(&me.document(1))),
-    };
     let auth = pb::Auth {
         identity_document: Some(unsigned(&me.document(1))),
         device_key: me.device.public().to_vec(),
@@ -78,7 +59,6 @@ pub fn requests() -> Seeds {
     let proof = r#"{"document":"AAAA","signature":"AAAA","time":5}"#;
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
     vec![
-        ("ticket", one(TICKET, redeem.encode_to_vec())),
         ("sign-in", one(SIGN_IN, auth.encode_to_vec())),
         (
             "invite",

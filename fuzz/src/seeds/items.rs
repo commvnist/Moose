@@ -6,7 +6,7 @@ use moose_proto::v1::{self as pb};
 use super::{Seeds, input};
 use crate::group::{CHANNEL, text};
 use crate::items::{ASKED, CARD, COMMAND, INBOX, ISSUED, PAID, REPORT, REPORT_KEY, RULES, TEXT};
-use crate::items::{KINDS, MEASURED, PROOF};
+use crate::items::{KINDS, PROOF};
 use crate::log::bot_card;
 use crate::people::{people, unsigned};
 
@@ -110,24 +110,6 @@ pub fn items() -> Seeds {
         let side = [&b"home.example"[..], b"ada", subject].join(&0xff);
         one(PROOF + choice * KINDS, [&side[..], &side].join(&0xff))
     };
-    // A day of hours in which the other server is nearer.
-    let measurements = (0..=25u64).map(|hour| pb::KeptMeasurements {
-        device: people()[0].device.public().to_vec(),
-        measurements: Some(pb::Measurements {
-            at: 200_000 + hour * 3600,
-            round_trips: [("home.example", 200), ("other.example", 20)]
-                .map(|(domain, ms)| pb::RoundTrip {
-                    domain: domain.into(),
-                    ms,
-                })
-                .into(),
-            activity_weight: 3,
-        }),
-    });
-    let measured = pb::ClientState {
-        measurements: measurements.collect(),
-        ..Default::default()
-    };
     vec![
         ("move proof", proof(0, &[0, 0, 5])),
         ("session proof", proof(1, b"")),
@@ -135,7 +117,6 @@ pub fn items() -> Seeds {
         ("order to sign in", proof(2, b"a")),
         ("order of a password", proof(2, b"ab")),
         ("order to delete", proof(2, b"abc")),
-        ("measured", one(MEASURED, measured.encode_to_vec())),
         ("friend", one(INBOX, item(friend))),
         ("invite", one(INBOX, item(invite))),
         ("report", one(REPORT, report.encode_to_vec())),

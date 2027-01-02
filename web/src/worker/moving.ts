@@ -4,7 +4,7 @@
 import { Problem } from "../problem";
 import { domainOf, serverName } from "../shared/links";
 import { b64 } from "../shared/bytes";
-import { conns, connOf, findSpace, hostFor, mayTime, saved, lostIn } from "./state";
+import { connOf, findSpace, hostFor, saved, lostIn } from "./state";
 import { type Conn, type MoveAnswer, type Space, hubOf, sentOn, eachSaysTheOther } from "./conn";
 import { closeIfIdle } from "./copies";
 import { hub } from "./hub";
@@ -40,7 +40,7 @@ export function within<T, U = null>(promise: Promise<T>, ms: number, otherwise: 
 }
 
 /// The homes of conversation `s`'s members but the server it is on: where it
-/// may move to by hand.
+/// may move to.
 export function otherHomes(s: Space): string[] {
   const members = s.screen.view?.community?.members ?? [];
   const here = serverName(hubOf(s).host);
@@ -55,13 +55,6 @@ export function followMove(from: Conn, s: Space, domain: string, space: string) 
   const host = hostFor(domain);
   const kept = saved?.spaces[s.key];
   if (!host || !s.session || !kept) return;
-  if (s.relayed && s.session.back_to_hub()) {
-    // The relay's end goes to the home before the session leaves it.
-    hub.afterSpace(from, s);
-    if (s.wakeTimer) clearTimeout(s.wakeTimer);
-    s.wakeTimer = null;
-    s.relayed = false;
-  }
   try {
     s.session.move_to(domain, space);
   } catch (e) {
@@ -134,7 +127,6 @@ export function giveWay(from: Conn, s: Space, domain: string, space: string) {
   s.host = host;
   s.space = space;
   s.reading = null;
-  s.relayed = false;
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.waiting = [];
@@ -154,39 +146,16 @@ export function giveWay(from: Conn, s: Space, domain: string, space: string) {
   hub.push();
 }
 
-/// The servers conversation `s` may move to by placement: its members'
-/// homes that `mayTime` allows, and each server whose own community, still
-/// hosted there, every member belongs to, as this device's copy of its log
-/// says; but the one it is on. A server of the second kind takes it only if its card says
-/// it hosts for its community's members.
-export function placementCandidates(s: Space): string[] {
-  const members = s.screen.view?.community?.members ?? [];
-  const here = serverName(hubOf(s).host);
-  const homes = members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null);
-  const shared = [...conns.values()]
-    .filter((c) => {
-      // A community key names a community hosted there, not the server's
-      // own; a server's own community that moved away admits nobody.
-      if (c.host.includes("!") || saved?.servers[c.host]?.at) return false;
-      const community = c.screen.view?.community;
-      return community && members.every((m) => community.members.some((n) => n.id === m.id));
-    })
-    .map((c) => serverName(c.host));
-  return [...new Set([...homes.filter(mayTime), ...shared])].filter((d) => d !== here).sort();
-}
-
 /// Moves conversation `key` to `to`: asks that server for a copy until it
 /// is complete, then signs the move at the conversation's server, and
-/// settles once the move lands there, so this device follows it. A move
-/// by `placement` may go to any of `placementCandidates`.
-export async function moveConversation(key: string, to: string, placement = false) {
+/// settles once the move lands there, so this device follows it.
+export async function moveConversation(key: string, to: string) {
   const s = findSpace(key);
   const root = s?.session?.root_hash();
   if (!s || !root) throw new Problem("Open the conversation first.");
   // It would stay where it is, and who joins it later would be in another.
   if (hub.callHolds(s.screen.view)) throw new Problem("There's a call here now. Move the conversation once the call is over.");
-  const allowed = placement ? placementCandidates(s) : otherHomes(s);
-  if (!allowed.includes(to)) throw new Problem("A conversation moves only to the home of one of its members.");
+  if (!otherHomes(s).includes(to)) throw new Problem("A conversation moves only to the home of one of its members.");
   const from = serverName(hubOf(s).host);
   const fromSpace = hubOf(s).space;
   const host = hostFor(to);
@@ -242,7 +211,7 @@ export async function moveConversation(key: string, to: string, placement = fals
       const refused = await within(
         new Promise<{ message: string; again: boolean } | null>((done) => {
           at.moving = done;
-          if (!at.session!.move_hub(to, copy!, placement, Date.now())) {
+          if (!at.session!.move_hub(to, copy!, Date.now())) {
             at.moving = null;
             done({ message: at.screen.notice ?? "The move couldn't be signed.", again: false });
             return;

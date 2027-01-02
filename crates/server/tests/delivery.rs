@@ -8017,13 +8017,7 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
             Request::GetAttestations(Default::default()),
         ),
         ("GetPresence", Request::GetPresence(Default::default())),
-        (
-            "JoinVoice",
-            Request::JoinVoice(pb::JoinVoice {
-                channel,
-                ..Default::default()
-            }),
-        ),
+        ("JoinVoice", Request::JoinVoice(pb::JoinVoice { channel })),
         ("GetVoice", Request::GetVoice(Default::default())),
         ("CreateUpload", Request::CreateUpload(upload)),
         (
@@ -8057,13 +8051,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
             }),
         ),
         ("GetGroups", Request::GetGroups(Default::default())),
-        (
-            "CallPresence",
-            Request::CallPresence(pb::CallPresence {
-                channel,
-                here: true,
-            }),
-        ),
         (
             "SetWake",
             Request::SetWake(pb::SetWake {

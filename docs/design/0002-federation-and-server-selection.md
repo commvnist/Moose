@@ -1,5 +1,7 @@
 # Federation and measured server choice
 
+> **Parts removed since 0.19.0.** Nothing is passed on between servers and nothing is timed any more: a call always runs on the server that hosts its conversation (R5; contracts 9, and S1 and S9 as built), devices connect to that server themselves (contract 6, S5), and no conversation moves by itself to a nearer one (R4; contracts 2, 3 and 8, and S7 as built, but for hosting conversations of a community's members). `MOOSE_FEDERATED_CALLS` and `MOOSE_RELAY` are gone. Moving by hand, copies, networks and failover stay. What follows on these is how it was.
+
 - Status: approved (2026-12-12, by the owner's choice of option 2: build it end to end, then merge and release)
 - Owner: Nick
 - Approvers: Nick

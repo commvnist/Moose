@@ -13,10 +13,10 @@ import { StaleKey, storageFailed } from "../shared/store";
 import { awaitsMuch, keptAs, sessionsOf, type Conn } from "./conn";
 import { copyUnreached } from "./copies";
 import { hub } from "./hub";
-import { CALL_SERVER_TIMEOUT_MS } from "./probe";
-import { READ_REPLICA_AFTER_MS } from "./replicas";
 import { saved } from "./state";
 
+/// How long a server has to give its card, or to list its network.
+export const CARD_TIMEOUT_MS = 3_000;
 /// How long a server may say nothing while a connection is made and signed in.
 const SIGN_IN_MS = 45_000;
 /// How long after joining that is, so that what joining sends is through.
@@ -37,7 +37,7 @@ export function stale() {
 /// Whether `host` answers at all, if not a sign-in.
 async function isThere(host: string): Promise<boolean> {
   try {
-    const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
+    const signal = AbortSignal.timeout(CARD_TIMEOUT_MS);
     return (await fetch(`${originOf(host)}/.well-known/moose/server`, { cache: "no-store", signal })).ok;
   } catch {
     return false;
@@ -217,7 +217,6 @@ export class TransportService {
       if (!wasSignedIn) copyUnreached(c);
       if (c.closed || c.halted) return;
       this.host.readReplicasLater(c);
-      this.unrelayLater(c);
       // Back off, with jitter, so a restarted server isn't met by every
       // client at once; at least as long as a server that turned this
       // sign-in away asked (close 1013, its reason starting with the whole
@@ -303,15 +302,5 @@ export class TransportService {
   /// Tells the conversations' engines on `c` that the connection ended.
   spacesOffline(c: Conn) {
     for (const s of c.spaces.values()) if (s.session) this.host.apart(keptAs(s), s.session, (session) => session.disconnected());
-  }
-
-  /// Once the home `c` has stayed unreachable a while, reaches each
-  /// conversation relayed through it at its hub directly.
-  private unrelayLater(c: Conn) {
-    if (c.host !== saved?.home) return;
-    setTimeout(() => {
-      if (c.signedIn || c.closed) return;
-      for (const s of [...c.spaces.values()]) if (s.relayed) hub.unrelay(c, s, true);
-    }, READ_REPLICA_AFTER_MS);
   }
 }

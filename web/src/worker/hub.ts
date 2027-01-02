@@ -29,8 +29,7 @@ export interface Hub {
   close: (c: Conn) => void;
   returnCommunity: (c: Conn, s: Space) => void;
   readFrom: (hub: Conn, s: Space, copy: { host: string; space: string }) => void;
-  unrelay: (home: Conn, s: Space, failed: boolean) => void;
-  authed: (token: string, method: string, path: string, body?: unknown, headers?: Record<string, string>) => Promise<Response>;
+  authed: (token: string, method: string, path: string, body?: unknown) => Promise<Response>;
   published: (domain: string, what: "id" | "profile" | "rotation", name: string, fresh?: boolean) => Promise<Response | null>;
 }
 
@@ -52,7 +51,6 @@ export const hub: Hub = {
   close: early("close"),
   returnCommunity: early("returnCommunity"),
   readFrom: early("readFrom"),
-  unrelay: early("unrelay"),
   published: early("published"),
   authed: early("authed"),
   api: early("api"),

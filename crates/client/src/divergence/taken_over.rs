@@ -5393,7 +5393,6 @@ mod tests {
         assert!(r.e.is_call_channel(talk) && !r.e.is_call_channel(channel));
         assert!(r.e.seals_in(channel) && r.e.seals_deletions(channel));
         r.requests();
-        assert!(r.e.relay_through("home.example", 9).is_err());
     }
 
     /// What another server took over may lack the texts that were there: the
