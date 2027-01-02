@@ -249,8 +249,8 @@ impl Engine {
         self.outbox.route_sealed(space, id, request)
     }
 
-    /// The community went on at another server, whose tokens and token key
-    /// are its own. Members may name the key of the one before for a while.
+    /// The server went back to an older state, and its tokens of before ended.
+    /// Members may name the token key of before for a while.
     pub(crate) fn sealing_moved(&mut self) {
         let CarriesNone = self.outbox.sealing_moved();
         self.device.carry_no_token_key();

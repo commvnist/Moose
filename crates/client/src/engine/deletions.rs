@@ -26,6 +26,20 @@ impl Engine {
         self.messages.deleted().is_gone(m, o)
     }
 
+    /// The server lost messages: it may hold again what this member deleted by
+    /// one of them. Each such is read once more, and so deleted
+    /// ([`Engine::delete_gone`]).
+    pub(crate) fn look_for_undeleted(&mut self) {
+        let me = self.identity();
+        let lost = self.messages.numbers_lost();
+        let undeleted = self.messages.deleted().undeleted(&me, lost);
+        for (channel, ids) in undeleted {
+            for ids in ids.chunks(MAX_PINS) {
+                self.load_messages(channel, ids.to_vec());
+            }
+        }
+    }
+
     /// [`Engine::is_gone`] said so of `m`, which the server has: its sender and
     /// whoever moderated it have it deleted once more.
     pub(crate) fn delete_gone(&mut self, m: &pb::StoredMessage, o: &Opened) {

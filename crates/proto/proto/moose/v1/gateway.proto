@@ -157,6 +157,16 @@ message Ready {
   uint32 max_release_files = 29;
   // SendTokens.ended as it is now; 0 in a conversation.
   uint64 tokens_ended = 30;
+  // For members: the numbers of the messages that this server lost, each
+  // time it was put back to an older backup.
+  repeated NumbersLost numbers_lost = 31;
+}
+
+// A message numbered after `after`, up to and with `through`, is no longer on
+// the server.
+message NumbersLost {
+  uint64 after = 1;
+  uint64 through = 2;
 }
 
 message Head {

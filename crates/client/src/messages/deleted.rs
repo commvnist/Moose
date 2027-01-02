@@ -157,6 +157,23 @@ impl Deleted {
         });
     }
 
+    /// This member's own messages, by channel, whose deletion has a number of
+    /// `lost`, which the message itself hasn't.
+    pub(crate) fn undeleted(
+        &self,
+        me: &PublicKey,
+        lost: &[pb::NumbersLost],
+    ) -> BTreeMap<Id, Vec<u64>> {
+        let is_lost = |id| lost.iter().any(|l| l.after < id && id <= l.through);
+        let mut undeleted = BTreeMap::<Id, Vec<u64>>::new();
+        for d in &self.lately {
+            if d.by.as_slice() == me.as_bytes() && is_lost(d.at) && !is_lost(d.message_id) {
+                undeleted.entry(d.channel).or_default().push(d.message_id);
+            }
+        }
+        undeleted
+    }
+
     /// The messages this member is to delete again as a moderator.
     pub(crate) fn to_delete(&self) -> Vec<(Id, u64)> {
         let again = self.gone.iter().filter(|g| g.again);

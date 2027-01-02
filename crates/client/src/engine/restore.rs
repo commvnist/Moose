@@ -219,6 +219,9 @@ impl Engine {
         engine
             .messages
             .restore_sent(std::mem::take(&mut state.sent));
+        engine
+            .messages
+            .set_numbers_lost(std::mem::take(&mut state.numbers_lost));
         engine.out.requests.clear_pending_requests();
         engine
             .messages

@@ -557,8 +557,11 @@ async fn a_database_put_back_from_a_backup_is_made_ready_once() {
     let (id, packages) = state().await;
     assert_eq!(packages, 1, "only the last-resort package is kept");
     assert!(id >= 1 << 26, "{id}");
+    let lost = async || moose_server::db::numbers_lost(&pool).await.unwrap();
+    assert_eq!(lost().await, [(0, id as u64)]);
     start().await;
     assert_eq!(state().await, (id, 1), "done once");
+    assert_eq!(lost().await, [(0, id as u64)]);
     let mark = moose_server::db::setting(&pool, "restored").await.unwrap();
     let mark: serde_json::Value = serde_json::from_slice(&mark.unwrap()).unwrap();
     assert_eq!(mark["went_back"], false, "only its owner knows: {mark}");

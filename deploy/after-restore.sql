@@ -18,6 +18,8 @@ DECLARE
     newest BIGINT := nullif(current_setting('moose.backup_made', true), '')::bigint;
     since DOUBLE PRECISION;
     further BIGINT;
+    -- The last message that the backup holds.
+    held BIGINT;
     -- Whether each conversation notes here how far numbers went: where a
     -- deleted message leaves its place.
     noted CONSTANT BOOLEAN := to_regclass('spaces') IS NOT NULL AND EXISTS (
@@ -52,9 +54,18 @@ BEGIN
         + CASE WHEN since > 0 THEN 1 << 26 ELSE floor(random() * (1 << 26)) END
         + floor(least(since, 1 << 21) * 1024 + least(greatest(since - (1 << 21), 0), 1 << 28) * 64);
     IF to_regclass('messages_id_seq') IS NOT NULL THEN
+        SELECT coalesce(max(id), 0) INTO held FROM messages;
         PERFORM setval('messages_id_seq', greatest(
             nextval('messages_id_seq'),
             nullif(current_setting('moose.numbered', true), '')::bigint) + further);
+        -- The apps are told which numbers were given to messages that the
+        -- database lacks, `[[after, through]]` for each restore: to who has
+        -- one it says that it is no longer on the server.
+        INSERT INTO server_settings (name, value)
+            SELECT 'numbers_lost', convert_to(jsonb_build_array(jsonb_build_array(held, last_value))::text, 'UTF8')
+            FROM messages_id_seq
+            ON CONFLICT (name) DO UPDATE SET value = convert_to(
+                (convert_from(server_settings.value, 'UTF8')::jsonb || convert_from(excluded.value, 'UTF8')::jsonb)::text, 'UTF8');
     END IF;
 
     -- The same for each conversation: the place of a deleted message, in no

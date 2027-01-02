@@ -13435,6 +13435,76 @@ fn told_of_restore(peer: &Peer) -> Vec<Restored> {
     told.collect()
 }
 
+/// The backup holds both messages, and neither deletion.
+#[tokio::test]
+async fn what_was_deleted_since_the_backup_is_deleted_again_and_shown_to_nobody() {
+    let (server, _owner, mut a, mut b, general) = with_bob().await;
+    b.send(general, "regretted").await;
+    let regretted = a.text(general, "regretted").await;
+    b.send(general, "spam").await;
+    let spam = a.text(general, "spam").await;
+    back_up(&server).await;
+    let named = [(regretted.id, regretted.reference)];
+    b.engine
+        .delete_message(general, &named, None, Signing::IfNeeded, now_ms());
+    alongside(&mut b, a.until(|e| deletes(e, &regretted))).await;
+    assert!(a.engine.delete_as_moderator(general, spam.id, now_ms()));
+    let gone = Event::MessageDeleted {
+        channel: general,
+        id: spam.id,
+    };
+    alongside(&mut a, b.until(|e| *e == gone)).await;
+
+    let server = put_back(server, true).await;
+    let ids = [regretted.id as i64, spam.id as i64];
+    let held = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = ANY($1) AND envelope <> ''")
+            .bind(ids.as_slice())
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(held().await, 2);
+    let (mut a, mut b) = (back(&server, a).await, back(&server, b).await);
+    for _ in 0..20 {
+        together(&mut [&mut a, &mut b], 1).await;
+        if held().await == 0 {
+            break;
+        }
+    }
+    assert_eq!(held().await, 0);
+    for peer in [&a, &b] {
+        assert!(!peer.heard("regretted") && !peer.heard("spam"));
+    }
+}
+
+/// What was stored after the backup stays with whoever has it, and their app
+/// can say that it is nowhere else. What waited to be sent goes out.
+#[tokio::test]
+async fn an_app_knows_which_messages_its_server_lost_and_sends_what_waited() {
+    let (server, _owner, mut a, mut b, general) = with_bob().await;
+    a.send(general, "kept").await;
+    let kept = b.text(general, "kept").await;
+    back_up(&server).await;
+    a.send(general, "lost").await;
+    let lost = b.text(general, "lost").await;
+    a.engine.disconnected();
+    a.engine.send_text(general, "waited", now_ms());
+
+    let server = put_back(server, true).await;
+    let (mut a, mut b) = (back(&server, a).await, back(&server, b).await);
+    let waited = alongside(&mut a, b.text(general, "waited")).await;
+    let restored = Engine::restore(&b.engine.snapshot(), DOMAIN).unwrap();
+    for engine in [&*b.engine, &restored] {
+        let is_lost = |id| {
+            let mut all = engine.numbers_lost().iter();
+            all.any(|l| l.after < id && id <= l.through)
+        };
+        assert!(is_lost(lost.id));
+        assert!(!is_lost(kept.id) && !is_lost(waited.id));
+    }
+}
+
 async fn group_step(server: &TestServer) -> i64 {
     sqlx::query_scalar("SELECT epoch FROM groups WHERE space = 0")
         .fetch_one(&server.pool)

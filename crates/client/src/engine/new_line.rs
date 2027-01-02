@@ -43,7 +43,7 @@ impl Engine {
         state.log.truncate(base + 1);
         state.changes_landed.retain(|&at| at <= base as u64);
         // What the server's log holds from there is new here.
-        opened::on_another_side(&mut state, base as u64);
+        opened::goes_on_otherwise(&mut state, base as u64);
         state.log.extend(side.iter().cloned());
         if !lost.is_empty() {
             state.replay_from = state.replay_from.min(base as u64);

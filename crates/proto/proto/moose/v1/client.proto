@@ -5,6 +5,7 @@ package moose.v1;
 import "moose/v1/community.proto";
 import "moose/v1/identity.proto";
 import "moose/v1/encryption.proto";
+import "moose/v1/gateway.proto";
 
 // A client engine's state, kept by the app between sessions (encrypted at
 // rest by the app, since it holds the device's secrets) so that a reload
@@ -117,6 +118,8 @@ message ClientState {
   repeated DeletedByAuthor deleted_lately = 331;
   // Messages moderators deleted in a part of the log that the server lost.
   repeated GoneMessage gone = 335;
+  // As the server said last (Ready).
+  repeated NumbersLost numbers_lost = 336;
   // What else is known of the member keys that `member_profiles` name, of those
   // for which there is more than that.
   repeated BehindKey behind_keys = 340;

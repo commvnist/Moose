@@ -603,8 +603,8 @@ impl Engine {
     }
 
     /// This member deleted the message with ref `reference`, here or on
-    /// another device: no try of it still queued here goes out, nor again
-    /// after a split that dropped it. One already on its way goes; every
+    /// another device: no try of it still queued here goes out. One already on
+    /// its way goes; every
     /// app that saw the deletion knows it by its ref. Nor does an edit of
     /// it: answers whether the server may keep one ([`Engine::drop_edits`]).
     pub(crate) fn forget_sent(&mut self, channel: Id, reference: &[u8; 16]) -> bool {

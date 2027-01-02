@@ -3247,6 +3247,9 @@ impl Session {
             // other members signed.
             "serverAhead": clock.ahead,
             "newestSent": clock.newest_sent,
+            // Messages numbered after the first of each two, up to and with
+            // the second, are no longer on the server.
+            "numbersLost": self.engine.numbers_lost().iter().map(|l| [l.after, l.through]).collect::<Vec<_>>(),
             "community": community,
         });
         // Straight to text: its own `to_string` goes through the formatter,

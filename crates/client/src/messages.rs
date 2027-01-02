@@ -65,6 +65,8 @@ pub(crate) struct Messages {
     sent: VecDeque<SentText>,
     /// What this device knows to be deleted, whatever a server holds.
     deleted: deleted::Deleted,
+    /// The numbers of the messages the server lost, as it said last.
+    numbers_lost: Vec<pb::NumbersLost>,
     /// What this connection asked of reports.
     moderation: Moderation,
 }
@@ -332,6 +334,17 @@ impl Messages {
         &mut self.deleted
     }
 
+    /// The server lost the messages with these numbers. Whether that is new.
+    pub(crate) fn set_numbers_lost(&mut self, lost: Vec<pb::NumbersLost>) -> bool {
+        let new = self.numbers_lost != lost;
+        self.numbers_lost = lost;
+        new
+    }
+
+    pub(crate) fn numbers_lost(&self) -> &[pb::NumbersLost] {
+        &self.numbers_lost
+    }
+
     pub(crate) fn restore_sent(&mut self, saved: Vec<pb::SentText>) {
         let saved = saved.into_iter().filter_map(|t| {
             Some(SentText {
@@ -351,6 +364,7 @@ impl Messages {
     pub(crate) fn save(&self, state: &mut pb::ClientState) {
         state.deletions_kept = !self.deletions_missed;
         self.deleted.save(state);
+        state.numbers_lost.clone_from(&self.numbers_lost);
         let sent = self.sent.iter().map(|t| pb::SentText {
             id: t.id,
             channel: t.channel,

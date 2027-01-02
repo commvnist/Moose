@@ -763,7 +763,15 @@ async fn opened_ready(
         max_library_file: 0,
         max_release_files: 0,
         tokens_ended: 0,
+        numbers_lost: numbers_lost(app, member),
     }
+}
+
+/// The numbers of the messages this server lost, for a member.
+fn numbers_lost(app: &App, member: bool) -> Vec<pb::NumbersLost> {
+    let lost = app.numbers_lost.iter().filter(|_| member);
+    lost.map(|&(after, through)| pb::NumbersLost { after, through })
+        .collect()
 }
 
 /// The number that ends tokens of before; 0 where it can't be read: then the
@@ -1036,6 +1044,7 @@ async fn run(
             max_library_file: app.media.max_library_file(),
             max_release_files: app.config.max_release_files,
             tokens_ended: tokens_ended(&app).await,
+            numbers_lost: numbers_lost(&app, member),
         };
         if through_door
             && member

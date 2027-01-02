@@ -472,8 +472,8 @@ pub enum Event {
     SpaceCreated { space: u64 },
     /// The server refused [`Engine::create_space`]: the person sees why.
     SpaceRefused { message: String },
-    /// The log goes on with its other side: the engine follows that now, and
-    /// sends again what was on this one alone.
+    /// The log goes on as the server's, which went back to an older state and
+    /// on from there: the engine follows that now.
     Superseded,
     /// The log moved: names, channels, members or permissions may differ.
     CommunityChanged,
