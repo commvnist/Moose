@@ -57,6 +57,14 @@ impl Places {
     pub fn link_to(&self, number: SetNumber) -> PathBuf {
         Path::new("sets").join(number.to_string())
     }
+    /// What strangers see of a private server: nothing.
+    pub fn page(&self) -> PathBuf {
+        self.at("page")
+    }
+    /// Where systemd looks for units.
+    pub fn units(&self) -> PathBuf {
+        PathBuf::from("/etc/systemd/system")
+    }
     /// What this program keeps for itself.
     pub fn host(&self) -> PathBuf {
         self.at("host")
@@ -91,8 +99,27 @@ impl Places {
     pub fn backups(&self) -> PathBuf {
         self.at("backups")
     }
+    pub fn backup(&self, name: &str) -> PathBuf {
+        self.backups().join(name)
+    }
+    /// Members' files, each once for all backups.
+    pub fn pool(&self) -> PathBuf {
+        self.at("backups/files")
+    }
+    /// The public half of the key for backups, and what seals them.
+    pub fn backup_key(&self) -> PathBuf {
+        self.at("host/backup-key")
+    }
+    /// The names of the backups that are being copied elsewhere just now.
+    pub fn copying(&self) -> PathBuf {
+        self.at("host/copying")
+    }
     /// The key to the machine that backups are copied to, and which it is.
     pub fn copies(&self) -> PathBuf {
         self.at("copies")
+    }
+    /// The same for a machine that no copy has reached yet.
+    pub fn copies_new(&self) -> PathBuf {
+        self.at("copies.new")
     }
 }

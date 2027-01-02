@@ -7,5 +7,7 @@ pub use moose_crypto::{chance, keys, tokens};
 pub use moose_e2ee::{
     attachment, bot_commands, call_keys, encryption, names, report, status, told,
 };
-pub use moose_identity::{account, address, device_lock, identity, inbox, link, member, qr};
+pub use moose_identity::{
+    account, address, device_lock, identity, inbox, link, member, pieces, qr,
+};
 pub use moose_log::{automod, community, deletion, gossip, permissions, wait};

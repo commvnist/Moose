@@ -9,8 +9,8 @@
 //!   export key;
 //! * the recovery key: sealed to its X25519 key.
 //!
-//! The server stores the wrapped keys and the encrypted items as it gets
-//! them; it can open none of them.
+//! The server stores the wrapped keys and the vault's pieces
+//! ([`crate::pieces`]) as it gets them; it can open none of them.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -151,6 +151,7 @@ pub fn verify_move_proof(
     let signed = Signed {
         body: move_proof_body(server, name, time),
         signature: signature.to_vec(),
+        second: Vec::new(),
     };
     identity.verify(Purpose::MoveProof, &signed).map(|_| ())
 }
@@ -187,6 +188,7 @@ pub fn verify_session_proof(
     let signed = Signed {
         body: session_proof_body(server, device, token_hash),
         signature: signature.to_vec(),
+        second: Vec::new(),
     };
     device.verify(Purpose::SessionProof, &signed).map(|_| ())
 }
@@ -224,6 +226,7 @@ pub fn verify_notice_answer(
     let signed = Signed {
         body: notice_answer_body(server, device, notices),
         signature: signature.to_vec(),
+        second: Vec::new(),
     };
     device.verify(Purpose::NoticeAnswer, &signed).map(|_| ())
 }
@@ -246,6 +249,8 @@ pub enum RecoveryOrder<'a> {
     /// This is what the vault keeps as the key's word on whose it is
     /// ([`crate::identity::RecoveryAccount`]).
     Account(&'a [u8]),
+    /// This is the vault key sealed to the recovery key.
+    Wrap(&'a [u8]),
 }
 
 impl RecoveryOrder<'_> {
@@ -261,6 +266,7 @@ impl RecoveryOrder<'_> {
             Self::Delete(identity) => ("delete", *identity.as_bytes()),
             Self::Move(to) => ("move", Sha256::digest(to.as_str()).into()),
             Self::Account(said) => ("account", Sha256::digest(said).into()),
+            Self::Wrap(sealed) => ("wrap", Sha256::digest(sealed).into()),
         };
         let mut body = server.as_str().as_bytes().to_vec();
         body.push(0);
@@ -290,6 +296,7 @@ impl RecoveryOrder<'_> {
         let signed = Signed {
             body: self.body(server, session),
             signature: signature.to_vec(),
+            second: Vec::new(),
         };
         recovery.verify(Purpose::RecoveryOrder, &signed).map(|_| ())
     }
@@ -358,6 +365,7 @@ impl DeviceOrder<'_> {
         let signed = Signed {
             body: self.body(server, device, challenge),
             signature: signature.to_vec(),
+            second: Vec::new(),
         };
         device.verify(Purpose::DeviceOrder, &signed).map(|_| ())
     }
@@ -371,11 +379,11 @@ pub enum VaultError {
     WrongKey,
 }
 
-const NONCE: usize = 24;
+pub(crate) const NONCE: usize = 24;
 /// The vault key as one way in wraps it.
 const WRAPPED: usize = NONCE + 32 + 16;
 
-/// The 32-byte key that encrypts a vault's items.
+/// The 32-byte key that encrypts a vault.
 pub struct VaultKey(Zeroizing<[u8; 32]>);
 
 impl VaultKey {
@@ -393,8 +401,10 @@ impl VaultKey {
         &self.0
     }
 
-    /// Encrypts one vault item. `item` is its name, bound in so the server
-    /// cannot swap two items' contents.
+    /// Encrypts something that lies beside the vault, such as a profile under
+    /// its own key. `item` says what it is, and is bound in, so the server
+    /// can't swap two of them. The vault's own items go into
+    /// [`crate::pieces`].
     pub fn seal(&self, item: &str, plaintext: &[u8]) -> Vec<u8> {
         seal(&self.0, item.as_bytes(), plaintext)
     }

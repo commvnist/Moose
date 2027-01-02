@@ -19,7 +19,7 @@ mod rest;
 mod tests;
 
 pub use disk::{Disk, Names};
-pub use rest::{Keyboard, Page, There, encrypted, opened};
+pub use rest::{Keyboard, PASTE, Page, There, encrypted, opened};
 
 use crate::{
     fault::{Done, Fault, Kind},
@@ -103,6 +103,10 @@ impl<T> End<T> {
 struct Died;
 struct BecameAnother(PathBuf, Vec<String>);
 
+/// What answers over HTTP besides the pages, by URL.
+pub type Web = Arc<dyn Fn(&World, &str) -> Option<Page> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct World {
     pub disk: Disk,
     pub docker: Dockers,
@@ -112,6 +116,7 @@ pub struct World {
     pub started: Vec<String>,
     /// What answers over HTTP, by URL.
     pub pages: BTreeMap<String, Page>,
+    pub web: Web,
     pub there: There,
     pub terminal: Keyboard,
     pub now: Moment,
@@ -221,6 +226,7 @@ impl MadeUp {
             units: BTreeMap::new(),
             started: Vec::new(),
             pages: BTreeMap::new(),
+            web: Arc::new(|_, _| None),
             there: There::default(),
             terminal: Keyboard::default(),
             now: Moment(1_798_812_192),
@@ -236,6 +242,16 @@ impl MadeUp {
             breaks: None,
             dead: false,
         })))
+    }
+
+    /// Another machine, just as this one is now: for a test that needs many that
+    /// took long to get there.
+    pub fn another(&self) -> MadeUp {
+        let world = World {
+            stop: Stop::default(),
+            ..self.with(|w| w.clone())
+        };
+        MadeUp(Arc::new(Mutex::new(world)))
     }
 
     pub fn machine(&self) -> Machine {

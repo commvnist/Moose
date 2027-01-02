@@ -79,6 +79,7 @@ struct One {
 }
 
 /// Something on its way.
+#[allow(clippy::large_enum_variant)]
 enum Letter {
     /// A request, to the server.
     Asked(usize, Vec<(PublicKey, pb::CallKeyMessage)>),

@@ -14,11 +14,18 @@
 //! - [`pipe`]: what flows from one program into the next, counted and summed.
 //! - [`release`]: who signed a release, getting its files, which version a
 //!   server takes and when, and how this program renews itself.
+//! - [`key`], [`backup`], [`keep`], [`copies`]: the key that opens backups,
+//!   making one, which ones stay, and copies on another machine.
+//! - [`sets`], [`switch`]: the files, settings and image that run together, and
+//!   the one way from one such set to another.
+//! - [`run`], [`tick`]: the containers, and the run each minute, which ends what
+//!   was cut off and keeps the server as its owner wants it.
+//! - [`settings`], [`change`], [`private`], [`update`]: the owner's `.env`, and
+//!   the commands that change the server.
 //! - [`words`], [`output`], [`log`]: what a person types, and what they are told.
 //!
-//! Still to come, each as a module of its own: `sets`, `switch`, `run`, `tick` and `settings` (running and
-//! changing), `key`, `backup`, `keep` and `copies` (backups), `restore` and
-//! `export`, `told` and `doctor`.
+//! Still to come, each as a module of its own: `restore` and `export`, `told`
+//! and `doctor`.
 //!
 //! Rules for all of it: no shell starts a program, only a list of arguments; no
 //! secret is in an argument, in the log or in a [`fault::Fault`]; a file with a
@@ -27,17 +34,31 @@
 
 #![deny(unsafe_code)]
 
+pub mod backup;
+pub mod change;
 pub mod commands;
+pub mod copies;
 pub mod fault;
+pub mod keep;
+pub mod key;
 pub mod log;
 pub mod machine;
 pub mod output;
 pub mod pipe;
 pub mod places;
+pub mod private;
 pub mod release;
+pub mod run;
+pub mod sets;
+pub mod settings;
 pub mod state;
+pub mod switch;
+pub mod tick;
 pub mod time;
+pub mod update;
 pub mod words;
 
+#[cfg(test)]
+mod running_tests;
 #[cfg(test)]
 pub mod walk;

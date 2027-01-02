@@ -14,8 +14,10 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 const PROTOCOL = [
   // Signatures (crates/crypto/src/keys.rs).
   ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,call-ask,call-setup,peer-request,copy-grant,network-list,reachability,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
+    // An account's steps, its ways and its vault's id (crates/identity/src/chain.rs, ways.rs).
+    .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,way password,vault-id")
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
-    .concat(",vault-wrap password,account-code,vault-wrap recovery,recovery sign,recovery seal,recovery account,member-device,member-recovery,member-salt,identity-commitment")
+    .concat(",vault-wrap password,vault-piece,account-code,vault-wrap recovery,recovery sign,recovery seal,recovery account,member-device,member-recovery,member-salt,identity-commitment")
     .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive")
     .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name profile,name older-key,name status,name tag")
     .concat(",friend door,bot command,invite code key,report seal,report,send-token,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id,allowances")

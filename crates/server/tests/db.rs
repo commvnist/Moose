@@ -766,10 +766,7 @@ async fn a_backup_with_copies_of_others_conversations_is_put_back_and_goes_on_al
         .await
         .unwrap();
     let mut before = sqlx::migrate!("./migrations");
-    before
-        .migrations
-        .to_mut()
-        .retain(|m| m.version < COPIES_GO);
+    before.migrations.to_mut().retain(|m| m.version < COPIES_GO);
     before.run(&pool).await.unwrap();
     // 1 is this server's own, 2 a copy, and 3 was on its way here.
     sqlx::raw_sql(

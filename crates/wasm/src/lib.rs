@@ -27,6 +27,7 @@ use moose_core::identity::{
 };
 use moose_core::keys::{self, CodeCheck, PublicKey, SigningKey};
 use moose_core::permissions::{Overwrite, Permissions};
+use moose_core::pieces;
 use moose_e2ee::encryption::HeldKey;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed};
@@ -851,8 +852,9 @@ pub fn notice_answer(device_seed: &str, host: &str, ids: &str) -> Result<String,
 /// identity key `subject` is deleted. `sign-in`: `subject` is the server's
 /// challenge, and `token` the account's name as it is written. `move`: the
 /// account may move to the server `subject`, a host. `account`: the vault
-/// keeps `subject` as the key's word on whose it is. All else but the order,
-/// the key and the host is unpadded base64url.
+/// keeps `subject` as the key's word on whose it is. `wrap`: `subject` is the
+/// vault key sealed to this key. All else but the order, the key and the host
+/// is unpadded base64url.
 #[wasm_bindgen]
 pub fn recovery_order(
     recovery: &str,
@@ -877,6 +879,7 @@ pub fn recovery_order(
         "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
         "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
         "account" => signed(RecoveryOrder::Account(&subject), &unb64(token)?),
+        "wrap" => signed(RecoveryOrder::Wrap(&subject), &unb64(token)?),
         "sign-in" => {
             let challenge = subject.as_slice().try_into().map_err(err)?;
             signed(RecoveryOrder::SignIn(&challenge), token.as_bytes())
@@ -1301,7 +1304,7 @@ pub fn unwrap_for_recovery(wrapped: &str, recovery: &str) -> Result<String, JsEr
     Ok(b64(key.as_bytes()))
 }
 
-/// The vault's `wrap/recovery/identity`: the holder of the recovery key
+/// The recovery key's word on whose it is, kept beside the vault: the holder of the recovery key
 /// `recovery` says that it is for the account `name` at `home` with the
 /// identity key `identity` (base64url). `number` rises with each identity.
 #[wasm_bindgen]
@@ -1340,19 +1343,67 @@ pub fn recovery_account_read(recovery: &str, said: &str) -> Result<String, JsErr
     Ok(json!(shown).to_string())
 }
 
-/// `plaintext` sealed as vault item `item`.
+/// `plaintext` sealed under `key` as `item`, for what lies beside the vault.
 #[wasm_bindgen]
-pub fn vault_seal(vault_key: &str, item: &str, plaintext: &[u8]) -> Result<String, JsError> {
-    let key = VaultKey::from_bytes(key32(vault_key)?);
+pub fn vault_seal(key: &str, item: &str, plaintext: &[u8]) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(key)?);
     Ok(b64(&key.seal(item, plaintext)))
 }
 
-/// Vault item `item`, opened; fails when it was sealed under another key
-/// or for another item.
+/// What [`vault_seal`] sealed; fails when it was sealed under another key or
+/// for another item.
 #[wasm_bindgen]
-pub fn vault_open(vault_key: &str, item: &str, sealed: &str) -> Result<Vec<u8>, JsError> {
-    let key = VaultKey::from_bytes(key32(vault_key)?);
+pub fn vault_open(key: &str, item: &str, sealed: &str) -> Result<Vec<u8>, JsError> {
+    let key = VaultKey::from_bytes(key32(key)?);
     Ok(key.open(item, &unb64(sealed)?).map_err(err)?.to_vec())
+}
+
+/// The vault items `items` (JSON `[{item, n, text}]`, `n` the counter of
+/// each) cut into sealed pieces, as JSON: for each in turn
+/// `[{name, sealed}]`.
+#[wasm_bindgen]
+pub fn vault_cut(vault_key: &str, items: &str) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    let items: Vec<Value> = serde_json::from_str(items).map_err(err)?;
+    let cut = items.iter().map(|i| {
+        let (Some(item), Some(n), Some(text)) =
+            (i["item"].as_str(), i["n"].as_u64(), i["text"].as_str())
+        else {
+            return Err(JsError::new("not a vault item"));
+        };
+        let pieces = pieces::seal(&key, item, n, text.as_bytes()).map_err(err)?;
+        let piece = |p: &pieces::Piece| json!({ "name": b64(&p.name), "sealed": b64(&p.sealed) });
+        Ok(Value::Array(pieces.iter().map(piece).collect()))
+    });
+    Ok(Value::Array(cut.collect::<Result<_, JsError>>()?).to_string())
+}
+
+/// The items that `given`, a vault's pieces (JSON `[{name, sealed}]`), hold:
+/// JSON `{items: [{item, text, pieces}], unopened}`, where `pieces` and
+/// `unopened` are names, and `text` is null for an item of which a part is
+/// missing.
+#[wasm_bindgen]
+pub fn vault_join(vault_key: &str, given: &str) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    let given: Vec<Value> = serde_json::from_str(given).map_err(err)?;
+    let mut unopened = Vec::new();
+    let mut pieces = Vec::new();
+    for piece in &given {
+        let [name, sealed] = ["name", "sealed"].map(|field| piece[field].as_str().unwrap_or(""));
+        let bytes: Option<pieces::Name> = B64.decode(name).ok().and_then(|n| n.try_into().ok());
+        match (bytes, B64.decode(sealed)) {
+            (Some(name), Ok(sealed)) => pieces.push((name, sealed)),
+            _ => unopened.push(name.to_owned()),
+        }
+    }
+    let opened = pieces::open(&key, pieces.iter().map(|(name, s)| (name, s.as_slice())));
+    let names = |names: &[pieces::Name]| names.iter().map(|name| b64(name)).collect::<Vec<_>>();
+    unopened.extend(names(&opened.unopened));
+    let items = opened.items.iter().map(|i| {
+        let text = i.bytes.as_ref().and_then(|b| std::str::from_utf8(b).ok());
+        json!({ "item": i.item, "text": text, "pieces": names(&i.pieces) })
+    });
+    Ok(json!({ "items": items.collect::<Vec<_>>(), "unopened": unopened }).to_string())
 }
 
 /// A saved server list (JSON) with `server` added or removed at `now`
@@ -1527,7 +1578,7 @@ impl PasswordRegistration {
 
     /// Finishes with the server's response; returns JSON `{upload, exportKey,
     /// wrapped}`, the last of them `vault_key` under the password with the
-    /// code beside it, for the vault's `wrap/password`. Usable once.
+    /// code beside it, which the home keeps for it. Usable once.
     pub fn finish(&mut self, response: &str, vault_key: &str) -> Result<String, JsError> {
         let state = self
             .state

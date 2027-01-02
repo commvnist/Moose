@@ -366,10 +366,13 @@ pub trait Databases: Send + Sync {
     /// Takes a dump and reads it through, keeping nothing.
     fn read_through(&self) -> Done<Box<dyn Out>>;
     fn create(&self, name: &str) -> Done;
+    /// A new database `to` with all that is in `from`, whose connections it
+    /// ends. It is there whole or not at all.
+    fn copy(&self, from: &str, to: &str) -> Done;
     /// Takes a dump into an empty database. Any error ends it.
     fn load(&self, name: &str) -> Done<Box<dyn Out>>;
     /// Ends its connections first. Not there is fine.
-    fn drop(&self, name: &str) -> Done;
+    fn remove(&self, name: &str) -> Done;
     /// From, to: all of them or none, in this order. Ends the connections to
     /// them first.
     fn rename(&self, pairs: &[(&str, &str)]) -> Done;
@@ -483,11 +486,11 @@ pub trait Net: Send + Sync {
     fn fingerprint(&self, host_key: &str) -> Done<String>;
     /// A new key at `path`, and its public half beside it.
     fn new_login(&self, path: &Path) -> Done;
-    /// Sends what is in `folder` and isn't there by name yet, without what is
-    /// in `except` (names at its top). Nothing there is changed or deleted.
+    /// Sends the folders `only` names in `folder`, as far as what is in them
+    /// isn't there by name yet. Nothing there is changed or deleted.
     /// Which folder it goes to is written there, beside the key. `Away`,
     /// `Refused` and `Full` are the other machine's.
-    fn copy(&self, folder: &Path, except: &[&str], to: &Other) -> Done;
+    fn copy(&self, folder: &Path, only: &[&str], to: &Other) -> Done;
 }
 
 // ---- systemd ----
@@ -531,6 +534,8 @@ pub trait Clock: Send + Sync {
     /// By the clock, which may be wrong and may jump.
     fn now(&self) -> Moment;
     fn uptime(&self) -> Done<Uptime>;
+    /// How many seconds the machine's own time of day is ahead of UTC.
+    fn ahead(&self) -> Done<i64>;
     /// Ends early, with `Stopped`, when the program is asked to stop.
     fn sleep(&self, how_long: Duration) -> Done;
 }

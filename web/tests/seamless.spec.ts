@@ -749,10 +749,10 @@ test("a server that returns older saved lists is found out, and gets the newer o
     await a.start();
     const ada = await a.founded("Book club", "Ada");
     await a.joined(await inviteOf(ada), "Book club", "Cleo");
-    const lists = () => a.sql("SELECT coalesce(string_agg(item || encode(ciphertext, 'hex'), ' ' ORDER BY item), '') FROM vault_items WHERE name = 'ada'");
+    const lists = () => a.sql("SELECT coalesce(string_agg(encode(piece, 'hex'), ' ' ORDER BY piece), '') FROM vault_pieces WHERE name = 'ada'");
     await expect.poll(lists, { timeout: 30_000 }).not.toBe("");
     await ada.waitForTimeout(3_000);
-    a.sql("CREATE TABLE older AS SELECT * FROM vault_items");
+    a.sql("CREATE TABLE older AS SELECT * FROM vault_pieces; CREATE TABLE older_version AS SELECT * FROM vault_versions");
     const before = lists();
     await ada.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Cleo/ }).click();
     await ada.getByRole("button", { name: /^Block/ }).click();
@@ -761,7 +761,8 @@ test("a server that returns older saved lists is found out, and gets the newer o
     await ada.waitForTimeout(3_000);
     const newer = lists();
     await ada.goto("about:blank");
-    a.sql("DELETE FROM vault_items; INSERT INTO vault_items SELECT * FROM older");
+    a.sql(`DELETE FROM vault_pieces; INSERT INTO vault_pieces SELECT * FROM older;
+      UPDATE vault_versions v SET version = o.version FROM older_version o WHERE o.name = v.name`);
     expect(lists()).not.toBe(newer);
     await ada.goto(a.origin);
     await expect(ada.getByText("Your server had an old copy of your lists of friends and blocked people.")).toBeVisible({ timeout: 60_000 });

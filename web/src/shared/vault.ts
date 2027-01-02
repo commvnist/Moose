@@ -1,18 +1,16 @@
 // Keeping the account's lists the same on this device and in the vault its
 // home holds, which every device of the account shares.
 //
-// Each item holds a counter `n`, the account's own, inside its seal, and
+// The home holds them as sealed pieces (pieces.ts), which don't say what they
+// are. Each item holds a counter `n`, the account's own, inside its seal, and
 // the item `index`, sealed too, holds every item's. A device knows by them,
 // and by the highest it saw, whether its home gives it an older copy of an
 // item, or leaves one out: it then puts the newer one back.
 
+import type { OpenedVault, VaultItem } from "./pieces";
 import type { Rises } from "./starts";
 
-export interface VaultItem {
-  item: string;
-  ciphertext: string;
-  version: number;
-}
+export type { VaultItem } from "./pieces";
 
 type Counts = Record<string, number>;
 
@@ -22,7 +20,7 @@ export interface VaultIndex {
   [later: string]: unknown;
   /// Its own counter.
   n: number;
-  /// Each item's, but for the wrapped keys, which are read before it can be.
+  /// Each item's.
   items: Counts;
   /// The newest version of the account's document that a device saving the
   /// index knew.
@@ -65,7 +63,11 @@ export interface VaultDevice {
 
 /// The vault as the home gave it.
 export interface Listing {
+  /// Those that don't open are among them where the index, or what this device
+  /// saw, names them.
   items: VaultItem[];
+  /// The pieces that don't open.
+  unopened: string[];
   index: VaultIndex | null;
   /// The counter of each item that opened, 0 for one without.
   counts: Map<string, number>;
@@ -170,20 +172,14 @@ export function indexOf(text: string): VaultIndex | null {
   }
 }
 
-/// `items`, the vault as the home gave it to `me`, who had seen `since`.
-export function listingOf(
-  items: VaultItem[],
-  open: (item: string, ciphertext: string) => string,
-  since: VaultSeen,
-  me: VaultDevice | null,
-): Listing {
+/// The vault as the home gave it to `me`, who had seen `since`.
+export function listingOf({ items, unopened }: OpenedVault, since: VaultSeen, me: VaultDevice | null): Listing {
   const counts = new Map<string, number>();
   const lists = new Set<string>();
   let index: VaultIndex | null = null;
-  for (const { item, ciphertext } of items) {
-    if (item.startsWith("wrap/")) continue;
+  for (const { item, text } of items) {
+    if (text === null) continue;
     try {
-      const text = open(item, ciphertext);
       if (item === INDEX) index = indexOf(text);
       else {
         if (Array.isArray(JSON.parse(text))) lists.add(item);
@@ -193,7 +189,11 @@ export function listingOf(
       // As one the home didn't give.
     }
   }
-  return { items, index, counts, lists, since, me };
+  const listing = { items, unopened, index, counts, lists, since, me };
+  if (unopened.length === 0) return listing;
+  // A piece that doesn't open may be of any that isn't there.
+  const lacking = namedIn(listing).filter((item) => !items.some((i) => i.item === item));
+  return { ...listing, items: [...items, ...lacking.map((item) => ({ item, text: null, pieces: [] }))] };
 }
 
 /// The texts of a vault made whole by `me`, each with a counter past those
@@ -248,11 +248,11 @@ function allGaps(...gaps: (Gaps | undefined)[]): Gaps {
 }
 
 /// Whether something in the vault doesn't open.
-const shut = ({ items, index, counts }: Listing) =>
-  items.some(({ item }) => !item.startsWith("wrap/") && (item === INDEX ? !index : !counts.has(item)));
+const shut = ({ items, unopened, index, counts }: Listing) =>
+  unopened.length > 0 || items.some(({ item }) => (item === INDEX ? !index : !counts.has(item)));
 
 /// Every item the index, or what this device saw, names.
-const namedIn = ({ index, since }: Listing) => [
+const namedIn = ({ index, since }: Pick<Listing, "index" | "since">) => [
   ...new Set([index?.items, index?.short, since.items, since.lacks].flatMap((counts) => Object.keys(counts ?? {}))),
 ];
 
@@ -315,11 +315,11 @@ export interface VaultLists<Item extends string> {
   /// The lists' items, in the order a reading takes them.
   names: readonly Item[];
   /// The vault's items, or null where the home didn't say.
-  read(): Promise<VaultItem[] | null>;
-  /// The item as saved, or null where another device saved it meanwhile.
-  /// Throws where the home refused it or can't be reached.
-  save(item: string, text: string, over: number): Promise<VaultItem | null>;
-  open(item: string, ciphertext: string): string;
+  read(): Promise<OpenedVault | null>;
+  /// The item as saved in place of its pieces `over`, or null where another
+  /// device saved it meanwhile. The pieces `clear` go with them. Throws where
+  /// the home refused it or can't be reached.
+  save(item: string, text: string, over: string[], clear?: string[]): Promise<VaultItem | null>;
   merge(item: Item, one: string, other: string): string;
   own(item: Item): string;
   /// Takes `merged` as this device's list. `same`: the vault holds just that.
@@ -403,9 +403,8 @@ export class VaultSync<Item extends string> {
     const seen = await this.lists.seen();
     const since = { ...seen, items: { ...seen.items }, lacks: { ...seen.lacks } };
     const me = this.lists.me();
-    const items = await read();
-    if (!items) return null;
-    return listingOf(items, this.lists.open, since, me);
+    const opened = await read();
+    return opened && listingOf(opened, since, me);
   }
 
   /// Merges this device's list with the vault's and saves the merge to both,
@@ -540,7 +539,7 @@ export class VaultSync<Item extends string> {
       // One that doesn't open is as one left out, and is saved over, unless
       // the whole vault is another key's.
       if (!(await this.isCurrent(listing))) return false;
-      const text = current && opens ? this.lists.open(item, current.ciphertext) : null;
+      const text = current && opens ? current.text : null;
       const n = text === null ? 0 : counterOf(text);
       const known = knownOf(listing, item);
       const behind = opens ? n < known : !!current || known > 0;
@@ -576,7 +575,7 @@ export class VaultSync<Item extends string> {
       if (made.same && !behind && !indexed) return true;
       const { items } = await this.lists.seen();
       const next = after(n, known, items[item] ?? 0);
-      const saved = await this.lists.save(item, indexed ? withCounter(made.text, next) : made.text, current?.version ?? 0);
+      const saved = await this.lists.save(item, indexed ? withCounter(made.text, next) : made.text, current?.pieces ?? []);
       if (saved !== null) {
         this.seen.set(item, copyOf(saved));
         if (indexed) await this.saw(item, next, gap);
@@ -662,16 +661,18 @@ export class VaultSync<Item extends string> {
   }
 
   /// Saves `index` over the one in `listing`, which the syncs after this one
-  /// are given too. False where another device saved one meanwhile.
-  private async saveIndex(listing: Listing, index: VaultIndex): Promise<boolean> {
+  /// are given too, and drops the pieces `clear`. False where another device
+  /// saved one meanwhile.
+  private async saveIndex(listing: Listing, index: VaultIndex, clear: string[] = []): Promise<boolean> {
     const held = listing.items.find((i) => i.item === INDEX);
     if (!(await this.isCurrent(listing))) throw new Error("the vault is sealed under other keys");
-    const saved = await this.lists.save(INDEX, JSON.stringify(index), held?.version ?? 0);
+    const saved = await this.lists.save(INDEX, JSON.stringify(index), held?.pieces ?? [], clear);
     if (saved === null) return false;
     const seen = await this.lists.seen();
     seen.n = Math.max(seen.n, index.n);
     listing.items = [...listing.items.filter((i) => i.item !== INDEX), saved];
     listing.index = index;
+    listing.unopened = listing.unopened.filter((name) => !clear.includes(name));
     return true;
   }
 
@@ -770,7 +771,9 @@ export class VaultSync<Item extends string> {
         [...Object.entries(items), ...Object.entries(seen.items)].every(([item, n]) => (counts.get(item) ?? 0) >= n);
       const before = index?.olderStarts ?? [];
       const olderStarts = (this.lists.olderStarts?.(before) ?? before).filter((d) => !me || me.version < document || me.devices.includes(d));
-      if (!older && !risen && noted && isSame(before, olderStarts) && document === (index?.document ?? 0)) {
+      // With all there is, what doesn't open is of no use.
+      const clear = index && whole && now.unopened.length > 0 && (await this.isCurrent(now)) ? now.unopened : [];
+      if (!older && !risen && noted && isSame(before, olderStarts) && document === (index?.document ?? 0) && clear.length === 0) {
         if (index) this.lists.changed(index.at);
         seen.n = Math.max(seen.n, index?.n ?? 0);
         saw();
@@ -784,7 +787,7 @@ export class VaultSync<Item extends string> {
         ...(before.length + olderStarts.length > 0 ? { olderStarts } : {}),
         at: risen || !index?.at ? Date.now() : index.at,
       };
-      if (!(await this.saveIndex(now, next))) continue;
+      if (!(await this.saveIndex(now, next, clear))) continue;
       saw();
       this.lists.changed(next.at);
       if (older) await this.lists.older(true);
@@ -795,7 +798,5 @@ export class VaultSync<Item extends string> {
   }
 }
 
-/// Which copy of an item this is. A home put back from a backup gives a
-/// version again with other content, which its first 32 characters, chosen
-/// afresh at each sealing, tell.
-const copyOf = (i: VaultItem) => `${i.version} ${i.ciphertext.slice(0, 32)}`;
+/// Which copy of an item this is: each has pieces of its own.
+const copyOf = (i: VaultItem) => (i.text === null ? "shut" : [...i.pieces].sort().join());

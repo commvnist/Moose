@@ -67,7 +67,7 @@ pub struct RecoveryKey {
 }
 
 /// The account a recovery key was made for, as whoever holds that key said:
-/// the home's vault keeps it as `wrap/recovery/identity`, so a sign-in with
+/// the home keeps it beside the vault, so a sign-in with
 /// the key alone can tell the account from another of that name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryAccount {
@@ -160,6 +160,7 @@ impl RecoveryKey {
         let signed = Signed {
             body: body.to_vec(),
             signature: signature.to_vec(),
+            second: Vec::new(),
         };
         (self.account_key().public()).verify(Purpose::RecoveryAccount, &signed)?;
         let place = std::str::from_utf8(place).map_err(|_| IdentityError::Malformed)?;

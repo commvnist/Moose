@@ -628,9 +628,11 @@ async fn clearing_an_item_or_saving_to_the_vault_tells_each_of_the_owners_device
     laptop.event_where(changed).await;
     phone.event_where(changed).await;
 
-    // A vault item saved by one device is read by the others at once.
-    let saved = json!({ "ciphertext": B64.encode("sealed"), "version": 0 });
-    let put = http.put("/v1/account/vault/lists", &bob_token, saved).await;
+    // What one device saves to the vault is read by the others at once.
+    let piece = json!({ "name": B64.encode([1; 16]), "sealed": B64.encode([2; 16_424]) });
+    let change = json!({ "base": 0, "put": [piece] });
+    let put = http.client.post(http.url("/v1/account/vault"));
+    let put = http.send(put.bearer_auth(&bob_token).json(&change)).await;
     assert_eq!(put.status, 200);
     phone.event_where(changed).await;
 }

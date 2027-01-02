@@ -34,6 +34,9 @@ impl Clock for MadeUp {
             })
         })
     }
+    fn ahead(&self) -> Done<i64> {
+        Ok(0)
+    }
     fn sleep(&self, how_long: Duration) -> Done {
         self.long("sleep", |w| {
             w.pass(how_long);
@@ -44,9 +47,13 @@ impl Clock for MadeUp {
 
 // ---- The terminal ----
 
-#[derive(Default)]
+/// In [`Keyboard::types`]: what the terminal showed last, pasted back.
+pub const PASTE: &str = "(what was shown last)";
+
+#[derive(Clone, Default)]
 pub struct Keyboard {
     /// What a person types, in order. None at all: there is no terminal.
+    /// [`PASTE`] stands for the secret that was shown last.
     pub types: VecDeque<String>,
     /// What comes by stdin.
     pub stdin: Vec<u8>,
@@ -79,7 +86,13 @@ impl Terminal for MadeUp {
     }
     fn ask(&self, question: &str) -> Done<Option<String>> {
         self.heard(question);
-        self.long("ask", |w| Ok(w.terminal.types.pop_front()))
+        self.long("ask", |w| {
+            let typed = w.terminal.types.pop_front();
+            Ok(match typed {
+                Some(word) if word == PASTE => w.terminal.shown.last().cloned(),
+                typed => typed,
+            })
+        })
     }
     fn ask_secret(&self, question: &str) -> Done<Option<Secret>> {
         Ok(Terminal::ask(self, question)?.map(Secret::new))
@@ -179,7 +192,7 @@ impl Page {
 }
 
 /// The machine that backups are copied to.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct There {
     pub away: bool,
     pub refuses: bool,
@@ -196,14 +209,16 @@ fn no_answer() -> Fault {
 impl Net for MadeUp {
     fn ask(&self, ask: &Ask) -> Done<Answer> {
         self.long("ask a page", |w| {
-            let page = w.pages.get(ask.url).ok_or_else(no_answer)?;
+            let page = w.pages.get(ask.url).cloned();
+            let page = page.or_else(|| (w.web.clone())(w, ask.url));
+            let page = page.ok_or_else(no_answer)?;
             if page.body.len() > ask.most {
                 return Err(too_big(ask.most as u64));
             }
             Ok(Answer {
                 code: page.code,
-                headers: page.headers.clone(),
-                body: page.body.clone(),
+                headers: page.headers,
+                body: page.body,
             })
         })
     }
@@ -263,7 +278,7 @@ impl Net for MadeUp {
             Ok(())
         })
     }
-    fn copy(&self, folder: &Path, except: &[&str], _to: &Other) -> Done {
+    fn copy(&self, folder: &Path, only: &[&str], _to: &Other) -> Done {
         self.long(format!("copy {} elsewhere", folder.display()), |w| {
             if w.there.away {
                 return Err(no_answer());
@@ -281,13 +296,11 @@ impl Net for MadeUp {
                     .to_str()
                     .expect("a plain name")
                     .to_string();
-                let skipped = except
-                    .iter()
-                    .any(|top| name == *top || name.starts_with(&format!("{top}/")));
+                let sent = only.iter().any(|top| name.starts_with(&format!("{top}/")));
                 let Some(data) = w
                     .disk
                     .get(&path)
-                    .filter(|_| !skipped && !w.there.files.contains_key(&name))
+                    .filter(|_| sent && !w.there.files.contains_key(&name))
                 else {
                     continue;
                 };

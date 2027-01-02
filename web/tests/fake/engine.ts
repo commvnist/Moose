@@ -573,6 +573,13 @@ const readable = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringif
 const readAgain = (text: string) => JSON.parse(decodeURIComponent(escape(atob(text.replaceAll("-", "+").replaceAll("_", "/")))));
 export const vault_seal = (_key: string, _item: string, text: Uint8Array) => readable(new TextDecoder().decode(text));
 export const vault_open = (_key: string, _item: string, sealed: string) => new TextEncoder().encode(readAgain(sealed));
+/// Each item is one piece here.
+export const vault_cut = (_key: string, items: string) =>
+  JSON.stringify((JSON.parse(items) as { item: string; text: string }[]).map(({ item, text }) => [{ name: readable(`${item} ${crypto.randomUUID()}`), sealed: readable({ item, text }) }]));
+export const vault_join = (_key: string, pieces: string) => {
+  const given = JSON.parse(pieces) as { name: string; sealed: string }[];
+  return JSON.stringify({ items: given.map(({ name, sealed }) => ({ ...(readAgain(sealed) as object), pieces: [name] })), unopened: [] });
+};
 export const open_inbox_item = (_identity: string, item: string) => JSON.stringify(readAgain(item));
 export const inbox_item = (_identity: string, id: string, recipient: string, _now: number, kind: string, door?: string) =>
   readable({ id, recipient, kind: JSON.parse(kind), door: door ?? null });

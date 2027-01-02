@@ -560,7 +560,7 @@ async fn a_new_password_from_a_signed_in_device_counts_after_three_days() {
     // Somebody else may have held the phone as it asked.
     assert_eq!(notices(http, &a.phone, "password").await.len(), 1);
     let wrapped: Vec<u8> = a
-        .read("SELECT ciphertext FROM vault_items WHERE item = 'wrap/password'")
+        .read("SELECT sealed FROM account_wraps WHERE way = 'password'")
         .await;
     assert_eq!(wrapped, b"the vault key under the new password");
 }

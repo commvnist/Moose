@@ -3,7 +3,8 @@
 //! of Docker, curl and the like.
 
 use super::{
-    databases::{plain, rename_sql},
+    ahead_of,
+    databases::{copy_sql, plain, rename_sql},
     docker::{compose_args, errand_args, hide, part_of, plan_of, up_args},
     files::{HANDED, RealFiles},
     net::{answer_of, ssh_words, url_line},
@@ -506,6 +507,16 @@ fn docker_is_asked_by_a_list_of_words_and_understood() {
 }
 
 #[test]
+fn a_time_zone_is_read_in_seconds() {
+    for (said, seconds) in [("+0000\n", 0), ("+0530", 19_800), ("-0330", -12_600)] {
+        assert_eq!(ahead_of(said), Some(seconds), "{said}");
+    }
+    for wrong in ["", "UTC", "+5", "+05:30", "é530"] {
+        assert_eq!(ahead_of(wrong), None, "{wrong}");
+    }
+}
+
+#[test]
 fn names_that_mean_more_go_nowhere() {
     assert!(plain("moose_before").is_ok());
     for name in ["", "a b", "a;b", "A", "a'b", "-d", "a\"b"] {
@@ -513,6 +524,9 @@ fn names_that_mean_more_go_nowhere() {
     }
     let sql = rename_sql(&[("moose", "moose_before"), ("moose_restore", "moose")]).unwrap();
     assert!(sql.ends_with("BEGIN;\nALTER DATABASE moose RENAME TO moose_before;\nALTER DATABASE moose_restore RENAME TO moose;\nCOMMIT;\n"));
+    let sql = copy_sql("moose", "moose_copy").unwrap();
+    assert!(sql.ends_with(";\nCREATE DATABASE moose_copy TEMPLATE moose STRATEGY FILE_COPY;\n"));
+    assert!(copy_sql("moose", "a;b").is_err());
     assert!(is_public("age1pq1abc") && !is_public("-i/etc/shadow") && !is_public("age1 x"));
     assert_eq!(
         url_line("https://x/\"a\\").unwrap(),
@@ -563,6 +577,94 @@ fn heads_and_states_are_read() {
     }
     let state = state_of("UnitFileState=enabled\nActiveState=activating\n");
     assert!(state.enabled && state.active && !state.failed);
+}
+
+/// A backup with the real age and real files; only Docker and the database are
+/// made up. age is taken from `MOOSE_TEST_AGE`, or from `target/age`.
+#[test]
+fn a_backup_opens_with_the_real_age() {
+    use crate::{backup, key, machine::made_up::encrypted, state::locks};
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/age");
+    let age = std::env::var_os("MOOSE_TEST_AGE").map_or(workspace, PathBuf::from);
+    if !age.join("age-keygen").exists() {
+        println!("NOT TESTED: there is no age in {}", age.display());
+        return;
+    }
+    let folder = Folder::new();
+    for name in ["bin", "host", "sets", "sets/1", "volumes/moose_media/_data"] {
+        std::fs::create_dir_all(folder.at(name)).unwrap();
+    }
+    for name in ["age", "age-keygen"] {
+        std::os::unix::fs::symlink(age.join(name), folder.at("bin").join(name)).unwrap();
+    }
+    for (name, text) in [
+        ("sets/1/.env", "POSTGRES_PASSWORD=very-secret-password\n"),
+        ("sets/1/image", "moose:1\n"),
+        ("sets/1/version", "0.19.0\n"),
+        ("volumes/moose_media/_data/aa11", "sealed"),
+    ] {
+        std::fs::write(folder.at(name), text).unwrap();
+    }
+    let world = backup::tests::server();
+    world.with(|w| w.docker.folder = folder.0.clone());
+    let made_up = world.machine();
+    let places = Places {
+        home: folder.0.clone(),
+    };
+    let mut machine = machine_at(places, Stop::default());
+    (machine.docker, machine.databases) = (made_up.docker, made_up.databases);
+
+    let new = machine.programs.new_key().unwrap();
+    let opener = key::Opener::of(&machine, &new.secret).unwrap();
+    assert_eq!(opener.public, new.public);
+    let small = key::Opener::of(&machine, &new.secret.to_lowercase()).unwrap();
+    assert!(small.seal.is_over(b"x", &opener.seal.over(b"x")));
+    let lock = locks::take_now(&machine, "a test").unwrap();
+    let state = State {
+        current: Some(SetNumber(1)),
+        ..State::default()
+    };
+    let mut store = Store::make(&machine, &lock, state).unwrap();
+    key::set(&machine, &opener).unwrap();
+    let made = backup::take(&machine, &mut store, backup::Depth::Through).unwrap();
+    backup::opens(&machine, &made, &opener).unwrap();
+    let (settings, _) = backup::settings(&machine, &made, &opener).unwrap();
+    assert!(settings.contains("very-secret-password"));
+    let bucket = Bucket::new(1_000);
+    backup::database(&machine, &made, &opener, bucket.out()).unwrap();
+    assert!(bucket.take().starts_with(b"PGDMP"));
+    for name in ["database.age", "settings.age"] {
+        let data = std::fs::read(made.folder.join(name)).unwrap();
+        assert!(data.starts_with(b"age-encryption.org/v1") && mode(&made.folder) == 0o700);
+        for hidden in ["very-secret-password", "ann wrote"] {
+            assert!(!data.windows(hidden.len()).any(|w| w == hidden.as_bytes()));
+        }
+    }
+    let pooled = std::fs::metadata(made.pool().join("aa11")).unwrap();
+    assert_eq!(std::os::unix::fs::MetadataExt::nlink(&pooled), 2);
+
+    let other = machine.programs.new_key().unwrap();
+    let other = key::Opener::of(&machine, &other.secret).unwrap();
+    let fault = backup::database(&machine, &made, &other, Box::new(Nowhere)).unwrap_err();
+    assert!(fault.is(Kind::Refused), "{fault}");
+    let path = made.folder.join("database.age");
+    let good = std::fs::read(&path).unwrap();
+    for data in [
+        good[..good.len() - 1].to_vec(),
+        encrypted(&["x"], b"y"),
+        vec![],
+    ] {
+        std::fs::write(&path, data).unwrap();
+        let fault = backup::database(&machine, &made, &opener, Box::new(Nowhere)).unwrap_err();
+        assert!(fault.is(Kind::Damaged), "{fault}");
+    }
+    for wrong in ["AGE-SECRET-KEY-PQ-1QQQ", "AGE-SECRET-KEY-1QQQ"] {
+        let fault = key::Opener::of(&machine, wrong).err().unwrap();
+        assert!(
+            fault.is(Kind::Refused) && !fault.what.contains("QQQ"),
+            "{fault}"
+        );
+    }
 }
 
 /// Out of an archive come the files asked for and nothing else, and none

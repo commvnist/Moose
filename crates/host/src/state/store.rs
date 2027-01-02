@@ -398,6 +398,7 @@ mod tests {
                     step: Step::Placed,
                     began: Moment(5),
                     databases: None,
+                    https: false,
                     tries: None,
                 });
             })

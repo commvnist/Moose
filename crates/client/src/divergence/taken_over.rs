@@ -958,7 +958,8 @@ pub(crate) fn only_closes(s: &pb::SetCommunity) -> bool {
     }
 }
 
-/// What becomes of a lost change.
+/// What becomes of a lost change. One at a time, so its size is no matter.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Again {
     Over,
     Make(Change),

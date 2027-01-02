@@ -10,12 +10,15 @@ mod signin;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
-use moose_core::account::Suite;
+use moose_core::account::{RecoveryOrder, Suite};
+use moose_core::pieces::{MOST, NAME, SEALED};
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use url::Url;
 
 const ORIGIN: &str = "http://localhost";
@@ -146,8 +149,37 @@ fn new_account(person: &Person, name: &str) -> Value {
     let document = person.document_at(&format!("{name}@{DOMAIN}"), 1);
     json!({
         "identity_document": B64.encode(document.encode_to_vec()),
-        "vault": [{ "item": "keys/vault", "ciphertext": B64.encode(b"wrapped vault key") }],
+        "vault": [piece("the first vault")],
     })
+}
+
+/// A piece that stands for a sealed one which holds `what`: as long as all
+/// are, and always under the same name.
+fn piece(what: &str) -> Value {
+    let mut sealed = what.as_bytes().to_vec();
+    sealed.resize(SEALED, 0);
+    json!({ "name": piece_name(what), "sealed": B64.encode(sealed) })
+}
+
+fn piece_name(what: &str) -> String {
+    B64.encode(&Sha256::digest(what)[..NAME])
+}
+
+/// Changes the vault from its version `base`: puts a piece there for each of
+/// `put`, and drops those of `drop`.
+async fn vault_change(
+    http: &Http,
+    token: &str,
+    base: i64,
+    put: &[&str],
+    drop: &[&str],
+) -> HttpReply {
+    let change = json!({
+        "base": base,
+        "put": put.iter().map(|what| piece(what)).collect::<Vec<_>>(),
+        "drop": drop.iter().map(|what| piece_name(what)).collect::<Vec<_>>(),
+    });
+    http.post_json_as("/v1/account/vault", token, change).await
 }
 
 async fn password_register(
@@ -560,54 +592,7 @@ async fn the_identity_document_must_name_the_account_here() {
 }
 
 #[tokio::test]
-async fn what_opens_the_vault_for_a_password_changes_only_with_it() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
-    let token = made.body["token"].as_str().unwrap().to_string();
-    let sealed = B64.encode("sealed");
-    sqlx::query(
-        "INSERT INTO vault_items (name, item, ciphertext, version)
-         VALUES ('owner', 'wrap/password', $1, 1)",
-    )
-    .bind(b"sealed".as_slice())
-    .execute(&server.app.pool)
-    .await
-    .unwrap();
-    for version in [0, 1] {
-        let put = http
-            .put_as(
-                "/v1/account/vault/wrap/password",
-                &token,
-                json!({ "ciphertext": B64.encode("other"), "version": version }),
-            )
-            .await;
-        assert_eq!((put.status, put.code()), (403, "NOT_PERMITTED"));
-    }
-    let list = http.get_as("/v1/account/vault", &token).await;
-    let wraps: Vec<_> = list.body["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|i| i["item"].as_str().unwrap().starts_with("wrap/"))
-        .collect();
-    assert_eq!(wraps.len(), 1);
-    assert_eq!(wraps[0]["ciphertext"], json!(sealed));
-    // The recovery key's is written by each device, as the key may change
-    // on another.
-    let recovery = http
-        .put_as(
-            "/v1/account/vault/wrap/recovery",
-            &token,
-            json!({ "ciphertext": sealed, "version": 0 }),
-        )
-        .await;
-    assert_eq!(recovery.status, 200);
-}
-
-#[tokio::test]
-async fn whose_the_recovery_key_is_changes_only_with_the_key() {
-    use moose_core::account::RecoveryOrder;
+async fn what_opens_the_vault_changes_only_by_the_way_it_is_for() {
     let server = server().await;
     let http = Http::new(&server);
     let owner = Person::new();
@@ -615,110 +600,202 @@ async fn whose_the_recovery_key_is_changes_only_with_the_key() {
     let token = made.body["token"].as_str().unwrap();
     let login = password_login(&http, "owner", "pw").await;
     let elsewhere = login.body["token"].as_str().unwrap();
-    let put = async |recovery: Option<String>, version: i64| {
-        let mut body = json!({ "ciphertext": B64.encode("said"), "version": version });
-        if let Some(order) = recovery {
+    let put = async |way: &str, order: Option<String>| {
+        let mut body = json!({ "sealed": B64.encode("new") });
+        if let Some(order) = order {
             body["recovery"] = json!(order);
         }
-        let item = "/v1/account/vault/wrap/recovery/identity";
-        http.put_as(item, token, body).await
+        let at = format!("/v1/account/vault/wraps/{way}");
+        http.put_as(&at, token, body).await
     };
-    let by = |key: &RecoveryKey, said: &[u8], token: &str| {
-        Some(ordered(key, RecoveryOrder::Account(said), token))
+    let wraps = async || {
+        let listed = http.get_as("/v1/account/vault", token).await;
+        (
+            listed.body["wraps"].clone(),
+            listed.body["recovery_key"].clone(),
+        )
     };
-    let refused = [
-        ("no order", None),
-        (
-            "another key's",
-            by(&RecoveryKey::generate(), b"said", token),
-        ),
-        ("for another text", by(&owner.recovery, b"other", token)),
-        (
-            "for another session",
-            by(&owner.recovery, b"said", elsewhere),
-        ),
-        (
-            "of another kind",
-            Some(ordered(
-                &owner.recovery,
-                RecoveryOrder::Password(b"said"),
-                token,
-            )),
-        ),
-    ];
-    for (what, order) in refused {
-        let answer = put(order, 0).await;
-        assert_eq!(
-            (answer.status, answer.code()),
-            (403, "NOT_PERMITTED"),
-            "{what}"
-        );
+    let by =
+        |key: &RecoveryKey, order: RecoveryOrder, token: &str| Some(ordered(key, order, token));
+    let (wrap, said) = (RecoveryOrder::Wrap, RecoveryOrder::Account);
+    let another = RecoveryKey::generate();
+    for (way, right, wrong) in [
+        ("recovery", wrap(b"new"), said(b"new")),
+        ("said", said(b"new"), wrap(b"new")),
+        ("password", wrap(b"new"), said(b"new")),
+    ] {
+        let other = match right {
+            RecoveryOrder::Wrap(_) => wrap(b"other"),
+            _ => said(b"other"),
+        };
+        let refused = [
+            ("no order", None),
+            ("another key's", by(&another, right, token)),
+            ("for another text", by(&owner.recovery, other, token)),
+            ("for another session", by(&owner.recovery, right, elsewhere)),
+            ("of another kind", by(&owner.recovery, wrong, token)),
+        ];
+        for (what, order) in refused {
+            let answer = put(way, order).await;
+            let code = (answer.status, answer.code());
+            assert_eq!(code, (403, "NOT_PERMITTED"), "{way}, {what}");
+        }
+        assert_eq!(wraps().await.0.get(way), None);
+        // The password's changes with the password alone.
+        let taken = if way == "password" { 403 } else { 204 };
+        for _ in 0..2 {
+            let answer = put(way, by(&owner.recovery, right, token)).await;
+            assert_eq!(answer.status, taken, "{way}");
+        }
     }
-    assert_eq!(
-        put(by(&owner.recovery, b"said", token), 0).await.status,
-        200
-    );
-    assert_eq!(put(None, 1).await.status, 403);
-    assert_eq!(
-        put(by(&owner.recovery, b"said", token), 1).await.status,
-        200
-    );
+    let new = B64.encode("new");
+    let key = B64.encode(owner.recovery.public().sign_key);
+    let all = json!({ "recovery": new, "said": new });
+    assert_eq!(wraps().await, (all, json!(key)));
+    let order = by(&owner.recovery, wrap(b"new"), token);
+    assert_eq!(put("another", order).await.status, 400);
 }
 
 #[tokio::test]
-async fn the_vault_keeps_versions_and_returns_the_current_item_on_conflict() {
+async fn vault_pieces_conflict() {
     let server = server().await;
     let http = Http::new(&server);
     let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
-    let token = made.body["token"].as_str().unwrap().to_string();
+    let token = token_of(&made);
+    let first = "the first vault";
+    assert_eq!(vault_of(&http, &token).await, (1, vec![first.to_string()]));
 
-    let list = http.get_as("/v1/account/vault", &token).await;
-    assert_eq!(list.body["items"][0]["item"], "keys/vault");
-    assert_eq!(list.body["items"][0]["version"], 1);
+    // Several items change in one request.
+    let changed = vault_change(&http, &token, 1, &["a", "b"], &[first]).await;
+    assert_eq!((changed.status, &changed.body["version"]), (200, &json!(2)));
+    let now = (2, vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(vault_of(&http, &token).await, now);
+    // Sent again, as where its answer was lost, it does nothing more.
+    let again = vault_change(&http, &token, 1, &["a", "b"], &[first]).await;
+    assert_eq!((again.status, &again.body["version"]), (200, &json!(2)));
+    assert_eq!(vault_of(&http, &token).await, now);
 
-    let put =
-        |version: i64, text: &str| json!({ "ciphertext": B64.encode(text), "version": version });
-    let created = http
-        .put_as("/v1/account/vault/servers/list", &token, put(0, "a"))
-        .await;
-    assert_eq!((created.status, &created.body["version"]), (200, &json!(1)));
-    let updated = http
-        .put_as("/v1/account/vault/servers/list", &token, put(1, "b"))
-        .await;
-    assert_eq!(updated.body["version"], 2);
-    // Another device still holding version 1 loses no work: it gets the
-    // current item back to merge.
-    let stale = http
-        .put_as("/v1/account/vault/servers/list", &token, put(1, "c"))
-        .await;
-    assert_eq!(stale.status, 409);
-    assert_eq!(stale.body["current"]["version"], 2);
-    assert_eq!(stale.body["current"]["ciphertext"], B64.encode("b"));
-    // Creating an item that exists is a conflict too.
-    let exists = http
-        .put_as("/v1/account/vault/servers/list", &token, put(0, "d"))
-        .await;
-    assert_eq!(exists.status, 409);
+    // Another device's, from the version before, loses it nothing: it hears
+    // of the newer one.
+    let stale = vault_change(&http, &token, 1, &["c"], &[first]).await;
+    assert_eq!((stale.status, stale.code()), (409, "STALE_HEAD"));
+    assert_eq!(stale.body["version"], 2);
+    // Nor is one done of which a part is there.
+    let part = vault_change(&http, &token, 1, &["a", "c"], &[]).await;
+    assert_eq!(part.status, 409);
+    let dropped = vault_change(&http, &token, 1, &["a"], &["b"]).await;
+    assert_eq!(dropped.status, 409);
+    let mut other = piece("a");
+    other["sealed"] = piece("b")["sealed"].clone();
+    let other = json!({ "base": 1, "put": [other, piece("b")] });
+    let other = http.post_json_as("/v1/account/vault", &token, other).await;
+    assert_eq!(other.status, 409);
+    assert_eq!(vault_of(&http, &token).await, now);
 
-    let bad_name = http
-        .put_as("/v1/account/vault/Servers", &token, put(0, "e"))
-        .await;
-    assert_eq!(bad_name.status, 400);
-    let too_big = http
-        .put_as(
-            "/v1/account/vault/big",
-            &token,
-            put(0, &"x".repeat(256 * 1024 + 1)),
-        )
-        .await;
-    assert_eq!(too_big.status, 400);
-    let outsider = http
-        .put_as("/v1/account/vault/servers/list", "AAAA", put(2, "f"))
-        .await;
-    assert_eq!(
-        (outsider.status, outsider.code()),
-        (401, "NOT_AUTHENTICATED")
-    );
+    // Whole or not at all: each of these would do something before it fails.
+    for (what, put, drop) in [
+        ("a piece that is there", vec!["c", "a"], vec!["b"]),
+        ("one dropped that isn't", vec!["c"], vec!["a", "d"]),
+    ] {
+        let refused = vault_change(&http, &token, 2, &put, &drop).await;
+        assert_eq!(refused.status, 400, "{what}");
+        assert_eq!(vault_of(&http, &token).await, now, "{what}");
+    }
+
+    // A device that has the pieces of a version is sent those after it.
+    let next = vault_change(&http, &token, 2, &["c"], &["a"]).await;
+    assert_eq!(next.body["version"], 3);
+    let since = http.get_as("/v1/account/vault?after=2", &token).await;
+    let given = since.body["pieces"].as_array().unwrap();
+    let given: BTreeSet<_> = given
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap(), p.get("sealed").is_some()))
+        .collect();
+    let (b, c) = (piece_name("b"), piece_name("c"));
+    assert_eq!(given, BTreeSet::from([(&b[..], false), (&c[..], true)]));
+
+    let outsider = vault_change(&http, "AAAA", 3, &["d"], &[]).await;
+    let refused = (outsider.status, outsider.code());
+    assert_eq!(refused, (401, "NOT_AUTHENTICATED"));
+}
+
+#[tokio::test]
+async fn vault_pieces_of_another_form_are_refused() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = token_of(&made);
+    let sized =
+        |length: usize| json!({ "name": piece_name("a"), "sealed": B64.encode(vec![7; length]) });
+    let named = |bytes: usize| json!({ "name": B64.encode(vec![7; bytes]), "sealed": piece("a")["sealed"] });
+    let many: Vec<_> = (0..=MOST).map(|i| piece_name(&i.to_string())).collect();
+    for (what, put, drop) in [
+        ("nothing", json!([]), json!([])),
+        ("a short one", json!([sized(SEALED - 1)]), json!([])),
+        ("a long one", json!([sized(SEALED + 1)]), json!([])),
+        ("a short name", json!([named(NAME - 1)]), json!([])),
+        ("a long name", json!([named(NAME + 1)]), json!([])),
+        ("one twice", json!([piece("a"), piece("a")]), json!([])),
+        (
+            "one put and dropped",
+            json!([piece("a")]),
+            json!([piece_name("a")]),
+        ),
+        (
+            "one dropped twice",
+            json!([]),
+            json!([piece_name("a"), piece_name("a")]),
+        ),
+        ("too many dropped", json!([]), json!(many)),
+    ] {
+        let change = json!({ "base": 1, "put": put, "drop": drop });
+        let refused = http.post_json_as("/v1/account/vault", &token, change).await;
+        assert_eq!(
+            (refused.status, refused.code()),
+            (400, "MALFORMED"),
+            "{what}"
+        );
+    }
+    assert_eq!(vault_of(&http, &token).await.0, 1);
+}
+
+#[tokio::test]
+async fn vault_pieces_show_no_names() {
+    use moose_core::{account::VaultKey, pieces};
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = token_of(&made);
+    let key = VaultKey::generate();
+    let long = vec![b'x'; 40_000];
+    let items: [(&str, &[u8]); 3] = [("friends", b"[]"), ("blocked", b"[1]"), ("servers", &long)];
+    let put: Vec<_> = items
+        .iter()
+        .flat_map(|(item, bytes)| pieces::seal(&key, item, 1, bytes).unwrap())
+        .map(|p| json!({ "name": B64.encode(p.name), "sealed": B64.encode(p.sealed) }))
+        .collect();
+    assert_eq!(put.len(), 5);
+    let change = json!({ "base": 1, "put": put });
+    let changed = http.post_json_as("/v1/account/vault", &token, change).await;
+    assert_eq!(changed.status, 200, "{changed:?}");
+
+    // Of the five, all that the server holds is the same but for what is
+    // random.
+    let held: Vec<(i32, i32, i64)> = sqlx::query_as(
+        "SELECT length(piece), length(sealed), version FROM vault_pieces WHERE version = 2",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(held, [(NAME as i32, SEALED as i32, 2); 5]);
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns
+         WHERE table_name = 'vault_pieces' ORDER BY column_name",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(columns, ["name", "piece", "sealed", "version"]);
 }
 
 #[tokio::test]
@@ -1226,42 +1303,48 @@ async fn an_expired_ceremony_cannot_finish() {
 }
 
 #[tokio::test]
-async fn a_first_vault_naming_an_item_twice_is_refused_as_malformed() {
+async fn a_first_vault_naming_a_piece_twice_is_refused_as_malformed() {
     let server = server().await;
     let http = Http::new(&server);
     let mut finish = started_registration(&http, &server, "owner").await;
-    let item = json!({ "item": "keys/vault", "ciphertext": B64.encode(b"x") });
-    finish["account"]["vault"] = json!([item.clone(), item]);
+    finish["account"]["vault"] = json!([piece("a"), piece("a")]);
     let refused = http
         .post("/v1/account/password/register/finish", finish)
         .await;
     assert_eq!((refused.status, refused.code()), (400, "MALFORMED"));
-    assert_eq!(refused.body["message"], "Each vault item is named once.");
+    let message = "Each piece of the vault is named once.";
+    assert_eq!(refused.body["message"], message);
 }
 
-#[tokio::test]
-async fn a_full_vault_takes_no_new_item_but_still_updates() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
-    let token = made.body["token"].as_str().unwrap().to_string();
-    // The account starts with one item; fill it to 1,000.
+/// Puts `count` more pieces in the owner's vault.
+async fn fill(server: &TestServer, count: i32) {
     sqlx::query(
-        "INSERT INTO vault_items (name, item, ciphertext, version)
-         SELECT 'owner', 'filler/' || n, '\\x00', 1 FROM generate_series(1, 999) n",
+        "INSERT INTO vault_pieces (name, piece, sealed, version)
+         SELECT 'owner', decode(md5(n::text), 'hex'), decode(repeat('00', $2), 'hex'), 1
+         FROM generate_series(1, $1) n",
     )
+    .bind(count)
+    .bind(SEALED as i32)
     .execute(&server.pool)
     .await
     .unwrap();
-    let put = |version: i64| json!({ "ciphertext": B64.encode("x"), "version": version });
-    let new_item = http
-        .put_as("/v1/account/vault/one-more", &token, put(0))
-        .await;
-    assert_eq!(new_item.status, 400);
-    let update = http
-        .put_as("/v1/account/vault/keys/vault", &token, put(1))
-        .await;
-    assert_eq!(update.status, 200);
+}
+
+#[tokio::test]
+async fn a_full_vault_takes_no_more_pieces_but_still_changes() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = token_of(&made);
+    // The account starts with one.
+    fill(&server, MOST as i32 - 2).await;
+    let last = vault_change(&http, &token, 1, &["a"], &[]).await;
+    assert_eq!(last.status, 200, "{last:?}");
+    let more = vault_change(&http, &token, 2, &["b", "c"], &["a"]).await;
+    assert_eq!(more.status, 400);
+    assert_eq!(more.body["message"], "The vault is full.");
+    let other = vault_change(&http, &token, 2, &["b"], &["a"]).await;
+    assert_eq!(other.status, 200, "{other:?}");
 }
 
 #[tokio::test]
@@ -1279,37 +1362,30 @@ async fn an_identity_document_is_found_by_its_name_in_any_letter_case() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_new_items_do_not_pass_the_vault_cap() {
+async fn of_vault_changes_at_once_from_one_version_one_is_taken() {
     let server = server().await;
     let http = Http::new(&server);
     let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
-    let token = made.body["token"].as_str().unwrap().to_string();
-    // One item from registration plus 994: room for 5 more.
-    sqlx::query(
-        "INSERT INTO vault_items (name, item, ciphertext, version)
-         SELECT 'owner', 'filler/' || n, '\\x00', 1 FROM generate_series(1, 994) n",
-    )
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    let sends = (0..20).map(|i| {
+    let token = token_of(&made);
+    let names: Vec<_> = (0..20).map(|i| i.to_string()).collect();
+    let changes = names.iter().map(|name| {
         let (http, token) = (&http, &token);
         async move {
-            http.put_as(
-                &format!("/v1/account/vault/new/{i}"),
-                token,
-                json!({ "ciphertext": B64.encode("x"), "version": 0 }),
-            )
-            .await
-            .status
+            let put = [name.as_str()];
+            let first = ["the first vault"];
+            vault_change(http, token, 1, &put, &first).await.status
         }
     });
-    let statuses = futures_util::future::join_all(sends).await;
-    assert_eq!(
-        statuses.iter().filter(|s| **s == 200).count(),
-        5,
-        "{statuses:?}"
-    );
+    let statuses = futures_util::future::join_all(changes).await;
+    let taken: Vec<_> = names
+        .iter()
+        .zip(&statuses)
+        .filter(|(_, status)| **status == 200)
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert_eq!(taken.len(), 1, "{statuses:?}");
+    assert!(statuses.iter().all(|s| [200, 409].contains(s)));
+    assert_eq!(vault_of(&http, &token).await, (2, taken));
 }
 
 #[tokio::test]
@@ -1962,13 +2038,8 @@ fn now() -> u64 {
         .as_secs()
 }
 
-/// The vault every key change below sends: two items under the new key.
-fn new_vault() -> Value {
-    json!([
-        { "item": "keys/vault", "ciphertext": B64.encode(b"newly wrapped vault key") },
-        { "item": "identity", "ciphertext": B64.encode(b"identity under the new key") },
-    ])
-}
+/// What the vault holds that every key change below sends.
+const NEW_VAULT: [&str; 2] = ["identity under the new key", "lists under the new key"];
 
 /// Starts a key change as `token`, returning the start's reply and the
 /// password registration under way.
@@ -2004,7 +2075,8 @@ async fn rotate_finish(
         "ceremony": started.body["ceremony"],
         "statement": B64.encode(change.statement.encode_to_vec()),
         "document": B64.encode(change.document.encode_to_vec()),
-        "vault": new_vault(),
+        "vault": NEW_VAULT.map(piece),
+        "wraps": { "password": B64.encode("under the new password") },
         "upload": "AAAA",
     });
     if let Some(state) = registration {
@@ -2042,21 +2114,20 @@ fn token_of(reply: &HttpReply) -> String {
     reply.body["token"].as_str().unwrap().to_string()
 }
 
-/// The vault's items as (name, plaintext stand-in) pairs.
-async fn vault_of(http: &Http, token: &str) -> Vec<(String, Vec<u8>)> {
+/// The vault's version, and what its pieces stand for (`piece`).
+async fn vault_of(http: &Http, token: &str) -> (i64, Vec<String>) {
     let listed = http.get_as("/v1/account/vault", token).await;
     assert_eq!(listed.status, 200, "{:?}", listed.body);
-    listed.body["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| {
-            (
-                i["item"].as_str().unwrap().to_string(),
-                B64.decode(i["ciphertext"].as_str().unwrap()).unwrap(),
-            )
+    let pieces = listed.body["pieces"].as_array().unwrap().iter();
+    let mut held: Vec<_> = pieces
+        .map(|piece| {
+            let sealed = B64.decode(piece["sealed"].as_str().unwrap()).unwrap();
+            let what = String::from_utf8(sealed).unwrap();
+            what.trim_end_matches('\0').to_string()
         })
-        .collect()
+        .collect();
+    held.sort();
+    (listed.body["version"].as_i64().unwrap(), held)
 }
 
 #[tokio::test]
@@ -2067,13 +2138,7 @@ async fn changing_keys_replaces_the_password_and_moves_the_account_to_the_new_id
     let laptop =
         token_of(&password_register(&http, "owner", "old pw", &owner, claim(&server)).await);
     let phone = token_of(&password_login(&http, "owner", "old pw").await);
-    let put = http
-        .put_as(
-            "/v1/account/vault/friends",
-            &laptop,
-            json!({ "ciphertext": B64.encode(b"friends"), "version": 0 }),
-        )
-        .await;
+    let put = vault_change(&http, &laptop, 1, &["friends"], &[]).await;
     assert_eq!(put.status, 200);
     let address = format!("owner@{DOMAIN}");
     let new = Person::new();
@@ -2101,16 +2166,7 @@ async fn changing_keys_replaces_the_password_and_moves_the_account_to_the_new_id
     // The vault is exactly what the change sent.
     assert_eq!(
         vault_of(&http, &laptop).await,
-        vec![
-            (
-                "identity".to_string(),
-                b"identity under the new key".to_vec()
-            ),
-            (
-                "keys/vault".to_string(),
-                b"newly wrapped vault key".to_vec()
-            ),
-        ]
+        (3, NEW_VAULT.map(String::from).to_vec())
     );
     // The home serves the statement by the old key, for its devices that
     // missed the change; another key has none.
@@ -2249,7 +2305,7 @@ async fn only_the_pinned_recovery_key_changes_keys_and_a_refusal_changes_nothing
         );
         assert_eq!(
             vault_of(&http, &laptop).await,
-            vec![("keys/vault".to_string(), b"wrapped vault key".to_vec())],
+            (1, vec!["the first vault".to_string()]),
             "{case}"
         );
     }
@@ -2513,9 +2569,9 @@ async fn a_write_waiting_on_a_key_change_from_an_ended_session_is_refused() {
     );
     let (rotation, registration) = rotate_start(&http, &token, &change).await;
     // Pause the key change after it locks the account, before it ends
-    // sessions: it waits to delete the old vault key.
+    // sessions: it waits to change the vault.
     let mut hold = server.pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM vault_items WHERE name = 'owner' FOR UPDATE")
+    sqlx::query("SELECT 1 FROM vault_versions WHERE name = 'owner' FOR UPDATE")
         .execute(&mut *hold)
         .await
         .unwrap();
@@ -2532,14 +2588,7 @@ async fn a_write_waiting_on_a_key_change_from_an_ended_session_is_refused() {
     // the account.
     let writing = tokio::spawn({
         let http = Http::new(&server);
-        async move {
-            http.put_as(
-                "/v1/account/vault/keys/vault",
-                &phone,
-                json!({ "ciphertext": B64.encode(b"the phone's bytes"), "version": 1 }),
-            )
-            .await
-        }
+        async move { vault_change(&http, &phone, 1, &["the phone's"], &[]).await }
     });
     until_waiting(&server, 2).await;
     hold.commit().await.unwrap();
@@ -2547,72 +2596,8 @@ async fn a_write_waiting_on_a_key_change_from_an_ended_session_is_refused() {
     assert_eq!(writing.await.unwrap().status, 401);
     assert_eq!(
         vault_of(&http, &token).await,
-        vec![
-            (
-                "identity".to_string(),
-                b"identity under the new key".to_vec()
-            ),
-            (
-                "keys/vault".to_string(),
-                b"newly wrapped vault key".to_vec()
-            ),
-        ]
+        (2, NEW_VAULT.map(String::from).to_vec())
     );
-}
-
-#[tokio::test]
-async fn a_vault_holds_at_most_4_mib_in_all() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
-    let token = token_of(&made);
-    // Fifteen of the largest items fit beside the first one; a sixteenth
-    // would pass 4 MiB.
-    let largest = vec![7u8; 256 * 1024];
-    for n in 0..16 {
-        let put = http
-            .put_as(
-                &format!("/v1/account/vault/big/{n}"),
-                &token,
-                json!({ "ciphertext": B64.encode(&largest), "version": 0 }),
-            )
-            .await;
-        assert_eq!(put.status, if n < 15 { 200 } else { 400 }, "{n}");
-    }
-    // Replacing an item counts it once.
-    let put = http
-        .put_as(
-            "/v1/account/vault/big/0",
-            &token,
-            json!({ "ciphertext": B64.encode(&largest), "version": 1 }),
-        )
-        .await;
-    assert_eq!(put.status, 200);
-    // A vault already past the cap (stored before it) takes nothing that
-    // grows it, but still a write that shrinks it, though not below the cap.
-    sqlx::query(
-        "INSERT INTO vault_items (name, item, ciphertext, version)
-         VALUES ('owner', 'extra', decode(repeat('00', 400000), 'hex'), 1)",
-    )
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    let grow = http
-        .put_as(
-            "/v1/account/vault/more",
-            &token,
-            json!({ "ciphertext": B64.encode(b"more"), "version": 0 }),
-        )
-        .await;
-    assert_eq!(grow.status, 400, "{:?}", grow.body);
-    let shrink = http
-        .put_as(
-            "/v1/account/vault/big/1",
-            &token,
-            json!({ "ciphertext": B64.encode(vec![0u8; 200_000]), "version": 1 }),
-        )
-        .await;
-    assert_eq!(shrink.status, 200, "{:?}", shrink.body);
 }
 
 // -- Moving home ----------------------------------------------------------
@@ -2645,23 +2630,13 @@ fn move_proof(signer: &Person, current: &pb::Signed, name: &str, time: u64) -> V
     }})
 }
 
-/// The account a move sends: `document` and one vault item, `item`.
-fn moved_account(document: &pb::Signed, item: &str) -> Value {
+/// The account a move sends: `document`, and a vault of one piece, for
+/// `what`.
+fn moved_account(document: &pb::Signed, what: &str) -> Value {
     json!({
         "identity_document": B64.encode(document.encode_to_vec()),
-        "vault": [{ "item": item, "ciphertext": B64.encode(b"sealed") }],
+        "vault": [piece(what)],
     })
-}
-
-async fn vault_items(http: &Http, token: &str) -> Vec<String> {
-    let listed = http.get_as("/v1/account/vault", token).await;
-    assert_eq!(listed.status, 200, "{listed:?}");
-    listed.body["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| i["item"].as_str().unwrap().to_string())
-        .collect()
 }
 
 #[tokio::test]
@@ -2677,7 +2652,7 @@ async fn a_member_makes_this_server_its_home_by_proof_of_membership() {
         "alice",
         "pw",
         move_proof(&alice, &current, "alice", now()),
-        moved_account(&next, "keys/vault"),
+        moved_account(&next, "the vault"),
     )
     .await;
     assert_eq!(made.status, 200, "{made:?}");
@@ -2711,7 +2686,7 @@ async fn an_account_s_first_session_names_the_listed_device_that_made_it() {
             &alice.recovery,
         );
         let make = |device: Option<&SigningKey>| {
-            let mut account = moved_account(&next, "keys/vault");
+            let mut account = moved_account(&next, "the vault");
             if let Some(device) = device {
                 account["device_key"] = json!(B64.encode(device.public().as_bytes()));
             }
@@ -2818,7 +2793,7 @@ async fn a_move_proof_at_the_identity_s_current_home_is_refused() {
         "alice",
         "pw",
         move_proof(&alice, &first, "alice", now()),
-        moved_account(&here, "keys/vault"),
+        moved_account(&here, "the vault"),
     )
     .await;
     assert_eq!(made.status, 200, "{made:?}");
@@ -2906,7 +2881,7 @@ async fn a_move_after_a_key_change_leaves_an_account_still_at_home_here_as_it_is
         "alice",
         "old",
         move_proof(&alice, &alice.document(1, vec![]), "alice", now()),
-        moved_account(&here, "old/item"),
+        moved_account(&here, "the old vault"),
     )
     .await;
     let token = made.body["token"].as_str().unwrap().to_string();
@@ -2938,14 +2913,14 @@ async fn a_move_after_a_key_change_leaves_an_account_still_at_home_here_as_it_is
         "anna",
         "new",
         move_proof(&renewed, &away, "anna", now()),
-        moved_account(&back, "new/item"),
+        moved_account(&back, "the new vault"),
     )
     .await;
     assert_eq!(moved.status, 200, "{moved:?}");
     let new_token = moved.body["token"].as_str().unwrap();
-    assert_eq!(vault_items(&http, new_token).await, ["new/item"]);
+    assert_eq!(vault_of(&http, new_token).await.1, ["the new vault"]);
 
-    assert_eq!(vault_items(&http, &token).await, ["old/item"]);
+    assert_eq!(vault_of(&http, &token).await.1, ["the old vault"]);
     assert_eq!(password_login(&http, "alice", "old").await.status, 200);
     assert_eq!(
         served_document(&http, "alice").await.identity_key,
@@ -3090,7 +3065,7 @@ async fn an_account_answers_only_to_the_recovery_key_its_own_document_names() {
             name,
             "new",
             move_proof(&renewed, &theirs, name, now()),
-            moved_account(&document, "new/item"),
+            moved_account(&document, "the new vault"),
         )
         .await
     };
@@ -3319,11 +3294,7 @@ async fn removal_ordered(
     recovery: &RecoveryKey,
     named: &PublicKey,
 ) -> HttpReply {
-    let order = ordered(
-        recovery,
-        moose_core::account::RecoveryOrder::Erase(named),
-        token,
-    );
+    let order = ordered(recovery, RecoveryOrder::Erase(named), token);
     let device = B64.encode(device.to_vec());
     let body = json!({ "device_key": device, "recovery": order });
     http.post_json_as("/v1/account/remove-device", token, body)
@@ -3951,7 +3922,7 @@ async fn an_account_that_moved_here_is_followed_when_it_moves_on() {
         move_proof(&alice, &alice.document(1, vec![]), "alice", now()),
         moved_account(
             &document_listing(&alice, &here, 2, &phone, &alice.recovery),
-            "keys/vault",
+            "the vault",
         ),
     )
     .await;
@@ -4014,7 +3985,7 @@ async fn an_invite_makes_no_account_for_an_identity_with_a_recovery_key_the_log_
             "alice",
             "pw",
             invite_admission(b"welcome"),
-            moved_account(&document, "keys/vault"),
+            moved_account(&document, "the vault"),
         )
         .await
     };
@@ -4049,7 +4020,7 @@ async fn move_back_after_a_key_change(name: &str, changes: usize) {
         "alice",
         "old",
         move_proof(&alice, &first, "alice", now()),
-        moved_account(&here, "old/item"),
+        moved_account(&here, "the old vault"),
     )
     .await;
     let old_token = made.body["token"].as_str().unwrap().to_string();
@@ -4097,7 +4068,7 @@ async fn move_back_after_a_key_change(name: &str, changes: usize) {
         "new",
         started,
         state,
-        moved_account(&back, "new/item"),
+        moved_account(&back, "the new vault"),
     )
     .await;
     assert_eq!(
@@ -4106,7 +4077,7 @@ async fn move_back_after_a_key_change(name: &str, changes: usize) {
         "{refused:?}"
     );
     assert_eq!(http.get_as("/v1/account/me", &old_token).await.status, 200);
-    assert_eq!(vault_items(&http, &old_token).await, ["old/item"]);
+    assert_eq!(vault_of(&http, &old_token).await.1, ["the old vault"]);
 
     // Under a name no other account holds, its own old one or another, the
     // move back takes the retired key's account: the new key, name,
@@ -4124,7 +4095,7 @@ async fn move_back_after_a_key_change(name: &str, changes: usize) {
         name,
         "new",
         move_proof(&renewed, &away, name, now()),
-        moved_account(&back, "new/item"),
+        moved_account(&back, "the new vault"),
     )
     .await;
     assert_eq!(moved.status, 200, "{moved:?}");
@@ -4132,7 +4103,7 @@ async fn move_back_after_a_key_change(name: &str, changes: usize) {
     let me = http.get_as("/v1/account/me", token).await;
     assert_eq!(me.body["name"], name);
     assert_eq!(me.body["identity_key"], B64.encode(renewed.id().to_vec()));
-    assert_eq!(vault_items(&http, token).await, ["new/item"]);
+    assert_eq!(vault_of(&http, token).await.1, ["the new vault"]);
     assert_eq!(http.get_as("/v1/account/me", &old_token).await.status, 401);
     assert_eq!(password_login(&http, "alice", "old").await.status, 401);
     assert_eq!(password_login(&http, name, "new").await.status, 200);
@@ -4736,7 +4707,7 @@ async fn a_member_under_a_member_key_makes_this_server_its_home_by_showing_the_l
         "alice",
         "pw",
         member_key_proof(&alice, &current, &profile, Some(&member.identity), at),
-        moved_account(&next, "keys/vault"),
+        moved_account(&next, "the vault"),
     )
     .await;
     assert_eq!(made.status, 200, "{made:?}");
@@ -4745,11 +4716,7 @@ async fn a_member_under_a_member_key_makes_this_server_its_home_by_showing_the_l
 }
 
 /// `order` signed by `recovery` for the session of `token`.
-fn ordered(
-    recovery: &RecoveryKey,
-    order: moose_core::account::RecoveryOrder,
-    token: &str,
-) -> String {
+fn ordered(recovery: &RecoveryKey, order: RecoveryOrder, token: &str) -> String {
     let host = moose_core::address::Host::parse(DOMAIN).unwrap();
     B64.encode(order.sign(&recovery.signing_key(), &host, &B64.decode(token).unwrap()))
 }
@@ -4765,7 +4732,7 @@ async fn recovery_login(http: &Http, name: &str, recovery: &RecoveryKey) -> Http
         .decode(started.body["challenge"].as_str().unwrap())
         .unwrap();
     let challenge = challenge.as_slice().try_into().unwrap();
-    let signature = moose_core::account::RecoveryOrder::SignIn(challenge).sign(
+    let signature = RecoveryOrder::SignIn(challenge).sign(
         &recovery.signing_key(),
         &moose_core::address::Host::parse(DOMAIN).unwrap(),
         name.as_bytes(),
@@ -4778,7 +4745,6 @@ async fn recovery_login(http: &Http, name: &str, recovery: &RecoveryKey) -> Http
 /// sets a password with it; nobody without it does either.
 #[tokio::test]
 async fn the_recovery_key_signs_in_and_sets_a_new_password() {
-    use moose_core::account::RecoveryOrder;
     let server = server().await;
     let http = Http::new(&server);
     let owner = Person::new();
@@ -5087,7 +5053,6 @@ async fn tables_holding(pool: &sqlx::PgPool, key: &PublicKey) -> Vec<String> {
 /// an account with its keys again, a member of the community included.
 #[tokio::test]
 async fn a_deleted_account_leaves_its_keys_nowhere_else() {
-    use moose_core::account::RecoveryOrder;
     let (server, _owner, _client) = founded_with_invite(b"code", 0).await;
     let http = Http::new(&server);
     let invited = || json!({ "invite_code": B64.encode(b"code") });
@@ -5229,7 +5194,6 @@ async fn a_deleted_account_leaves_its_keys_nowhere_else() {
 /// Without its owner, nobody could manage a community here.
 #[tokio::test]
 async fn the_owner_of_a_community_here_is_deleted_only_by_the_operator_who_insists() {
-    use moose_core::account::RecoveryOrder;
     use moose_server::operator;
     let (server, owner, _client) = founded_with_invite(b"code", 0).await;
     let http = Http::new(&server);
@@ -5265,7 +5229,7 @@ async fn what_the_operator_does_to_an_account_goes_for_its_member_key() {
         "alice",
         "pw",
         member_key_proof(&alice, &current, &profile, Some(&member.identity), now()),
-        moved_account(&next, "keys/vault"),
+        moved_account(&next, "the vault"),
     )
     .await;
     assert_eq!(made.status, 200, "{made:?}");
@@ -5418,11 +5382,7 @@ async fn a_password_changes_only_with_the_current_one_and_its_wrapped_key_with_i
     assert_eq!(bob.status, 200, "{:?}", bob.body);
     let wrapped = async || {
         let vault = http.get_as("/v1/account/vault", token).await;
-        let items = vault.body["items"].as_array().unwrap().clone();
-        items
-            .into_iter()
-            .find(|i| i["item"] == "wrap/password")
-            .map(|i| i["ciphertext"].clone())
+        vault.body["wraps"].get("password").cloned()
     };
     let before = wrapped().await;
 
@@ -5902,12 +5862,10 @@ async fn a_password_change_is_told_though_the_session_that_made_it_signs_out_mea
     // Hold the key wrapped under the old password, so the change waits past
     // its check of the session, before it writes the notice.
     let mut hold = server.pool.begin().await.unwrap();
-    sqlx::query(
-        "SELECT 1 FROM vault_items WHERE name = 'ada' AND item = 'wrap/password' FOR UPDATE",
-    )
-    .execute(&mut *hold)
-    .await
-    .unwrap();
+    sqlx::query("SELECT 1 FROM account_wraps WHERE name = 'ada' AND way = 'password' FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
     let changing = tokio::spawn({
         let http = Http::new(&server);
         let token = thiefs.clone();

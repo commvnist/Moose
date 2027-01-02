@@ -2521,6 +2521,7 @@ impl Community {
                             let proof = Signed {
                                 body: invite_proof_body(&self.root_hash, &author, &self.head_hash),
                                 signature: c.code_proof.clone(),
+                                second: Vec::new(),
                             };
                             code_key.verify(Purpose::InviteProof, &proof).map_err(|_| {
                                 EntryError::Invalid("the invite proof doesn't verify")

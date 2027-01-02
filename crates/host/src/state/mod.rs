@@ -135,8 +135,20 @@ pub struct Backups {
     /// When one was last begun, whether it went well or not.
     pub tried: Option<Moment>,
     pub failed: Option<Failure>,
+    /// The highest number a backup was given.
+    pub number: u64,
+    /// When PostgreSQL last read one through.
+    pub read_through: Option<Moment>,
+    /// The last one was made of a stopped server. Whoever starts it takes this
+    /// back in the same write.
+    pub at_rest: bool,
+    /// The database was started for a backup alone, and has to stop again.
+    pub woke: bool,
     pub copied: Option<Moment>,
     pub copy_failed: Option<Failure>,
+    /// When copying was last begun, and the newest backup that got there.
+    pub copy_tried: Option<Moment>,
+    pub copied_last: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,14 +201,16 @@ pub enum What {
 pub enum Step {
     /// All is prepared, and the old set still runs.
     Begun,
-    /// Only for a restore: the server stops.
+    /// Only where the database changes: the server stops.
     Stopped,
-    /// Only for a restore: the databases change names.
+    /// Only where the database changes: the databases change names.
     Swapped,
     /// `current` shows the new set.
     Placed,
     /// The containers are made anew, and have to get well.
     Started,
+    /// It is well inside, and people are let in.
+    Opened,
     /// It is well. From here on a change is finished, before here it is undone.
     Stays,
 }
@@ -210,21 +224,40 @@ pub struct Change {
     pub to: SetNumber,
     pub step: Step,
     pub began: Moment,
-    /// Only for a restore. Which of these there are is asked of PostgreSQL.
+    /// Where the server goes on with another database: for a restore, and for
+    /// another version, which goes on with a copy. Which of these there are is
+    /// asked of PostgreSQL.
     #[serde(default)]
     pub databases: Option<Swap>,
+    /// The server answered over HTTPS before, and has to again.
+    #[serde(default)]
+    pub https: bool,
     /// How often it was tried to end it.
     #[serde(default)]
     pub tries: Option<Tries>,
 }
 
-/// The databases of a restore.
+/// The databases of such a change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Swap {
-    /// What the backup was loaded into.
+    /// What the backup is loaded into, or the copy goes to.
     pub beside: String,
     /// What the server's own is called once the other took its name.
     pub before: String,
+}
+
+/// What the run each minute started by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Nights {
+    /// When it last looked for a new version at night.
+    pub last: Option<Moment>,
+    /// Nights in a row on which a call put the new version off.
+    pub put_off: u32,
+    /// It waits for a call to end, tonight.
+    pub waits: bool,
+    /// When a backup was last made because its owner pressed the button.
+    pub button: Option<Moment>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +273,8 @@ pub struct State {
     /// from the releases' page.
     pub newest_ran: Option<Version>,
     pub held: Option<Hold>,
+    /// The highest number a change gave to a set.
+    pub highest: u32,
     /// None: its owner wasn't asked yet.
     pub auto_update: Option<bool>,
     pub seen: Vec<Seen>,
@@ -247,6 +282,10 @@ pub struct State {
     /// The newest version that was tried and didn't get well.
     pub update_failed: Option<Version>,
     pub backup: Backups,
+    pub nights: Nights,
+    /// The SHA-256 of a private server's next link, which works already and isn't
+    /// the one it gives out yet.
+    pub next_link: Option<String>,
     /// Restarts of parts that are stuck, by service.
     pub tries: BTreeMap<String, Tries>,
     /// What the next person at the keyboard is told, once.

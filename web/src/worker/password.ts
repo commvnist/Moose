@@ -2,13 +2,13 @@
 // both, and the code as this device keeps it.
 
 import { Problem } from "../problem";
-import type { VaultItem } from "../shared/vault";
+import type { Vault } from "../shared/pieces";
 import { account_code, is_account_code, PasswordLogin } from "../wasm/moose_wasm.js";
 import { hub } from "./hub";
 import { saved } from "./state";
 
-/// Reads the account's vault items with the session `token`.
-type Read = (token: string) => Promise<VaultItem[]>;
+/// Reads the account's vault with the session `token`.
+type Read = (token: string) => Promise<Vault>;
 
 /// The code of a problem with a name and what was given with it: together
 /// they are no account's here, whichever of the two is wrong.
@@ -27,7 +27,7 @@ export interface PasswordMade {
 /// that password's wrap, which holds it.
 export async function ownCode(read: Read): Promise<{ code: string; wrapped: string }> {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device first.");
-  const wrapped = (await read(saved.token)).find((i) => i.item === "wrap/password")?.ciphertext;
+  const wrapped = (await read(saved.token)).wraps.password;
   try {
     if (!wrapped) throw new Error("no wrap");
     return { code: account_code(wrapped, saved.vaultKey), wrapped };
