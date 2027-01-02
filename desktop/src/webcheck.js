@@ -6,6 +6,7 @@
 // now. main.js and scripts/webcheck.mjs bring the network.
 
 import { createHash, createPublicKey, verify } from "node:crypto";
+import { isIn, LIST, readHistory } from "./releaseHistory.js";
 import { doorOf } from "./setup/routes.js";
 import { isNewer } from "./update.js";
 import { PAGES } from "./visitor.js";
@@ -16,7 +17,7 @@ import { PAGES } from "./visitor.js";
 /** @typedef {(path: string, packed: Packed, take: Take) => Promise<Head>} Get one request to the server (visitor.js), no redirect followed; rejects where no whole answer came */
 /** @typedef {Head & { size: number, hash: string, failed?: boolean }} Answer what is kept of one: a server could send more than memory holds. `failed`: no whole answer came */
 /** @typedef {(version: string, file: string) => Promise<Uint8Array>} Fetch a file of a release; rejects where there is none */
-/** @typedef {{ version: string, date: string, previous: string | null, files: Map<string, string>, headers: Map<string, Map<string, string>> }} Release */
+/** @typedef {{ version: string, date: string, previous: string | null, files: Map<string, string>, headers: Map<string, Map<string, string>>, history: import("./releaseHistory.js").History | null }} Release */
 /**
  * @typedef {{ kind: "match", version: string, date: string, newest: string }
  *   | { kind: "changed", version: string, date: string, newest: string, what: string[] }
@@ -107,6 +108,7 @@ export async function checkServer({ get, newest, fetch, signers, current }) {
     // A page that offers an older release than this app's hides a newer one.
     const latest = current && isNewer(current, version) ? current : version;
     let release = await readRelease(version, fetch, signers);
+    const first = release;
     const ask = asker(get);
     const front = await ask("/", true);
     if (front.status === 200 && front.size === 0 && !front.failed) return { kind: "unchecked", why: "closed" };
@@ -122,7 +124,7 @@ export async function checkServer({ get, newest, fetch, signers, current }) {
       }
       if (n === RELEASES_BACK || !release.previous || !isNewer(version, release.previous)) break;
       version = release.previous;
-      release = await readRelease(version, fetch, signers);
+      release = await readRelease(version, fetch, signers, first.history);
     }
     // The page is none of theirs, but the app beside it is: the page was changed.
     let missing = front.failed;
@@ -258,17 +260,24 @@ function headersAre(/** @type {Release} */ release, /** @type {string} */ path, 
 
 /**
  * A release's own word on its web files, checked in the order docs/releases.md
- * gives.
+ * gives. `among`: what a newer one says of those before it. One named there
+ * needs one signature, as it may be from before a second key was needed.
+ * @param {string} version
+ * @param {Fetch} fetch
+ * @param {string} signers
+ * @param {import("./releaseHistory.js").History | null} among
  * @returns {Promise<Release>}
  */
-async function readRelease(/** @type {string} */ version, /** @type {Fetch} */ fetch, /** @type {string} */ signers) {
+async function readRelease(version, fetch, signers, among = null) {
   const file = (/** @type {string} */ name) =>
     fetch(version, name).catch((error) => {
       throw new Unchecked("releases", `${name} of ${version}: ${error}`);
     });
-  const [sums, signature] = await Promise.all([file("SHA256SUMS"), file("SHA256SUMS.sig")]);
-  if (!signedBy(signers, sums, text(signature))) throw new Unchecked("signature", `SHA256SUMS of ${version}`);
-  const listed = listOf(text(sums));
+  const names = signatureFiles(signers).slice(0, among ? 1 : undefined);
+  const [sums, ...signatures] = await Promise.all(["SHA256SUMS", ...names].map(file));
+  if (!isSigned(signers, sums, signatures, names.length)) throw new Unchecked("signature", `SHA256SUMS of ${version}`);
+  if (among && !isIn(among, version, sha256(sums))) throw new Unchecked("signature", `${version} isn't the one that a newer release names`);
+  const listed = sumsOf(text(sums));
   const signed = async (/** @type {string} */ name) => {
     const bytes = await file(name);
     if (listed?.get(name) !== sha256(bytes)) throw new Unchecked("signature", `${name} of ${version}`);
@@ -278,10 +287,19 @@ async function readRelease(/** @type {string} */ version, /** @type {Fetch} */ f
   const line = (/** @type {string} */ word) => about.split("\n").find((l) => l.startsWith(`${word} `))?.slice(word.length + 1);
   // An older release is signed too, and mustn't pass for the one asked for.
   if (about.split("\n")[0] !== `Moose v${version}`) throw new Unchecked("signature", `RELEASE of ${version} is another's`);
+  const history = listed?.has(LIST) ? readHistory(about, await signed(LIST), sha256(sums)) : null;
+  if (listed?.has(LIST) && !history) throw new Unchecked("signature", `the list of releases in ${version} can't be read`);
   const files = listOf(await signed("moose-web.files"));
   const headers = headersOf(await signed("moose-web.headers"));
   if (!files || !headers || !isWhole(files, headers)) throw new Unchecked("signature", `the web files of ${version} can't be read`);
-  return { version, date: line("date") ?? "", previous: line("previous") ?? null, files, headers };
+  return { version, date: line("date") ?? "", previous: line("previous") ?? null, files, headers, history };
+}
+
+/// The lines of a release's SHA256SUMS, by the file's name, or null where one
+/// isn't such a line. They are plain names, and the last line is whole.
+export function sumsOf(/** @type {string} */ sums) {
+  const listed = sums.endsWith("\n") ? listOf(sums) : null;
+  return listed && [...listed.keys()].every((name) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(name)) ? listed : null;
 }
 
 /// The lines "<sha256>  <name>" of `list`, by name, or null where one isn't
@@ -322,28 +340,47 @@ function isWhole(/** @type {Map<string, string>} */ files, /** @type {Map<string
   );
 }
 
-/// Whether `armoured` is `ssh-keygen -Y sign`'s signature of `bytes` for a
-/// release, by one of the keys in `signers` (allowed_signers). The format is
-/// OpenSSH's PROTOCOL.sshsig; the project's keys are Ed25519.
-export function signedBy(/** @type {string} */ signers, /** @type {Uint8Array} */ bytes, /** @type {string} */ armoured) {
-  const body = /^-----BEGIN SSH SIGNATURE-----\n([A-Za-z0-9+/=\n]+)\n-----END SSH SIGNATURE-----\n?$/.exec(armoured.replaceAll("\r\n", "\n"))?.[1];
-  if (!body) return false;
+/// The files that hold a release's signatures, one for each key that has to
+/// sign it: `signers` (deploy/release-signers) says how many that is. None where
+/// it doesn't, and then no release is taken.
+export function signatureFiles(/** @type {string} */ signers) {
+  const said = [...signers.matchAll(/^# Needed: (.*?)\r?$/gm)].map(([, many]) => many);
+  const many = said.length === 1 ? ["1", "2"].indexOf(said[0]) + 1 : 0;
+  return ["SHA256SUMS.sig", "SHA256SUMS.sig2"].slice(0, many);
+}
+
+/// Whether each of `signatures` is one of `bytes`, by at least `needed` of the
+/// keys in `signers`, each counted once.
+export function isSigned(/** @type {string} */ signers, /** @type {Uint8Array} */ bytes, /** @type {Uint8Array[]} */ signatures, needed = signatureFiles(signers).length) {
+  const by = signatures.map((file) => signerOf(signers, bytes, file));
+  return needed > 0 && !by.includes(null) && new Set(by).size >= needed;
+}
+
+/// Whose `file` is as `ssh-keygen -Y sign`'s signature of `bytes` for a
+/// release: one of the keys in `signers` (allowed_signers), or null. The format
+/// is OpenSSH's PROTOCOL.sshsig; the project's keys are Ed25519.
+/** @returns {string | null} */
+function signerOf(/** @type {string} */ signers, /** @type {Uint8Array} */ bytes, /** @type {Uint8Array} */ file) {
+  if (file.length > 2000) return null;
+  const body = /^-----BEGIN SSH SIGNATURE-----\n([A-Za-z0-9+/=\n]+)\n-----END SSH SIGNATURE-----\n?$/.exec(text(file))?.[1].replaceAll("\n", "");
+  if (!body) return null;
   try {
     const blob = Buffer.from(body, "base64");
-    if (blob.toString("latin1", 0, 6) !== "SSHSIG" || blob.readUInt32BE(6) !== 1) return false;
+    // Node passes over what isn't base64.
+    if (blob.toString("base64") !== body) return null;
+    if (blob.toString("latin1", 0, 6) !== "SSHSIG" || blob.readUInt32BE(6) !== 1) return null;
     const [key, namespace, reserved, algorithm, signature, ...more] = strings(blob.subarray(10));
-    const hash = { sha512: "sha512", sha256: "sha256" }[algorithm.toString("latin1")];
-    if (more.length || namespace.toString("latin1") !== "moose-release" || !hash) return false;
-    if (!keysOf(signers).some((known) => known.equals(key))) return false;
-    const [keyType, point] = strings(key);
-    const [signatureType, value] = strings(signature);
-    if (keyType.toString("latin1") !== "ssh-ed25519" || signatureType.toString("latin1") !== "ssh-ed25519") return false;
-    const said = [namespace, reserved, algorithm, createHash(hash).update(bytes).digest()];
+    if (more.length || namespace.toString("latin1") !== "moose-release" || reserved.length || algorithm.toString("latin1") !== "sha512") return null;
+    if (!keysOf(signers).some((known) => known.equals(key))) return null;
+    const [keyType, point, ...moreKey] = strings(key);
+    const [signatureType, value, ...moreValue] = strings(signature);
+    if (moreKey.length || moreValue.length || keyType.toString("latin1") !== "ssh-ed25519" || signatureType.toString("latin1") !== "ssh-ed25519") return null;
+    const said = [namespace, reserved, algorithm, createHash("sha512").update(bytes).digest()];
     const signed = Buffer.concat([Buffer.from("SSHSIG"), ...said.flatMap((s) => [length(s), s])]);
     const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: point.toString("base64url") }, format: "jwk" });
-    return verify(null, signed, publicKey, value);
+    return verify(null, signed, publicKey, value) ? key.toString("base64") : null;
   } catch {
-    return false;
+    return null;
   }
 }
 

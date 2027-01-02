@@ -13,7 +13,7 @@ import https from "node:https";
 import { checkServer, headersOf, listOf, serverAt } from "../src/webcheck.js";
 import { visit } from "../src/visitor.js";
 import { get as ask } from "../scripts/webcheck.mjs";
-import { keys, release, serve, webFiles } from "./website.js";
+import { keys, listAfter, NO_RELEASES, release, serve, webFiles } from "./website.js";
 
 const signing = keys();
 https.globalAgent.options.ca = signing.tls.cert;
@@ -27,17 +27,18 @@ const EVERYWHERE = ["/", "/invite", "/claim", "/join", "/link", "/move", "/frien
 /// `change` leaves it, with these releases, the newest first.
 async function checked(
   /** @type {import("./website.js").Change | undefined} */ change,
-  /** @type {{ served?: Record<string, Buffer>, releases?: Record<string, Record<string, string>>, newest?: string, current?: string }} */ {
+  /** @type {{ served?: Record<string, Buffer>, releases?: Record<string, Record<string, string>>, newest?: string, current?: string, signers?: string }} */ {
     served = web,
     releases = { "0.10.0": release(signing, { version: "0.10.0", web }) },
     newest = Object.keys(releases)[0],
     current = "0.10.0",
+    signers = signing.signers,
   } = {},
 ) {
   const site = await serve(signing.tls, served, change);
   try {
     const result = await checkServer({
-      signers: signing.signers,
+      signers,
       current,
       get: (path, packed, take) => ask(site.origin, path, packed, take),
       newest: async () => newest,
@@ -124,6 +125,19 @@ test("an older release is compared with its own files, and told from the newest"
   assert.deepEqual(await said((at, r) => (at === "/sw.js" ? { ...r, status: 404 } : r), { releases }), { ...changed("/sw.js"), newest: "0.10.2" });
   // A page that offers an old release as the newest is found out by the app's own version.
   assert.deepEqual(await said(undefined, { releases, newest: "0.10.0", current: "0.10.2" }), { ...MATCH, newest: "0.10.2" });
+});
+
+test("an older release has to be the one that the newest names, and needs one signature of two", async () => {
+  const first = release(signing, { version: "0.10.0", web, list: NO_RELEASES });
+  const newest = release(signing, { version: "0.10.1", web: webFiles("0.10.1"), previous: "0.10.0", list: listAfter(first), second: "second" });
+  const releases = { "0.10.1": newest, "0.10.0": first };
+  const match = { ...MATCH, newest: "0.10.1" };
+  assert.deepEqual(await said(undefined, { releases }), match);
+  assert.deepEqual(await said(undefined, { releases, signers: signing.both }), match);
+  const refused = { kind: "unchecked", why: "signature" };
+  const other = release(signing, { version: "0.10.0", web: { ...web, "sw.js": Buffer.from("evil()") }, list: NO_RELEASES });
+  assert.deepEqual(await said(undefined, { releases: { ...releases, "0.10.0": other } }), refused);
+  assert.deepEqual(await said(undefined, { releases: { ...releases, "0.10.1": { ...newest, "SHA256SUMS.sig2": newest["SHA256SUMS.sig"] } }, signers: signing.both }), refused);
 });
 
 test("a build of someone's own gets a neutral answer", async () => {
