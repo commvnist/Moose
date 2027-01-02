@@ -511,6 +511,7 @@ mod tests {
     #[test]
     fn eleventh_report_is_refused() {
         let mut free = Free(vec![]);
+        assert!(!free.take_reports(5, 64), "more than there are is none");
         for _ in 0..REPORTS_PER_PERIOD {
             assert!(free.take_reports(5, 1));
         }

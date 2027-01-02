@@ -41,7 +41,7 @@ pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
 pub use line::{LineSaid, LineSeat};
 pub use messages::timer::{Lasting, ServerClock};
-use messages::{filing, moderation, polls, timer};
+use messages::{filing, polls, timer};
 pub use messages::{library, mentions, rich};
 pub use moose_core::status::Status;
 pub use outbox::passes::ReadPass;

@@ -789,11 +789,12 @@ mod tests {
             ..Default::default()
         };
         let sends = |p: &Pending| matches!(p, Pending::Send { .. });
+        r.e.events_mut().clear();
         r.answer(sends, Reply::Error(refusal));
-        assert!(r.send_queued(head).is_none());
+        r.e.send_next(ch).unwrap();
+        let (_, events) = r.e.take();
         assert!(r.e.take_sealed().is_empty());
         assert!(r.e.outbox().front(ch).is_none());
-        let (_, events) = r.e.take();
         let told =
             |e: &Event| matches!(e, Event::Failed { message, .. } if message == crate::NOT_PINNED);
         assert!(events.iter().any(told), "{events:?}");

@@ -109,12 +109,14 @@ fn what_a_report_asks_for_and_what_it_waits_for() {
         let waits = vec![Event::ReportWaits { channel: ch }];
         assert_eq!(went(&mut r), (vec![], waits));
         assert_eq!(went(&mut r), (vec![], vec![]));
-        assert!(r.e.make_report().is_none(), "no keys have come");
-        r.e.messages.filings().keys_came(vec![key.clone()]);
+        if !previous {
+            assert!(r.e.make_report().is_none(), "no keys have come");
+        }
+        r.e.filings().keys_came(vec![key.clone()]);
         // The only moderator wrote it.
         let alone = "No moderator but who wrote this message can receive reports here yet, so this wasn't sent.";
         assert_eq!(r.e.make_report().unwrap().err(), Some(alone));
-        r.e.messages.filings().give_up();
+        r.e.filings().give_up();
     }
 }
 
@@ -122,7 +124,7 @@ fn what_a_report_asks_for_and_what_it_waits_for() {
 fn a_report_is_sealed_to_the_moderators_whose_keys_are_held() {
     let mut r = Read::owned();
     let ch = r.channel;
-    let filings = r.e.messages.filings();
+    let filings = r.e.filings();
     filings.push(Filing::on(ch), b"?".to_vec());
     filings.keys_came(Vec::new());
     // Nobody here has a key to seal to.
@@ -133,7 +135,7 @@ fn a_report_is_sealed_to_the_moderators_whose_keys_are_held() {
     let device = SigningKey::from_seed(&r.e.keys().device.to_seed());
     let stranger = SigningKey::generate();
     let keys = [&device, &stranger].map(report::report_key);
-    r.e.messages.filings().keys_came(keys.to_vec());
+    r.e.filings().keys_came(keys.to_vec());
     let submit = r.e.make_report().unwrap().unwrap().request;
     assert_eq!((submit.channel, submit.message), (ch, 1));
     let [copy] = submit.copies.as_slice() else {

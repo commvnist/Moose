@@ -26,7 +26,7 @@ use crate::patch::patched;
 use crate::people::{self, PEOPLE, Person, SPARE, people};
 use crate::reach::{reached, read};
 use crate::records::Records;
-use crate::sealing::boxed;
+use crate::sealing::{boxed, report_boxed};
 
 pub const INBOX: u8 = 0;
 pub const REPORT: u8 = 1;
@@ -158,9 +158,14 @@ pub fn items(data: &[u8]) {
     }
 }
 
-/// A report's body about `author`'s message, sealed to a moderator's key:
-/// `place` is the channel, the message and its epoch.
-pub fn reported(author: &Person, place: (u64, u64, u64), to: &[u8; 32], bytes: &[u8]) -> Vec<u8> {
+/// A report's body about `author`'s message, and the key to it sealed to a
+/// moderator's: `place` is the channel, the message and its epoch.
+pub fn reported(
+    author: &Person,
+    place: (u64, u64, u64),
+    to: &[u8; 32],
+    bytes: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
     let mut bytes = bytes.to_vec();
     if let Ok(mut body) = pb::ReportBody::decode(&bytes[..]) {
         if body.message == 0 {
@@ -174,15 +179,15 @@ pub fn reported(author: &Person, place: (u64, u64, u64), to: &[u8; 32], bytes: &
         );
         bytes = body.encode_to_vec();
     }
-    boxed(b"moose.v1 report", to, &bytes)
+    report_boxed(to, &bytes)
 }
 
 fn report(bytes: &[u8]) {
     let author = &people()[0];
     let moderator = &people()[2].device;
     let (_, to) = report::verify_report_key(&report::report_key(moderator)).expect("its own key");
-    let sealed = reported(author, (CHANNEL, 5, 1), &to, bytes);
-    if let Ok(body) = report::open(moderator, &sealed) {
+    let (sealed, key) = reported(author, (CHANNEL, 5, 1), &to, bytes);
+    if let Ok(body) = report::open(moderator, &key, &sealed) {
         reached("report opened");
         let device = author.device.public();
         let listed = Listed {
@@ -192,9 +197,12 @@ fn report(bytes: &[u8]) {
             epoch: 1,
         };
         let log = &start(COMMUNITY).state;
-        if let Ok(checked) = report::verify(log, &body, &listed) {
+        if let Ok(written) = report::written(log, &body.sealed_message)
+            && report::verify(&body, &written.message, &listed).is_ok()
+        {
+            let checked = &written.message;
             assert_eq!((checked.channel, checked.device), (body.channel, device));
-            assert_eq!(checked.identity, author.public(), "framed");
+            assert_eq!(written.signer, author.public(), "framed");
             reached("report verified");
         }
     }

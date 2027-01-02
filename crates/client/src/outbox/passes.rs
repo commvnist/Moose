@@ -590,8 +590,10 @@ mod tests {
     use moose_proto::v1::{client_frame::Request, community_entry::Change};
 
     use super::*;
+    use crate::Event;
     use crate::names::names_keys::Read;
     use crate::{Pending, Reply};
+    use moose_core::keys::PublicKey;
     use moose_core::testing::Person;
 
     const HOUR_MS: u64 = tokens::PERIOD_SECONDS * 1000;
@@ -958,7 +960,7 @@ mod tests {
         r.e.set_sealed_sending(true);
         let channel = r.channel;
         let filing = crate::messages::filing::Filing::on(channel);
-        r.e.messages.filings().push(filing, b"?".to_vec());
+        r.e.filings().push(filing, b"?".to_vec());
         r.e.sealing_tick();
         let asks_keys =
             |(_, request): &(u64, Request)| matches!(request, Request::GetReportKeys(_));
@@ -992,7 +994,7 @@ mod tests {
 
         // The next has no token left, and asks for none alone.
         let filing = crate::messages::filing::Filing::on(channel);
-        r.e.messages.filings().push(filing, b"?".to_vec());
+        r.e.filings().push(filing, b"?".to_vec());
         assert!(sent(&mut r).is_empty());
         assert!(given(&mut r, &key, true).is_empty());
         let at = r.e.now_ms() + WINDOW_MS;

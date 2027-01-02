@@ -6,7 +6,7 @@ use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 
 use crate::engine::tests::member;
-use crate::messages::moderation;
+use crate::messages::filing;
 use crate::{Candidate, ClientError, Pending, Reply, Request, call};
 
 /// Adding a variant of `Pending` fails to compile here, and then the test
@@ -544,5 +544,5 @@ fn every_request_has_its_answer_and_refusal_taken() {
             assert!(taken.is_ok(), "{of} refused: {taken:?}");
         }
     }
-    assert_eq!(seen.len(), 64, "a variant has no case: {seen:?}");
+    assert_eq!(seen.len(), 65, "a variant has no case: {seen:?}");
 }

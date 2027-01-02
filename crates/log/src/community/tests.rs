@@ -72,6 +72,58 @@ fn overwrite(
 
 const VIEW: Permissions = Permissions::VIEW_CHANNEL;
 
+/// Who moderates is looked for among a few, and is the same as by asking of
+/// each member in each channel.
+#[test]
+fn moderators_are_those_who_manage_messages_in_some_channel() {
+    let manage = Permissions::MANAGE_MESSAGES;
+    let owner = Person::new();
+    let people: Vec<Person> = (0..6).map(|_| Person::new()).collect();
+    let mut log = Log::found(&owner);
+    for who in &people {
+        log.admit(&owner, who);
+    }
+    let general = log.by(&owner, channel("general", 0)).sequence;
+    let other = log.by(&owner, channel("other", 0)).sequence;
+    let agree = |log: &Log, expected: &[&Person]| {
+        let c = &log.state;
+        let slowly = c.members.keys().filter(|who| {
+            let may = |&ch: &Id| c.channel_permissions(who, ch, 2000).contains(manage);
+            c.channels.keys().any(may)
+        });
+        let found = c.moderators(2000);
+        assert_eq!(found, slowly.copied().collect());
+        let named = expected.iter().chain([&&owner]).map(|p| p.id()).collect();
+        assert_eq!(found, named);
+    };
+    agree(&log, &[]);
+
+    let all = log.by(&owner, role("All", manage)).sequence;
+    let admin = log.by(&owner, role("Admin", Permissions::ADMINISTRATOR));
+    let there = log.by(&owner, role("There", VIEW)).sequence;
+    let admin = admin.sequence;
+    for (who, role) in [(0, all), (1, admin), (2, there), (3, all)] {
+        log.by(&owner, set_roles(&people[who], &[role]));
+    }
+    let on = |channel| pb::set_overwrite::Target::Channel(channel);
+    let none = Permissions::NONE;
+    // In one channel a role, in one a member alone, and somebody in none.
+    let sets = [
+        (general, Subject::Role(there), manage, none),
+        (other, Subject::Member(people[4].id()), manage, none),
+        (general, Subject::Member(people[3].id()), none, manage),
+        (other, Subject::Member(people[3].id()), none, manage),
+    ];
+    for (channel, who, allow, deny) in sets {
+        log.by(&owner, overwrite(on(channel), who, allow, deny));
+    }
+    agree(&log, &[&people[0], &people[1], &people[2], &people[4]]);
+    let everyone = overwrite(on(other), Subject::Role(0), manage, none);
+    log.by(&owner, everyone);
+    let but_one: Vec<&Person> = people.iter().filter(|p| p.id() != people[3].id()).collect();
+    agree(&log, &but_one);
+}
+
 // -- The log itself ---------------------------------------------------------
 
 #[test]
