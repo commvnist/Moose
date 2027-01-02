@@ -1943,8 +1943,9 @@ impl Session {
     pub fn load_profiles(&mut self, ids: Vec<String>, now_ms: f64) -> Result<(), JsError> {
         let ids = ids
             .iter()
-            .map(|id| Ok(PublicKey::from_bytes(&manage::key_hex(id)?)?))
-            .collect::<Result<Vec<_>, JsError>>()?;
+            .map(|id| PublicKey::from_bytes(&manage::key_hex(id).ok()?).ok())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| JsError::new("Not an account's id."))?;
         self.engine.load_profiles(ids, now_ms as u64);
         Ok(())
     }

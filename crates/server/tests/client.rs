@@ -12150,11 +12150,14 @@ async fn a_moderator_on_a_new_device_doesnt_see_the_report_of_their_own_message(
 
     let reported = owner_peer.report(&server, (general, text.id), pb::ReportReason::Spam, "");
     alongside(&mut alice_peer, reported).await;
-    let copies: Vec<(i64, i64, Vec<u8>, Vec<u8>, Vec<u8>)> =
-        sqlx::query_as("SELECT c.space, report, device, sealed, body FROM report_copies c JOIN reports r ON r.id = report")
-            .fetch_all(&server.pool)
-            .await
-            .unwrap();
+    type Copy = (i64, i64, Vec<u8>, Vec<u8>, Vec<u8>);
+    let copies: Vec<Copy> = sqlx::query_as(
+        "SELECT c.space, report, device, sealed, body
+         FROM report_copies c JOIN reports r ON r.id = report",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
     let [(space, id, to, sealed, body)] = copies.as_slice() else {
         panic!("one copy expected, got {}", copies.len())
     };

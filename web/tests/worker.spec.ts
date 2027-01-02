@@ -49,7 +49,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 /// import() from a test's own code in a worker crashes the page in Firefox.
 const INSIDE = `
 import * as stores from "./shared/store";
-import { profilesCame, readOwnProfile } from "./worker/profiles";
+import { readOwnProfile } from "./worker/profiles";
 globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, get conn() { return conn; }, way, saver, finishAccount, readyForAccount, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, sealItems, lookAtHome, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, profilesCame, readOwnProfile, storeProfile, kept: () => history, store: () => store, enqueue, flushOutbox, setFriend, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, learnProfileKey, syncInbox, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait.
 Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: () => requests });

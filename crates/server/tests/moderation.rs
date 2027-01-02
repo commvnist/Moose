@@ -479,12 +479,15 @@ async fn report_names_nobody_to_the_server() {
     let (server, owner, mut owner_client) = founded().await;
     let (channel, alice, mut alice_client, epoch) =
         shared_channel(&server, &owner, &mut owner_client, 0).await;
-    let message = owner_client
+    let message = alice_client
         .send_text(channel, epoch, vec![1; 32], false, vec![])
         .await
         .unwrap()
         .id;
     let pass = pass_for(&mut alice_client, channel).await.unwrap();
+    // More at once than an hour holds is none, and takes none of it.
+    let (_, many) = fetch_tokens(&mut alice_client, &[(Class::Report, 0, 64)]).await;
+    assert!(many[0].is_empty());
     let (answer, tokens) = fetch_tokens(&mut alice_client, &[(Class::Report, 0, 10)]).await;
     let report = |payment, pass| {
         Request::SubmitReport(pb::SubmitReport {
@@ -592,12 +595,7 @@ async fn profile_asks_for_no_name() {
     let stranger = Person::new();
     for (n, who) in [&owner, &alice, &stranger].into_iter().enumerate() {
         let name = format!("person{n}");
-        sqlx::query("INSERT INTO home_accounts (name, identity_key) VALUES ($1, $2)")
-            .bind(&name)
-            .bind(who.id().to_vec())
-            .execute(&server.pool)
-            .await
-            .unwrap();
+        make_home_account(&server, who, &name).await;
         sqlx::query("INSERT INTO profiles (name, sealed) VALUES ($1, $2)")
             .bind(&name)
             .bind(vec![n as u8; 40])
