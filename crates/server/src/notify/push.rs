@@ -55,7 +55,8 @@ use crate::identity::Session;
 use crate::json::Json;
 use crate::limits::{ClientLimiter, Limiter};
 use crate::notify::places::{Places, stored_level};
-use crate::servers::{Names, body_within};
+use crate::public_only::{Names, PublicOnly};
+use crate::servers::body_within;
 use crate::{App, push_line, random_bytes};
 
 /// The shortest time between two pushes to one device for one place: a
@@ -625,7 +626,7 @@ pub(crate) fn outward(any_endpoint: bool) -> reqwest::Client {
     } else {
         builder
             .https_only(true)
-            .dns_resolver(Arc::new(crate::servers::PublicOnly))
+            .dns_resolver(Arc::new(PublicOnly))
             .build()
     }
     .expect("an HTTP client")

@@ -262,7 +262,7 @@ impl PeerHeader {
     async fn tell_the_time(&self, app: &App) {
         let clock = &app.delivery.clock;
         let now = now_seconds();
-        if !clock.waits(now) || !crate::servers::public_address(self.ip) {
+        if !clock.waits(now) || !crate::public_only::public_address(self.ip) {
             return;
         }
         let known = app.network.lists(&self.from)
