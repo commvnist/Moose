@@ -327,6 +327,8 @@ fn removed_device_of_the_owner_begins_nothing_anew_after_a_restore() {
         assert_eq!(word(&there), Word::NotTheOwner(owner.id()));
     }
     let mut there = base.clone();
+    // The log learns of the password they have now before it approves anything.
+    there.by(&owner, steps(&owner, 2));
     for change in says {
         there.by(&owner, PbChange::NewBeginning(change));
     }
