@@ -8320,6 +8320,86 @@ test("what gives power takes the password or recovery key, asked again while it 
   expect(await signed()).toEqual([["nameDeputy", null, "my key"]]);
 });
 
+test("an app keeps the old address until the new one proves itself, and an old server put back wins nobody", async ({ context }) => {
+  await device(context, true, { token: "a token" });
+  const app = await tab(context);
+  const { worker } = app;
+  /// What the servers say from now on, by address; null for nothing.
+  const answers = (said: Record<string, string | null>, movesTo: object | null) =>
+    worker.evaluate(
+      ([said, movesTo]) => {
+        const g = globalThis as any;
+        g.movesTo = movesTo;
+        g.asked = [];
+        g.now ??= performance.now.bind(performance);
+        g.ahead = (g.ahead ?? 0) + 61_000;
+        performance.now = () => g.now() + g.ahead;
+        g.fetch = (from: unknown) => {
+          const url = new URL(String(from), g.location.href);
+          const at = url.pathname === "/v1/moved" && url.host === g.location.host ? "here" : `${url.host}${url.pathname}`;
+          g.asked.push(at);
+          const answer = said[at];
+          return answer === undefined || answer === null ? Promise.reject(new TypeError("offline")) : Promise.resolve(new Response(answer));
+        };
+      },
+      [said, movesTo] as const,
+    );
+  /// Has the connection that is tried end before this device is signed in.
+  const notLetIn = () => worker.evaluate(() => (globalThis as any).sockets.at(-1).onclose({ code: 1006, reason: "" }));
+  const shown = () => worker.evaluate(() => (globalThis as any).inside.saved() && (globalThis as any).moved);
+  const kept = () => worker.evaluate(() => (globalThis as any).inside.saved().moved ?? null);
+  const tried = () => connections(app, HOME);
+  await worker.evaluate(() => {
+    const g = globalThis as any;
+    const tell = g.postMessage;
+    g.postMessage = (m: any, ...more: []) => {
+      if (m?.type === "screen") g.moved = m.screen.moved ?? null;
+      tell(m, ...more);
+    };
+  });
+  const again = async () => {
+    const before = await tried();
+    await ask(app, { op: "door", door: null }).catch(() => {});
+    await expect.poll(tried, { timeout: 20_000 }).toBeGreaterThan(before);
+  };
+  const to = (address: string, sequence: number) => ({ address, sequence, asks: ["AAAA", "AAAA"] });
+
+  // Closed, and the owner signed nothing that this device can follow.
+  await answers({ here: "evil.example" }, null);
+  await notLetIn();
+  await expect.poll(shown).toBe("unclear");
+  expect(await kept()).toBeNull();
+
+  // Signed, and nobody is there, or somebody else.
+  for (const answer of [null, "no"]) {
+    await again();
+    await answers({ here: "new.example", "new.example/v1/holds": answer }, to("new.example", 5));
+    await notLetIn();
+    await expect.poll(shown).toMatchObject({ address: "new.example", there: false });
+    expect(await kept()).toBeNull();
+  }
+
+  await again();
+  await answers({ here: "new.example", "new.example/v1/holds": "yes" }, to("new.example", 5));
+  await notLetIn();
+  await expect.poll(shown).toMatchObject({ address: "new.example", there: true });
+  expect(await kept()).toEqual({ address: "new.example", sequence: 5 });
+  expect(await worker.evaluate(() => (globalThis as any).asked)).toEqual(["here", "new.example/v1/holds", "new.example/v1/holds"]);
+
+  // From here on it goes only where the new one says, and not back in time.
+  const before = await tried();
+  const comes = () => ask(app, { op: "door", door: null }).catch(() => {});
+  await answers({ "new.example/v1/moved": "x", "new.example/v1/holds": "yes" }, to("new.example", 5));
+  await comes();
+  await expect.poll(() => worker.evaluate(() => (globalThis as any).asked.length)).toBe(3);
+  expect(await tried()).toBe(before);
+  expect(await kept()).toEqual({ address: "new.example", sequence: 5 });
+  await answers({ "new.example/v1/moved": "x", "third.example/v1/holds": "yes" }, to("third.example", 9));
+  await comes();
+  await expect.poll(kept).toEqual({ address: "third.example", sequence: 9 });
+  expect(await tried()).toBe(before);
+});
+
 test("whoever joins a community again keeps the keys of its older messages, unless another is there now or it is refused", async ({ context }) => {
   await device(context, false, { server: { snapshot: snapshotOf("7"), intent: null, inviteLink: null } });
   const app = await tab(context);
