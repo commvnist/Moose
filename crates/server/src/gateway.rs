@@ -707,10 +707,10 @@ fn frame(space: u64, f: pb::server_frame::Frame) -> WsMessage {
 
 /// Replies to requests in one space.
 #[derive(Clone, Copy)]
-struct To(u64);
+pub(crate) struct To(pub(crate) u64);
 
 impl To {
-    fn reply(self, request_id: u64, result: Reply) -> WsMessage {
+    pub(crate) fn reply(self, request_id: u64, result: Reply) -> WsMessage {
         frame(
             self.0,
             pb::server_frame::Frame::Response(pb::Response {
@@ -720,11 +720,11 @@ impl To {
         )
     }
 
-    fn error(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
+    pub(crate) fn error(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
         self.reply(request_id, Reply::Error(error.to_proto(cause)))
     }
 
-    fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
+    pub(crate) fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
         match failure {
             Failure::Refused(e) => self.error(request_id, &e, "refused"),
             Failure::Server(e) => self.error(request_id, &ApiError::failed(&e), &e.to_string()),
