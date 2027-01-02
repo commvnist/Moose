@@ -2,17 +2,16 @@
 // isn't saved, that one is gone, and that this browser deletes what is here.
 
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { date } from "./shared/dates";
 import { forgetsUnvisited } from "./keep";
 import { localSettings } from "./localSettings";
 import { APP } from "./shared/name";
 import { notices, useNotice } from "./notices";
 import type { Screen } from "./shared/protocol";
-import { goesSoon, laterFor } from "./savedKey";
+import { laterFor } from "./savedKey";
 import { client } from "./session";
 import { openSettings } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
-import { NewRecoveryKey } from "./profiles";
+import { Renew } from "./renew";
 import { FORGETS_TOLD } from "./shared/storageNames";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -59,12 +58,10 @@ function useForgets() {
   );
 }
 
-/// A new recovery key, then its saving.
+/// A new recovery key, with the devices as they are by then.
 function MakeNew({ first, onClose }: { first: Screen; onClose: () => void }) {
-  const screen = useSyncExternalStore(client.subscribeScreen, client.screen) ?? first;
-  const [made, setMade] = useState(false);
-  if (made) return <SaveIt first={screen} onClose={onClose} />;
-  return <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setMade(true)} onClose={onClose} />;
+  const { home } = useSyncExternalStore(client.subscribeScreen, client.screen) ?? first;
+  return home && <Renew why="recovery" home={home} onClose={onClose} />;
 }
 
 /// Whether the time `at` (Unix ms) has come, also while the app stays open.
@@ -125,24 +122,21 @@ export function RecoveryNotices({ screen }: { screen: Screen }) {
   useForgets();
   useKeyAsk(screen);
   const unsaved = screen.recoveryState === "plain" || screen.recoveryState === "copy";
-  const ending = goesSoon(screen);
   // A new key is asked for as the first one was.
   const held = screen.recoveryState === "held";
   useEffect(() => {
-    if (held) for (const id of ["recovery-key", "recovery-key:ends"]) notices.forget(id);
+    if (held) notices.forget("recovery-key");
   }, [held]);
   useNotice(
     unsaved &&
       // Not before the first message: until then there is little to lose.
-      (screen.wrote || ending) && {
-        id: ending ? "recovery-key:ends" : "recovery-key",
+      screen.wrote && {
+        id: "recovery-key",
         level: "ask",
         name: "Recovery key",
-        text: `Save your recovery key: it gets you back in if you lose your password and your devices.${
-          ending ? ` This device keeps it only until ${date(Math.floor(screen.recoveryUntil / 1000))}.` : ""
-        }`,
+        text: "Save your recovery key: it gets you back in if you lose your password and your devices.",
         actions: [{ label: "Show key", dialog: (close) => <SaveIt first={screen} onClose={close} /> }],
-        later: ending ? () => DAY_MS : laterFor,
+        later: laterFor,
       },
   );
   return null;

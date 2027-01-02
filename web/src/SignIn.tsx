@@ -8,15 +8,15 @@ import { clearBrowser } from "./notify";
 import { passwordProblem } from "./password";
 import { ShowAccountCode } from "./AccountCode";
 import { NewPassword } from "./NewPassword";
-import { full } from "./shared/dates";
-import type { Deleted, HomeScreen, LockState, Screen } from "./shared/protocol";
+import type { Deleted, HomeScreen, Screen } from "./shared/protocol";
 import { Leaving, useOnceLeft, useStays } from "./Leaving";
 import { client } from "./session";
-import { Compared, KEY_HERE } from "./recovery";
-import { SaveRecoveryKey, showLast } from "./Setup";
+import { KEY_HERE } from "./recovery";
+import { DeviceTicks } from "./renew";
+import { SaveRecoveryKey } from "./Setup";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice, quietly, say } from "./ui/Notice";
+import { Notice, quietly } from "./ui/Notice";
 
 const others = (home: HomeScreen) => home.devices.filter((d) => !d.current).length;
 
@@ -111,168 +111,6 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
   );
 }
 
-export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen; onChanged?: () => void; onClose: () => void }) {
-  const [needs, setNeeds] = useState<{ names: string[] } | null>(null);
-  const [current, setCurrent] = useState("");
-  /// The recovery key as typed, in place of a password that was forgotten.
-  const [recovery, setRecovery] = useState<string | null>(null);
-  const [asking, setAsking] = useState(false);
-  const [compared, setCompared] = useState(false);
-  const [next, setNext] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    client.request<{ names: string[] }>({ op: "keyChangeNeeds" }).then(setNeeds, (e: Error) => setError(e.message));
-  }, []);
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    setError(null);
-    setBusy(true);
-    try {
-      const problem = recovery === null && next === current ? "That's the password you have now." : await passwordProblem(next, needs?.names ?? []);
-      if (problem) throw new Error(problem);
-      const shown = recovery === null ? {} : { recovery, compared };
-      const left = await client.request<string | null>({ op: "changePassword", current, next, ...shown });
-      onChanged?.();
-      onClose();
-      if (left) showLast({ key: left, after: "Your new password works" });
-      say("Your password was changed. Your account code changed with it.");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      setBusy(false);
-    }
-  }
-  if (asking) return <AskPassword home={home} names={needs?.names ?? []} onDone={onChanged} onClose={onClose} />;
-  return (
-    <Dialog title="Change password" onClose={onClose}>
-      <form className="stack" onSubmit={(e) => void submit(e)}>
-        {/* So a password manager knows whose password it replaces. */}
-        <input type="text" autoComplete="username" value={home.address} readOnly hidden />
-        {recovery === null ? (
-          <div className="stack">
-            <label>
-              <span>Current password</span>
-              <input
-                type="password"
-                value={current}
-                onChange={(e) => setCurrent(e.target.value)}
-                autoComplete="current-password"
-                disabled={busy}
-                data-autofocus
-              />
-            </label>
-            <p className="fine">
-              Forgot it?{" "}
-              <button type="button" className="link" disabled={busy} onClick={() => setAsking(true)}>
-                Set a new one with this device
-              </button>
-              , which takes three days, or{" "}
-              <button
-                type="button"
-                className="link"
-                disabled={busy}
-                onClick={() => {
-                  setError(null);
-                  setRecovery("");
-                }}
-              >
-                use your recovery key
-              </button>
-              .
-            </p>
-          </div>
-        ) : (
-          <>
-            <label>
-              <span>Recovery key</span>
-              <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} autoFocus />
-            </label>
-            <Compared client={client} recovery={recovery} value={compared} disabled={busy} onChange={setCompared} />
-          </>
-        )}
-        <NewPassword hint="next-password-hint" value={next} onChange={setNext} names={needs?.names ?? []} disabled={busy} />
-        <p className="fine">
-          {others(home) > 0 && "Your other devices stay signed in, and each is told of the change. "}
-          If someone may have used your old password, change your keys too, under Privacy and security.
-        </p>
-        {error && <Notice kind="error">{error}</Notice>}
-        <FormEnd
-          action="Change"
-          busy={busy && "Changing…"}
-          disabled={!needs || !(recovery === null ? current : recovery.trim()) || !next}
-          onCancel={onClose}
-        />
-      </form>
-    </Dialog>
-  );
-}
-
-/// Sets a new password without the old one or the recovery key, by a device
-/// that has long been on the account: it counts after three days, so that the
-/// other devices can object. This device's lock is asked for, as somebody may
-/// have found it open.
-function AskPassword({ home, names, onDone, onClose }: { home: HomeScreen; names: string[]; onDone?: () => void; onClose: () => void }) {
-  const [next, setNext] = useState("");
-  const [lock, setLock] = useState<LockState | null>(null);
-  const [pin, setPin] = useState("");
-  const [due, setDue] = useState<number | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    client.request<LockState>({ op: "lockState" }).then(setLock, (e: Error) => setError(e.message));
-  }, []);
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    setError(null);
-    setBusy(true);
-    try {
-      const problem = await passwordProblem(next, names);
-      if (problem) throw new Error(problem);
-      const current = lock?.pin ? { pin } : undefined;
-      const asked = await client.request<{ due: number }>({ op: "askPassword", next, current });
-      onDone?.();
-      setDue(asked.due);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-    setBusy(false);
-  }
-  if (due !== null) {
-    return (
-      <Dialog title="Your new password is on its way" onClose={onClose}>
-        <div className="stack">
-          <p role="status">It counts from {full(due)} on. Keep this device signed in until then.</p>
-          <p>
-            {others(home) > 0 && "Your other devices are told now, and any of them can cancel it. "}If it is cancelled and you didn't do that, a device you removed may
-            still know your account's keys. Only "Change keys" ends that, with your recovery key.
-          </p>
-          <FormEnd action="OK" onAction={onClose} />
-        </div>
-      </Dialog>
-    );
-  }
-  return (
-    <Dialog title="Set a new password" onClose={onClose}>
-      <form className="stack" onSubmit={(e) => void submit(e)}>
-        <p>
-          It counts after three days, unless someone signs in with your old password before that. Your account code changes with it.
-          {others(home) > 0 && " Your other devices are told and can cancel it, so you can stop someone who has only one of them."}
-        </p>
-        <p className="fine">This doesn't bring back a lost recovery key.</p>
-        {lock?.pin && (
-          <label>
-            <span>This device's PIN or password</span>
-            <input type="password" value={pin} onChange={(e) => setPin(e.target.value)} autoComplete="off" disabled={busy} autoFocus data-autofocus />
-          </label>
-        )}
-        <NewPassword hint="asked-password-hint" value={next} onChange={setNext} names={names} disabled={busy} />
-        {error && <Notice kind="error">{error}</Notice>}
-        <FormEnd action="Set it in three days" busy={busy && "Asking…"} disabled={!lock || !next || (lock.pin && !pin)} onCancel={onClose} />
-      </form>
-    </Dialog>
-  );
-}
-
 /// What someone can still do who can't sign in with a password, the easiest
 /// first, down to starting again.
 export function ForgotPassword({ onRecovery, onBack }: { onRecovery: () => void; onBack: () => void }) {
@@ -300,9 +138,8 @@ export function ForgotPassword({ onRecovery, onBack }: { onRecovery: () => void;
   return (
     <div className="stack sign-in">
       <p>
-        <strong>Are you still signed in anywhere?</strong> On that phone or computer, open Settings › Privacy and security › Password, and choose "Set a new
-        one with this device". It can also sign this one in at once: choose "Use a signed-in device" here. Missing only your account code? It is
-        shown there, under Account code.
+        <strong>Are you still signed in anywhere?</strong> Choose "Use a signed-in device" here: it signs this one in without your password. Missing only
+        your account code? It is shown there, under Settings › Privacy and security › Account code.
       </p>
       <button type="button" className="wide" onClick={onRecovery}>
         Use your recovery key
@@ -362,7 +199,8 @@ export function ListsMissing({ about, onDone, onBack }: { about: string; onDone:
 }
 
 /// Signs this browser in with the recovery key, for someone who lost their
-/// password and devices, and sets a new password. `fixed` where
+/// password and devices: then they choose a new password, and which of their
+/// devices stay on the account. `fixed` where
 /// the account kept here is the one to sign in to.
 export function SignInRecovery({
   name: given,
@@ -382,29 +220,86 @@ export function SignInRecovery({
   const [name, setName] = useState(given);
   const [recovery, setRecovery] = useState("");
   const [password, setPassword] = useState("");
+  /// The account's devices, once the key opened it, and those that stay.
+  const [devices, setDevices] = useState<HomeScreen["devices"] | null>(null);
+  const [keep, setKeep] = useState<string[]>([]);
+  /// The server left out some of the account's lists: asked again, it goes on
+  /// without them.
+  const [lost, setLost] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /// Why the server's word alone says that the account is theirs.
   const [doubt, setDoubt] = useState<string | null>(null);
-  const ready = name.trim() && recovery.trim() && password;
-  async function signIn(event: FormEvent) {
+  const ready = name.trim() && recovery.trim();
+  const look = async () => {
+    setDevices(await client.request<HomeScreen["devices"]>({ op: "signInRecovery", name, recovery, inviteCode, anyway: doubt ?? undefined }));
+    setKeep([]);
+  };
+  async function open(event: FormEvent) {
     event.preventDefault();
     if (!ready) return;
     setBusy(true);
     setError(null);
     try {
-      await client.request({ op: "signInRecovery", name, recovery, password, inviteCode, anyway: doubt ?? undefined });
-      onDone();
+      await look();
     } catch (e) {
       if (onStopped(e)) return;
-      setBusy(false);
       const { message } = e as Error;
       if (e instanceof WorkerError && e.code === "UNCONFIRMED") setDoubt(message);
       else setError(message);
     }
+    setBusy(false);
+  }
+  async function signIn(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const problem = await passwordProblem(password, [name]);
+      if (problem) throw new Error(problem);
+      await client.request({ op: "signInRenew", password, keep, anyway: lost });
+      onDone();
+    } catch (e) {
+      const { message } = e as Error;
+      const code = e instanceof WorkerError ? e.code : undefined;
+      setLost(code === "LISTS_OLDER");
+      setError(message);
+      if (code === "DEVICES_CHANGED") await look().catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
+      setBusy(false);
+    }
+  }
+  const stop = () => {
+    quietly(client.request({ op: "signInStop" }));
+    setDevices(null);
+    setError(null);
+  };
+  if (devices) {
+    return (
+      <form onSubmit={(e) => void signIn(e)} className="stack sign-in">
+        <p>Your recovery key opens your account. Choose a new password: the old one stops working, and your account gets new keys.</p>
+        <NewPassword hint="recovered-password-hint" value={password} onChange={setPassword} names={[name]} disabled={busy} />
+        {devices.some((d) => !d.current) && (
+          <DeviceTicks
+            title="Your devices"
+            about="Tick what you still have and want to keep signed in. Every other device leaves your account and deletes what it kept."
+            devices={devices}
+            ticked={keep}
+            onTick={setKeep}
+            disabled={busy}
+          />
+        )}
+        {error && <Notice kind="error">{error}</Notice>}
+        <button className="primary" type="submit" disabled={busy || !password}>
+          {busy ? "Signing in…" : lost ? "Sign in anyway" : "Sign in"}
+        </button>
+        <button type="button" className="link" onClick={stop} disabled={busy}>
+          Back
+        </button>
+      </form>
+    );
   }
   return (
-    <form onSubmit={signIn} className="stack sign-in">
+    <form onSubmit={(e) => void open(e)} className="stack sign-in">
       <label>
         <span>Your name here</span>
         <input
@@ -432,11 +327,10 @@ export function SignInRecovery({
           disabled={busy}
         />
       </label>
-      <NewPassword hint="recovered-password-hint" value={password} onChange={setPassword} names={[name]} disabled={busy} />
       {doubt && <Notice kind="warning">{doubt}</Notice>}
       {error && <Notice kind="error">{error}</Notice>}
       <button className="primary" type="submit" disabled={busy || !ready}>
-        {busy ? "Signing in…" : doubt ? "Sign in anyway" : "Sign in"}
+        {busy ? "Looking…" : doubt ? "Go on anyway" : "Continue"}
       </button>
       <button type="button" className="link" onClick={onBack} disabled={busy}>
         Sign in another way

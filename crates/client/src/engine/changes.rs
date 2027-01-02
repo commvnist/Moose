@@ -169,7 +169,7 @@ impl Engine {
         let plain = change.clone();
         let mut change = change;
         let (key, step) = if renews && self.names.holds_no_key() {
-            let (key, step) = self.names.next_step(&self.keys.identity, c);
+            let (key, step) = self.names.next_step(self.keys.secrets.newest(), c);
             if let Change::SetNickname(n) = &mut change
                 && n.sealed_nickname == [0]
             {

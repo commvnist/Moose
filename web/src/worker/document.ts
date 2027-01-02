@@ -11,6 +11,8 @@ import { saved } from "./state";
 
 export interface Keys {
   identitySeed: string;
+  /// The account's secrets, which change with each renewal (renewal.ts).
+  secrets: string;
   deviceSeed: string;
   document: string;
   certificate: string;
@@ -58,13 +60,13 @@ const INFOS_KEPT = 32;
 
 export function info(document: string): DocumentInfo {
   // The names of this account's own devices are only for those that have
-  // its key.
-  const seed = saved ? keysOf(saved).identitySeed : undefined;
-  const of = `${seed ?? ""} ${document}`;
+  // its secrets.
+  const secrets = saved ? keysOf(saved).secrets : undefined;
+  const of = `${secrets ?? ""} ${document}`;
   let known = infos.get(of);
   if (known) infos.delete(of);
   else {
-    const read = JSON.parse(document_info(document, seed)) as DocumentInfo;
+    const read = JSON.parse(document_info(document, secrets)) as DocumentInfo;
     known = { ...read, displayName: legible(read.displayName) };
   }
   infos.set(of, known);

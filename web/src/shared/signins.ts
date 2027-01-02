@@ -20,7 +20,7 @@ export interface SignInHands {
   /// where the account's token isn't `was` any more.
   take(was: string, kept: SignInKept): Promise<void>;
   /// This device's order signed over a challenge of the home's.
-  sign(order: string, subject: string, wrapped: string, challenge: string): string;
+  sign(order: string, subject: string, challenge: string): string;
   post(path: string, body: unknown): Promise<Response>;
   /// The person asked for their password every 90 days.
   strict(): boolean;
@@ -66,11 +66,11 @@ export class SignIns {
   }
 
   /// This device's order `order`.
-  async order(order: string, subject = "", wrapped = ""): Promise<Ordered> {
+  async order(order: string, subject = ""): Promise<Ordered> {
     const response = await this.hands.post("/v1/account/challenge", {});
     if (!response.ok) throw new Error(`the home's challenge answered ${response.status}`);
     const { ceremony, challenge } = (await response.json()) as { ceremony: string; challenge: string };
-    return { ceremony, signature: this.hands.sign(order, subject, wrapped, challenge) };
+    return { ceremony, signature: this.hands.sign(order, subject, challenge) };
   }
 
   /// What is kept of the sign-in with `token`: one not seen before was made

@@ -49,7 +49,7 @@ impl Read {
     fn of(mut e: Engine, owner: SigningKey) -> Self {
         e.set_assignment(Assignment::new(GroupMode::PerChannel));
         e.set_time(T0 * 1000);
-        let (first, id) = names::new_key(&owner);
+        let (first, id) = names::new_key(Secrets::first(owner.to_seed()).newest());
         let found = Change::Found(pb::Found {
             name: "Friends".into(),
             owner_document: Some(document_for(&e, &owner)),
@@ -148,7 +148,8 @@ impl Read {
     pub(crate) fn step(&mut self, name: &str) -> NamesKey {
         let by = self.owner_key();
         let held = NamesKeys::of(self.log(), [self.first]);
-        let (key, step) = names::next_step(&by, self.log(), &held);
+        let (key, step) =
+            names::next_step(Secrets::first(by.to_seed()).newest(), self.log(), &held);
         let mut change = channel(name);
         names::seal_change(&mut change, &key, true);
         self.write(&by, change, Some(step));
@@ -332,7 +333,7 @@ fn a_message_carries_the_newest_names_key_its_sender_holds() {
     r.admit(&bob);
     let key = r.step("plans");
     let held = NamesKeys::of(r.log(), [r.first]);
-    let (theirs, step) = names::next_step(&bob, r.log(), &held);
+    let (theirs, step) = names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held);
     let mut nickname = Change::SetNickname(pb::SetNickname {
         member: bob.public().to_vec(),
         nickname: "Bobby".into(),
@@ -931,7 +932,7 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
     leave(&mut r, &people[2]);
     assert!(r.e.names_key_due_at().is_some());
     let held = NamesKeys::of(r.log(), [r.e.names_key().unwrap()]);
-    let (_, step) = names::next_step(&people[3], r.log(), &held);
+    let (_, step) = names::next_step(Secrets::first(people[3].to_seed()).newest(), r.log(), &held);
     let theirs = names::nickname_again(r.log(), &held, &people[3].public()).unwrap();
     r.write(&people[3], theirs.clone(), Some(step));
     let own = names::nickname_again(r.log(), r.e.names_keys(), &me).unwrap();
@@ -943,7 +944,13 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
     assert_eq!(r.submitted(), []);
 
     // Whoever appears offline is not shown to be there.
-    r.e.offer_names_key(names::recover(&people[3], &r.log().names_key_newest.unwrap()).unwrap());
+    r.e.offer_names_key(
+        names::recover(
+            &Secrets::first(people[3].to_seed()),
+            &r.log().names_key_newest.unwrap(),
+        )
+        .unwrap(),
+    );
     leave(&mut r, &people[4]);
     assert!(r.e.names_key_due_at().is_some());
     r.e.set_statuses_hidden(Some(true));
@@ -955,7 +962,11 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
 
 /// Another member names a key that opens nothing before it, and tells it.
 fn part(r: &mut Read, who: &SigningKey, nickname: &str) -> NamesKey {
-    let (key, step) = names::next_step(who, r.log(), &NamesKeys::default());
+    let (key, step) = names::next_step(
+        Secrets::first(who.to_seed()).newest(),
+        r.log(),
+        &NamesKeys::default(),
+    );
     assert!(step.older.is_empty());
     let change = Change::SetNickname(pb::SetNickname {
         member: who.public().to_vec(),
@@ -1003,7 +1014,7 @@ fn keys_that_open_no_other_are_joined_after_a_wait_though_nobody_changes_anythin
     // Another app joins them first: this one waits for its key, and writes
     // no more, though it doesn't hold it yet.
     let held = NamesKeys::of(r.log(), r.e.names_keys().roots().to_vec());
-    let (key, step) = names::next_step(&carol, r.log(), &held);
+    let (key, step) = names::next_step(Secrets::first(carol.to_seed()).newest(), r.log(), &held);
     let again = names::nickname_again(r.log(), &held, &carol.public()).unwrap();
     r.write(&carol, again, Some(step));
     r.e.after_entry(vec![]);
@@ -1035,7 +1046,8 @@ fn apps_join_keys_no_more_than_once_in_ten_minutes() {
         if minute == 60 {
             // Another app's, just as this one's turn comes nearer.
             let held = NamesKeys::of(r.log(), r.e.names_keys().roots().to_vec());
-            let (key, step) = names::next_step(&carol, r.log(), &held);
+            let (key, step) =
+                names::next_step(Secrets::first(carol.to_seed()).newest(), r.log(), &held);
             let again = names::nickname_again(r.log(), &held, &carol.public()).unwrap();
             r.write(&carol, again, Some(step));
             r.e.after_entry(vec![]);
@@ -1062,7 +1074,7 @@ fn a_key_this_device_made_is_told_though_another_is_the_newest_since() {
     let mine = r.step("plans");
     let (theirs, step) = {
         let held = NamesKeys::of(r.log(), [r.first]);
-        names::next_step(&bob, r.log(), &held)
+        names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held)
     };
     let mut nickname = Change::SetNickname(pb::SetNickname {
         member: bob.public().to_vec(),
@@ -1437,7 +1449,11 @@ fn nobody_may_name_anew_by_waiting_while_this_device_may_be_behind() {
 fn names_wait_for_an_entry_a_message_tells_of() {
     let mut r = lost();
     let owner = r.owner_key();
-    let (key, step) = names::next_step(&owner, r.log(), &NamesKeys::default());
+    let (key, step) = names::next_step(
+        Secrets::first(owner.to_seed()).newest(),
+        r.log(),
+        &NamesKeys::default(),
+    );
     let entry = r.signed(&owner, channel("plans"), Some(step));
     let carried = CarriedNamesKeys {
         from: owner.public(),
@@ -1457,7 +1473,11 @@ fn names_wait_for_an_entry_a_message_tells_of() {
 fn one_member_pushes_out_no_key_another_brought() {
     let mut r = lost();
     let owner = r.owner_key();
-    let (key, step) = names::next_step(&owner, r.log(), &NamesKeys::default());
+    let (key, step) = names::next_step(
+        Secrets::first(owner.to_seed()).newest(),
+        r.log(),
+        &NamesKeys::default(),
+    );
     let from = |who: &SigningKey, newest| CarriedNamesKeys {
         from: who.public(),
         first: None,
@@ -1882,7 +1902,7 @@ fn nickname(of: &SigningKey, nickname: &str) -> Change {
 /// `who` names a key with their nickname.
 fn names_a_key(r: &mut Read, who: &SigningKey) {
     let held = NamesKeys::of(r.log(), [r.first]);
-    let (key, step) = names::next_step(who, r.log(), &held);
+    let (key, step) = names::next_step(Secrets::first(who.to_seed()).newest(), r.log(), &held);
     let mut change = nickname(who, "Bob");
     names::seal_change(&mut change, &key, false);
     r.write(who, change, Some(step));
@@ -1978,7 +1998,11 @@ fn the_wait_to_name_anew_outlasts_the_app_and_is_for_those_who_may_change_their_
 /// Another member names a key and tells nobody, or `told` this device, in an
 /// entry that says it opens `links`, which it doesn't.
 fn names_untruly(r: &mut Read, who: &SigningKey, n: u64, links: &[NamesKey], told: bool) {
-    let (key, mut step) = names::next_step(who, r.log(), &NamesKeys::default());
+    let (key, mut step) = names::next_step(
+        Secrets::first(who.to_seed()).newest(),
+        r.log(),
+        &NamesKeys::default(),
+    );
     step.older = links
         .iter()
         .map(|older| pb::OlderKey {
@@ -2152,7 +2176,8 @@ fn long_chains_of_one_members_keys_push_out_none_that_opens_names() {
                 false => NamesKeys::default(),
             };
             for n in 0..3 {
-                let (key, step) = names::next_step(&bob, r.log(), &held);
+                let (key, step) =
+                    names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held);
                 let mut name = nickname(&bob, &format!("Bob {chain} {n}"));
                 if n == 2 {
                     names::seal_change(&mut name, &key, true);
@@ -2166,7 +2191,8 @@ fn long_chains_of_one_members_keys_push_out_none_that_opens_names() {
         let held = NamesKeys::of(r.log(), given);
         assert_eq!(held.roots().len(), names::MAX_OLDER + 2);
         let owner = r.owner_key();
-        let (key, step) = names::next_step(&owner, r.log(), &held);
+        let (key, step) =
+            names::next_step(Secrets::first(owner.to_seed()).newest(), r.log(), &held);
         assert_eq!(step.older.len(), names::MAX_OLDER);
         let mut change = channel("news");
         names::seal_change(&mut change, &key, true);
@@ -2188,7 +2214,11 @@ fn a_member_without_names_under_their_key_has_a_place_beside_one_with_many_keys(
     for n in 0..2 * names::MAX_OLDER {
         part(&mut r, &bob, &format!("Bob {n}"));
     }
-    let (key, step) = names::next_step(&r.owner_key(), r.log(), r.e.names_keys());
+    let (key, step) = names::next_step(
+        Secrets::first(r.owner_key().to_seed()).newest(),
+        r.log(),
+        r.e.names_keys(),
+    );
     let owner = r.owner_key();
     let mut change = channel("news");
     names::seal_change(&mut change, &key, true);
@@ -2206,7 +2236,11 @@ fn many_keys_that_open_nothing_push_out_none_that_opens_names() {
         part(&mut r, &bob, &format!("Bob {n}"));
     }
     let owner = r.owner_key();
-    let (key, step) = names::next_step(&owner, r.log(), r.e.names_keys());
+    let (key, step) = names::next_step(
+        Secrets::first(owner.to_seed()).newest(),
+        r.log(),
+        r.e.names_keys(),
+    );
     let mut change = channel("news");
     names::seal_change(&mut change, &key, true);
     r.write(&owner, change, Some(step));

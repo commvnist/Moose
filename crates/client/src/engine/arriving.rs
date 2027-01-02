@@ -257,6 +257,11 @@ impl Engine {
                 };
                 let (plain, sealed) = (&opened.profile, &opened.sealed_profile);
                 self.offer_profile(&opened.identity, plain, sealed, &written);
+                if opened.identity == self.identity() {
+                    let of = (&opened.identity, &opened.nonce);
+                    let reference = moose_e2ee::encryption::message_ref(of.0, of.1);
+                    self.outbox.note_sent_with(reference, opened.secret);
+                }
                 if opened.identity != self.identity() {
                     self.outbox.token_key_heard(&mut self.out, opened.token_key);
                     self.tokens_ended_heard(opened.tokens_ended, m.server_time);

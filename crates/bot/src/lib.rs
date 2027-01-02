@@ -25,6 +25,7 @@ use moose_core::community::{Id, MAX_BOT_NAME, sign_card, valid_bot_name};
 use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
 use moose_core::keys::{PublicKey, SigningKey, random_bytes};
 use moose_core::names;
+use moose_core::secrets::Secrets;
 use moose_proto::Message as _;
 use moose_proto::v1::Signed;
 use serde::{Deserialize, Serialize};
@@ -396,6 +397,8 @@ impl State {
         let (identity, device, _, _, document, certificate) =
             self.parts().expect("checked at load");
         let keys = Keys {
+            // A bot is one device and renews nothing: its key is all it has.
+            secrets: Secrets::first(identity.to_seed()),
             identity,
             device,
             document,
@@ -1312,6 +1315,7 @@ mod tests {
             version: 1,
         };
         let keys = Keys {
+            secrets: Secrets::first(bot.to_seed()),
             document: sign_document(&bot, &content),
             identity: bot,
             device,
@@ -1479,6 +1483,7 @@ mod tests {
     fn message(id: u64, reference: [u8; 16]) -> Message {
         let sender = SigningKey::generate().public();
         Message {
+            secret: 0,
             channel: 1,
             id,
             sender,

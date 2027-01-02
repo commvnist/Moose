@@ -7,7 +7,9 @@ use crate::*;
 fn a_names_key_has_reopened_the_statuses_by_the_time_it_is_taken() {
     let (mut e, log) = member();
     assert!(!e.presence.statuses.is_reopened());
-    e.offer_names_key(moose_core::names::new_key(&log.newcomer).0);
+    e.offer_names_key(
+        moose_core::names::new_key(Secrets::first(log.newcomer.to_seed()).newest()).0,
+    );
     assert!(e.presence.statuses.is_reopened());
 }
 
@@ -158,6 +160,7 @@ pub(crate) fn member() -> (Engine, moose_core::community::BenchmarkLog) {
     let built = moose_core::community::benchmark_log(3, 10).unwrap();
     let state = pb::ClientState {
         identity_seed: built.newcomer.to_seed().to_vec(),
+        secrets: Secrets::first(built.newcomer.to_seed()).to_bytes().to_vec(),
         device_seed: built.newcomer_device.to_seed().to_vec(),
         document: Some(built.newcomer_document.clone()),
         certificate: Some(built.newcomer_certificate.clone()),
@@ -480,6 +483,7 @@ fn an_entry_not_tied_to_its_author_is_dropped_without_failing() {
     let last = log.pop().unwrap();
     let state = pb::ClientState {
         identity_seed: built.newcomer.to_seed().to_vec(),
+        secrets: Secrets::first(built.newcomer.to_seed()).to_bytes().to_vec(),
         device_seed: built.newcomer_device.to_seed().to_vec(),
         document: Some(built.newcomer_document.clone()),
         certificate: Some(built.newcomer_certificate.clone()),
@@ -560,6 +564,7 @@ fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
     );
     let state = pb::ClientState {
         identity_seed: built.newcomer.to_seed().to_vec(),
+        secrets: Secrets::first(built.newcomer.to_seed()).to_bytes().to_vec(),
         device_seed: built.newcomer_device.to_seed().to_vec(),
         document: Some(built.newcomer_document.clone()),
         certificate: Some(built.newcomer_certificate.clone()),
@@ -652,6 +657,7 @@ fn the_view_is_shown_again_when_the_verification_wait_ends() {
     ));
     let state = pb::ClientState {
         identity_seed: built.newcomer.to_seed().to_vec(),
+        secrets: Secrets::first(built.newcomer.to_seed()).to_bytes().to_vec(),
         device_seed: built.newcomer_device.to_seed().to_vec(),
         document: Some(built.newcomer_document.clone()),
         certificate: Some(built.newcomer_certificate.clone()),
@@ -741,9 +747,13 @@ fn a_document_that_hides_the_device_s_name_hides_it_in_key_packages_and_messages
     };
     assert!(shown(&e));
     e.set_published(true);
-    let hidden = moose_core::identity::hide_details(&e.keys().identity, &e.keys().document)
-        .unwrap()
-        .unwrap();
+    let hidden = moose_core::identity::hide_details(
+        &e.keys().identity,
+        &e.keys().secrets,
+        &e.keys().document,
+    )
+    .unwrap()
+    .unwrap();
     e.set_document(hidden, 5_000);
     assert_eq!(e.document_version(), 2);
     assert!(!shown(&e));
@@ -752,6 +762,7 @@ fn a_document_that_hides_the_device_s_name_hides_it_in_key_packages_and_messages
 
     // One saved with the certificate from before takes the document's.
     let keys = Keys {
+        secrets: Secrets::first(e.keys().identity.to_seed()),
         identity: SigningKey::from_seed(&e.keys().identity.to_seed()),
         device: SigningKey::from_seed(&e.keys().device.to_seed()),
         document: e.keys().document.clone(),
@@ -796,6 +807,7 @@ pub(crate) fn engine_of(recovery: &RecoveryKey) -> Engine {
         },
     );
     let keys = Keys {
+        secrets: Secrets::first(identity.to_seed()),
         identity,
         device,
         document,

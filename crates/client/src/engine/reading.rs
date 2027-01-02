@@ -559,6 +559,7 @@ impl Engine {
             server_time: m.server_time,
             disappears_after: o.disappears_after,
             nonce: o.nonce.clone(),
+            secret: o.secret,
             hash: o.id,
         };
         let mut message = Message::new(at, shown, history);

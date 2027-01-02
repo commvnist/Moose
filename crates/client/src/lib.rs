@@ -72,6 +72,7 @@ use moose_core::keys::{PublicKey, Purpose, SigningKey};
 use moose_core::names as core_names;
 use moose_core::names::{KeyId, NamesKey};
 use moose_core::permissions::Permissions;
+use moose_core::secrets::Secrets;
 use moose_core::tokens::Class;
 #[cfg(test)]
 use moose_e2ee::encryption::Assignment;
@@ -343,6 +344,8 @@ const HIDING: &str = "This server may be keeping something from you, so what you
 
 /// This device's keys and the identity document that lists it.
 pub struct Keys {
+    /// The account's secrets, which every device of it has.
+    pub secrets: Secrets,
     pub identity: SigningKey,
     pub device: SigningKey,
     /// The identity document, signed by `identity`, listing `device`.
@@ -717,6 +720,10 @@ pub struct Message {
     /// How a reply, reaction or edit names this message
     /// (moose-core `message_ref`).
     pub reference: [u8; 16],
+    /// Which of its sender's account secrets deletes it; 0 where it doesn't
+    /// say. Only the sender's own devices have a use for it
+    /// ([`Engine::sent_with`]).
+    pub secret: u64,
     /// The server id of the message it replies to.
     pub reply_to: Option<u64>,
     /// The `reference` of the message it replies to, reacts to or edits:
@@ -874,6 +881,8 @@ struct Sent {
     disappears_after: u32,
     /// The sealed body's nonce.
     nonce: Vec<u8>,
+    /// As [`Message::secret`].
+    secret: u64,
     /// The SHA-256 of its envelope.
     hash: [u8; 32],
 }
@@ -889,6 +898,7 @@ impl Message {
             server_time: at.server_time,
             disappears_after: timer::counted(at.disappears_after),
             reference: moose_e2ee::encryption::message_ref(&at.sender, &at.nonce),
+            secret: at.secret,
             kind: shown.kind,
             text: shown.text,
             attachments: shown.attachments,
@@ -1246,6 +1256,12 @@ struct Queued {
     /// The messages a deletion deletes, by id and ref, the one its content
     /// names first; none for anything else.
     deletes: Vec<(u64, [u8; 16])>,
+    /// Which account secret each of those was sent with, by its id, where that
+    /// is known; the newest otherwise.
+    sent_with: BTreeMap<u64, u64>,
+    /// The number of the account secret that deletes this one, the same for
+    /// every try; 0 until it is tried.
+    secret: u64,
     /// For a deletion: the newest edit of its message that waited here as
     /// it was queued. The person is given its words back should the
     /// deletion not go through.
@@ -1284,6 +1300,8 @@ impl Queued {
             tried: false,
             signed: false,
             deletes: Vec::new(),
+            sent_with: BTreeMap::new(),
+            secret: 0,
             edit: None,
             signing: Signing::Never,
             pay: Pay::Control,
@@ -1391,8 +1409,10 @@ impl Queued {
                 .map(|(id, reference)| pb::QueuedDeletion {
                     id: *id,
                     message_ref: reference.to_vec(),
+                    secret: self.sent_with.get(id).copied().unwrap_or(0),
                 })
                 .collect(),
+            secret: self.secret,
             signing: self.signing.saved(),
             edit: self.edit.as_deref().cloned(),
             attach_secrets: self.secrets.clone(),
@@ -1422,6 +1442,11 @@ impl Queued {
                 .iter()
                 .filter_map(|d| Some((d.id, d.message_ref.as_slice().try_into().ok()?)))
                 .collect(),
+            sent_with: (q.deletes.iter())
+                .filter(|d| d.secret > 0)
+                .map(|d| (d.id, d.secret))
+                .collect(),
+            secret: q.secret,
             edit: q.edit.map(Box::new),
             quiet: false,
             lasting: Lasting {
@@ -1630,6 +1655,7 @@ pub fn benchmark_engine(
     let state = |replay_from: u64| {
         pb::ClientState {
             identity_seed: built.newcomer.to_seed().to_vec(),
+            secrets: Secrets::first(built.newcomer.to_seed()).to_bytes().to_vec(),
             device_seed: built.newcomer_device.to_seed().to_vec(),
             document: Some(built.newcomer_document.clone()),
             certificate: Some(built.newcomer_certificate.clone()),

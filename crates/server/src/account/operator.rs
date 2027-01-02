@@ -114,7 +114,6 @@ async fn shut(tx: &mut sqlx::PgConnection, name: &str, by_ban: bool) -> Result<b
         .bind(name)
         .execute(&mut *tx)
         .await?;
-    crate::account::signin::drop_password(&mut *tx, name).await?;
     ended(tx, &keys).await?;
     Ok(true)
 }

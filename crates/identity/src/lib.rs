@@ -12,4 +12,5 @@ pub mod link;
 pub mod member;
 pub mod pieces;
 pub mod qr;
+pub mod secrets;
 pub mod ways;

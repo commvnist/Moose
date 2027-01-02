@@ -1737,6 +1737,7 @@ pub(crate) mod tests {
             Self {
                 device: Device::new(SigningKey::from_seed(&seed), certificate.clone()).unwrap(),
                 keys: Keys {
+                    secrets: Secrets::first(identity.to_seed()),
                     identity,
                     device,
                     document,

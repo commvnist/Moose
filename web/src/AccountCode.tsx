@@ -41,7 +41,7 @@ export function AccountCodeSetting() {
   return (
     <Setting
       name="Account code"
-      about="To sign in with your password on a device that none of yours lets in, you need this too. It changes with your password. You don't have to write it down: your recovery key gets you in without it."
+      about="To sign in with your password on a device that none of yours lets in, you need this too. Write it down: it changes with your password and recovery key, and when a device is removed, and the one from before stops working then."
     >
       <ShowAccountCode />
     </Setting>

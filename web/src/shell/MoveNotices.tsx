@@ -8,7 +8,7 @@ import { Dialog } from "../ui/Dialog";
 import { FormEnd } from "../ui/FormEnd";
 import { Notice } from "../ui/Notice";
 import { useNotice } from "../notices";
-import { ChangeKeys } from "../changeKeys";
+import { Renew } from "../renew";
 import { useRun } from "../settingsState";
 import { useWayIn } from "../WayIn";
 import { serverName } from "../shared/links";
@@ -146,7 +146,7 @@ export function MoveNotices({ home }: { home: HomeScreen | null }) {
       text: (
         <>
           {notMyKeys ? (
-            "Then someone else has your recovery key. Keep this device as it is: make a new recovery key, then change your keys."
+            "Then someone else has your recovery key. Keep this device as it is, and make a new recovery key under Settings › Privacy and security."
           ) : (
             <>
               Something signed with your recovery key says your account's keys were changed, but your server, {here}, knows
@@ -161,13 +161,13 @@ export function MoveNotices({ home }: { home: HomeScreen | null }) {
       ],
     },
   );
-  return refusing && <RefuseMove onClose={() => setRefusing(false)} />;
+  return refusing && home && <RefuseMove home={home} onClose={() => setRefusing(false)} />;
 }
 
-/// Takes the account back from a move its person didn't make, then offers
-/// new keys, without which whoever made it can do it again.
-function RefuseMove({ onClose }: { onClose: () => void }) {
-  const [stage, setStage] = useState<"ask" | "working" | "kept" | "keys">("ask");
+/// Takes the account back from a move its person didn't make, then has it
+/// renewed, without which whoever made it can do it again.
+function RefuseMove({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
+  const [stage, setStage] = useState<"ask" | "working" | "kept" | "renew">("ask");
   const [error, setError] = useState<string | null>(null);
   async function keep() {
     setStage("working");
@@ -180,16 +180,16 @@ function RefuseMove({ onClose }: { onClose: () => void }) {
       setStage("ask");
     }
   }
-  if (stage === "keys") return <ChangeKeys onClose={onClose} />;
+  if (stage === "renew") return <Renew why="stranger" home={home} onClose={onClose} />;
   if (stage === "kept") {
     return (
       <Dialog key="kept" title="Your account stays" onClose={onClose}>
         <div className="stack">
           <p role="status">
-            Your old address is yours again. Now change your keys: until you do, whoever has a copy of them can do this again
-            and act as you. A device that isn't signed in keeps its messages, and asks.
+            Your old address is yours again. Now set a new password, and take off every device that isn't yours: whoever did this may have one
+            of them. A device that isn't signed in keeps its messages, and asks.
           </p>
-          <FormEnd action="Change keys…" onAction={() => setStage("keys")} cancel="Later" onCancel={onClose} />
+          <FormEnd action="Set a new password…" onAction={() => setStage("renew")} cancel="Later" onCancel={onClose} />
         </div>
       </Dialog>
     );

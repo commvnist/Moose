@@ -59,7 +59,7 @@ async function shows(page: Page, set: Set, kind?: "direct" | "group", more: Part
         home: {
           ...{ friends: [], requests: [], asked: [], conversations: [], conversation, dmsAtHome: true, devices: [] },
           ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null, newSignIns: null },
-          ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [] },
+          ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
         },
       });
     },

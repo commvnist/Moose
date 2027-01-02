@@ -6,7 +6,7 @@
 //! serves the gateway every device connects to.
 
 pub mod account;
-pub use account::{came_back, device_lock, doors, link, operator, places};
+pub use account::{device_lock, doors, link, operator, places};
 pub mod calls;
 pub mod community;
 pub mod events;
@@ -44,7 +44,7 @@ mod told;
 mod turns;
 pub mod web;
 
-use account::{signin, vault};
+use account::{renew, signin, vault};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -347,7 +347,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     db::keep_domain(&pool, &config.domain).await?;
     db::after_restore(&pool).await?;
     let numbers_lost = db::numbers_lost(&pool).await?;
-    came_back::settle(&pool).await?;
     let events = events::Events::new(EVENTS);
     events.set_group_mode(config.group_mode);
     if !config.network_bans {
@@ -447,13 +446,12 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/account/password/login/finish",
             post(account::password_login_finish),
         )
+        .route("/v1/account/renew/start", post(renew::start))
         .route(
-            "/v1/account/password/change/start",
-            post(account::password_change_start),
-        )
-        .route(
-            "/v1/account/password/change/finish",
-            post(account::password_change_finish),
+            "/v1/account/renew",
+            post(renew::renew).layer(axum::extract::DefaultBodyLimit::max(
+                vault::MAX_REQUEST_BYTES,
+            )),
         )
         .route("/v1/account/notices", get(account::notices))
         .route("/v1/account/notices/seen", post(account::notices_seen))
@@ -472,23 +470,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/move/allow", post(signin::move_allow))
         .route("/v1/account/challenge", post(signin::challenge))
         .route("/v1/account/session/renew", post(signin::renew))
-        .route(
-            "/v1/account/password/request",
-            post(signin::password_request).delete(signin::password_request_cancel),
-        )
-        .route(
-            "/v1/account/password/waiting",
-            post(signin::password_waiting),
-        )
         .route("/v1/account/devices", get(account::devices))
-        .route("/v1/account/remove-device", post(account::remove_device))
-        .route("/v1/account/rotate/start", post(account::rotate_start))
-        .route(
-            "/v1/account/rotate/finish",
-            post(account::rotate_finish).layer(axum::extract::DefaultBodyLimit::max(
-                vault::MAX_REQUEST_BYTES,
-            )),
-        )
         .route(
             "/v1/account/sessions",
             get(account::sessions).post(account::session_for_device),
@@ -721,12 +703,6 @@ pub async fn serve(
                 .await;
                 if sure {
                     step("expiring network prefixes", expiring.community.expire()).await;
-                    // Nobody has had their time to object yet.
-                    step("putting the new passwords that waited in place", async {
-                        let due = signin::passwords_due(&expiring, None).await;
-                        due.map_err(|e| format!("{e:?}"))
-                    })
-                    .await;
                     step(
                         "expiring account sessions",
                         account::expire_sessions(&expiring.pool),
@@ -856,13 +832,6 @@ pub async fn serve(
             }
         }
     });
-    let running = app.clone();
-    let runs = keep_running("noting that the server runs", move || {
-        let running = running.clone();
-        async move {
-            signin::keep_alive(&running.pool, signin::ALIVE_EVERY).await;
-        }
-    });
     // The files of messages people delete go at once, not within the hour.
     let emptying = app.clone();
     let emptied = keep_running("deleting deleted messages' files", move || {
@@ -922,7 +891,6 @@ pub async fn serve(
     expiry.abort();
     disappear.abort();
     looked.abort();
-    runs.abort();
     ended.abort();
     tokens_ended.abort();
     emptied.abort();

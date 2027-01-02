@@ -24,8 +24,8 @@
 #   SHA256SUMS             the SHA-256 of each file above
 #   SHA256SUMS.sig         SHA256SUMS signed with the release key
 # docs/releases.md says what each is. Anyone can check them with
-# scripts/verify-release.sh, and rebuild all but the apps to the same bytes
-# with its --rebuild.
+# scripts/verify-release.sh, and rebuild them to the same bytes with its
+# --rebuild.
 set -eu
 urgent="" second=""
 case "${1:-}" in

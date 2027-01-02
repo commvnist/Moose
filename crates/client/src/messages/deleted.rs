@@ -221,6 +221,7 @@ mod tests {
             sealed_profile: Vec::new(),
             token_key: None,
             tokens_ended: None,
+            secret: 0,
             disappears_after: 0,
         }
     }

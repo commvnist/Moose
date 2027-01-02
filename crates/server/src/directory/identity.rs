@@ -378,6 +378,8 @@ async fn accept_over_stored(
     }
     match known.offer_document(presented) {
         Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
+        // From before the recovery key changed: passed over like any older one.
+        Err(IdentityError::RecoveryMismatch) if document.version < known.document().version => {}
         Err(IdentityError::Disputed) => {
             return Err(LoginError::Api(ApiError::new(
                 ErrorCode::NotPermitted,
@@ -427,11 +429,8 @@ async fn accept_over_stored(
         _ => None,
     };
     let mut tx = pool.begin().await.map_err(ServerError::from)?;
-    if account
-        && let Some(before) = &before
-        && !crate::account::signin::document_brought(&mut tx, before, &newest, by).await?
-    {
-        return Ok(Some((newest, None)));
+    if account && let Some(before) = &before {
+        crate::account::signin::document_brought(&mut tx, before, &newest, by).await?;
     }
     if !store(
         &mut *tx,

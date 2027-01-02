@@ -95,7 +95,7 @@ borders() {
     node scripts/host-borders.mjs
     node scripts/client-state.mjs
     node scripts/reader-cases.mjs --check
-    node --test scripts/check-scripts.test.mjs scripts/release.test.mjs
+    node --test scripts/check-scripts.test.mjs scripts/release.test.mjs scripts/same-apps.test.mjs
 }
 
 rust() {

@@ -1423,14 +1423,10 @@ async fn a_backup_beside_the_server_takes_its_place_without_what_ended_since() {
     for _ in 0..3 {
         message(&live).await;
     }
-    sqlx::raw_sql(
-        "INSERT INTO password_requests (name, instead_of, device_key, record, wrapped, due_at)
-             VALUES ('ann', '', '', '', '', now());
-         UPDATE tokens_ended SET number = 10",
-    )
-    .execute(&beside)
-    .await
-    .unwrap();
+    sqlx::raw_sql("UPDATE tokens_ended SET number = 10")
+        .execute(&beside)
+        .await
+        .unwrap();
     sqlx::raw_sql(
         "DELETE FROM account_sessions WHERE name = 'ben';
          UPDATE blobs SET removed = true WHERE id = (SELECT substr(identity_key, 1, 16) FROM home_accounts WHERE name = 'ben');
@@ -1462,10 +1458,6 @@ async fn a_backup_beside_the_server_takes_its_place_without_what_ended_since() {
     const SESSIONS: &str = "SELECT count(*) FROM account_sessions";
     const LAST: &str = "SELECT last_value FROM messages_id_seq";
     assert_eq!(number(&beside, SESSIONS).await, 1);
-    assert_eq!(
-        number(&beside, "SELECT count(*) FROM password_requests").await,
-        0
-    );
     assert!(number(&beside, "SELECT min(version) FROM vault_versions").await > 1 << 32);
     assert!(number(&beside, "SELECT number FROM tokens_ended").await > 9000);
     assert!(number(&beside, LAST).await > number(&live, LAST).await + (1 << 26));

@@ -243,6 +243,11 @@ npm start
 `npm run dist` builds the web app and makes the installer for this system into `dist/` (NSIS on
 Windows, DMG on macOS, AppImage and deb on Linux).
 
+With `SOURCE_DATE_EPOCH` set to a time, as `scripts/release-apps.sh` does, the
+same source makes the same AppImage, deb and Windows installer each time
+([docs/releases.md](../docs/releases.md#rebuilding-the-apps)). What sees to
+that is `scripts/fixedTimes.mjs` and `build/noTimes.nsh`.
+
 The icons in `build/` are made from the mark, `web/mark.svg`: after
 changing it, `npm run mark` in `web` makes them again with Playwright's
 Chromium.

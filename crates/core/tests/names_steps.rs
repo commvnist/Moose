@@ -12,6 +12,7 @@ use moose_core::identity::{self, DocumentContent, RecoveryKey, sign_document};
 use moose_core::keys::{PublicKey, Purpose, SigningKey};
 use moose_core::names::{self, NamesKeys};
 use moose_core::permissions::Permissions;
+use moose_core::secrets::Secrets;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change, set_overwrite as set};
 
@@ -100,7 +101,8 @@ impl Maker {
             (next, head) = (c.head_sequence + 1, Some(c.head_hash));
             let removes = matches!(change, Change::Kick(_) | Change::Ban(_));
             if (c.names_key_due || removes) && !matches!(change, Change::Leave(_)) {
-                let (key, new) = names::next_step(by, c, &self.held);
+                let (key, new) =
+                    names::next_step(Secrets::first(by.to_seed()).newest(), c, &self.held);
                 (self.key, step) = (Some(key), Some(new));
             }
         }
@@ -143,7 +145,7 @@ fn make() {
         held: NamesKeys::default(),
         key: None,
     };
-    let (first, id) = names::new_key(owner);
+    let (first, id) = names::new_key(Secrets::first(owner.to_seed()).newest());
     let found = pb::Found {
         name: "Friends".into(),
         owner_document: document(owner),
@@ -249,7 +251,11 @@ fn make() {
     // The owner, who holds no key any more, names one that opens none before
     // it, and writes a name again.
     let log = m.state.as_ref().unwrap();
-    let (key, step) = names::next_step(owner, log, &NamesKeys::default());
+    let (key, step) = names::next_step(
+        Secrets::first(owner.to_seed()).newest(),
+        log,
+        &NamesKeys::default(),
+    );
     assert_eq!(step.older, []);
     let mut again = Change::EditChannel(pb::EditChannel {
         channel: plans,

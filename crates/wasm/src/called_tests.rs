@@ -8,6 +8,7 @@ use moose_core::identity::{
 };
 use moose_core::keys::SigningKey;
 use moose_core::member;
+use moose_core::secrets::Secrets;
 use moose_proto::v1::community_entry::Change;
 
 use super::*;
@@ -77,6 +78,7 @@ fn session(log: &Log, read: &[(&SigningKey, Vec<Vec<u8>>)]) -> Session {
     let (identity, device) = (SigningKey::generate(), SigningKey::generate());
     let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
     let keys = Keys {
+        secrets: Secrets::first(identity.to_seed()),
         document: sign_document(
             &identity,
             &DocumentContent {

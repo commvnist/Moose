@@ -471,6 +471,7 @@ impl Engine {
                             server_time: a.server_time,
                             disappears_after: queued.lasting.after,
                             nonce: queued.send_id.to_vec(),
+                            secret: queued.secret,
                             hash,
                         };
                         let mut message = Message::new(at, shown, false);
