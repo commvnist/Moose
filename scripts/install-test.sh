@@ -359,17 +359,20 @@ test_move() {
     does moose export --close "$WORK/moved"
     refuses "another machine" moose start
     ok "exported, and the old one stays closed"
+    # Somebody else's, whose name only looks like one of the server's.
+    docker volume create moose_notes > /dev/null
     typed "$DOMAIN\n" "moose uninstall --delete-data"
     [ "$ended" = 0 ] || fail "uninstall --delete-data: $said"
     [ ! -e /opt/moose ] && [ ! -e /usr/local/bin/moose ] && [ ! -e /etc/systemd/system/moose-tick.timer ] || fail "something of it is left: $(ls -a /opt/moose 2> /dev/null)"
-    [ -z "$(docker volume ls -q | grep '^moose_')" ] || fail "volumes are left"
-    ok "all of it deleted"
+    [ "$(docker volume ls -q | grep '^moose_')" = moose_notes ] || fail "its volumes are left, or somebody else's is gone: $(docker volume ls -q)"
+    ok "all of it deleted, and nothing of anybody else"
 
     half="$(($(stat -c %s "$WORK/moved") / 2))"
     head -c "$half" "$WORK/moved" > "$WORK/half"
     input="$WORK/half" try env MOOSE_SOURCE="$WORK/90.1.0" sh "$WORK/90.1.0/install.sh" import - --key-file "$WORK/key"
     [ "$ended" = 1 ] || fail "half an export was taken: $said"
     [ -z "$(docker volume ls -q | grep -e '^moose_postgres' -e '^moose_media')" ] || fail "volumes of half an export are left"
+    docker volume rm moose_notes > /dev/null || fail "somebody else's volume is gone"
     ok "half an export installs nothing"
 
     input="$WORK/moved"
