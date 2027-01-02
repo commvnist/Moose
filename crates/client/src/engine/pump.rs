@@ -12,6 +12,7 @@ impl Engine {
         self.statuses_due();
         self.sealing_tick();
         self.line_tick();
+        self.wake_tick();
         self.start_uploads();
         self.file_reports();
         self.start_publishing();

@@ -27,9 +27,8 @@ export interface NotifyState {
   /// Pushes reach this device with the app closed, or why they don't
   /// (null while unasked).
   push: { on: true } | { on: false; problem: string } | null;
-  /// Servers and conversations whose server refused this device's
-  /// wake: they send no pushes.
-  refused: string[];
+  /// The server doesn't take what this device is to be woken by.
+  refused: boolean;
 }
 
 /// The notices service's requests: notification settings, place levels and

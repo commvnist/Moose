@@ -1341,7 +1341,7 @@ and doesn't keep it. In slow mode it notes until when a member can't write
 again in that channel, under a hash, and deletes that once the time is over.
 It also keeps which messages
 change how a post or item is listed, and, for each device with notifications
-for the closed app on, which channels and threads it chose. Backups
+for the closed app on, numbers it is woken by, which don't say for what. Backups
 hold what the server held when they were taken: up to 4 weeks of it here
 (`MOOSE_BACKUP_WEEKS`), and as long as you keep the copies you make.
 
@@ -1456,18 +1456,19 @@ gets the same answer after the same time, so nobody learns by it which names
 your network has; your server looks up ten names for each person, then one a
 minute.
 
-A push carries no message: only which of the device's wake tokens woke it
+A push carries no message: only which of the numbers its device left woke it
 and whether it was a message or a mention, encrypted to the device and
 padded to one size. The push service sees when a device is woken and which
 server sent the push. It also sees the device's network address, as the
 device stays connected to it, and which accounts, on whichever servers, share
-one device. It sees nothing else. The server learns which members
-each message mentions, so it can wake them; it stores none of it. In a
+one device. It sees nothing else. The server isn't told whom a message mentions: a
+message wakes devices by numbers that they left and that say nothing by
+themselves. It does see which devices they are
+([what the server knows](what-the-server-knows.md#notifications)). In a
 community's channels it isn't told who sent the message (README.md, "Who
 wrote a message"). So that nobody can wake others without end that way, each
-member may send up to 40 such messages an hour, and a new member 12; the next
-waits in the app and goes by itself. The server wakes nobody for a mention that
-doesn't pay for it.
+member may send up to 40 messages an hour that mention somebody without their
+name, and a new member 12, and wake for 1,200 messages of any kind.
 
 Each member may also send 300 texts an hour in one channel and 2,400 in a
 community, whichever of their devices they use. A new member, one who joined less

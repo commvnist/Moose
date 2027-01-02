@@ -23,8 +23,12 @@ const NEW_TEXTS: Texts = Texts {
     in_channel: 100,
     in_all: 1200,
 };
+/// Times a member has those woken in an hour who hear of every text: one is for
+/// what they wrote within some seconds.
+const WAKES_HERE: f64 = 1200.0;
 /// Mention tokens a person gets an hour, those their devices fetch by
-/// themselves (3 each time) among them. A sealed message that wakes people
+/// themselves (3 each time) among them. A sealed
+/// request that wakes people
 /// names nobody the server could stop, so this bounds how many one member can
 /// send.
 const MENTIONS: f64 = 40.0;
@@ -66,6 +70,11 @@ pub(crate) struct Texts {
 /// The units of text a person gets; fewer where they are `new`.
 pub(crate) fn texts(new: bool) -> Texts {
     if new { NEW_TEXTS } else { TEXTS }
+}
+
+/// Times a member may have others woken in `space`, by tokens or signed in.
+pub(crate) fn wakes_here(space: u64) -> Allowance {
+    Allowance::in_space(What::WakesHere, space, WAKES_HERE)
 }
 
 /// How many PIN tokens a member who may pin gets in `space`.

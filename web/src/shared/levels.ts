@@ -52,30 +52,36 @@ export function levelIn(
   return own?.level ?? whole?.level ?? otherwise;
 }
 
-/// What a server is told beside a device's level, so that with the app closed
-/// the same notifies as with it open (`SetWake`).
-export interface WakePlaces {
-  channels: { channel: number; level: WakeLevel }[];
+/// What was chosen for a place on this device, as the engine takes it to work
+/// out which tags wake it while the app is closed (`wake_tags`): what then
+/// notifies is what does with it open.
+export interface WakeChoice {
+  level: WakeLevel;
+  /// Quiet until then: it is woken, and shows that without a sound.
+  until: number | null;
+  /// Those with a choice of their own; null: as the whole place.
+  channels: { channel: number; level: WakeLevel | null; until: number | null }[];
   threads: { channel: number; thread: number; follow: boolean }[];
 }
 
-export const NO_PLACES: WakePlaces = { channels: [], threads: [] };
+/// The most threads of one place that are heard of by themselves.
+const MOST_THREADS = 200;
 
-/// The most channels, and the most threads, a server takes.
-const MOST_TOLD = 200;
-
-/// What to tell the server of `where` at `now`: the channels with a level of
-/// their own (a muted one at none), and the threads somebody chose to follow or
-/// turned off. Not those followed as this account wrote in them: a thread told of
-/// just after a sealed message came into it would say who sent that. Where there
-/// are too many, those chosen last are kept. Nothing of a place muted for good.
-export function wakePlaces(entries: PlaceEntry[], where: string, now: number): WakePlaces {
+/// What was chosen for `where`, whose level as a whole is `level`, at `now`: the
+/// channels with a level or a mute of their own (one muted for good at none),
+/// and the threads somebody chose to follow or turned off. Not those followed as
+/// this account wrote in them: a tag left just after a sealed message would say
+/// who sent that, as the message names the same. Where there are too many
+/// threads, those chosen last are kept.
+export function wakeChoice(entries: PlaceEntry[], where: string, level: WakeLevel, now: number): WakeChoice {
   const standing = entries.filter((e) => e.addedAt > (e.removedAt ?? 0)).sort((a, b) => b.addedAt - a.addedAt);
-  if (standing.find((e) => e.place === where)?.until === FOR_GOOD) return NO_PLACES;
+  const quiet = (e: PlaceEntry | undefined) => (e?.until && e.until > now ? e.until : null);
+  const whole = standing.find((e) => e.place === where);
+  if (whole?.until === FOR_GOOD) return { level: "none", until: null, channels: [], threads: [] };
   const within = `${where}#`;
   const named = (place: string) => (place.startsWith(within) ? /^(\d+)(?::(\d+))?$/.exec(place.slice(within.length)) : null);
-  const channels: WakePlaces["channels"] = [];
-  const threads: WakePlaces["threads"] = [];
+  const channels: WakeChoice["channels"] = [];
+  const threads: WakeChoice["threads"] = [];
   for (const e of standing) {
     const [, channel, root] = named(e.place) ?? [];
     if (!channel) continue;
@@ -83,12 +89,9 @@ export function wakePlaces(entries: PlaceEntry[], where: string, now: number): W
       if (e.level) threads.push({ channel: Number(channel), thread: Number(root), follow: e.level !== "none" });
       continue;
     }
-    const level = isMuted(e, now) ? "none" : e.level;
-    if (level) channels.push({ channel: Number(channel), level });
+    const own = e.until === FOR_GOOD ? "none" : (e.level ?? null);
+    const until = quiet(e);
+    if (own || until) channels.push({ channel: Number(channel), level: own, until });
   }
-  // In one order, so that the same choice reads the same.
-  return {
-    channels: channels.slice(0, MOST_TOLD).sort((a, b) => a.channel - b.channel),
-    threads: threads.slice(0, MOST_TOLD).sort((a, b) => a.channel - b.channel || a.thread - b.thread),
-  };
+  return { level, until: quiet(whole), channels, threads: threads.slice(0, MOST_THREADS) };
 }

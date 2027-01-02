@@ -146,8 +146,6 @@ pub(crate) struct Paying {
     pub(crate) named_file: bool,
     /// It carries one uploaded signed in.
     pub(crate) signed_file: bool,
-    /// Whom it names.
-    pub(crate) wake: Option<pb::Wake>,
     /// The tokens it takes.
     pub(crate) count: usize,
     /// The person agreed that it goes with their name.
@@ -156,12 +154,8 @@ pub(crate) struct Paying {
 /// How a text goes out.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TextPlan {
-    /// Paid for with tokens of `class`, and one of `mention` for waking those
-    /// it names.
-    Sealed {
-        class: Class,
-        mention: Option<(Id, Class)>,
-    },
+    /// Paid for with tokens of this class.
+    Sealed(Class),
     Signed,
     /// For the tokens being fetched.
     Wait,
@@ -239,6 +233,7 @@ impl Outbox {
             Request::SendMessage(m) => m.send_id.clone(),
             Request::CreateUpload(c) => c.read_hash.clone(),
             Request::RemoveUpload(r) => r.blob.clone(),
+            Request::WakeTags(w) => w.tags.concat(),
             Request::SubmitReport(r) => r.body.clone(),
             Request::OpenSet(o) => o.set.clone(),
             // Whatever is read, as it says the same of the way there.
@@ -552,28 +547,33 @@ impl Outbox {
         } else {
             Class::Send
         };
-        let mention = text.wake.as_ref().map(|wake| {
-            let all = around
-                .community()
-                .is_some_and(|c| mentions::needs_all(c, wake))
-                && self.may_name_all(around, channel);
-            if all {
-                (channel, Class::MentionAll)
-            } else {
-                (0, Class::Mention)
-            }
-        });
-        let words = (channel, class, text.count);
-        let names = mention.map(|(channel, class)| (channel, class, 1));
-        for of in [Some(words), names].into_iter().flatten() {
-            match self.held_plan(around, out, of.0, of.1, of.2) {
-                Held::Yes => {}
-                Held::Coming => return TextPlan::Wait,
-                Held::Later(until) => return TextPlan::Later(until),
-                Held::Lacking => return only_named(Some(of)),
-            }
+        let of = (channel, class, text.count);
+        match self.held_plan(around, out, of.0, of.1, of.2) {
+            Held::Yes => TextPlan::Sealed(class),
+            Held::Coming => TextPlan::Wait,
+            Held::Later(until) => TextPlan::Later(until),
+            Held::Lacking => only_named(Some(of)),
         }
-        TextPlan::Sealed { class, mention }
+    }
+
+    /// As [`crate::Engine::pay_to_wake`].
+    pub(crate) fn pay_to_wake(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        channel: Id,
+        class: Class,
+    ) -> Option<Option<pb::TokenPayment>> {
+        match self.held_plan(around, out, channel, class, 1) {
+            Held::Yes => Some(self.pay(channel, class, 1)),
+            Held::Coming => None,
+            Held::Lacking | Held::Later(_) => Some(None),
+        }
+    }
+
+    /// The server took none of the tokens it was shown.
+    pub(crate) fn tokens_stale(&mut self) {
+        self.sealing.clear_wallet();
     }
 
     /// Whether this member may mention everyone in `channel`.
@@ -832,6 +832,7 @@ impl Outbox {
             Request::CreateUpload(c) => c.payment.is_some() || !c.set.is_empty(),
             Request::RemoveUpload(r) => !r.attach_secret.is_empty(),
             Request::GetHistory(h) => h.pass.is_some(),
+            Request::WakeTags(w) => w.payment.is_some(),
             Request::SubmitReport(_) | Request::GetProfiles(_) => true,
             Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => true,
             _ => false,

@@ -689,10 +689,10 @@ pub(crate) mod tests {
             let found = r.log().channels.iter().find(|(_, c)| c.library);
             let library = *found.expect("it was made").0;
             r.e.outbox_mut().passes.needed = true;
-            r.e.set_sealed_sending(true);
+            r.e.set_time((HOUR * PERIOD_SECONDS + 1_800) * 1_000);
             // The hour's fixed batches are done with.
             r.e.outbox_mut().sealing.hourly = Some(HOUR);
-            r.e.set_time((HOUR * PERIOD_SECONDS + 1_800) * 1_000);
+            r.e.set_sealed_sending(true);
             r.e.clear_queued_requests();
             r.e.take();
             r.e.take_sealed();

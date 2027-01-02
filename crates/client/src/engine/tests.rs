@@ -2369,13 +2369,13 @@ fn what_is_due_at_once_goes_out_in_one_order() {
 
     let mut r = Read::owned();
     r.e.set_time((500_000 * moose_core::tokens::PERIOD_SECONDS + 1_800) * 1_000);
+    // An app that was started in this hour before.
+    r.e.outbox.fetched_in(r.e.now());
     r.e.set_sealed_sending(true);
     r.e.set_idle(true, r.e.now_ms());
     r.e.statuses_ready(true, false);
     r.e.seem_undecided();
-    // Draws the moment of the hour's token fetch, as an app does that was
-    // started in this hour before.
-    r.e.outbox.fetched_in(r.e.now());
+    // Draws the moment of the hour's token fetch.
     r.e.sealing_tick();
     r.e.set_time(r.e.now_ms() + 301_000);
     r.e.clear_queued_requests();

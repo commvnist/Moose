@@ -37,6 +37,7 @@ impl Engine {
                 message: "The connection dropped before the upload began. Try again.".into(),
             });
         }
+        self.wake_disconnected();
         self.out.requests.capture_unanswered(self.member());
         self.out.requests.changes_outlast_the_connection();
         self.out.requests.clear_request_connection();
@@ -311,7 +312,8 @@ impl Engine {
             | Pending::GiveSteps { .. }
             | Pending::HostState
             | Pending::AskHost
-            | Pending::SetWake => self.session_answered(pending, reply),
+            | Pending::SetTags
+            | Pending::WakeTags(_) => self.session_answered(pending, reply),
             Pending::Split
             | Pending::GiveBack
             | Pending::LostJoin
@@ -390,7 +392,8 @@ impl Engine {
             Pending::CreateSpace
             | Pending::KeepOpen
             | Pending::Auth
-            | Pending::SetWake
+            | Pending::SetTags
+            | Pending::WakeTags(_)
             | Pending::Head
             | Pending::Publish
             | Pending::HostState

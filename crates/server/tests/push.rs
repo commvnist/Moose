@@ -12,12 +12,13 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use common::tags::push_by;
 use common::*;
 use hkdf::Hkdf;
 use moose_core::inbox::{Kind, SEALED_BYTES, sign_item};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use tokio::sync::mpsc;
 
 /// A push as the stand-in push service received it.
@@ -291,19 +292,8 @@ async fn an_answer_from_who_is_a_friend_already_is_kept_and_wakes_nobody() {
     assert_eq!(inbox["items"].as_array().unwrap().len(), 2);
 }
 
-/// Wakes the devices of `wakes`, tokens as their devices were given them.
-/// Answers with the places of those this server doesn't know.
-async fn wake(server: &TestServer, wakes: &[(&Value, moose_server::push::Kind)]) -> Vec<usize> {
-    let wakes: Vec<_> = wakes
-        .iter()
-        .map(|(token, kind)| (B64.decode(token.as_str().unwrap()).unwrap(), *kind))
-        .collect();
-    let unwoken = moose_server::push::wake_tokens(&server.app, &wakes).await;
-    unwoken.unwrap().gone
-}
-
 #[tokio::test]
-async fn wakes_by_token_push_once_per_30_seconds_and_report_unknown_tokens() {
+async fn a_tag_pushes_once_per_30_seconds_and_a_mention_beside_it() {
     use moose_server::push::Kind;
     let server = push_server().await;
     let http = Http::new(&server);
@@ -318,48 +308,27 @@ async fn wakes_by_token_push_once_per_30_seconds_and_report_unknown_tokens() {
         Some(browser.subscription(&endpoint)),
     )
     .await;
-    let (status, made) = http
-        .call(reqwest::Method::POST, "/v1/push/tokens", Some(&token), None)
-        .await;
-    assert_eq!(status, 200);
-    let known = &made["token"];
-    let unknown = json!(B64.encode([7u8; 40]));
-    // The token's id with another secret: a guess at a known id.
-    let mut forged = B64.decode(known.as_str().unwrap()).unwrap();
-    forged[39] ^= 1;
-    let forged = json!(B64.encode(forged));
-
-    let wakes = [
-        (&unknown, Kind::Mention),
-        (&forged, Kind::Mention),
-        (known, Kind::All),
-    ];
-    assert_eq!(wake(&server, &wakes).await, [0, 1]);
+    let tag = [7; 16];
+    let wake = async |kind| push_by(&server.app, &token, tag, kind).await;
+    wake(Kind::All).await;
     let push = next(&mut pushes).await;
     assert_eq!(push.headers["urgency"], "normal");
     assert_eq!(
         payload(&browser.open(&push.body)),
-        json!({ "t": made["id"], "k": "all" })
+        json!({ "t": B64.encode(tag), "k": "all" })
     );
 
     // Another "all" within 30 seconds is taken and dropped; a mention
     // still goes, and then nothing more within the 30 seconds.
-    wake(&server, &[(known, Kind::All)]).await;
+    wake(Kind::All).await;
     none(&mut pushes).await;
-    wake(&server, &[(known, Kind::Mention)]).await;
+    wake(Kind::Mention).await;
     assert_eq!(
         payload(&browser.open(&next(&mut pushes).await.body))["k"],
         "mention"
     );
-    wake(&server, &[(known, Kind::Message)]).await;
+    wake(Kind::Message).await;
     none(&mut pushes).await;
-
-    // A token whose session ended is gone.
-    sqlx::query("DELETE FROM account_sessions")
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(wake(&server, &[(known, Kind::Message)]).await, [0]);
 }
 
 /// One place's wakes keep none of another's from going, and all of them
@@ -378,30 +347,18 @@ async fn each_place_pushes_on_its_own_and_all_together_20_times_a_minute() {
         Some(browser.subscription(&endpoint)),
     )
     .await;
-    let mut places = Vec::new();
-    for _ in 0..21 {
-        let (status, made) = http
-            .call(reqwest::Method::POST, "/v1/push/tokens", Some(&token), None)
-            .await;
-        assert_eq!(status, 200);
-        places.push(made);
-    }
     // Each twice: one dropped as too soon takes none of the 20.
-    let wakes: Vec<_> = places
-        .iter()
-        .flat_map(|p| [p, p])
-        .map(|p| (&p["token"], moose_server::push::Kind::Message))
-        .collect();
-    wake(&server, &wakes).await;
+    for tag in (0..21).flat_map(|n| [[n; 16], [n; 16]]) {
+        push_by(&server.app, &token, tag, moose_server::push::Kind::Message).await;
+    }
     // They arrive in any order.
-    let ids = |of: &[Value], key: &str| -> BTreeSet<String> {
-        of.iter().map(|v| v[key].as_str().unwrap().into()).collect()
-    };
     let mut pushed = Vec::new();
     for _ in 0..20 {
         pushed.push(payload(&browser.open(&next(&mut pushes).await.body)));
     }
-    assert_eq!(ids(&pushed, "t"), ids(&places[..20], "id"));
+    let pushed: BTreeSet<&str> = pushed.iter().map(|p| p["t"].as_str().unwrap()).collect();
+    let tags: Vec<String> = (0..20).map(|n| B64.encode([n; 16])).collect();
+    assert_eq!(pushed, tags.iter().map(String::as_str).collect());
     none(&mut pushes).await;
 }
 
@@ -429,10 +386,10 @@ async fn a_change_to_the_account_wakes_its_other_sessions_at_once() {
     }
     let push = &server.app.push;
     use moose_server::push::Kind;
-    push.wake_account(&server.pool, "erin", Kind::Message).await;
+    push.wake_account(&server.app, "erin", Kind::Message).await;
     next(&mut pushes).await;
     next(&mut pushes).await;
-    push.wake_account_but(&server.pool, "erin", Kind::Account, device.as_bytes())
+    push.wake_account_but(&server.app, "erin", Kind::Account, device.as_bytes())
         .await;
     let told = next(&mut pushes).await;
     assert_eq!(told.path, "/phone");
@@ -460,7 +417,7 @@ async fn a_subscription_its_push_service_calls_gone_is_deleted() {
     server
         .app
         .push
-        .wake_account(&server.pool, "erin", moose_server::push::Kind::Message)
+        .wake_account(&server.app, "erin", moose_server::push::Kind::Message)
         .await;
     next(&mut pushes).await;
     // The push service answered before the row goes; wait for it.
@@ -566,18 +523,6 @@ async fn subscriptions_must_be_https_and_well_formed() {
         )
         .await;
     assert_eq!(status, 401);
-    // A second device's tokens are its own, and go with its session.
-    let other = new_session(&server, "erin").await;
-    let (_, made) = http
-        .call(reqwest::Method::POST, "/v1/push/tokens", Some(&other), None)
-        .await;
-    sqlx::query("DELETE FROM account_sessions WHERE token_hash = $1")
-        .bind(Sha256::digest(B64.decode(&other).unwrap()).as_slice())
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    let ended = [(&made["token"], moose_server::push::Kind::Message)];
-    assert_eq!(wake(&server, &ended).await, [0]);
 }
 
 #[tokio::test]
@@ -599,7 +544,7 @@ async fn a_push_that_fails_is_logged_without_the_device_s_push_address() {
     )
     .await;
     let push = &server.app.push;
-    push.wake_account(&server.pool, "erin", moose_server::push::Kind::Message)
+    push.wake_account(&server.app, "erin", moose_server::push::Kind::Message)
         .await;
     let line = log.line("push service unreachable").await;
     // Nor its host, which may be a push service of one person's own.
@@ -624,7 +569,7 @@ async fn push_to(server: &TestServer, subscription: Value) {
         .await;
     assert_eq!(status, 204, "{answer:?}");
     let push = &server.app.push;
-    push.wake_account(&server.pool, "erin", moose_server::push::Kind::Message)
+    push.wake_account(&server.app, "erin", moose_server::push::Kind::Message)
         .await;
 }
 
@@ -655,7 +600,7 @@ async fn a_push_service_s_name_is_reached_at_public_addresses_only() {
         .await
         .unwrap();
     let push = &server.app.push;
-    push.wake_account(&server.pool, "erin", moose_server::push::Kind::Message)
+    push.wake_account(&server.app, "erin", moose_server::push::Kind::Message)
         .await;
     log.line("push service unreachable").await;
     let reached = tokio::time::timeout(Duration::from_millis(200), inside.accept()).await;
@@ -703,15 +648,8 @@ async fn a_quiet_account_is_pushed_only_what_is_about_its_safety() {
         Some(subscription),
     )
     .await;
-    let mut places = Vec::new();
-    for _ in 0..4 {
-        let made = http.call(reqwest::Method::POST, "/v1/push/tokens", Some(&token), None);
-        places.push(made.await.1);
-    }
-    let wake = async |place: &Value| {
-        let gone = wake(&server, &[(&place["token"], Kind::Mention)]).await;
-        assert!(gone.is_empty());
-    };
+    let push = &server.app.push;
+    let wake = async |kind| push.wake_account(&server.app, "erin", kind).await;
     let quiet = async |until: Value| {
         let body = Some(json!({ "until": until }));
         let set = http.call(put.clone(), "/v1/account/quiet", Some(&token), body);
@@ -724,7 +662,7 @@ async fn a_quiet_account_is_pushed_only_what_is_about_its_safety() {
     };
     let safety = async |pushes: &mut mpsc::UnboundedReceiver<Received>| {
         for (kind, name) in [(Kind::SignIn, "sign-in"), (Kind::Account, "account")] {
-            let account = server.app.push.wake_account(&server.pool, "erin", kind);
+            let account = server.app.push.wake_account(&server.app, "erin", kind);
             account.await;
             let told = payload(&browser.open(&next(pushes).await.body));
             assert_eq!(told, json!({ "t": "", "k": name }));
@@ -735,25 +673,20 @@ async fn a_quiet_account_is_pushed_only_what_is_about_its_safety() {
     quiet(Value::Null).await;
     assert_eq!(me().await, json!({ "until": null }));
     for kind in [Kind::Message, Kind::Mention] {
-        server
-            .app
-            .push
-            .wake_account(&server.pool, "erin", kind)
-            .await;
+        wake(kind).await;
+        none(&mut pushes).await;
     }
-    wake(&places[0]).await;
-    none(&mut pushes).await;
     safety(&mut pushes).await;
 
     let soon = now() + 3;
     quiet(json!(soon)).await;
     assert_eq!(me().await, json!({ "until": soon }));
-    wake(&places[1]).await;
+    wake(Kind::Message).await;
     none(&mut pushes).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(me().await, Value::Null);
-    // Held back, they count as sent nowhere: the same place goes at once.
-    wake(&places[1]).await;
+    // Held back, they count as sent nowhere: the next goes at once.
+    wake(Kind::Message).await;
     next(&mut pushes).await;
 
     quiet(Value::Null).await;
@@ -764,19 +697,9 @@ async fn a_quiet_account_is_pushed_only_what_is_about_its_safety() {
         None,
     );
     assert_eq!(over.await.0, 204);
-    wake(&places[2]).await;
+    wake(Kind::Mention).await;
     next(&mut pushes).await;
 
-    // One asked for just before, and not sent yet.
-    let mut held = server.pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE push_subscriptions IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *held)
-        .await
-        .unwrap();
-    wake(&places[3]).await;
-    quiet(Value::Null).await;
-    held.commit().await.unwrap();
-    none(&mut pushes).await;
     let (status, _) = http
         .call(
             put,

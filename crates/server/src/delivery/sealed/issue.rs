@@ -188,6 +188,7 @@ fn charged_in(class: Class) -> u8 {
         Class::ReadTalk => 12,
         Class::Pin => 13,
         Class::Report => 14,
+        Class::WakeHere => 15,
     }
 }
 
@@ -283,6 +284,10 @@ async fn pay(
                 let taken = app.media.charge_large(&mut tx, member, charged).await?;
                 taken.then_some(()).ok_or(Wait(0))
             }
+            Class::WakeHere => {
+                let wakes = fair_use::wakes_here(space);
+                wakes.take_or_wait(&mut tx, member, amount).await?
+            }
             Class::Pin => {
                 let pins = fair_use::pins(space);
                 pins.take_or_wait(&mut tx, member, amount).await?
@@ -377,8 +382,7 @@ async fn entitled(
         Class::ReadOlder => {
             !community.is_conversation() && community.reads_older(channel, &session.device)
         }
-        // The message's own token says that they may send in its channel.
-        Class::Mention => {
+        Class::Mention | Class::WakeHere => {
             channel == 0
                 && community
                     .is_member_device_of(&session.identity, &session.device)

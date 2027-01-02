@@ -154,6 +154,17 @@ impl Engine {
         outbox.text_plan(&around, out, channel, text)
     }
 
+    /// A token that pays for waking people, of `class` for `channel`: none
+    /// inside where it can't be had, and none at all while it is fetched.
+    pub(crate) fn pay_to_wake(
+        &mut self,
+        channel: Id,
+        class: moose_core::tokens::Class,
+    ) -> Option<Option<pb::TokenPayment>> {
+        let (outbox, around, out) = self.outbox_parts();
+        outbox.pay_to_wake(&around, out, channel, class)
+    }
+
     /// How a pin list that takes `count` tokens goes out in `channel`.
     pub(crate) fn pins_plan(&mut self, channel: Id, count: usize) -> PinsPlan {
         let (outbox, around, out) = self.outbox_parts();
@@ -508,6 +519,7 @@ impl Engine {
                         self.outbox.secret_done(&file.blob);
                     }
                     if !a.deleted.contains(&a.id) {
+                        self.wake_for(channel, text, a.server_time, sealed);
                         let me = self.keys.id();
                         self.outbox.name_in_deletion(
                             &mut self.out,

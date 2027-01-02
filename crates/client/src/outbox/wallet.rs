@@ -31,6 +31,8 @@ const FIXED_CONTROL_BATCH: usize = 1;
 const FIXED_RARE_BATCH: usize = 1;
 /// MENTION tokens fetched then.
 const FIXED_MENTION_BATCH: usize = 3;
+/// WAKE_HERE tokens fetched then: one for the texts of some seconds.
+const FIXED_WAKE_BATCH: usize = 4;
 /// PIN tokens fetched then for each channel whose messages this person manages.
 const FIXED_PIN_BATCH: usize = 2;
 /// REPORT tokens fetched then. The server gives a member few in an hour, and an
@@ -78,6 +80,7 @@ pub(super) fn more_of(class: Class) -> usize {
         Class::Send => 16,
         Class::SendFiles | Class::Control | Class::Pin => 4,
         Class::Mention => FIXED_MENTION_BATCH,
+        Class::WakeHere => 8,
         Class::Upload => FIXED_UPLOAD_BATCH,
         // Of those few hours see more than one.
         _ => FIXED_RARE_BATCH,
@@ -362,12 +365,14 @@ impl Outbox {
         missing: usize,
     ) -> Vec<(Id, Class, usize)> {
         let (channel, class) = of;
+        let fixed = self.fixed_batches(around);
         let this_hour = self.sealing.period == tokens::period(around.clock.now);
         let filled = |of: &(Id, Class)| this_hour && self.sealing.filled.contains(of);
         if filled(&of) {
-            return in_batches(channel, class, missing);
+            let more = in_batches(channel, class, missing);
+            return self.with_wakes(around, &fixed, more);
         }
-        let mut fixed = self.fixed_batches(around);
+        let mut fixed = fixed;
         fixed.retain(|&(ch, c, _)| !c.is_pass() && !filled(&(ch, c)));
         let mut others: Vec<Id> = fixed
             .iter()
@@ -387,6 +392,29 @@ impl Outbox {
             in_batches(ch, c, if c == class { n.max(missing) } else { n })
         };
         fixed.into_iter().flat_map(each).collect()
+    }
+
+    /// `batches`, and where those are for texts, also what wakes people by them:
+    /// somebody who writes needs it seconds later, and would ask for it then.
+    fn with_wakes(
+        &self,
+        around: &Around<'_>,
+        fixed: &[(Id, Class, usize)],
+        mut batches: Vec<(Id, Class, usize)>,
+    ) -> Vec<(Id, Class, usize)> {
+        let wakes = (0, Class::WakeHere);
+        let is = |b: &(Id, Class, usize)| (b.0, b.1) == wakes;
+        let later = self.sealing.used_up.get(&wakes);
+        if batches
+            .iter()
+            .any(|b| matches!(b.1, Class::Send | Class::SendFiles))
+            && !batches.iter().any(is)
+            && fixed.iter().any(is)
+            && later.is_none_or(|until| *until <= around.clock.now_ms)
+        {
+            batches.push((0, Class::WakeHere, more_of(Class::WakeHere)));
+        }
+        batches
     }
 
     /// Whether tokens given out after `rights` and `ended`, in `period`, are
@@ -493,13 +521,16 @@ impl Outbox {
     }
 
     /// The fixed batches: for texts, of each channel this device may send
-    /// sealed in; for deletions, of each it reads; for files and mentions,
-    /// wherever it may use them; for release sets, of each library it may
+    /// sealed in; for deletions, of each it reads; for files, mentions and
+    /// waking, wherever it may use them; for release sets, of each library it may
     /// publish in; and a pass of each kind for each group it reads. All
     /// whether or not it ever does, so that fetching says nothing.
     pub(super) fn fixed_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
         let mut batches = self.pass_batches();
         batches.push((0, Class::Mention, FIXED_MENTION_BATCH));
+        if around.community().is_some_and(|c| !c.is_conversation()) {
+            batches.push((0, Class::WakeHere, FIXED_WAKE_BATCH));
+        }
         batches.push((0, Class::Report, FIXED_REPORT_BATCH));
         batches.extend(self.text_batches(around));
         batches.extend(self.rare_batches(around));
@@ -786,7 +817,8 @@ impl Outbox {
         let held = |of: &(Id, Class)| s.wallet.get(of).map_or(0, Vec::len);
         let current = self.wallet_current(around) && s.period == tokens::period(around.clock.now);
         let mut wanted = BTreeMap::new();
-        for (channel, class, n) in self.fixed_batches(around) {
+        let fixed = self.fixed_batches(around);
+        for &(channel, class, n) in &fixed {
             let of = (channel, class);
             let filled = s.filled.contains(&of);
             if !current || class.is_pass() {
@@ -809,7 +841,8 @@ impl Outbox {
         }
         wanted.retain(|of, _| s.used_up.get(of).is_none_or(|until| *until <= now_ms));
         let each = |((channel, class), n)| in_batches(channel, class, n);
-        wanted.into_iter().flat_map(each).collect()
+        let wanted = wanted.into_iter().flat_map(each).collect();
+        self.with_wakes(around, &fixed, wanted)
     }
 
     /// When the fetch under way will have taken too long, Unix ms.

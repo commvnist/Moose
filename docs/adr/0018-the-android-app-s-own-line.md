@@ -6,6 +6,8 @@ decision-makers: project owner
 
 # The Android app's own line to its server for wakes
 
+> **Since 0.20.0 a push names the tag that woke the phone** in place of a wake token ([record 0011](0011-content-free-push-wakes.md)), and waits under it while the line is down. The app looks it up in the sealed list it keeps, without starting a page. Where it doesn't know the tag, it says that something came, and not where. A push of the kind "ending" asks to open the app, before the last tags it left run out.
+
 ## Context and Problem Statement
 
 Record 0011 has the home send each wake as Web Push. On Android that needs a second app, such as ntfy, that holds the connection. People had to install it, open it once and come back, and many stopped there: their phone stayed silent while Moose was closed.

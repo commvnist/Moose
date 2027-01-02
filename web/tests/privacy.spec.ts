@@ -186,7 +186,7 @@ async function look(page: Page, name: string, whole = false) {
 
 const everything = strictOf(STRICT_CHOICES.map((choice) => ({ choice, addedAt: 1 })));
 const locked = { ...lock, pin: true, digits: true, asks: true, idle: 5, remote: true };
-const off = { on: false, text: true, levels: {}, push: null, refused: [] };
+const off = { on: false, text: true, levels: {}, push: null, refused: false };
 const link = { friendLink: "https://here.example/friend#AQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQAQE&name=Ada" };
 const mallory = { identity: "b", name: "Mallory", since: 1_700_000_000 };
 const full = home([me, other], null);
@@ -253,7 +253,7 @@ test("in the Android app the page has what only a phone needs", async ({ page })
       mooseUpdates: { open() {} },
     });
   });
-  const notify = { on: true, text: true, levels: {}, push: null, refused: [] };
+  const notify = { on: true, text: true, levels: {}, push: null, refused: false };
   await open(page, { home: full, notify } as unknown as Partial<Screen>, { ...link, lockState: locked, systemState: { kind: "android", state: "used" } });
   const its = await privacy(page);
   await expect(its.getByRole("button", { name: "Open…" })).toHaveCount(1);

@@ -52,7 +52,6 @@ async fn a_ticket_reads_the_vault_and_sends_one_step_and_no_more() {
         ),
         ("/v1/account/notices/seen", json!({ "ids": [1] })),
         ("/v1/account/door", json!({ "door": "main" })),
-        ("/v1/push/tokens", json!({})),
     ] {
         let refused = http.post_json_as(path, &ticket, body).await;
         assert_eq!(refused.status, 401, "{path}: {refused:?}");

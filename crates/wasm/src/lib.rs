@@ -13,6 +13,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use moose_client::wake::{Choice, Level, Wanted};
 use moose_client::{
     Awaits, Engine, Event, Intent, Keep, Keys, Lasting, Notice, Place, Question, ReadPass,
     Restored, Sending, Signing, Trust, Unsent, UnsentEdit, library, rich,
@@ -26,6 +27,7 @@ use moose_core::permissions::{Overwrite, Permissions};
 use moose_core::pieces;
 use moose_core::recovery::RecoveryKey;
 use moose_core::secrets::Secrets;
+use moose_core::wake::{Left, Needs};
 use moose_e2ee::encryption::HeldKey;
 use moose_proto::Message as _;
 use moose_proto::v1 as pb;
@@ -109,44 +111,57 @@ fn inherited_keys(keys: &Value) -> Result<Vec<HeldKey>, JsError> {
     }
 }
 
-fn wake_level(level: &str) -> Result<pb::WakeLevel, JsError> {
-    match level {
-        "all" => Ok(pb::WakeLevel::All),
-        "mentions" => Ok(pb::WakeLevel::Mentions),
-        "none" => Ok(pb::WakeLevel::None),
+/// `{level, until, channels: [{channel, level, until}], threads: [{channel,
+/// thread, follow}]}`; a channel's level and every `until` may be null.
+fn wake_choice(chosen: &str) -> Result<Choice, JsError> {
+    let missing = |what: &str| JsError::new(&format!("what was chosen lacks {what}"));
+    let chosen: Value = serde_json::from_str(chosen).map_err(err)?;
+    let level = |of: &Value| match of["level"].as_str() {
+        Some("all") => Ok(Some(Level::All)),
+        Some("mentions") => Ok(Some(Level::Mentions)),
+        Some("none") => Ok(Some(Level::Nothing)),
+        None => Ok(None),
         _ => Err(JsError::new("level is all, mentions or none")),
-    }
-}
-
-/// `{channels: [{channel, level}], threads: [{channel, thread, follow}]}`.
-fn wake_places(places: &str) -> Result<(Vec<pb::ChannelWake>, Vec<pb::ThreadWake>), JsError> {
-    let places: Value = serde_json::from_str(places).map_err(err)?;
-    let list = |name: &str| places[name].as_array().cloned().unwrap_or_default();
+    };
+    let list = |name: &str| chosen[name].as_array().into_iter().flatten();
     let number = |of: &Value, name: &str| {
         of[name]
             .as_u64()
             .ok_or_else(|| JsError::new("a place has no number"))
     };
-    let channels = list("channels")
-        .iter()
-        .map(|c| {
-            Ok(pb::ChannelWake {
-                channel: number(c, "channel")?,
-                level: wake_level(c["level"].as_str().unwrap_or_default())? as i32,
+    Ok(Choice {
+        level: level(&chosen)?.ok_or_else(|| missing("a level"))?,
+        until: chosen["until"].as_u64(),
+        channels: list("channels")
+            .map(|c| Ok((number(c, "channel")?, (level(c)?, c["until"].as_u64()))))
+            .collect::<Result<_, JsError>>()?,
+        threads: list("threads")
+            .map(|t| {
+                let thread = (number(t, "channel")?, number(t, "thread")?);
+                Ok((thread, t["follow"].as_bool().unwrap_or_default()))
             })
-        })
-        .collect::<Result<_, JsError>>()?;
-    let threads = list("threads")
-        .iter()
-        .map(|t| {
-            Ok(pb::ThreadWake {
-                channel: number(t, "channel")?,
-                thread: number(t, "thread")?,
-                follow: t["follow"].as_bool().unwrap_or_default(),
-            })
-        })
-        .collect::<Result<_, JsError>>()?;
-    Ok((channels, threads))
+            .collect::<Result<_, JsError>>()?,
+    })
+}
+
+/// A tag as [`Session::wake_tags`] gives it.
+fn left_tag(tag: &Value) -> Result<Left, JsError> {
+    let missing = |what: &str| JsError::new(&format!("{what} is missing"));
+    let number = |name: &str| tag[name].as_i64().and_then(|n| i32::try_from(n).ok());
+    let bytes = unb64(tag["tag"].as_str().ok_or_else(|| missing("a tag"))?)?;
+    let (Ok(bytes), Some(needs), Some(period)) = (
+        bytes.try_into(),
+        number("needs").and_then(Needs::of),
+        number("period").and_then(|n| u32::try_from(n).ok()),
+    ) else {
+        return Err(missing("a part of a tag"));
+    };
+    Ok(Left {
+        tag: bytes,
+        needs,
+        urgent: tag["urgent"].as_bool().unwrap_or_default(),
+        period,
+    })
 }
 
 /// An intent as the app keeps it, as JSON (see [`Session::in_space`]),
@@ -1104,29 +1119,45 @@ impl Session {
         self.changing().disconnected();
     }
 
-    /// Whether this space's log lists this device: until it does, the
-    /// server refuses its wakes.
-    pub fn lists_this_device(&self) -> bool {
-        self.engine.log_lists_this_device()
+    /// The tags this device wants to be woken by in this space while it isn't
+    /// connected, in this period and the next, as `chosen` (what `wakeChoice`
+    /// gives, as JSON): `[{tag, needs, urgent, period, until}]`. Undefined
+    /// until the log lists this device and a names key came.
+    pub fn wake_tags(&self, chosen: &str, now_ms: f64) -> Result<Option<String>, JsError> {
+        let wanted = self
+            .engine
+            .wake_wanted(&wake_choice(chosen)?, now_ms as u64);
+        let written = |w: &Wanted| {
+            json!({
+                "tag": b64(&w.left.tag),
+                "needs": w.left.needs.number(),
+                "urgent": w.left.urgent,
+                "period": w.left.period,
+                "until": w.until,
+            })
+        };
+        Ok(wanted.map(|all| Value::from(all.iter().map(written).collect::<Vec<_>>()).to_string()))
     }
 
-    /// Asks this space's server to wake this device through its home
-    /// while it isn't connected: `token` base64url from the home's
-    /// `POST /v1/push/tokens` (empty stops it), `level` "all",
-    /// "mentions" or "none". `places` is the JSON `wakePlaces` gives: the
-    /// channels with a level of their own and the threads followed or not.
-    pub fn set_wake(
-        &mut self,
-        token: &str,
-        level: &str,
-        places: &str,
-        now_ms: f64,
-    ) -> Result<(), JsError> {
-        let level = wake_level(level)?;
-        let (channels, threads) = wake_places(places)?;
-        self.changing()
-            .set_wake(unb64(token)?, level, channels, threads, now_ms as u64);
+    /// Leaves `tags`, those of all spaces as [`Session::wake_tags`] gives them,
+    /// with the server, in place of what this device left before; undefined
+    /// leaves none. For the community's session alone.
+    pub fn leave_tags(&mut self, tags: Option<String>, now_ms: f64) -> Result<(), JsError> {
+        let tags = match tags {
+            Some(tags) => {
+                let tags: Vec<Value> = serde_json::from_str(&tags).map_err(err)?;
+                Some(tags.iter().map(left_tag).collect::<Result<Vec<_>, _>>()?)
+            }
+            None => None,
+        };
+        self.changing().leave_tags(tags.as_deref(), now_ms as u64);
         Ok(())
+    }
+
+    /// The app goes out of sight and may be closed: those who are to hear of
+    /// what was just sent are woken now.
+    pub fn wake_now(&mut self, now_ms: f64) {
+        self.changing().wake_now(now_ms as u64);
     }
 
     /// Whether a message `sender` (hex identity) wrote in `channel`

@@ -4276,7 +4276,7 @@ test("a connection that has sent nothing for a minute asks its server something,
 
 test("a new message notifies and counts as unread on a device whose clock is ten minutes fast", async ({ context }) => {
   await device(context, false, {
-    notify: { on: true, text: true, levels: {}, push: null, tokens: {} },
+    notify: { on: true, text: true, levels: {}, push: null },
     conversations: [{ conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 }],
   });
   const app = await tab(context);
@@ -4494,7 +4494,7 @@ test("replies an older version left of a deleted thread go at the first start, w
 
 test("a notification never has the words of a message that disappears", async ({ context }) => {
   await device(context, false, {
-    notify: { on: true, text: true, levels: {}, push: null, tokens: {} },
+    notify: { on: true, text: true, levels: {}, push: null },
     conversations: [{ conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 }],
   });
   const app = await tab(context);
@@ -8449,7 +8449,7 @@ test("three changes lost at once all stay until each was read", async ({ context
 /// Past the numbers a restored server skips.
 const LATER = 2 ** 26;
 const READ = {
-  notify: { on: true, text: true, levels: {}, push: null, tokens: {} },
+  notify: { on: true, text: true, levels: {}, push: null },
   conversations: [{ conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 }],
 };
 const TEXTS = { space: "7", community: { channels: [{ id: 1, kind: "text", name: "", topic: "", canView: true, voice: [] }] } };
@@ -8599,7 +8599,7 @@ test("a picture kept of a message goes along as the message comes again", async 
 
 test("what a member writes who is blocked isn't counted, notified of or found, also as they change their keys", async ({ context }) => {
   const [m1, m2] = ["01".repeat(32), "02".repeat(32)];
-  await device(context, false, { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null }, read: { [HOME]: { since: ago(60), channels: {} } }, notify: { on: true, text: true, levels: { [HOME]: "all" }, push: null, tokens: {} } });
+  await device(context, false, { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null }, read: { [HOME]: { since: ago(60), channels: {} } }, notify: { on: true, text: true, levels: { [HOME]: "all" }, push: null } });
   const app = await tab(context);
   await app.worker.evaluate(() => {
     const g = globalThis as any;
@@ -8631,45 +8631,44 @@ test("what a member writes who is blocked isn't counted, notified of or found, a
   await expect.poll(counted).toBe(4);
 });
 
-/// An account whose home can wake this device, signed in there, and what its
-/// engine was told of the wake.
+/// An account whose home can wake this device, signed in there; what its engine
+/// was told that is chosen, and the tags it was to leave, last.
 async function woken(context: BrowserContext, more: Record<string, unknown> = {}) {
-  const notify = { on: true, text: true, levels: {}, push: { on: true }, tokens: { [HOME]: "A".repeat(54) } };
+  const notify = { on: true, text: true, levels: {}, push: { on: true } };
   await device(context, false, { token: "t", places: [], notify, ...more });
   const app = await tab(context);
   await app.worker.evaluate(() => {
     const g = globalThis as any;
     g.marks = true;
-    g.inside.conn.session.listed = true;
+    g.inside.conn.session.knows = true;
   });
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
-  const told = (): Promise<any> => app.worker.evaluate(() => (globalThis as any).inside.conn.session.wakes.at(-1));
-  return { app, told };
+  const last = (of: "chosen" | "left") => (): Promise<any> => app.worker.evaluate((of) => (globalThis as any).inside.conn.session[of].at(-1), of);
+  return { app, chosen: last("chosen"), left: last("left") };
 }
 
 test("a channel's level holds with the app closed", async ({ context }) => {
-  const { app, told } = await woken(context, {
+  const { app, chosen, left } = await woken(context, {
     places: [{ place: `${HOME}#2:9`, level: "all", addedAt: 1 }],
-    // Written in alone, which the server isn't told.
+    // Written in alone, which would tell who wrote.
     inThreads: [`${HOME}#2:10`],
   });
-  const followed = [{ channel: 2, thread: 9, follow: true }];
-  await expect.poll(told).toMatchObject({ level: "mentions", places: { channels: [], threads: followed } });
+  const threads = [{ channel: 2, thread: 9, follow: true }];
+  await expect.poll(chosen).toEqual({ level: "mentions", until: null, channels: [], threads });
+  await expect.poll(left).toEqual([" mentions"]);
   await ask(app, { op: "place", place: `${HOME}#2`, level: "all" });
-  await expect
-    .poll(told, { timeout: 30_000 })
-    .toMatchObject({ level: "mentions", places: { channels: [{ channel: 2, level: "all" }], threads: followed } });
-  // Turned off, nothing of it is told, and the server forgets what it had.
+  await expect.poll(chosen, { timeout: 30_000 }).toMatchObject({ channels: [{ channel: 2, level: "all" }], threads });
+  // Turned off, the server forgets what it had.
   await ask(app, { op: "notify", on: false });
-  await expect.poll(told).toEqual({ token: "", level: "none", places: { channels: [], threads: [] } });
+  await expect.poll(left).toBe(null);
 });
 
-test("a mute ends and the server is told", async ({ context }) => {
-  const { app, told } = await woken(context);
-  await expect.poll(told).toMatchObject({ places: { channels: [] } });
-  await ask(app, { op: "place", place: `${HOME}#2`, level: "all", until: Date.now() + 15_000 });
-  const channels = async () => (await told()).places.channels;
-  await expect.poll(channels, { timeout: 30_000 }).toEqual([{ channel: 2, level: "none" }]);
-  await expect.poll(channels, { timeout: 30_000 }).toEqual([{ channel: 2, level: "all" }]);
+test("a mute ends and the device is woken with a sound again", async ({ context }) => {
+  const { app, chosen } = await woken(context);
+  await expect.poll(chosen).toMatchObject({ channels: [] });
+  const until = Date.now() + 15_000;
+  await ask(app, { op: "place", place: `${HOME}#2`, level: "all", until });
+  const channels = async () => (await chosen()).channels;
+  await expect.poll(channels, { timeout: 30_000 }).toEqual([{ channel: 2, level: "all", until }]);
+  await expect.poll(channels, { timeout: 30_000 }).toEqual([{ channel: 2, level: "all", until: null }]);
 });
-

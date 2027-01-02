@@ -18,7 +18,7 @@ impl Engine {
             ..Default::default()
         };
         match self.text_plan(channel, &text) {
-            TextPlan::Sealed { .. } => Some(true),
+            TextPlan::Sealed(_) => Some(true),
             TextPlan::Ask(_) => Some(false),
             TextPlan::Wait => None,
             other => panic!("{other:?}"),
@@ -629,7 +629,12 @@ fn a_channel_out_of_tokens_asks_for_its_own_alone() {
     assert!(r.e.outbox_mut().pay(ch, Class::Send, 1).is_none());
 
     assert_eq!(r.e.sealed_plan(ch), None);
-    assert_eq!(fetched(&r), [(ch, Class::Send, more_of(Class::Send))]);
+    // With what wakes people by it, so that it needn't ask for that then.
+    let asked = [
+        (ch, Class::Send, more_of(Class::Send)),
+        (0, Class::WakeHere, more_of(Class::WakeHere)),
+    ];
+    assert_eq!(fetched(&r), asked);
     answer_with_none(&mut r, &key, hour, rights);
     assert_eq!(r.e.sealed_plan(ch), Some(false));
     assert!(r.e.outbox().sealing.fetching.is_none(), "not asked again");
@@ -1057,7 +1062,7 @@ fn two_devices_fetch_alike() {
     };
     assert_eq!([first, last], [starts, hourly]);
     assert!((600..=750).contains(look), "at {look} s");
-    let [(_, Class::Send, 16)] = more[..] else {
+    let [(_, Class::Send, 16), (0, Class::WakeHere, 8)] = more[..] else {
         panic!("{more:?}");
     };
 }

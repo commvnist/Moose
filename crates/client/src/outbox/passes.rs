@@ -961,12 +961,12 @@ mod tests {
     fn a_report_goes_with_a_token_that_was_not_asked_for_it() {
         let key = TokenKey::generate();
         let mut r = reads(0);
+        // Started for the second time in this hour: not at once.
+        r.e.outbox_mut().sealing.fetched_in = tokens::period(r.e.now());
         r.e.set_sealed_sending(true);
         let channel = r.channel;
         let filing = crate::messages::filing::Filing::on(channel);
         r.e.filings().push(filing, b"?".to_vec());
-        // Started for the second time in this hour: not at once.
-        r.e.outbox_mut().sealing.fetched_in = tokens::period(r.e.now());
         r.e.sealing_tick();
         let asks_keys =
             |(_, request): &(u64, Request)| matches!(request, Request::GetReportKeys(_));

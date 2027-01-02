@@ -203,14 +203,12 @@ impl Engine {
                     files: !t.files().is_empty() || !t.set.is_empty(),
                     signed_file,
                     named_file,
-                    wake: mentions::wake_hints(t.body()),
                     count: count.max(t.needs),
                     agreed: t.agreed,
                 })
             }
             _ => None,
         };
-        let mut mention = None;
         let deletion = match self.outbox.front(channel) {
             // One that went signed in stays so, as a text does.
             Some(Outgoing::Text(t)) if !t.deletes.is_empty() && t.signed => {
@@ -258,10 +256,7 @@ impl Engine {
             }
         } else if let Some(text) = plain {
             match self.text_plan(channel, &text) {
-                TextPlan::Sealed { class, mention: of } => {
-                    mention = of;
-                    Some(class)
-                }
+                TextPlan::Sealed(class) => Some(class),
                 TextPlan::Signed => None,
                 TextPlan::Wait => {
                     self.idle(slot);
@@ -311,7 +306,6 @@ impl Engine {
         let next = self.outbox.front(channel).expect("checked above");
         let control = matches!(next, Outgoing::Control(_) | Outgoing::NamesKey);
         let is_pins = matches!(next, Outgoing::Pins(..));
-        let quiet = taken_back || matches!(next, Outgoing::Text(text) if text.quiet);
         let thread = match next {
             Outgoing::Text(text) => text.thread().map_or(0, |t| t.id),
             _ => 0,
@@ -375,10 +369,6 @@ impl Engine {
                 (vec![], text.deletes.iter().map(deletion).collect())
             }
             Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => (vec![], vec![]),
-        };
-        let wake_hints = match next {
-            Outgoing::Text(text) => mentions::wake_hints(text.body()),
-            Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => None,
         };
         let epoch = group.channel_epoch(channel).expect("checked above");
         let account = account.number();
@@ -445,10 +435,8 @@ impl Engine {
             return self.send_next(slot);
         }
         let sealed = payment.is_some();
-        let mention = mention.filter(|_| sealed);
-        let mention_payment = mention.and_then(|(of, class)| self.outbox.pay(of, class, 1));
         let paid = seal.filter(|_| sealed).map(|class| (channel, class));
-        let paid = paid.into_iter().chain(mention).collect();
+        let paid = paid.into_iter().collect();
         let mut repeat = false;
         if let Some(text) = self.outbox.front_text_mut(channel) {
             repeat = std::mem::replace(&mut text.tried, true);
@@ -481,11 +469,8 @@ impl Engine {
                 control,
                 send_id,
                 attachments,
-                wake: wake_hints,
-                quiet,
                 payment,
                 attach_secrets,
-                mention_payment,
                 delete_tag,
                 deletes,
                 disappears_after,

@@ -3,7 +3,7 @@
 //!
 //! The server depends on the lower crates directly so it never links e2ee.
 
-pub use moose_crypto::{chance, keys, tokens};
+pub use moose_crypto::{chance, keys, tokens, wake};
 pub use moose_e2ee::{
     attachment, bot_commands, call_keys, encryption, masks, names, report, status, told,
 };

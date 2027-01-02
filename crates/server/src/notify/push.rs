@@ -3,22 +3,21 @@
 //! closed. Record 0011 and design 0011 give the reasons.
 //!
 //! A device stores its subscription here (`PUT /v1/push/subscription`),
-//! made with this server's VAPID key (`GET /v1/push/key`), and asks for a
-//! wake token for each place it wants to hear of (`POST /v1/push/tokens`),
-//! which it then names there (`SetWake`). After storing a message, the
-//! server pushes to each reader device that asked and isn't connected. One
-//! that is connected is woken later, if it turns out to have vanished
+//! made with this server's VAPID key (`GET /v1/push/key`), and leaves tags for
+//! what it wants to hear of (tags.rs), by which whoever writes has it woken.
+//! One that is connected is woken later, if it turns out to have vanished
 //! (missed.rs). The push is encrypted to the device (RFC 8291) and always
-//! 64 bytes before encryption: the token's id, which the device alone maps
-//! to a place, and the kind of wake. It carries no content, sender or name.
+//! 64 bytes before encryption: the tag it was found by, which the device alone
+//! maps to a place, and the kind of wake. It carries no content, sender or
+//! name.
 //!
-//! A device is pushed at most once each 30 seconds for one place (a wake
-//! token, or this server's own inbox) and 20 times a minute in all; a
-//! mention or direct message after a wake for "all messages" still goes.
-//! Pushes are sent
-//! from a queue off the request path, accounts in turn and the slow ones
-//! apart ([`crate::turns`]); a full queue drops them, logged, since a wake is only a hint: the device catches up when
-//! opened.
+//! A device is pushed at most once each 30 seconds for "all messages", of
+//! whatever places. What is urgent, a mention or a direct message, goes
+//! through that wait and counts apart: once each 30 seconds for one tag, and
+//! 20 times a minute in all. Pushes are sent from a queue off the request
+//! path, accounts in turn and the slow ones apart ([`crate::turns`]); a full
+//! queue drops them, logged, since a wake is only a hint: the device catches
+//! up when opened.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -29,60 +28,36 @@ use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 
-use moose_crypto::keys::PublicKey;
-use moose_proto::v1::{self as pb, ErrorCode};
+use moose_crypto::wake::Tag;
+use moose_proto::v1::ErrorCode;
 
-use crate::account::steps::Session;
 use crate::account::{Failure, bearer_hash, signed_in};
-use crate::community::{CommunityService, Failure as Refusal, Mentioned, Mentioner};
 use crate::config::Config;
-use crate::error::ApiError;
 use crate::error::ServerError;
 use crate::json::Json;
 use crate::limits::Limiter;
-use crate::notify::places::{Places, stored_level};
 use crate::public_only::{Names, PublicOnly};
 use crate::{App, push_line, random_bytes};
 
-/// The shortest time between two pushes to one device for one place: one it
-/// gave a wake token, or the account itself. By place, so that none
-/// can keep the others' from going.
+/// The shortest time between two pushes to one device for texts of which none
+/// is urgent, and for one tag.
 pub const PUSH_EVERY: Duration = Duration::from_secs(30);
-/// The pushes one device gets a minute from all its places, and at once.
+/// The urgent pushes one device gets a minute, and at once.
 const PUSHES_PER_MINUTE: f64 = 20.0;
 /// One push's whole request: connecting, the answer and its body.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
-/// Wake tokens one session keeps; past it the oldest go.
-const TOKENS_PER_SESSION: i64 = 2000;
+/// The tags one device adds and drops at once, and in an hour.
+const TAGS_AT_ONCE: f64 = 8192.0;
+const TAGS_PER_HOUR: f64 = 4096.0;
 /// The plaintext of every push, padded to this size.
 const PAYLOAD_LEN: usize = 64;
 /// How long a push service keeps an undelivered push: a day.
 const TTL_SECONDS: u32 = 86_400;
-/// A token's id, the part the device maps to a place.
-const TOKEN_ID_LEN: usize = 8;
-/// A whole token: its id, then 32 random bytes.
-pub const TOKEN_LEN: usize = TOKEN_ID_LEN + 32;
 /// How long a VAPID signature is valid (RFC 8292 allows up to 24 hours).
 const VAPID_FOR: u64 = 12 * 3600;
-
-/// How long a wake row lives unrenewed.
-pub const WAKE_ROWS_KEPT_DAYS: i32 = 30;
-/// Devices woken by one query.
-const WOKEN_AT_ONCE: usize = 1000;
-/// `SetWake` levels as stored. A row is at NONE only while some channel has
-/// another level.
-pub(crate) const LEVEL_NONE: i16 = 0;
-pub(crate) const LEVEL_MENTIONS: i16 = 1;
-pub(crate) const LEVEL_ALL: i16 = 2;
-
-/// A wake's token, level and places.
-type WakeRow = (Vec<u8>, i16, Vec<u8>);
-/// The same after the device it is of.
-type DeviceRow = (Vec<u8>, Vec<u8>, i16, Vec<u8>);
 
 /// Why a device is woken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,12 +72,14 @@ pub enum Kind {
     Account,
     /// A new sign-in to the account.
     SignIn,
+    /// The device's tags end soon, unless it is opened.
+    Ending,
 }
 
 impl Kind {
-    /// Mentions and direct messages go through a wait set by an "all" wake.
-    fn urgent(self) -> bool {
-        !matches!(self, Kind::All)
+    /// Goes through the wait that other texts share.
+    pub(crate) fn urgent(self) -> bool {
+        !matches!(self, Kind::All | Kind::Ending)
     }
 
     /// About the account's safety: these go whatever else holds pushes back.
@@ -110,12 +87,13 @@ impl Kind {
         matches!(self, Kind::Account | Kind::SignIn)
     }
 
-    pub(crate) const EVERY: [Kind; 5] = [
+    pub(crate) const EVERY: [Kind; 6] = [
         Kind::Message,
         Kind::Mention,
         Kind::All,
         Kind::Account,
         Kind::SignIn,
+        Kind::Ending,
     ];
 
     /// The kind `name` names.
@@ -130,52 +108,38 @@ impl Kind {
             Kind::All => "all",
             Kind::Account => "account",
             Kind::SignIn => "sign-in",
+            Kind::Ending => "ending",
         }
     }
 }
 
-/// What a message is to a device that may be woken for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Why {
-    /// A conversation's.
-    Direct,
-    /// It mentions the device's member.
-    Mention,
-    /// A reply in a thread the device follows.
-    Followed,
-    /// Neither: only who asked for every message is woken.
-    Other,
-}
-
-impl Why {
-    /// The wake it makes for a device that asked for `level`.
-    fn kind(self, level: i16) -> Option<Kind> {
-        match self {
-            _ if level == LEVEL_NONE => None,
-            // Not a mention, which the push would call it.
-            Why::Direct | Why::Followed => Some(Kind::Message),
-            Why::Mention => Some(Kind::Mention),
-            Why::Other => (level == LEVEL_ALL).then_some(Kind::All),
-        }
-    }
+/// Where a device's pushes go: its endpoint, browser key and auth secret.
+#[derive(Clone, sqlx::FromRow)]
+pub struct Address {
+    pub endpoint: String,
+    pub p256dh: Vec<u8>,
+    pub auth: Vec<u8>,
 }
 
 /// One push to send.
-struct Job {
-    /// The account session (its token's hash) whose subscription is pushed.
-    session: Vec<u8>,
-    kind: Kind,
-    /// The id of the place's token; none for the account itself.
-    token_id: Option<Vec<u8>>,
+pub struct Due {
+    pub account: String,
+    /// The account session (its token's hash) that is pushed.
+    pub session: Vec<u8>,
+    pub to: Address,
+    pub kind: Kind,
+    /// The tag it was found by; none for the account itself.
+    pub tag: Option<Tag>,
 }
 
-/// A stored subscription: its endpoint, browser key and auth secret.
-/// Then whether its account has pushes held back now.
-type StoredSubscription = (String, Vec<u8>, Vec<u8>, bool);
-
-/// A session, by its token's hash, and a place it is pushed for: a wake
-/// token's id, or empty for the account itself.
-type SessionPlace = (Vec<u8>, Vec<u8>);
+/// What a session's pushes wait for each other by.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Turn {
+    /// Texts of which none is urgent, of all places together.
+    Texts,
+    /// What is urgent, by the tag, or of the account itself.
+    Of(Option<Tag>),
+}
 
 /// The push sender.
 pub struct Push {
@@ -190,39 +154,15 @@ pub struct Push {
     any_endpoint: bool,
     /// The look-ups of push services' names as devices give them.
     names: Names,
-    /// When each session was last pushed for each place, and whether that
-    /// push was urgent.
-    recent: Mutex<HashMap<SessionPlace, (Instant, bool)>>,
-    /// Each session's pushes, `PUSHES_PER_MINUTE`.
+    /// When each session was last pushed in each turn.
+    recent: Mutex<HashMap<(Vec<u8>, Turn), Instant>>,
+    /// Each session's urgent pushes, `PUSHES_PER_MINUTE`.
     by_session: Limiter<Vec<u8>>,
+    /// The tags each device adds and drops.
+    pub(crate) rows: Limiter<Vec<u8>>,
     /// Pushes waiting, each with its account.
-    queue: mpsc::Sender<(String, Job)>,
-    jobs: Mutex<Option<mpsc::Receiver<(String, Job)>>>,
-    /// When each device was last woken from each space here, and whether
-    /// that wake was urgent.
-    woken: Mutex<HashMap<(u64, PublicKey), (Instant, bool)>>,
-}
-
-/// Whether a wake of `kind` for `key` goes now: none went within 30
-/// seconds, or the last was not urgent and this one is. Records it if so.
-fn fresh<K: Eq + std::hash::Hash + Clone>(
-    recent: &Mutex<HashMap<K, (Instant, bool)>>,
-    key: &K,
-    kind: Kind,
-) -> bool {
-    let now = Instant::now();
-    let mut recent = recent.lock().expect("recent lock");
-    if recent.len() > 100_000 {
-        recent.retain(|_, (at, _)| now.duration_since(*at) < PUSH_EVERY);
-    }
-    if let Some((at, urgent)) = recent.get(key)
-        && now.duration_since(*at) < PUSH_EVERY
-        && (*urgent || !kind.urgent())
-    {
-        return false;
-    }
-    recent.insert(key.clone(), (now, kind.urgent()));
-    true
+    queue: mpsc::Sender<(String, Due)>,
+    jobs: Mutex<Option<mpsc::Receiver<(String, Due)>>>,
 }
 
 impl Push {
@@ -264,49 +204,85 @@ impl Push {
             names: Names::answered_by(config.push_look_up),
             recent: Mutex::new(HashMap::new()),
             by_session: Limiter::new(PUSHES_PER_MINUTE / 60.0, PUSHES_PER_MINUTE),
+            rows: Limiter::new(TAGS_PER_HOUR / 3600.0, TAGS_AT_ONCE),
             queue,
             jobs: Mutex::new(Some(jobs)),
-            woken: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Queues a push to `account`'s `session`'s subscription, unless one for
-    /// the same place went within the last 30 seconds (an urgent one after a
-    /// non-urgent one still goes) or the session had its pushes for now.
-    /// Never waits.
-    fn wake(&self, account: &str, session: Vec<u8>, kind: Kind, token_id: Option<Vec<u8>>) {
-        // One about the account always goes: a message sent just before
-        // must not be able to hold it back.
-        if !kind.of_safety() {
-            // Charged first, so that one it refuses isn't kept as sent.
-            let Ok(charge) = self.by_session.charge(&session, Instant::now()) else {
-                return;
-            };
-            let place = token_id.clone().unwrap_or_default();
-            if !fresh(&self.recent, &(session.clone(), place), kind) {
-                return;
-            }
-            charge.keep();
+    /// Whether a push of `kind` to `session` goes now, which then counts as
+    /// sent. If not, when the one went that it has to wait for, where it is
+    /// that and not that the session had its urgent ones for now.
+    fn may_go(&self, session: &[u8], kind: Kind, tag: Option<Tag>) -> Result<(), Option<Instant>> {
+        // One about the account always goes: a message sent just before must
+        // not be able to hold it back. And one that is sent once has no turn.
+        if kind.of_safety() || kind == Kind::Ending {
+            return Ok(());
         }
-        let job = Job {
-            session,
-            kind,
-            token_id,
+        let now = Instant::now();
+        let key = |turn| (session.to_vec(), turn);
+        let turn = match kind.urgent() {
+            true => Turn::Of(tag),
+            false => Turn::Texts,
         };
-        if let Err(e) = self.queue.try_send((account.to_owned(), job)) {
+        let mut recent = self.recent.lock().expect("recent lock");
+        let last = recent.get(&key(turn.clone())).copied();
+        if let Some(last) = last.filter(|last| now.duration_since(*last) < PUSH_EVERY) {
+            return Err(Some(last));
+        }
+        if kind.urgent() && self.by_session.take(&session.to_vec(), now).is_err() {
+            return Err(None);
+        }
+        if recent.len() > 100_000 {
+            recent.retain(|_, at| now.duration_since(*at) < PUSH_EVERY);
+        }
+        recent.insert(key(turn), now);
+        // Who was just told of something urgent needs no second push for what
+        // is not.
+        recent.insert(key(Turn::Texts), now);
+        Ok(())
+    }
+
+    /// Sends the pushes of `all` whose turn it is, without waiting for a push
+    /// service: to phones with a line here in one statement, the others from
+    /// the queue. When the one went that another had to wait for, if one had.
+    pub async fn go(&self, app: &App, all: Vec<Due>) -> Option<Instant> {
+        let mut waited_for = None;
+        let mut lines = Vec::new();
+        for due in all {
+            if let Err(last) = self.may_go(&due.session, due.kind, due.tag) {
+                waited_for = waited_for.max(last);
+                continue;
+            }
+            match push_line::of_stored(&due.to.endpoint) {
+                Some(line) => lines.push((line, due)),
+                None => self.queue(due),
+            }
+        }
+        if !lines.is_empty()
+            && let Err(e) = push_line::keep(app, &lines).await
+        {
+            tracing::warn!(error = %e, "keeping pushes for phones' lines failed; pushes dropped");
+        }
+        waited_for
+    }
+
+    fn queue(&self, due: Due) {
+        if let Err(e) = self.queue.try_send((due.account.clone(), due)) {
             tracing::warn!(error = %e, "push queue full; push dropped (the device catches up when opened)");
         }
     }
 
     /// Wakes every device of the account `name` that has a subscription.
-    pub async fn wake_account(&self, pool: &PgPool, name: &str, kind: Kind) {
-        self.wake_account_but(pool, name, kind, &[]).await;
+    pub async fn wake_account(&self, app: &App, name: &str, kind: Kind) {
+        self.wake_account_but(app, name, kind, &[]).await;
     }
 
     /// As `wake_account`, leaving out the device `but`.
-    pub async fn wake_account_but(&self, pool: &PgPool, name: &str, kind: Kind, but: &[u8]) {
-        let sessions: Result<Vec<Vec<u8>>, _> = sqlx::query_scalar(
-            "SELECT p.session FROM push_subscriptions p
+    pub async fn wake_account_but(&self, app: &App, name: &str, kind: Kind, but: &[u8]) {
+        type Row = (Vec<u8>, String, Vec<u8>, Vec<u8>);
+        let rows: Result<Vec<Row>, _> = sqlx::query_as(
+            "SELECT p.session, p.endpoint, p.p256dh, p.auth FROM push_subscriptions p
              JOIN account_sessions s ON s.token_hash = p.session
              JOIN home_accounts a ON a.name = s.name
              WHERE s.name = $1 AND s.expires_at > now() AND s.device_key <> $2
@@ -315,22 +291,35 @@ impl Push {
         .bind(name)
         .bind(but)
         .bind(kind.of_safety())
-        .fetch_all(pool)
+        .fetch_all(&app.pool)
         .await;
-        match sessions {
-            Ok(sessions) => {
-                for session in sessions {
-                    self.wake(name, session, kind, None);
-                }
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading subscriptions to wake failed");
+                return;
             }
-            Err(e) => tracing::warn!(error = %e, "reading subscriptions to wake failed"),
-        }
+        };
+        let all = rows
+            .into_iter()
+            .map(|(session, endpoint, p256dh, auth)| Due {
+                account: name.to_owned(),
+                session,
+                to: Address {
+                    endpoint,
+                    p256dh,
+                    auth,
+                },
+                kind,
+                tag: None,
+            });
+        self.go(app, all.collect()).await;
     }
 
-    /// The push's plaintext: the token's id and the kind, as JSON padded
-    /// with spaces to 64 bytes.
-    fn payload(kind: Kind, token_id: Option<&[u8]>) -> Vec<u8> {
-        let id = token_id.map(|t| B64.encode(t)).unwrap_or_default();
+    /// The push's plaintext: the tag and the kind, as JSON padded with spaces
+    /// to 64 bytes.
+    fn payload(kind: Kind, tag: Option<&[u8]>) -> Vec<u8> {
+        let id = tag.map(|t| B64.encode(t)).unwrap_or_default();
         let mut text = format!(r#"{{"t":"{id}","k":"{}"}}"#, kind.name()).into_bytes();
         debug_assert!(text.len() <= PAYLOAD_LEN);
         text.resize(PAYLOAD_LEN, b' ');
@@ -357,48 +346,25 @@ impl Push {
 
     /// Sends one queued push, deleting the subscription when its push
     /// service says it is gone.
-    async fn send(&self, app: &App, job: Job) {
-        let pool = &app.pool;
-        let row: Result<Option<StoredSubscription>, _> = sqlx::query_as(
-            "SELECT p.endpoint, p.p256dh, p.auth, coalesce(a.quiet_until > now(), false)
-             FROM push_subscriptions p
-             JOIN account_sessions s ON s.token_hash = p.session
-             JOIN home_accounts a ON a.name = s.name
-             WHERE p.session = $1 AND s.expires_at > now()",
-        )
-        .bind(&job.session)
-        .fetch_optional(pool)
-        .await;
-        let (endpoint, p256dh, auth) = match row {
-            // Asked for before the quiet time began: it isn't sent, nor
-            // counts as sent, so the first one after it goes.
-            Ok(Some((.., true))) if !job.kind.of_safety() => {
-                let place = (job.session, job.token_id.unwrap_or_default());
-                self.recent.lock().expect("recent lock").remove(&place);
-                return;
-            }
-            Ok(Some((endpoint, p256dh, auth, _))) => (endpoint, p256dh, auth),
-            Ok(None) => return,
-            Err(e) => {
-                tracing::warn!(error = %e, "reading a subscription to push failed; push dropped");
-                return;
-            }
-        };
-        if let Some(line) = push_line::of_stored(&endpoint) {
-            let place = job.token_id.unwrap_or_default();
-            if let Err(e) = push_line::keep(app, &job.session, &line, job.kind, &place).await {
-                tracing::warn!(error = %e, "keeping a push for a phone's line failed; push dropped");
-            }
-            return;
-        }
+    async fn send(&self, app: &App, due: Due) {
+        let Address {
+            endpoint,
+            p256dh,
+            auth,
+        } = due.to;
         let Ok(url) = reqwest::Url::parse(&endpoint) else {
             tracing::warn!("a stored push endpoint doesn't parse; push dropped");
             return;
         };
-        let Some(body) = sealed(&p256dh, &auth, job.kind, job.token_id.as_deref()) else {
+        let Some(body) = sealed(
+            &p256dh,
+            &auth,
+            due.kind,
+            due.tag.as_ref().map(Tag::as_slice),
+        ) else {
             return;
         };
-        let urgency = if job.kind.urgent() { "high" } else { "normal" };
+        let urgency = if due.kind.urgent() { "high" } else { "normal" };
         let answer = self
             .client
             .post(url.clone())
@@ -429,9 +395,9 @@ impl Push {
         if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
             if let Err(e) =
                 sqlx::query("DELETE FROM push_subscriptions WHERE session = $1 AND endpoint = $2")
-                    .bind(&job.session)
+                    .bind(&due.session)
                     .bind(&endpoint)
-                    .execute(pool)
+                    .execute(&app.pool)
                     .await
             {
                 tracing::warn!(error = %e, "deleting a gone push subscription failed");
@@ -442,20 +408,20 @@ impl Push {
     }
 }
 
-/// A push of `kind` for the place `token_id` names, encrypted to a
+/// A push of `kind` for the place `tag` is of, encrypted to a
 /// subscription's keys; None, logged, where that can't be.
 pub(crate) fn sealed(
     p256dh: &[u8],
     auth: &[u8],
     kind: Kind,
-    token_id: Option<&[u8]>,
+    tag: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
     let (Ok(ua_public), Ok(auth)) = (<[u8; 65]>::try_from(p256dh), <[u8; 16]>::try_from(auth))
     else {
         tracing::warn!("stored push keys are the wrong size; push dropped");
         return None;
     };
-    let plaintext = Push::payload(kind, token_id);
+    let plaintext = Push::payload(kind, tag);
     loop {
         let Ok(ephemeral) = p256::SecretKey::from_slice(&random_bytes::<32>()) else {
             continue;
@@ -494,14 +460,14 @@ pub async fn run(app: Arc<App>) {
     let Some(jobs) = app.push.jobs.lock().expect("jobs lock").take() else {
         return;
     };
-    crate::turns::run(jobs, "pushes", |_, job| {
+    crate::turns::run(jobs, "pushes", |_, due| {
         let app = app.clone();
-        async move { app.push.send(&app, job).await }
+        async move { app.push.send(&app, due).await }
     })
     .await;
 }
 
-// -- HTTP: the device's subscription and tokens --------------------------------
+// -- HTTP: the device's subscription ---------------------------------------
 
 /// The session a request's bearer token names, once it is signed in.
 async fn session_of(app: &App, headers: &HeaderMap) -> Result<Vec<u8>, Failure> {
@@ -660,7 +626,7 @@ fn look_again(app: &App, endpoint: Option<String>) {
     }
 }
 
-/// `DELETE /v1/push/subscription`: removes it, if any.
+/// `DELETE /v1/push/subscription`: removes it, if any, and the device's tags.
 pub async fn unsubscribe(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -671,327 +637,14 @@ pub async fn unsubscribe(
         .bind(&session)
         .execute(&app.pool)
         .await?;
+    sqlx::query(
+        "DELETE FROM wake_tags WHERE session = (SELECT id FROM account_sessions WHERE token_hash = $1)",
+    )
+    .bind(&session)
+    .execute(&app.pool)
+    .await?;
     look_again(&app, before);
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Token {
-    /// The token's id, as pushes name it.
-    pub id: String,
-    /// The whole token, to name in one place.
-    pub token: String,
-}
-
-/// `POST /v1/push/tokens`: a new wake token for the session's device.
-pub async fn token(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-) -> Result<Json<Token>, Failure> {
-    let session = session_of(&app, &headers).await?;
-    let token: [u8; TOKEN_LEN] = random_bytes();
-    let id = &token[..TOKEN_ID_LEN];
-    let mut tx = app.pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO push_tokens (id, hash, session, created_at) VALUES ($1, $2, $3, now())",
-    )
-    .bind(id)
-    .bind(Sha256::digest(token).as_slice())
-    .bind(&session)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "DELETE FROM push_tokens WHERE id IN (
-             SELECT id FROM push_tokens WHERE session = $1
-             ORDER BY created_at DESC, id OFFSET $2)",
-    )
-    .bind(&session)
-    .bind(TOKENS_PER_SESSION)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Json(Token {
-        id: B64.encode(id),
-        token: B64.encode(token),
-    }))
-}
-
-// -- Gateway: devices' wakes -----------------------------------------------------
-
-/// The places of tokens that weren't woken.
-#[derive(Debug, Default)]
-pub struct Unwoken {
-    /// This server doesn't know them (never made, or their session ended).
-    pub gone: Vec<usize>,
-    /// Their account is quiet.
-    pub held: Vec<usize>,
-}
-
-/// Wakes each token's device.
-pub async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Unwoken, ServerError> {
-    let ids: Vec<Vec<u8>> = tokens
-        .iter()
-        .map(|(t, _)| t[..TOKEN_ID_LEN].to_vec())
-        .collect();
-    type Row = (Vec<u8>, Vec<u8>, Vec<u8>, String, bool);
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT t.id, t.hash, t.session, s.name, coalesce(a.quiet_until > now(), false)
-         FROM push_tokens t
-         JOIN account_sessions s ON s.token_hash = t.session
-         JOIN home_accounts a ON a.name = s.name
-         WHERE t.id = ANY($1) AND s.expires_at > now()",
-    )
-    .bind(&ids)
-    .fetch_all(&app.pool)
-    .await?;
-    let known: HashMap<Vec<u8>, Row> = rows.into_iter().map(|row| (row.0.clone(), row)).collect();
-    let mut unwoken = Unwoken::default();
-    for (index, (token, kind)) in tokens.iter().enumerate() {
-        let id = &token[..TOKEN_ID_LEN];
-        match known.get(id) {
-            Some((_, hash, session, account, quiet))
-                if hash.as_slice() == Sha256::digest(token).as_slice() =>
-            {
-                if *quiet {
-                    unwoken.held.push(index);
-                } else {
-                    app.push
-                        .wake(account, session.clone(), *kind, Some(id.to_vec()));
-                }
-            }
-            _ => unwoken.gone.push(index),
-        }
-    }
-    Ok(unwoken)
-}
-
-/// Answers `SetWake`: keeps (or, with an empty token, or level NONE and no
-/// channel that notifies, drops) this device's wake in this space.
-pub async fn set_wake(
-    app: &App,
-    community: &CommunityService,
-    session: &Session,
-    w: &pb::SetWake,
-) -> Result<(), Refusal> {
-    let level = stored_level(w.level)?;
-    let places = Places::parse(w)?;
-    let keep = !w.token.is_empty() && (level != LEVEL_NONE || places.any_loud());
-    if keep && w.token.len() != TOKEN_LEN {
-        return Err(ApiError::malformed().into());
-    }
-    if !community
-        .is_member_device_of(&session.identity, &session.device)
-        .await
-    {
-        return Err(ApiError::not_permitted().into());
-    }
-    let space = community.space() as i64;
-    let device = session.device.as_bytes().as_slice();
-    match keep {
-        true => {
-            sqlx::query(
-                "INSERT INTO push_wakes (space, device, token, level, places, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, now())
-                 ON CONFLICT (space, device) DO UPDATE
-                 SET token = $3, level = $4, places = $5, updated_at = now()",
-            )
-            .bind(space)
-            .bind(device)
-            .bind(&w.token)
-            .bind(level)
-            .bind(Places::kept(w))
-            .execute(&app.pool)
-            .await
-            .map_err(ServerError::from)?;
-        }
-        false => {
-            sqlx::query("DELETE FROM push_wakes WHERE space = $1 AND device = $2")
-                .bind(space)
-                .bind(device)
-                .execute(&app.pool)
-                .await
-                .map_err(ServerError::from)?;
-        }
-    }
-    Ok(())
-}
-
-/// After a message `sender` sent in `community` was stored (`None` when
-/// sent sealed): queues a wake for each reader device with a wake here
-/// that isn't the sender's own nor connected to this process, as design
-/// 0011 says. Never fails:
-/// a wake is a hint, so a failure is logged.
-pub async fn after_message(
-    app: &Arc<App>,
-    community: &CommunityService,
-    sender: Mentioner<'_>,
-    m: &pb::SendMessage,
-    now: u64,
-) {
-    if m.control || m.quiet || !m.deletes.is_empty() {
-        return;
-    }
-    let space = community.space();
-    let rows: Vec<DeviceRow> = match sqlx::query_as(
-        "SELECT device, token, level, places FROM push_wakes WHERE space = $1",
-    )
-    .bind(space as i64)
-    .fetch_all(&app.pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(error = %e, space, "reading devices to wake failed; no wakes for this message");
-            return;
-        }
-    };
-    if rows.is_empty() {
-        return;
-    }
-    let Some(readers) = community.readers(m.channel) else {
-        return;
-    };
-    let (mut woken, mut places) = (Vec::new(), Vec::new());
-    let hints = m.wake.clone().unwrap_or_default();
-    let mentioned = community.mentioned(sender, m.channel, &hints, now).await;
-    for (device, token, level, chosen) in rows {
-        let Ok(device) = PublicKey::from_bytes(&device) else {
-            continue;
-        };
-        let Some(identity) = readers.devices.get(&device) else {
-            continue;
-        };
-        if matches!(sender, Mentioner::Known(sender) if sender == identity) {
-            continue;
-        }
-        let why = match &mentioned {
-            None => Why::Direct,
-            Some(Mentioned::Everyone) => Why::Mention,
-            Some(Mentioned::These(named)) if named.contains(identity) => Why::Mention,
-            Some(_) => Why::Other,
-        };
-        let chosen = Places::of_row(&chosen);
-        let heard = chosen.why(m.channel, m.thread, why);
-        let Some(kind) = heard.and_then(|why| why.kind(chosen.level(m.channel, level))) else {
-            continue;
-        };
-        if app.events.is_connected(space, &device) {
-            app.missed.waits(space, &device, m.channel, m.thread, why);
-            continue;
-        }
-        if !fresh(&app.push.woken, &(space, device), kind) {
-            continue;
-        }
-        woken.push((token, kind));
-        places.push((space, device));
-    }
-    if !woken.is_empty() {
-        let app = app.clone();
-        tokio::spawn(async move {
-            for (batch, places) in woken
-                .chunks(WOKEN_AT_ONCE)
-                .zip(places.chunks(WOKEN_AT_ONCE))
-            {
-                wake_in(&app, batch, places).await;
-            }
-        });
-    }
-}
-
-/// Wakes `device`, which seemed connected, for the messages of `missed` it
-/// missed in `space`, having had everything until `since`: as it asks to be
-/// woken now, and only for channels it may still read. Until when to wait,
-/// where it was woken for something it has just before that.
-pub(crate) async fn wake_missed(
-    app: &App,
-    space: u64,
-    device: &PublicKey,
-    missed: &[(tokio::time::Instant, u64, u64, Why)],
-    since: Instant,
-) -> Option<Instant> {
-    let row: Result<Option<WakeRow>, _> = sqlx::query_as(
-        "SELECT token, level, places FROM push_wakes WHERE space = $1 AND device = $2",
-    )
-    .bind(space as i64)
-    .bind(device.as_bytes().as_slice())
-    .fetch_optional(&app.pool)
-    .await;
-    let (token, level, places) = match row {
-        Ok(row) => row?,
-        Err(e) => {
-            tracing::warn!(error = %e, space, "reading a device to wake late failed; no wake for it");
-            return None;
-        }
-    };
-    let conversation = match space {
-        0 => None,
-        _ => Some(app.spaces.get(space).await.ok()??),
-    };
-    let community: &CommunityService = conversation.as_deref().unwrap_or(&app.community);
-    let places = Places::of_row(&places);
-    let kinds = missed.iter().filter_map(|(_, channel, thread, why)| {
-        let readers = community.readers(*channel)?;
-        let why = places.why(*channel, *thread, *why)?;
-        let kind = why.kind(places.level(*channel, level))?;
-        readers.devices.contains_key(device).then_some(kind)
-    });
-    let kind = kinds.max_by_key(|kind| kind.urgent())?;
-    let key = (space, *device);
-    if !fresh(&app.push.woken, &key, kind) {
-        let woken = app.push.woken.lock().expect("recent lock");
-        // Woken since it vanished, it was told that there is something.
-        return woken
-            .get(&key)
-            .filter(|(at, _)| *at < since)
-            .map(|(at, _)| *at + PUSH_EVERY);
-    }
-    wake_in(app, &[(token, kind)], &[key]).await;
-    None
-}
-
-/// Wakes devices, each in its space of `places`, and forgets the rows of
-/// tokens nobody has. One held back doesn't count as woken, so the first
-/// message after the quiet time wakes it.
-async fn wake_in(app: &App, batch: &[(Vec<u8>, Kind)], places: &[(u64, PublicKey)]) {
-    match wake_tokens(app, batch).await {
-        Ok(unwoken) => {
-            {
-                let mut woken = app.push.woken.lock().expect("recent lock");
-                for index in unwoken.held {
-                    woken.remove(&places[index]);
-                }
-            }
-            forget_gone(app, batch, &unwoken.gone).await;
-        }
-        Err(e) => tracing::warn!(error = %e, "waking devices failed"),
-    }
-}
-
-/// Forgets the wakes at the places `gone` of `batch`.
-async fn forget_gone(app: &App, batch: &[(Vec<u8>, Kind)], gone: &[usize]) {
-    let gone: Vec<Vec<u8>> = gone
-        .iter()
-        .filter_map(|i| batch.get(*i).map(|(t, _)| t.clone()))
-        .collect();
-    if gone.is_empty() {
-        return;
-    }
-    if let Err(e) = sqlx::query("DELETE FROM push_wakes WHERE token = ANY($1)")
-        .bind(&gone)
-        .execute(&app.pool)
-        .await
-    {
-        tracing::warn!(error = %e, "forgetting gone wake tokens failed");
-    }
-}
-
-/// Deletes wake rows unrenewed for 30 days.
-pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
-    sqlx::query("DELETE FROM push_wakes WHERE updated_at < now() - make_interval(days => $1)")
-        .bind(WAKE_ROWS_KEPT_DAYS)
-        .execute(pool)
-        .await?;
-    Ok(())
 }
 
 // -- Encryption (RFC 8291, aes128gcm of RFC 8188) -------------------------------
@@ -1091,7 +744,7 @@ mod tests {
     fn payload_is_always_64_bytes() {
         for kind in [Kind::Message, Kind::Mention, Kind::All] {
             assert_eq!(
-                Push::payload(kind, Some(&[0xff; TOKEN_ID_LEN])).len(),
+                Push::payload(kind, Some(&[0xff; moose_crypto::wake::TAG_LEN])).len(),
                 PAYLOAD_LEN
             );
             assert_eq!(Push::payload(kind, None).len(), PAYLOAD_LEN);
