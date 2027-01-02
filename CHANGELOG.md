@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.19.0] - 2027-01-02
+
 **If you run a server:** run `sudo moose update`, then update the apps.
 Libraries, the notification choices for a closed app, sending limits and
 signed sending need both.
@@ -3622,6 +3624,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.19.0]: https://github.com/commvnist/Moose/releases/tag/v0.19.0
 [0.18.0]: https://github.com/commvnist/Moose/releases/tag/v0.18.0
 [0.17.2]: https://github.com/commvnist/Moose/releases/tag/v0.17.2
 [0.17.1]: https://github.com/commvnist/Moose/releases/tag/v0.17.1

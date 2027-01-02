@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "moose-bot"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -2770,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "moose-client"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "moose-core",
  "moose-e2ee",
@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "moose-core"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "moose-crypto",
  "moose-e2ee",
@@ -2792,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "moose-crypto"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
@@ -2810,7 +2810,7 @@ dependencies = [
 
 [[package]]
 name = "moose-e2ee"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.2.17",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "moose-identity"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "argon2 0.5.3",
  "chacha20poly1305",
@@ -2853,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "moose-log"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "chacha20poly1305",
  "hkdf 0.12.4",
@@ -2870,7 +2870,7 @@ dependencies = [
 
 [[package]]
 name = "moose-mls-wire"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "getrandom 0.2.17",
  "moose-crypto",
@@ -2886,7 +2886,7 @@ dependencies = [
 
 [[package]]
 name = "moose-proto"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -2895,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "moose-server"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "axum",
@@ -2937,7 +2937,7 @@ dependencies = [
 
 [[package]]
 name = "moose-wasm"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
