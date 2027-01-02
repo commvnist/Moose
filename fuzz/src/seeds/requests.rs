@@ -10,7 +10,6 @@ use crate::people::{people, unsigned};
 use crate::requests::{
     BODY, HERE, KINDS, NONCE, PACKAGES, PASSWORD, PAYMENT, POSTED, SIGN_IN, VAULT,
 };
-use crate::server::NOW;
 
 /// A change that the server takes, of a piece as long as all are.
 fn vault_change() -> Vec<u8> {

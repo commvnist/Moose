@@ -1047,14 +1047,14 @@ test("a timer that waits is dropped once that isn't chosen any more, and a note 
   const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], strict: [{ choice: "vanishing", addedAt: 2 }] });
   const place = `${HOME}/20`;
   await app.worker.evaluate(
-    ([ann, home]) => {
+    ([ann]) => {
       const g = globalThis as any;
       const { joinConversation, saved } = g.inside;
       const from = saved().friends.find((f: any) => f.identity === ann);
       joinConversation(from, { space: "20", root: "AA", inviteCode: "AA", namesKey: null, title: "" }, "direct", 2000);
       g.fetch = () => Promise.reject(new TypeError("offline"));
     },
-    [key(1), HOME] as const,
+    [key(1)] as const,
   );
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await expect.poll(() => app.worker.evaluate((at) => !!(globalThis as any).inside.sessionOf(at), place)).toBe(true);

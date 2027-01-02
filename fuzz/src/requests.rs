@@ -12,7 +12,6 @@ use moose_server::{delivery, fuzzing};
 use crate::people;
 use crate::reach::reached;
 use crate::records::Records;
-use crate::server::NOW;
 
 /// An `Auth`, the challenge signed by its device.
 pub const SIGN_IN: u8 = 0;

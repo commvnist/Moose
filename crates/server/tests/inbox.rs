@@ -127,6 +127,11 @@ async fn an_item_stored_or_cleared_without_the_databases_answer_is_told() {
         unanswered.lose_next();
         here.asks(&alice, &bob, 1).await;
         told(&mut open, changed, &format!("the item: {lost:?}")).await;
+        // Another commit of the server's may be the one that was lost, so that
+        // the database is away only now.
+        while here.http.get_as("/v1/inbox", &bob.token).await.status != 200 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         let id = here.inbox(&bob).await.remove(0).0;
         unanswered.lose_next();
         let path = format!("/v1/inbox/{id}");
