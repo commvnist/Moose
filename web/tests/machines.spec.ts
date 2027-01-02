@@ -226,7 +226,7 @@ test("the owner of a server has one line on its machine, puts it away, and hears
   await show(page, { warning: "Your server gave this device an older copy." });
   await expect(line).toHaveCount(0);
   if (!process.env.E2E_SHOTS) return;
-  for (const [i, h] of [{ stale: true, backup: all.backup }, { diskUsed: 91 }, { undone: all.undone }, { updateFailed: all.updateFailed }, { copyFailed: all.copyFailed }, { newer: "0.11.1" }, { updateStuck: all.updateStuck }, { goesOnAt: [{ domain: "old.example", space: "1", name: "Quilts" }] }].entries()) {
+  for (const [i, h] of [{ stale: true, backup: all.backup }, { diskUsed: 91 }, { undone: all.undone }, { updateFailed: all.updateFailed }, { copyFailed: all.copyFailed }, { newer: "0.11.1" }, { updateStuck: all.updateStuck }].entries()) {
     await open(page, screen({ ...well, ...h }));
     await expect(line).toBeVisible();
     await look(page, `${112 + i}-server-${Object.keys(h)[0]}`);

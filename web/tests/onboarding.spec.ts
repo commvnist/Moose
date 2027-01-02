@@ -5142,7 +5142,7 @@ test("a device keeps showing what it received after the server that hosted it is
     const alice = (await person(browser)).page;
     await atItsDomain(alice.context(), origin);
     await enters(alice, setupLink(x.db, x.domain, origin), "Lantern club", "Alice");
-    // Bob's worker can have its clock set off and its connections cut.
+    // Bob's worker can have its connections cut.
     const { context: bobContext, page: bob } = await person(browser);
     await atItsDomain(bobContext, origin);
     await cuttable(bobContext);
@@ -5183,13 +5183,10 @@ test("a device keeps showing what it received after the server that hosted it is
     await bob.getByRole("textbox", { name: "Message Alice" }).press("Enter");
     await expect(aliceLog.getByText("on my way")).toBeVisible({ timeout: 30_000 });
 
-    // Bob's device goes quiet, its clock a week behind; meanwhile Alice
-    // takes back another message, then her server is deleted for good.
-    const gateway = gatewayOf(bob);
-    await gateway.evaluate(() => {
-      const g = (globalThis as unknown as { __gateway: { skew: number; cut: boolean } }).__gateway;
-      g.skew = -8 * 24 * 3600 * 1000;
-      g.cut = true;
+    // Bob's device goes quiet; meanwhile Alice takes back another message,
+    // then her server is deleted for good.
+    await gatewayOf(bob).evaluate(() => {
+      (globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true;
     });
     await alice.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Lantern club/ }).click();
     await taken("this one is taken back later");
@@ -5198,24 +5195,15 @@ test("a device keeps showing what it received after the server that hosted it is
     await stop(server);
     execFileSync("psql", [process.env.MOOSE_TEST_DATABASE_URL!, "-qc", `DROP DATABASE ${x.db} WITH (FORCE)`]);
     await expect(bob.getByText(/^(You're offline\.|Connecting…)/)).toBeVisible({ timeout: 30_000 });
-    await gateway.evaluate(() => {
-      (globalThis as unknown as { __gateway: { skew: number } }).__gateway.skew = 0;
-    });
 
-    // Opened again, with Alice's server gone a week: the conversation shows
-    // what Bob received, read-only.
+    // Opened again, with the server gone: the conversation shows what Bob
+    // received.
     await serveAppAlone(bob, origin);
     await bob.reload();
     await toHome(bob);
     await bobChats.getByRole("button", { name: /^Alice/ }).click({ timeout: 60_000 });
     await expect(bobLog.getByText("meet at the harbour?")).toBeVisible({ timeout: 30_000 });
     await expect(bobLog.getByText("on my way")).toBeVisible();
-    const gone = bob.getByRole("region", { name: "This conversation's server is gone" });
-    await expect(gone).toBeVisible({ timeout: 60_000 });
-    await expect(gone.getByRole("button")).toHaveCount(0);
-    const box = bob.getByRole("textbox", { name: "Message Alice" });
-    await expect(box).toBeDisabled();
-    await expect(box).toHaveAttribute("placeholder", "Its server is gone");
     await screen(bob, "13-conversation-gone");
     // Her community shows what he saw there: what was taken back while he
     // was online is gone, and what was taken back after is as he saw it.

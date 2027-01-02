@@ -50,7 +50,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 const INSIDE = `
 import * as stores from "./shared/store";
 import { readProfile } from "./worker/profiles";
-globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, readyForAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, signInWith, sealedLists, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
+globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, finishAccount, readyForAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, signInWith, sealedLists, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
@@ -1278,7 +1278,6 @@ test("a pinned message that is over isn't shown among the pins", async ({ contex
   const times = { addedAt: 1, sealedRecovery: "" };
   await device(context, true, {
     list: [{ server: HOME, root: "root", ...times }],
-    members: [{ root: "root", seed: "", recovery: "", ...times }],
   });
   const one = await tab(context);
   await expect.poll(() => connections(one, HOME)).toBe(1);
@@ -4249,7 +4248,7 @@ test("an account that owns its server's community is told how the machine does, 
     );
   const asked = () => app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).session.hostAsked, HOME);
   const shown = () => app.worker.evaluate(() => (globalThis as any).inside.homeScreen()?.hostState ?? null);
-  const state = { now: 9, written: 8, backup: 7, stale: false, backupFailed: { at: 6, reason: "disk-full" }, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: true, updateFailed: null, updateStuck: 0, undone: 0, goesOnAt: [], gap: null, diskUsed: 40, libraryUsed: 0, libraryMost: 0,
+  const state = { now: 9, written: 8, backup: 7, stale: false, backupFailed: { at: 6, reason: "disk-full" }, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: true, updateFailed: null, updateStuck: 0, undone: 0, gap: null, diskUsed: 40, libraryUsed: 0, libraryMost: 0,
     ...{ copied: 0, away: false, nightly: true, encrypted: false, backupAt: "03:30", backupWeeks: 4, calls: "ok", held: false, notice: false, blindSince: 0 },
     ...{ offer: "0.11.1", offerDue: 5, updateDays: 3, callNights: 0, hears: true, backupAsked: false, updateAsked: false, askedNothing: 0, certificateEnds: 0 } };
   await as(false);
@@ -4859,7 +4858,6 @@ test("what a community says is kept, shown at the next start, and goes when it i
   const times = { addedAt: 1, sealedRecovery: "" };
   await device(context, true, {
     list: [{ server: HOME, root: "root", ...times }],
-    members: [{ root: "root", seed: "", recovery: "", ...times }],
   });
   const seen = (tab: Tab) =>
     tab.worker.evaluate((home) => ((globalThis as any).inside.conns.get(home).screen.messages[1] ?? []).map((m: any) => m.text), HOME);
@@ -4888,7 +4886,6 @@ test("what a community says is kept, and its threads, pins, commands and reports
   const times = { addedAt: 1, sealedRecovery: "" };
   await device(context, true, {
     list: [{ server: HOME, root: "root", ...times }],
-    members: [{ root: "root", seed: "", recovery: "", ...times }],
   });
   const seen = (tab: Tab) =>
     tab.worker.evaluate((home) => ((globalThis as any).inside.conns.get(home).screen.messages[1] ?? []).map((m: any) => m.text), HOME);
@@ -7607,26 +7604,6 @@ test("a new conversation given the number of one there is leaves that one as it 
     );
   expect(await start("7")).toEqual({ said: expect.stringContaining("the place of one you have already"), kept: true, intent: false, invites: 0, dm: null });
   expect(await start("50")).toMatchObject({ said: `${HOME}/50`, intent: true, dm: `${HOME}/50` });
-});
-
-test("a network's list that isn't one, or names what is no server, is passed over", async ({ context }) => {
-  await device(context);
-  const app = await tab(context);
-  const lists = await app.worker.evaluate(async () => {
-    const { inside } = globalThis as any;
-    const lists = [];
-    for (const [i, servers] of [5, null, ["b.example", 7, { a: 1 }, "no server/", "c.example"]].entries()) {
-      globalThis.fetch = () => Promise.resolve(Response.json({ servers }));
-      const host = `n${i}.example`;
-      inside.networkOf(host);
-      // Until it is read there is none either.
-      if (i < 2) await new Promise((r) => setTimeout(r, 100));
-      else await (globalThis as any).until(() => inside.networkOf(host).length > 0);
-      lists.push(inside.networkOf(host));
-    }
-    return lists;
-  });
-  expect(lists).toEqual([[], [], ["b.example", "c.example"]]);
 });
 
 test("a profile key is kept only from whom the address's home names", async ({ context }) => {

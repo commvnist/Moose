@@ -7609,13 +7609,11 @@ async fn a_text_is_shown_only_from_someone_who_was_a_member_then() {
 }
 
 /// Bob names `change`, which the server refuses, in the group: the owner
-/// goes on sending. An `older` server answers for good where this one says
-/// to wait.
-async fn passed_on_in_a_group(older: bool, change: impl Fn(&Community, u64) -> Change) {
+/// goes on sending.
+async fn passed_on_in_a_group(change: impl Fn(&Community, u64) -> Change) {
     let bob = Person::new();
     let (server, owner, mut owner_peer, _, mut bob_peer, space, chat) =
         group_conversation_with(&bob).await;
-    owner_peer.double.refuse_relays = older;
     let (mut admin, _) = Client::login(&server, &owner).await;
     admin.open_space(space).await.unwrap();
     let everyone = moose_core::community::EVERYONE;
@@ -7675,24 +7673,50 @@ async fn a_group_member_passing_on_a_setting_the_server_refuses_stops_no_one() {
             ..Default::default()
         })
     };
-    passed_on_in_a_group(false, setting).await;
+    passed_on_in_a_group(setting).await;
 }
 
-/// A conversation stays on its server, whoever names a move of it.
+/// A conversation stays on its server: a move of it that a member signed, and
+/// that a server hands on all the same, is passed over by every app.
 #[tokio::test]
-async fn a_group_member_passing_on_a_move_stops_no_one() {
-    let stay = |c: &Community, space| {
-        Change::HubMove(pb::HubMove {
-            space,
-            to_domain: DOMAIN.into(),
-            reason: pb::MoveReason::Manual as i32,
-            base_sequence: c.head_sequence,
-            reachability: vec![],
-        })
+async fn a_move_signed_by_a_group_member_stops_no_one() {
+    let bob = Person::new();
+    let (_server, _, mut owner_peer, _, mut bob_peer, space, chat) =
+        group_conversation_with(&bob).await;
+    let c = bob_peer.in_space(space).community().unwrap().clone();
+    let away = Change::HubMove(pb::HubMove {
+        space,
+        to_domain: "b.example".into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence: c.head_sequence,
+        reachability: vec![],
+    });
+    let entry = sign_entry(
+        &bob.identity,
+        c.head_sequence + 1,
+        Some(c.head_hash),
+        now_ms() / 1000,
+        away,
+    );
+    let event = pb::event::Event::EntryAppended(entry);
+    let frame = pb::ServerFrame {
+        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        space,
     };
-    for older in [false, true] {
-        passed_on_in_a_group(older, stay).await;
+    for peer in [&mut owner_peer, &mut bob_peer] {
+        let now = peer.clock();
+        let engine = peer.in_space(space);
+        engine.receive(&frame.encode_to_vec(), now).unwrap();
+        assert_eq!(engine.community().unwrap().head_hash, c.head_hash);
     }
+    let now = bob_peer.clock();
+    bob_peer.in_space(space).send_text(chat, "hello", now);
+    alongside(&mut bob_peer, owner_peer.text_in(space, chat, "hello")).await;
+    let now = owner_peer.clock();
+    owner_peer
+        .in_space(space)
+        .send_text(chat, "still here", now);
+    alongside(&mut owner_peer, bob_peer.text_in(space, chat, "still here")).await;
 }
 
 // -- Calls ----------------------------------------------------------------------
