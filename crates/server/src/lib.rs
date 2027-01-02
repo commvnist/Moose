@@ -34,7 +34,9 @@ pub mod operations;
 pub(crate) use operations::allowances;
 #[doc(hidden)]
 pub use operations::allowances::mark as counted_as;
-pub use operations::{asks, budget, card, config, health, host, limits, moved, trouble, upkeep};
+pub use operations::{
+    asks, budget, card, config, health, host, limits, marks, moved, trouble, upkeep,
+};
 pub mod presence;
 pub use presence::status;
 pub mod reports;
@@ -362,6 +364,7 @@ pub async fn start(config: Config) -> Result<Started, ServerError> {
 
 pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, ServerError> {
     db::keep_domain(&pool, &config.domain).await?;
+    config.marks_key.belongs(&pool).await?;
     db::after_restore(&pool).await?;
     let numbers_lost = db::numbers_lost(&pool).await?;
     let events = events::Events::new(EVENTS);

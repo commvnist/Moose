@@ -27,6 +27,8 @@ const PROTOCOL = [
     .concat(",bot command,invite code key,report seal,report body,report key,send-token,shared-pass,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id,allowances,set-place,drawn-tokens,set-secret,set-holder,set-places")
     // Giving frame keys in a call (crates/e2ee/src/call_keys.rs).
     .concat(",call-setup\\0,call-key")
+    // The server's marks for who did something (crates/server/src/operations/marks.rs).
+    .concat(",mark,marks key check")
     // The web app's device lock.
     .concat(",device-lock kek,device-lock auth,device-lock share,device-lock wrap,device-lock system-pin,device-lock finger,recovery-copy")
     .split(",")

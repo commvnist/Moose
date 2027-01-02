@@ -254,7 +254,8 @@ pub struct Target {
 
 /// Puts a backup in the place of what is here. Without a `target` the server
 /// stays the version it is. Needs a set that is current and its database, which
-/// may hold nothing yet; the settings stay those that are here.
+/// may hold nothing yet; the settings stay those that are here, but for the key
+/// that belongs to the backup's database.
 pub fn put_back<'m>(
     machine: &'m Machine,
     talk: &Talk,
@@ -281,11 +282,10 @@ pub fn put_back<'m>(
         Ok(made) => made,
         Err(fault) => return Err(undo(machine, store, stopped, fault)),
     };
-    let old_volume = plan
-        .env
-        .as_ref()
-        .filter(|(was, is)| was != is)
-        .map(|(was, _)| settings::volume(&settings_in(was)).to_string());
+    let old_volume = plan.env.as_ref().and_then(|(was, is)| {
+        let volume = |env: &str| settings::volume(&settings_in(env)).to_string();
+        Some(volume(was)).filter(|old| *old != volume(is))
+    });
     talk.say("Starting the server with the backup");
     let told = change::told(switch::change(machine, lock, store, &plan));
     clear(machine, store);
@@ -360,6 +360,8 @@ struct Basis {
     set: SetNumber,
     ran: Settings,
     env: Secret,
+    /// The same with the key that belongs to the backup's database.
+    env_for_it: Secret,
     made: Option<Moment>,
     target: Target,
 }
@@ -387,10 +389,16 @@ fn basis(machine: &Machine, state: &State, given: &Given, target: Option<Target>
             ),
         ));
     }
+    let theirs = settings_in(&given.env);
+    let env_for_it = match settings::get(&theirs, settings::MARKS_KEY) {
+        "" => env.clone(),
+        key => settings::with(&env, &[(settings::MARKS_KEY, Some(key))]),
+    };
     Ok(Basis {
         set,
         ran,
         env,
+        env_for_it,
         made,
         target,
     })
@@ -408,9 +416,12 @@ impl Basis {
             back_to: self.target.back_to,
         };
         let mut ran = self.ran.clone();
-        // This changes the volume on purpose.
-        let volume = settings::get(&settings_in(env), settings::DATABASE_VOLUME).to_string();
-        ran.insert(settings::DATABASE_VOLUME.into(), Secret::new(volume));
+        // This changes these on purpose.
+        let new_ones = settings_in(env);
+        for name in [settings::DATABASE_VOLUME, settings::MARKS_KEY] {
+            let value = settings::get(&new_ones, name).to_string();
+            ran.insert(name.into(), Secret::new(value));
+        }
         update::set_of(machine, talk, state, &new, &ran)
     }
 }
@@ -436,6 +447,7 @@ fn prepare(
         set,
         ran,
         env,
+        env_for_it,
         made,
         ..
     } = basis;
@@ -443,7 +455,7 @@ fn prepare(
     sets::ensure_images(machine, store.state(), *set)?;
     run::up_database(machine, &sets::project(machine, &machine.places.current())?)?;
     has_room(machine, given)?;
-    let to = basis.new_set(machine, talk, store.state(), env)?;
+    let to = basis.new_set(machine, talk, store.state(), env_for_it)?;
 
     talk.say("Loading the backup beside what the server has now, which goes on running");
     store.write(|s| s.restoring = Some(given.backup.name.clone()))?;
@@ -476,7 +488,7 @@ fn prepare(
             beside: BESIDE.into(),
             before: switch::copied().before,
         }),
-        env: Some((env.clone(), env.clone())),
+        env: Some((env.clone(), env_for_it.clone())),
         answered,
     };
     Ok((plan, kept))
@@ -548,7 +560,10 @@ fn put_aside(
     change::agree(machine, "Put the backup back all the same?")?;
     has_room_for(machine, given, 0)?;
     let volume = format!("{}_{}", settings::FIRST_VOLUME, machine.clock.now().stamp());
-    let env = settings::with(&basis.env, &[(settings::DATABASE_VOLUME, Some(&volume))]);
+    let env = settings::with(
+        &basis.env_for_it,
+        &[(settings::DATABASE_VOLUME, Some(&volume))],
+    );
     // Before anything could make it.
     store.write(|s| {
         s.restoring = Some(given.backup.name.clone());

@@ -27,6 +27,9 @@ export const PREFERENCES = {
   "network.http.http3.enable": false,
 };
 
+/// Every server of these tests is started with it: tests start some by themselves.
+process.env.MOOSE_MARKS_KEY ??= "ab".repeat(32);
+
 export default defineConfig({
   testDir: "tests",
   timeout: 300_000,

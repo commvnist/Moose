@@ -200,6 +200,7 @@ impl TestServer {
         let mut config = Config::from_lookup(|name| match name {
             "MOOSE_DOMAIN" => Some(DOMAIN.into()),
             "MOOSE_DATABASE_URL" => Some("unused".into()),
+            "MOOSE_MARKS_KEY" => Some("ab".repeat(32)),
             "MOOSE_LISTEN" => Some("127.0.0.1:0".into()),
             _ => None,
         })
@@ -255,6 +256,7 @@ impl TestServer {
         let mut config = Config::from_lookup(|name| match name {
             "MOOSE_DOMAIN" => Some(DOMAIN.into()),
             "MOOSE_DATABASE_URL" => Some("unused".into()),
+            "MOOSE_MARKS_KEY" => Some("ab".repeat(32)),
             _ => None,
         })
         .unwrap();

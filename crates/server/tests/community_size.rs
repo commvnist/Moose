@@ -198,6 +198,7 @@ impl Moosed {
             .env_clear()
             .env("MOOSE_DOMAIN", DOMAIN)
             .env("MOOSE_DATABASE_URL", database)
+            .env("MOOSE_MARKS_KEY", "ab".repeat(32))
             .env("MOOSE_LISTEN", addr.to_string())
             .env("MOOSE_BEHIND_PROXY", "true")
             .env("MOOSE_MEDIA_DIR", &media)

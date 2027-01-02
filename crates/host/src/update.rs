@@ -86,12 +86,12 @@ fn install<'m>(
     release: Option<&Release>,
 ) -> Told<Version> {
     let made = prepare(machine, talk, store, releases, release);
-    let (to, version, env) = change::prepared(machine, store, made)?;
+    let (to, version, was, is) = change::prepared(machine, store, made)?;
     let plan = Plan {
         what: What::Update,
         to,
         databases: Some(switch::copied()),
-        env: Some((env.clone(), env)),
+        env: Some((was, is)),
         answered: false,
     };
     if let Some(release) = release {
@@ -119,8 +119,9 @@ fn prepare(
     store: &mut Store,
     releases: &Releases,
     release: Option<&Release>,
-) -> Done<(SetNumber, Version, Secret)> {
-    let (ran, env) = change::ready(machine, store.state())?;
+) -> Done<(SetNumber, Version, Secret, Secret)> {
+    let (ran, was) = change::ready(machine, store.state())?;
+    let is = settings::with_marks_key(machine, &was)?;
     let (files, image, version, back_to) = match release {
         Some(release) => {
             let version = release.version();
@@ -146,8 +147,8 @@ fn prepare(
     switch::has_room(machine)?;
     let new = New {
         files: &files,
-        env: &env,
-        env_before: &env,
+        env: &is,
+        env_before: &was,
         image: &image,
         version,
         back_to,
@@ -155,7 +156,7 @@ fn prepare(
     let to = set_of(machine, talk, store.state(), &new, &ran)?;
     talk.say("Backing up first");
     backup::take(machine, store, Depth::Through)?;
-    Ok((to, version, env))
+    Ok((to, version, was, is))
 }
 
 /// A set of another version, which can work with the settings as they are.
