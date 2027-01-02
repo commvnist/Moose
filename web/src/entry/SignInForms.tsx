@@ -6,11 +6,10 @@ import { WorkerError } from "../client";
 import { client } from "../session";
 import { CopyButton, useCopy } from "../ui/Copy";
 import { useSeen } from "../ui/useSeen";
-import { Notice, orSay, quietly } from "../ui/Notice";
+import { Notice, quietly } from "../ui/Notice";
 import { AccountCodeField } from "../AccountCode";
 import { ForgotPassword, ListsMissing, SignInRecovery } from "../SignIn";
 import { useTypedName } from "../typedName";
-import { useMoveTries, isUnknown, signInAs, SAY_MOVED } from "./accountMoves";
 
 /// Signs this browser in to an account whose home is this server, by
 /// name and password. From an invite page, `inviteCode`
@@ -39,24 +38,6 @@ export function SignIn({
   const [error, setError] = useState<string | null>(null);
   /// What the server left out, where that stopped the sign-in.
   const [missing, setMissing] = useState<string | null>(null);
-  // Signed in already, somebody has their account.
-  const [tries, lookAtTries] = useMoveTries(own === undefined);
-  const unclear = !!tries?.length && (
-    <Notice
-      kind="warning"
-      still
-      action={
-        <button type="button" onClick={() => orSay(client.request({ op: "forgetMoveTries" }).then(() => lookAtTries()))}>
-          Don't show again
-        </button>
-      }
-    >
-      {isUnknown(tries)
-        ? "The server said that you already have an account here. To use it, "
-        : "The account you were moving here may have been made, though no answer came. To find out, "}
-      {signInAs(tries)} If the server can't be reached, try again later. {SAY_MOVED}
-    </Notice>
-  );
   const stopped = (e: unknown) => {
     if (!(e instanceof WorkerError && e.code === "LISTS_OLDER")) return false;
     setMissing(e.message);
@@ -115,7 +96,6 @@ export function SignIn({
   }
   return (
     <form onSubmit={withPassword} className="stack sign-in">
-      {unclear}
       <label>
         <span>Your name here</span>
         <input

@@ -15,7 +15,7 @@ import { roomFor } from "../pictures";
 import { legible } from "../legible";
 import { hexOf } from "../shared/bytes";
 import { originOf } from "../shared/links";
-import { reach } from "../shared/ways";
+import { way } from "../shared/ways";
 import { numberOf } from "../shared/rich";
 import { FILES_GONE, SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo, type FilesRequest, type UploadChip } from "../shared/protocol/files";
 import type { ChatMessage, Push, View } from "../shared/protocol";
@@ -431,7 +431,7 @@ export class FilesService {
         hub.push();
       }, 200);
     };
-    const url = () => reach(`${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`);
+    const url = () => way.reach(`${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`);
     if (u.total > PIECE_MOST) {
       const stop = new AbortController();
       u.put = () => stop.abort();

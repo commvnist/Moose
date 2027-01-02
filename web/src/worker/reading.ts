@@ -6,7 +6,7 @@ import type { Badge, ChatMessage, HomeScreen } from "../shared/protocol";
 import { numberOf } from "../shared/rich";
 import { channelPlace, isMuted } from "../shared/levels";
 import type { ReadMarks } from "../shared/store";
-import { conns, findSpace, saved, active, atHome, selected, judged } from "./state";
+import { connAt, findSpace, here, saved, atHome, selected, judged } from "./state";
 import { type Keeper, type Space, type Unsettled, serverNow } from "./conn";
 import { blocked } from "./people";
 import { hub } from "./hub";
@@ -73,9 +73,9 @@ export function marksOf(place: string, k: Keeper): ReadMarks | null {
 /// the server shown, or every channel of the conversation shown.
 export function markSeen() {
   if (!viewing.visible || !viewing.place) return;
-  const place = atHome ? selected : active;
+  const place = atHome ? selected : here();
   if (place !== viewing.place) return;
-  const k = atHome ? findSpace(place) : conns.get(place);
+  const k = atHome ? findSpace(place) : connAt(place);
   const marks = k && marksOf(place, k);
   if (!k || !marks) return;
   const channels = atHome ? Object.keys(k.screen.messages).map(Number) : viewing.channel === null ? [] : [viewing.channel];
@@ -121,7 +121,7 @@ export function badges(place: string, k: Keeper): { channels: Record<number, Bad
   const session = k.screen.view?.community ? k.session : null;
   const now = Date.now();
   // A conversation's own mute is shown on its row (`conversationBadge`).
-  const all = conns.has(place) && isMuted(doors.notices.placesNow().get(place), now);
+  const all = !!connAt(place) && isMuted(doors.notices.placesNow().get(place), now);
   for (const [key, list] of Object.entries(k.screen.messages)) {
     const channel = Number(key);
     const last = marks.channels[channel];

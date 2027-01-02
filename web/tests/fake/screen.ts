@@ -9,7 +9,7 @@ export function baseScreen(): Screen {
   return {
     host: "",
     strict: strictOf([]),
-    servers: [],
+    server: null,
     connection: "online",
     view: null,
     messages: {},
@@ -33,7 +33,6 @@ export function baseScreen(): Screen {
     wrote: true,
     vaultLocked: "unknown",
     renamed: null,
-    keyTakenIn: [],
     warning: null,
     warningEnds: false,
     repairable: null,
@@ -41,7 +40,6 @@ export function baseScreen(): Screen {
     signIn: null,
     startedOver: false,
     notice: null,
-    halted: null,
     joinWaits: null,
     joinsAgain: false,
 

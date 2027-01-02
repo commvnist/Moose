@@ -5,13 +5,12 @@
 import { Problem } from "../problem";
 import { identity_of, mark_entry } from "../wasm/moose_wasm.js";
 import { personName } from "../shared/clean";
-import { domainOf } from "../shared/links";
+import { domainOf, serverName } from "../shared/links";
 import type { HeldKey } from "../shared/keyChecks";
 import type { FriendEntry } from "../shared/store";
-import { saved } from "./state";
+import { here, saved } from "./state";
 import { keyChecks } from "./keyDoubts";
-import { ASK_AGAIN_MS, homeAway, noteHomeAway, type Found } from "./people";
-import { movedTo } from "./document";
+import { ASK_AGAIN_MS, type Found } from "./people";
 import { refusalOf } from "../shared/refusal";
 import { hub } from "./hub";
 
@@ -19,31 +18,19 @@ import { hub } from "./hub";
 export async function account(method: string, path: string, body?: unknown): Promise<Response> {
   const token = saved?.token;
   if (!token) throw new Problem("Sign in again on this device to use friends.");
-  // The old home of an account that moved keeps nothing new of it.
-  const moved = movedTo();
-  if (moved && method !== "GET") {
-    throw new Problem(`Your account moved to ${moved.address}. Sign in there to keep using it on this device.`);
-  }
   return hub.authed(token, method, path, body);
 }
 
 /// A home's answer to a lookup that names nobody, as against none.
 export class Unknown extends Problem {}
 
-/// The identity an address names, read from its home server.
+/// The identity an address of this server's names.
 export async function lookUp(address: string): Promise<Found> {
   const text = address.trim().toLowerCase();
-  const found = await documentAt(text);
-  if (found.address !== text) throw new Unknown(`${domainOf(text)} gave a different person for ${text}.`);
-  return found;
-}
-
-/// The identity document the server `address` names keeps under its name,
-/// which names another address once the person moved home.
-export async function documentAt(address: string): Promise<Found> {
-  const found = await answerOf(address);
+  const found = await answerOf(text);
   // Every answer is held against what this account knows already.
-  void keyChecks.look(address.trim().toLowerCase(), found.held, { kind: "home" });
+  void keyChecks.look(text, found.held, { kind: "home" });
+  if (found.address !== text) throw new Unknown(`${domainOf(text)} gave a different person for ${text}.`);
   return found;
 }
 
@@ -53,18 +40,13 @@ export async function answerOf(address: string, fresh = false): Promise<Found> {
   const domain = domainOf(text);
   const name = text.slice(0, at);
   if (at <= 0 || !domain) throw new Problem("Enter an address such as ada@chat.example.");
-  const away = () =>
-    new Problem(
-      `${domain} can't be reached right now. Check the address, or try again later. If it's a private server, ask them to add you, or paste its link under "Add a server" first.`,
-      "UNREACHABLE",
-    );
-  let response: Response | null;
+  if (domain !== serverName(here())) throw new Unknown("That person is on another server. Make an account there to write to them.");
+  let response: Response;
   try {
-    response = await hub.published(domain, "id", name, fresh);
+    response = await hub.published("id", name, fresh);
   } catch {
-    throw away();
+    throw new Problem("Can't reach your server. Check your connection and try again.", "UNREACHABLE");
   }
-  if (!response) throw away();
   if (response.status === 404) throw new Unknown(`No one has the address ${text}.`);
   if (!response.ok) {
     const said = await refusalOf(response, domain);
@@ -82,20 +64,15 @@ export const knownHeld = (identity: string): Pick<FriendEntry, "held"> => (heldB
 /// Senders whose homes confirmed them, as `identity address`, and those
 /// whose homes didn't, with when to ask again.
 export const confirmed = new Set<string>();
-/// The document version each confirmation saw, by the same key.
-const confirmedVersions = new Map<string, number>();
 export const unconfirmed = new Map<string, number>();
-/// Those of `unconfirmed` whose home gave no answer about them.
-export const unanswered = new Map<string, number>();
 
 export function confirmedNow(address: string, identity: string): boolean {
   return confirmed.has(`${identity} ${address}`);
 }
 
 /// Whether `address`'s home names `identity` for it: an item's sender is
-/// only trusted once it does. A home that can't be reached, or answers
-/// otherwise, confirms nothing, and is asked again only after a while, so
-/// the item waits for a later look.
+/// only trusted once it does. One that names another is asked again only
+/// after a while, and one that gives no answer as the next look comes.
 export function verified(address: string, identity: string): Promise<boolean> {
   const key = `${identity} ${address}`;
   // One question at a time, however many wait for its answer.
@@ -107,38 +84,24 @@ const askingHomes = new Map<string, Promise<boolean>>();
 
 async function askHome(key: string, address: string, identity: string): Promise<boolean> {
   if (confirmed.has(key)) return true;
-  // A home that couldn't be reached is asked about no one for a while.
-  const domain = domainOf(address) ?? "";
-  if ((unconfirmed.get(key) ?? 0) > Date.now() || homeAway(domain)) return false;
+  if ((unconfirmed.get(key) ?? 0) > Date.now()) return false;
   let ok = false;
   try {
-    const found = await lookUp(address);
-    ok = found.identity === identity;
-    if (ok) confirmedVersions.set(key, found.version);
+    ok = (await lookUp(address)).identity === identity;
   } catch (e) {
-    // Unreachable or unknown: not confirmed.
-    if (!(e instanceof Unknown)) unanswered.set(key, Date.now() + ASK_AGAIN_MS);
-    if (e instanceof Problem && e.code === "UNREACHABLE") noteHomeAway(domain);
+    if (!(e instanceof Unknown)) return false;
   }
   if (ok) confirmed.add(key);
   else unconfirmed.set(key, Date.now() + ASK_AGAIN_MS);
   return ok;
 }
 
-/// The document version whose home confirmed `who`'s address, so a
-/// friend's address is never later taken from an older one.
-export function confirmedVersion(who: { identity: string; address: string }): number | undefined {
-  return confirmedVersions.get(`${who.identity} ${who.address}`);
-}
-
 /// How long a home is given to answer a lookup or take an item.
 export const HOME_TIMEOUT_MS = 10_000;
-/// How often the home before this one is asked whether the account is back.
-export const LOOK_BACK_MS = 3_600_000;
 /// How long a request of the account's may take, its answer included.
 export const ACCOUNT_TIMEOUT_MS = 30_000;
 /// Those that can carry megabytes: the vault, read or sent with a renewal or a
-/// new account, which a move fills, and an inbox. They take as long as the
+/// new account, and an inbox. They take as long as the
 /// connection needs, once the vault has begun to come (`begun`).
 const LARGE = /^\/v1\/(inbox$|account\/(vault(\?|$)|renew$|password\/register\/finish$))/;
 

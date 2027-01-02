@@ -359,7 +359,7 @@ const screen = (status: Partial<OwnStatus> = {}, more: Partial<Screen> = {}): Sc
   ...baseScreen(),
   host: "here.example",
   status: { ...own, ...status },
-  servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
+  server: { host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, member: true, out: null, confirmed: true, heard: true },
   view: {
     ...{ me, member: true, removed: false, hubClears: true, serverAhead: 0, newestSent: 0 },
     community: {
@@ -379,8 +379,8 @@ const screen = (status: Partial<OwnStatus> = {}, more: Partial<Screen> = {}): Sc
   home: {
     friends: members.slice(1).map((m, i) => ({ identity: m.id, hex: m.id, address: m.address, name: m.name, conversation: `here.example/${i + 2}`, waiting: false })),
     ...{ requests: [], asked: [], conversations: [tab(2), tab(3, { muted: true }), tab(4, { unread: true, count: 3 }), tab(5)], conversation: null },
-    ...{ dmsAtHome: false, devices: [], address: "ada@here.example", displayName: "Ada", moved: null, notice: null, passwordChanged: null, newSignIns: null },
-    ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+    ...{ devices: [], address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null },
+    ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
   },
   ...more,
 });

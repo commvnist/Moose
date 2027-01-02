@@ -40,15 +40,15 @@ const view: View = { me: ME, member: true, removed: false, hubClears: true, serv
 const screen: Screen = {
   ...baseScreen(),
   host: "here.example",
-  servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
+  server: { host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, member: true, out: null, confirmed: true, heard: true },
   view, ready: [1], atHome: true,
   home: {
-    friends: [], requests: [], asked: [], dmsAtHome: false, devices: [], address: "ben@here.example", displayName: "Ben", moved: null, notice: null,
-    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
+    friends: [], requests: [], asked: [], devices: [], address: "ben@here.example", displayName: "Ben", notice: null,
+    passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
     conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
     conversation: {
       key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {},
-      notice: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here.example",
+      notice: null, replaced: false, joining: null, invited: [], people: {}, host: "here.example",
       keyChange: null,
       blocked: null,
     },

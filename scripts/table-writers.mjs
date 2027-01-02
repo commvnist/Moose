@@ -34,10 +34,6 @@ const MIGRATIONS = fileURLToPath(new URL("../crates/server/migrations/", import.
 /// Tables written through a `{table}` SQL placeholder, by file. Keep in step
 /// with the table arrays beside each format! call.
 const DYNAMIC_TABLES = {
-  // account/operator.rs: account deletion/suspension loops over these tables.
-  "account/operator.rs": ["removed_devices"],
-  // account.rs: an account returning here clears lapses on these tables.
-  "account.rs": ["removed_devices"],
   // account/signin.rs: renewing a sign-in moves its notices and seen marks.
   "account/signin.rs": ["account_notices", "account_notices_seen"],
 };

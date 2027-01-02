@@ -15,7 +15,7 @@ import { account } from "./friends";
 import { hub as up } from "./hub";
 import { blocked } from "./people";
 import { pushProfiles } from "./profiles";
-import { allConns, allSpaces, findSpace, me, requests, saved, setRequests } from "./state";
+import { allSpaces, conn, findSpace, me, requests, saved, setRequests } from "./state";
 
 /// The key of the person blocked that direct conversation `entry` is with,
 /// hex, or null.
@@ -60,7 +60,7 @@ export function blockedChanged(before: Set<string>) {
   const now = blocked();
   if (before.size === now.size && [...now].every((k) => before.has(k))) return;
   for (const s of allSpaces()) if (s.screen.view?.community) learnBlocked(s.screen.view);
-  for (const c of allConns()) if (c.screen.view?.community) learnBlocked(c.screen.view);
+  if (conn?.screen.view?.community) learnBlocked(conn.screen.view);
   pushProfiles();
   up.settleStatuses();
   for (const e of present(saved!.conversations)) {
@@ -72,7 +72,7 @@ export function blockedChanged(before: Set<string>) {
 export async function block(identity: string, name: string, address?: string) {
   if (!saved || !me) throw new Problem("Make an account first.");
   if (!/^[0-9a-f]{64}$/.test(identity)) throw new Problem("That person can't be blocked.");
-  const own = [me.hex, ...allConns().map((c) => c.screen.view?.me)];
+  const own = [me.hex, conn?.screen.view?.me];
   if (own.includes(identity)) throw new Problem("That's you.");
   const before = blocked();
   const also = saved.blocked.find((e) => e.identity === identity)?.also;

@@ -15,7 +15,7 @@ import { orSay } from "./ui/Notice";
 import { useSeen } from "./ui/useSeen";
 
 /// The person leaves `id`, of either list, as it is.
-export const letBe = (host: string, id: string) => orSay(client.request({ op: "letBe", host, id }));
+export const letBe = (id: string) => orSay(client.request({ op: "letBe", id }));
 
 /// What each kind is answered with besides leaving it: the button, what is asked
 /// first, what is done, and what leaving it is called. What is given back is
@@ -23,7 +23,7 @@ export const letBe = (host: string, id: string) => orSay(client.request({ op: "l
 interface Answer {
   name: string;
   asks?: Parameters<typeof ask>[0];
-  does: (host: string) => unknown;
+  does: () => unknown;
   leaves?: string;
 }
 /// What an answer needs besides its item.
@@ -46,13 +46,13 @@ const ANSWERS: Record<LeftOpen["kind"], (item: LeftOpen, by: With) => Answer | n
     return {
       name,
       asks: { title: `${name}?`, about: `${text} If you ${said.act}, it counts for everyone at once, as done by you. ${said.after}`, act: name },
-      does: (host) => orSay(client.request({ op: "takeAgain", host, id })),
+      does: () => orSay(client.request({ op: "takeAgain", id })),
       leaves: said.leaves,
     };
   },
   given: ({ id, gives }, { me, invite }) => {
     const { what, member, roles = [] } = gives ?? {};
-    const again = (name: string) => ({ name, does: (host: string) => orSay(client.request({ op: "takeAgain", host, id })) });
+    const again = (name: string) => ({ name, does: () => orSay(client.request({ op: "takeAgain", id })) });
     if (!member) return null;
     const who = member.id === me ? "yourself" : member.name;
     if (what === "ban") return again(`Unban ${who}`);
@@ -126,7 +126,7 @@ export function CommunityNotices({ screen, onInvite }: { screen: Screen; onInvit
   const way = WAYS_IN.includes(item.kind);
   const take = async ({ asks, does }: Answer) => {
     if (asks && !(await ask(asks))) return;
-    await does(screen.host);
+    await does();
   };
   return (
     <section className="left-open" aria-label={way ? "Open again" : "Undone"}>
@@ -137,7 +137,7 @@ export function CommunityNotices({ screen, onInvite }: { screen: Screen; onInvit
         more={more}
         buttons={[
           ...(answer ? [[answer.name, () => take(answer)] as [string, () => unknown]] : []),
-          [way ? "Leave it open" : (answer?.leaves ?? "Leave as it is"), () => letBe(screen.host, item.id)],
+          [way ? "Leave it open" : (answer?.leaves ?? "Leave as it is"), () => letBe(item.id)],
         ]}
       >
         {item.text}

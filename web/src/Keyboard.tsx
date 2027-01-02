@@ -19,8 +19,8 @@ export function goToChannel(client: Client, screen: Screen | null, host: string,
   wanted = { host, channel };
   lastChannel.set(host, channel);
   if (go && (!screen || screen.atHome || screen.host !== host)) {
-    // A server left since: what is shown stays.
-    client.request({ op: "switch", host }).catch(() => (wanted = null));
+    // Left since: what is shown stays.
+    client.request({ op: "community" }).catch(() => (wanted = null));
   }
   for (const f of wanting) f();
 }
@@ -121,8 +121,8 @@ export function destinations(client: Client, screen: Screen): Destination[] {
       go: () => orSay(client.request({ op: "home", conversation: t.key })),
     });
   }
-  for (const s of screen.servers) {
-    if (!s.member) continue;
+  const s = screen.server;
+  if (s?.member) {
     out.push({
       key: `community:${s.host}`,
       kind: "community",
@@ -130,7 +130,7 @@ export function destinations(client: Client, screen: Screen): Destination[] {
       detail: s.host,
       unread: s.unread,
       mentions: s.mentions,
-      go: () => orSay(client.request({ op: "switch", host: s.host })),
+      go: () => orSay(client.request({ op: "community" })),
     });
   }
   return out;

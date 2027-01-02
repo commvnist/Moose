@@ -15,7 +15,7 @@ import { compare_keys } from "../wasm/moose_wasm.js";
 import type { Session } from "../wasm/moose_wasm.js";
 import { hub as up } from "./hub";
 import { type Found, blocked, shownFriends, title } from "./people";
-import { allConns, allSpaces, findSpace, me, saved } from "./state";
+import { allSpaces, conn, findSpace, me, saved } from "./state";
 
 /// What the checks ask of worker.ts.
 interface Doors {
@@ -32,15 +32,15 @@ export function startKeyChecks(from: Doors) {
     now: () => Date.now(),
     compare: (held, seen, statements, none) =>
       JSON.parse(compare_keys(JSON.stringify(held), JSON.stringify(seen), JSON.stringify(statements), JSON.stringify(none))) as Compared,
-    async statement(domain, key) {
-      const response = await up.published(domain, "rotation", key);
-      if (response && (response.status === 204 || response.status === 404)) return null;
-      if (!response?.ok) throw new Error(`${domain} doesn't say what replaced a key`);
+    async statement(key) {
+      const response = await up.published("rotation", key);
+      if (response.status === 204 || response.status === 404) return null;
+      if (!response.ok) throw new Error("the server doesn't say what replaced a key");
       return b64(new Uint8Array(await response.arrayBuffer()));
     },
     answer: (address) => from.answerOf(address, true),
     pins: () => {
-      const friends = shownFriends().map(({ identity, address, name, held, homes }): Pin => ({ identity, address, name, homes, ...(held?.key === identity && { held }) }));
+      const friends = shownFriends().map(({ identity, address, name, held }): Pin => ({ identity, address, name, ...(held?.key === identity && { held }) }));
       // A friend counts before anyone else.
       return [...friends, ...otherPins.filter((p) => !friends.some((f) => f.address === p.address || f.identity === p.identity))];
     },
@@ -107,7 +107,7 @@ export async function checkVerifying(identity: string) {
 
 /// The communities and conversations open here that this account is in now.
 export function sharedPlaces(): { key: string; place: { screen: { view: View | null }; session: Session | null } }[] {
-  const own = allConns().map((c) => ({ key: c.host, place: { screen: c.screen, session: c.session } }));
+  const own = conn ? [{ key: conn.host, place: { screen: conn.screen, session: conn.session } }] : [];
   const spaces = allSpaces().map((s) => ({ key: s.key, place: { screen: s.screen, session: s.session } }));
   return [...own, ...spaces].filter(({ place }) => place.screen.view?.community && !place.screen.view.removed);
 }
@@ -121,8 +121,8 @@ const CHECK_KEYS_EVERY_MS = 10_000;
 
 /// Holds the keys people are known by against what the places open here show,
 /// soon.
-export function checkKeysSoon(movedTo: () => unknown) {
-  if (checkingKeys || !saved || movedTo()) return;
+export function checkKeysSoon() {
+  if (checkingKeys || !saved) return;
   checkingKeys = setTimeout(
     () => {
       keysCheckedAt = Date.now();

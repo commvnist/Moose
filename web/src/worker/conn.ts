@@ -54,8 +54,6 @@ export interface Conn extends Wakeful {
   screen: Screen;
   /// Dropped: nothing reconnects it.
   closed: boolean;
-  /// Kept in the rail with its reason shown, but not reconnected.
-  halted: boolean;
   /// A Leave was sent; once it lands the server is forgotten.
   leaving: boolean;
   /// A join waiting to settle: answered once a member, or on failure. Until
@@ -112,9 +110,6 @@ export interface Conn extends Wakeful {
   marked?: boolean;
   keptShown?: Promise<void>;
   dropped: Set<string>;
-  /// Signed in with a member key (its community's), so it hosts no
-  /// conversations: those go on a connection signed in with the identity.
-  member: boolean;
   /// The thread the page shows, by its first message.
   thread: OpenThread | null;
 }
@@ -294,6 +289,8 @@ export interface UnsentEdit {
 
 export type EngineEvent =
   | { type: "signedIn"; member: boolean }
+  /// The server has no account for this identity.
+  | { type: "noAccount"; message: string }
   | { type: "spaceCreated"; space: string }
   | { type: "spaceRefused"; message: string }
   | { type: "wakeRefused"; message: string }
@@ -381,7 +378,6 @@ export type EngineEvent =
   | { type: "accountActivity"; active: boolean }
   | { type: "deviceRevoked" }
   | { type: "keysChanged"; statement: string }
-  | { type: "memberKeysChanged"; old: string; new: string }
   | CallEvent;
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what

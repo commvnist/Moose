@@ -63,7 +63,6 @@ export { socialDefaults, Store, changePushNames } from "./store/account";
 export type {
   SavedServer,
   ListEntry,
-  MemberEntry,
   FriendEntry,
   VerifiedEntry,
   BlockedEntry,

@@ -12,7 +12,7 @@ import { isDnd } from "./shared/status";
 export function unreadCount(screen: Screen): number {
   if (isDnd(screen.status)) return 0;
   return (
-    screen.servers.reduce((n, s) => n + s.mentions, 0) + (screen.home?.conversations.reduce((n, t) => n + (t.muted ? 0 : t.count), 0) ?? 0)
+    (screen.server?.mentions ?? 0) + (screen.home?.conversations.reduce((n, t) => n + (t.muted ? 0 : t.count), 0) ?? 0)
   );
 }
 

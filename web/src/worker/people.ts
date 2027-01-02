@@ -59,20 +59,8 @@ export const FOLLOW_FOR_MS = 30 * 24 * 60 * 60 * 1000;
 /// Whether the person chose this under "Make this stricter" (strict.ts).
 export const strict = (choice: StrictChoice) => isStrict(saved?.strict, choice);
 
-/// How long a home that gave no answer isn't asked again.
+/// How long until a home that didn't confirm a sender is asked about them again.
 export const ASK_AGAIN_MS = 5 * 60 * 1000;
-const unreachable = new Map<string, number>();
-
-/// Whether `domain`'s home gave no answer of late, and isn't to be asked yet.
-export const homeAway = (domain: string) => (unreachable.get(domain) ?? 0) > Date.now();
-
-export function noteHomeAway(domain: string) {
-  unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
-}
-
-export function forgetHomeAway(domain: string) {
-  unreachable.delete(domain);
-}
 
 /// Who `id` was in `k`, as last known, where they aren't a member now.
 export function formerOf(k: Keeper, id: string): Former | undefined {

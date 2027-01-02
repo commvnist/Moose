@@ -234,7 +234,7 @@ pub async fn post(
     .await?;
     let contact = friend.is_some();
     // A friend who accepts again tells the person nothing.
-    let quiet = friend == Some(true) && matches!(item.kind, Kind::FriendAccept { .. });
+    let quiet = friend == Some(true) && matches!(item.kind, Kind::FriendAccept);
     let tell = {
         let (app, name, recipient) = (app.clone(), name.clone(), item.recipient);
         async move {
@@ -269,7 +269,7 @@ pub async fn post(
                 ));
             }
         }
-        Kind::FriendAccept { .. } | Kind::ConversationInvite { .. } if !contact => {
+        Kind::FriendAccept | Kind::ConversationInvite { .. } if !contact => {
             return Err(refused(
                 ErrorCode::NotPermitted,
                 "They haven't asked to hear from you. Send a friend request instead.",

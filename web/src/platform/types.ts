@@ -63,14 +63,4 @@ export interface Platform extends PlatformEnvironment {
   readonly updates: { open(): void } | null;
   readonly finger: FingerBridge | null;
   readonly push: PhonePush | null;
-
-  /// Opens the window an account move runs in, with the door kept at its end
-  /// where the app reads one.
-  openMoveWindow(url: string, link: string, ended: () => void): Promise<Window | null>;
-  /// Whether the app's own window handles the move's end (Android).
-  readonly moveWindowHandled: boolean;
-  moveWindowDone(told: boolean): void;
-  sayMoveMaking(how: "making" | "failed" | "unsure"): void;
-  sayMoveUsed(): void;
-  moveUsed(): number;
 }

@@ -1,9 +1,8 @@
 // The Android app's platform: its WebView bridges (KeyBridge.java,
-// FingerBridge.java, MoveWindow.java, PushBridge.java and
+// FingerBridge.java, PushBridge.java and
 // the others) supply the system's key store and the app's own behaviour.
 
 import { finger } from "../finger";
-import { phoneMove, moveUsed, sayMaking, sayUsed } from "../phoneMove";
 import { phonePush } from "../phonePush";
 import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
 import type { Platform, PlatformEnvironment } from "./types";
@@ -78,11 +77,5 @@ export function android(phone: MooseKeys | undefined, env: PlatformEnvironment):
     updates: shell.mooseUpdates ?? null,
     finger,
     push: phonePush,
-    openMoveWindow: async (url, link, ended) => (phoneMove ? phoneMove.open(url, ended) : window.open(link, "_blank")),
-    moveWindowHandled: !!phoneMove,
-    moveWindowDone: (told) => phoneMove?.done(told),
-    sayMoveMaking: (how) => sayMaking(how),
-    sayMoveUsed: () => sayUsed(),
-    moveUsed: () => moveUsed(),
   };
 }

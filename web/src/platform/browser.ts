@@ -42,11 +42,5 @@ export function browser(env: PlatformEnvironment): Platform {
     updates: null,
     finger: null,
     push: null,
-    openMoveWindow: async (_url, link) => window.open(link, "_blank"),
-    moveWindowHandled: false,
-    moveWindowDone: () => {},
-    sayMoveMaking: () => {},
-    sayMoveUsed: () => {},
-    moveUsed: () => 0,
   };
 }

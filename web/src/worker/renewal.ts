@@ -34,11 +34,11 @@ import {
   without_device,
   wrap_for_recovery,
 } from "../wasm/moose_wasm.js";
-import { homeName, info, keysOf, movedTo } from "./document";
+import { homeName, info, keysOf } from "./document";
 import { refusal } from "./friends";
 import { hub } from "./hub";
 import { noteCode, type PasswordMade } from "./password";
-import { allConns, saved } from "./state";
+import { allSpaces, conn, saved } from "./state";
 import { isOpenedBy, keyOf, openVault, ownWrap, sealItems, vaultOf, type OwnWrap } from "./vault";
 
 /// What a renewal asks of worker.ts.
@@ -55,7 +55,6 @@ interface Hands {
   /// What a device that has nothing of its own is told of `older` items.
   missing: (older: string[]) => string;
   /// The member keys `members`, for the recovery key that `document` names.
-  resealed: (members: string, current: string, document: string) => string;
   adopt: (document: string, from?: "own") => Promise<void>;
   homeDocument: (name: string) => Promise<string | null>;
   proveSession: () => Promise<boolean>;
@@ -130,7 +129,7 @@ export function devicesLeft() {
 /// still has what opened it; or the home was put back to before this device's
 /// keys.
 export function renewalDue(): "left" | "back" | null {
-  if (!saved?.token || movedTo()) return null;
+  if (!saved?.token) return null;
   if (saved.putBack) return "back";
   if (leftAt > lookedAt) return null;
   const off = saved.renewedOff ?? [];
@@ -202,10 +201,7 @@ export async function takeKey(vaultKey: string, vault: Vault, byThis = false) {
   if (s.vaultSeen) s.vaultSeen = { ...s.vaultSeen, of };
   delete s.putBack;
   if (byThis) s.newCode = true;
-  for (const c of allConns()) {
-    c.session?.set_secrets(held.secrets, Date.now());
-    for (const space of c.spaces.values()) space.session?.set_secrets(held.secrets, Date.now());
-  }
+  for (const k of conn ? [conn, ...allSpaces()] : []) k.session?.set_secrets(held.secrets, Date.now());
   lookedAt = performance.now();
   hands.anew();
   hub.push();
@@ -378,7 +374,7 @@ export async function renewAccount(ask: NewAccess, session?: Session): Promise<v
 async function renewOnce({ way, next, recovery, off, seen, anyway }: NewAccess, other?: Session) {
   const s = saved;
   const session = other ?? (s?.token ? { token: s.token, name: homeName(s) } : null);
-  if (!s?.vaultKey || !session || movedTo()) throw new Problem("Sign in again on this device first.");
+  if (!s?.vaultKey || !session) throw new Problem("Sign in again on this device first.");
   const own = ownDevice(s);
   if (off.includes(own)) throw new Problem("This is the device you're using.");
   const password = next ?? ("password" in way ? way.password : undefined);
@@ -411,7 +407,6 @@ async function renewOnce({ way, next, recovery, off, seen, anyway }: NewAccess, 
       }
       const held = (item: string) => (listing.counts.has(item) ? text(listing, item) : null);
       const texts = hands.lists(held);
-      if (recovery && texts.members) texts.members = hands.resealed(texts.members, recovery.current, document);
       texts.identity = JSON.stringify({ ...(JSON.parse(held("identity") ?? "{}") as object), identitySeed, document });
 
       const typed = recovery?.fresh ?? ("recovery" in way ? way.recovery.trim() : null);

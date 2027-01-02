@@ -1,38 +1,30 @@
-// Making an account, or moving one here.
+// Making an account.
 
 import {
   useEffect,
-  useMemo,
   useRef,
   useState,
   type FormEvent,
 } from "react";
 import { flushSync } from "react-dom";
-import { APP } from "../shared/name";
 import { passwordProblem } from "../password";
 import { NewPassword } from "../NewPassword";
 import { WorkerError } from "../client";
 import { client } from "../session";
 import { Centered, Logo } from "../ui/Card";
-import { FormEnd } from "../ui/FormEnd";
 import { Notice, orSay, wordsOf } from "../ui/Notice";
 import { AddFirst } from "../HomeScreen";
 import { INVITE_AGAIN_MS, isRefusedInvite, isToWait } from "../shared/refusal";
-import { domainOf, isServer, joinLink, serverName } from "../shared/links";
-import { JoinInApp, OfferApp, doorTo } from "../InApp";
+import { JoinInApp, OfferApp } from "../InApp";
 import { suggestedName } from "../arrive";
 import { useTypedName } from "../typedName";
 import { platform } from "../platform";
 import type { Admission } from "../shared/protocol";
 import type { Route } from "./route";
 import { SignedOut } from "./SignedOut";
-import { useMoveTries, isUnknown, signInAs, SAY_MOVED } from "./accountMoves";
 import { SignIn } from "./SignInForms";
-import { INPUTS } from "../inputs";
 
 const { inApp } = platform;
-
-const wasReloaded = () => (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type === "reload";
 
 /// The name a new account signs in with, which fills itself in: `wanted`, the
 /// one the person chose, or else `shown`, the one they'd get. A field, so that
@@ -45,8 +37,7 @@ function SignInName({
 }: {
   shown: string;
   wanted: string | null;
-  /// Missing where it can't be chosen.
-  onChoose?: (name: string | null) => void;
+  onChoose: (name: string | null) => void;
   disabled: boolean;
 }) {
   const field = useRef<HTMLInputElement>(null);
@@ -56,7 +47,7 @@ function SignInName({
   }, [choosing]);
   /// What isn't a name as it stands is shown as the one it gives.
   const settle = () => {
-    if (!wanted?.trim()) return onChoose?.(null);
+    if (!wanted?.trim()) return onChoose(null);
     orSay(client.request<string>({ op: "userName", typed: wanted.trim() }).then(onChoose));
   };
   return (
@@ -68,7 +59,7 @@ function SignInName({
           name="username"
           value={wanted ?? shown}
           size={Math.max(shown.length, 1)}
-          onChange={(e) => onChoose?.(e.target.value)}
+          onChange={(e) => onChoose(e.target.value)}
           onBlur={settle}
           readOnly={!choosing}
           tabIndex={choosing ? undefined : -1}
@@ -79,7 +70,7 @@ function SignInName({
           disabled={disabled}
         />
       </label>
-      {!choosing && onChoose && !disabled && (
+      {!choosing && !disabled && (
         <button type="button" className="link" aria-label="Change the name you sign in with" onClick={() => onChoose(shown)}>
           Change
         </button>
@@ -96,25 +87,15 @@ function offerToKeep(name: string, password: string) {
   void navigator.credentials.store(new PasswordCredential({ id: name, password })).catch(() => undefined);
 }
 
-/// What a new account here is made for: founding the community, joining
-/// it by invite, or moving an account (`address`, now at `from`) here.
-type Making =
-  | (Route & { page: "claim" | "invite" })
-  | { page: "signup" }
-  | { page: "moving"; address: string; from: string };
+/// What a new account here is made for: founding the community, or joining it
+/// by invite.
+type Making = (Route & { page: "claim" | "invite" }) | { page: "signup" };
 
 export function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const founding = route.page === "claim";
   const signingUp = route.page === "signup";
-  const moving = route.page === "moving" ? route : null;
   const admission: Admission =
-    route.page === "claim"
-      ? { claimToken: route.token }
-      : route.page === "invite"
-        ? { inviteCode: route.code }
-        : route.page === "signup"
-          ? { open: true }
-          : { move: true };
+    route.page === "claim" ? { claimToken: route.token } : route.page === "invite" ? { inviteCode: route.code } : { open: true };
   const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
   /// `refused`: the server turned the invite itself down.
   const [previewError, setPreviewError] = useState<{ says: string; refused: boolean; waits: boolean } | null>(null);
@@ -124,9 +105,8 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
   const [displayName, setDisplayName] = useTypedName(`join ${"code" in route ? route.code : "token" in route ? route.token : route.page}`, route.page === "invite" ? suggestedName : "");
   /// The name to sign in with: what the display name gives, the one the
   /// person chose instead, and the one the account got.
-  const [given, setGiven] = useState(moving ? moving.address.split("@")[0] : "");
+  const [given, setGiven] = useState("");
   const [chosen, setChosen] = useState<string | null>(null);
-  const [tries, lookAtTries] = useMoveTries(moving !== null);
   const [communityName, setCommunityName] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -162,9 +142,8 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
 
   const name = displayName.trim();
   const community = communityName.trim();
-  const ready = moving !== null || (name.length > 0 && (!founding || community.length > 0));
+  const ready = name.length > 0 && (!founding || community.length > 0);
   useEffect(() => {
-    if (moving) return;
     if (!name) {
       setGiven("");
       return;
@@ -180,7 +159,7 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
     return () => {
       current = false;
     };
-  }, [name, moving !== null]);
+  }, [name]);
 
   /// The account is made, under the name `got`.
   function made(got: string) {
@@ -199,22 +178,6 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
     const spent = founding && error instanceof WorkerError && error.code === "NOT_PERMITTED";
     if (spent) setLinkWorks(false);
     return spent;
-  }
-
-  /// Where an account that moves here may have been made though no answer
-  /// said so, at this try or an earlier one: what to do then.
-  async function notMade(error: unknown): Promise<string | null> {
-    if (!moving) return null;
-    const said = (error as Error).message;
-    const has = /already have an account here/.test(said);
-    const maybe = error instanceof WorkerError && error.code === "MAYBE_MADE";
-    const now = await lookAtTries(has ? given : undefined);
-    platform.sayMoveMaking(has || maybe || now.length > 0 ? "unsure" : "failed");
-    // Where this device can't keep any, only what the server said is left.
-    const next = now.length > 0 ? ` close this window and ${signInAs(now)} ${SAY_MOVED}` : ` close this window and sign in at ${location.hostname}. ${SAY_MOVED}`;
-    if (has) return `${isUnknown(now) ? "You already have an account here." : "Your account was made here, though no answer came."} Now${next}`;
-    if (!maybe && isUnknown(now)) return null;
-    return `${said} Your account may have been made here ${maybe ? "all the same" : "by an earlier try"}. ${/try again/i.test(said) ? "" : "Try again. "}If you then hear that it was,${next}`;
   }
 
   async function submit(event: FormEvent) {
@@ -237,10 +200,9 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
     try {
       made(await client.request<string>({ op: "passwordRegister", displayName: name, admission, password, ...extra }));
     } catch (e) {
-      const said = await notMade(e);
       if (linkSpent(e)) return;
       setBusy(false);
-      setError(said ?? (e as Error).message);
+      setError((e as Error).message);
     }
   }
 
@@ -289,21 +251,10 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
     );
   }
 
-  // A move has a window of its own.
-  const Page = moving ? Centered : SignedOut;
   return (
-    <Page>
+    <SignedOut>
       <Logo />
-      {moving ? (
-        <>
-          <p className="eyebrow">Move your account</p>
-          <h1>Make {location.hostname} your home</h1>
-          <p className="muted">
-            {moving.address} moves here from {new URL(moving.from).hostname}. Your friends, servers and conversations
-            come along. Choose the password you'll sign in with here.
-          </p>
-        </>
-      ) : founding ? (
+      {founding ? (
         <>
           <h1>Set up your community</h1>
           <p className="muted">Name it and say who you are. You can change both later.</p>
@@ -327,7 +278,7 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
           )}
         </>
       )}
-      {!moving && !busy && <AddFirst link={!signingUp} />}
+      {!busy && <AddFirst link={!signingUp} />}
       <form onSubmit={submit} className="stack">
         {founding && (
           <label>
@@ -342,7 +293,6 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
             />
           </label>
         )}
-        {!moving && (
         <label>
           <span>What should people call you?</span>
           <input
@@ -355,9 +305,8 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
             autoComplete="nickname"
           />
         </label>
-        )}
         {(given || chosen !== null) && (
-          <SignInName shown={tries?.find((t) => t.by !== "unknown")?.name ?? given} wanted={chosen} onChoose={moving ? undefined : setChosen} disabled={busy} />
+          <SignInName shown={given} wanted={chosen} onChoose={setChosen} disabled={busy} />
         )}
         <NewPassword label="Choose a password" hint="new-password-hint" value={password} onChange={setPassword} names={[name, chosen ?? ""]} disabled={busy}>
           <small className="muted">It unlocks your account on other devices; nobody else can see it, not even the server.</small>
@@ -365,235 +314,40 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
         {error && (
           <Notice kind="error">{error}</Notice>
         )}
-        {!error && !busy && !!tries?.length && (
-          <Notice kind="warning" still>
-            {isUnknown(tries)
-              ? "When you tried this before, the server said that you already have an account here. Try again, or close this window and "
-              : "When you tried this before, no answer came, so your account may have been made here already. Try again, or close this window and "}
-            {signInAs(tries)} {SAY_MOVED}
-          </Notice>
-        )}
         <button className="primary" type="submit" disabled={!ready || busy}>
           {busy
             ? "Setting things up…"
-            : moving
-              ? "Move here"
-              : founding
-                ? "Create community"
-                : signingUp
-                  ? "Create account"
-                  : `Join${preview ? ` ${preview.name}` : ""}`}
+            : founding
+              ? "Create community"
+              : signingUp
+                ? "Create account"
+                : `Join${preview ? ` ${preview.name}` : ""}`}
         </button>
       </form>
       <p className="fine">
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>
-      {route.page === "invite" && !busy && <ElsewhereAccount code={route.code} onSignedIn={onDone} />}
-      {route.page === "invite" && !busy && !inApp && <OfferApp host={location.host} code={route.code} />}
-    </Page>
+      {route.page === "invite" && !busy && <AccountHere code={route.code} onSignedIn={onDone} />}
+      {route.page === "invite" && !busy && !inApp && <OfferApp code={route.code} />}
+    </SignedOut>
   );
 }
 
-/// The page a move opens at the new home: it asks the account's page that
-/// opened it for the identity, whose workers then talk directly, and makes
-/// the account here. Any page can open this one and offer an identity it
-/// knows, so nothing is taken before the person says that they came from
-/// there.
-export function MoveHere({ onDone }: { onDone: () => void }) {
-  const [offer, setOffer] = useState<{ origin: string; port: MessagePort } | null>(null);
-  const [account, setAccount] = useState<{ address: string; from: string } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  // One route for the form, whose effects run once per route.
-  const making = useMemo<Making | null>(() => account && { page: "moving", ...account }, [account]);
-  const [tries, lookAtTries] = useMoveTries(true);
-  // The app hears how it stands from the first: it may know of an earlier try.
-  // Once the account is here, only its own tries count.
-  const unclear = tries && tries.length > 0;
-  useEffect(() => {
-    if (unclear !== null) platform.sayMoveMaking(unclear ? "unsure" : "failed");
-  }, [unclear]);
-  useEffect(() => {
-    for (const name of INPUTS) addEventListener(name, platform.sayMoveUsed, { capture: true, passive: true });
-    return () => {
-      for (const name of INPUTS) removeEventListener(name, platform.sayMoveUsed, { capture: true });
-    };
-  }, []);
-  useEffect(() => {
-    const opener = window.opener as Window | null;
-    if (!opener) {
-      setError("Start a move from your account's page, under Settings › Account › Move home.");
-      return;
-    }
-    const listener = (event: MessageEvent<{ type?: string }>) => {
-      if (event.source !== opener || event.data?.type !== "moose-move" || !event.ports[0]) return;
-      window.removeEventListener("message", listener);
-      setOffer({ origin: event.origin, port: event.ports[0] });
-    };
-    window.addEventListener("message", listener);
-    // Says only that this page is ready; the identity comes on a channel
-    // the opener makes, sent to this origin alone.
-    opener.postMessage({ type: "moose-move-ready" }, "*");
-    return () => window.removeEventListener("message", listener);
-  }, []);
-  // The account's page gives its keys once: loaded anew, this one gets none.
-  if (!offer && !account && wasReloaded()) {
-    return (
-      <Centered>
-        <Logo />
-        <h1>This move can't go on</h1>
-        {tries?.length ? (
-          <p>
-            {isUnknown(tries)
-              ? "When you tried this, the server said that you already have an account here. Close this window and "
-              : "No answer came when you tried this, so your account may have been made here. To find out, close this window and "}
-            {signInAs(tries)} If the server can't be reached, try again later. {SAY_MOVED}
-          </p>
-        ) : (
-          <p className="muted">This page was loaded again. Close this window, then start the move again.</p>
-        )}
-      </Centered>
-    );
-  }
-  if (error) {
-    return (
-      <Centered>
-        <Logo />
-        <h1>This move can't go on</h1>
-        <p className="muted">{error}</p>
-      </Centered>
-    );
-  }
-  function take({ origin, port }: NonNullable<typeof offer>) {
-    setOffer(null);
-    client
-      .request<{ address: string; from: string }>({ op: "moveTake", port, from: origin }, [port])
-      .then(
-        (its) => {
-          setAccount(its);
-          void lookAtTries();
-        },
-        (e: Error) => setError(e.message),
-      );
-  }
-  function refuse({ port }: NonNullable<typeof offer>) {
-    port.close();
-    setOffer(null);
-    setError("You stopped it, and nothing was taken. You can close this window.");
-  }
-  if (offer) {
-    return (
-      <Centered>
-        <Logo />
-        <h1>Did you just start this move?</h1>
-        <p>
-          <strong>{offer.origin}</strong> offers an account to move to {location.hostname}.
-        </p>
-        <p className="muted">
-          Go on only if that is the address of your own server and you chose "Make this my home" there. Otherwise the account
-          isn't yours, and someone else could read all you write with it.
-        </p>
-        <FormEnd action="Move it here" onAction={() => take(offer)} cancel="Stop" onCancel={() => refuse(offer)} />
-      </Centered>
-    );
-  }
-  if (!making) {
-    return (
-      <Centered>
-        <p className="muted">Waiting for your account…</p>
-      </Centered>
-    );
-  }
-  return <Onboarding route={making} onDone={onDone} />;
-}
-
-/// For people with an account on another server: their own app, which
-/// holds their keys, does the joining.
-function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () => void }) {
+/// For people who have an account here already.
+function AccountHere({ code, onSignedIn }: { code: string; onSignedIn: () => void }) {
   const [open, setOpen] = useState(false);
-  const [here, setHere] = useState(false);
-  const [address, setAddress] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [asking, setAsking] = useState(false);
-  /// The domain no server answered at: a private one doesn't, so the person
-  /// may go on.
-  const [silent, setSilent] = useState<string | null>(null);
   if (!open) {
     return (
       <button type="button" className="link" onClick={() => setOpen(true)}>
-        Already have a {APP} account?
+        Already have an account here?
       </button>
-    );
-  }
-  if (here) {
-    return (
-      <div className="stack elsewhere">
-        <p className="muted">Your account is on this server. Sign in, and you'll join right after.</p>
-        <SignIn inviteCode={code} onDone={onSignedIn} />
-      </div>
-    );
-  }
-  async function go(event: FormEvent) {
-    event.preventDefault();
-    if (asking) return;
-    setError(null);
-    const domain = domainOf(address);
-    if (!domain) {
-      setError("Enter your address, like ada@chat.example.");
-      return;
-    }
-    if (domain === location.hostname) {
-      setHere(true);
-      return;
-    }
-    if (domain !== silent) {
-      setAsking(true);
-      const found = await isServer(domain);
-      setAsking(false);
-      if (found !== "yes") {
-        setSilent(domain);
-        setError(
-          found === "away"
-            ? `${domain} can't be reached right now. Check your connection, then try again.`
-            : `No Moose server answers at ${domain}. Your e-mail address doesn't work here. Your Moose address is your name, then your server: Settings › Account shows it. If ${domain} is your private server, go on.`,
-        );
-        return;
-      }
-    }
-    void client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host: location.host, path: "/" }).then(
-      ({ link, needsDoor }) => {
-        const door = doorTo(location.host, link, needsDoor);
-        // The server took its door out of the address before this page had it.
-        if (needsDoor && !door) {
-          setError(`${serverName(location.host)} is private, so your own app needs the whole invite link. Copy it from where it was sent to you, then paste it in your app, under "Add a server".`);
-          return;
-        }
-        location.assign(joinLink(domain, location.host, code, door));
-      },
-      (e: Error) => setError(e.message),
     );
   }
   return (
-    <form onSubmit={(e) => void go(e)} className="stack elsewhere">
-      <label>
-        <span>Your Moose address</span>
-        <input
-          value={address}
-          onChange={(e) => setAddress(e.target.value)}
-          placeholder="you@your.server"
-          autoComplete="username"
-          autoFocus data-autofocus
-        />
-        <small className="muted">
-          You'll join from your own server's page, with the account you already have.
-        </small>
-      </label>
-      {error && (
-        <Notice kind="error">{error}</Notice>
-      )}
-      <button type="submit" disabled={asking}>
-        {asking ? "Looking for it…" : silent !== null && silent === domainOf(address) ? "Go on anyway" : "Continue"}
-      </button>
-      {!inApp && <JoinInApp host={location.host} code={code} />}
-    </form>
+    <div className="stack elsewhere">
+      <p className="muted">Sign in, and you'll join right after.</p>
+      <SignIn inviteCode={code} onDone={onSignedIn} />
+      {!inApp && <JoinInApp code={code} />}
+    </div>
   );
 }

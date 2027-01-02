@@ -2,7 +2,6 @@
 // Saving this account's own changes its identity document, and is worker.ts's.
 
 import { b64, b64OfHex, unb64 } from "../shared/bytes";
-import { domainOf, serverName } from "../shared/links";
 import { PROFILE_ABOUT_MAX, PROFILE_PICTURE_MAX, PROFILE_PICTURE_TYPES, PROFILE_STATUS_MAX, type Profile, type Push, type View } from "../shared/protocol";
 import { refusalOf } from "../shared/refusal";
 import { present } from "../shared/standing";
@@ -12,8 +11,8 @@ import { Problem } from "../problem";
 import { vault_key, vault_open, vault_seal } from "../wasm/moose_wasm.js";
 import { info, keysOf, homeName, addressOf } from "./document";
 import { hub as up } from "./hub";
-import { blocked, homeAway, noteHomeAway } from "./people";
-import { allConns, allSpaces, findSpace, saved } from "./state";
+import { blocked } from "./people";
+import { allSpaces, conn, findSpace, saved } from "./state";
 
 /// What reading and storing profiles asks of worker.ts.
 interface Doors {
@@ -164,17 +163,11 @@ export async function readProfile(address: string) {
   const key = profileKeyOf(address);
   if (!key || profileReads.has(address)) return;
   const at = address.lastIndexOf("@");
-  const domain = domainOf(address);
-  if (at <= 0 || !domain) return;
-  if (homeAway(domain)) return;
+  if (at <= 0) return;
   profileReads.add(address);
   const before = profiles.get(address);
   try {
-    const response = await up.published(domain, "profile", address.slice(0, at));
-    if (!response || (response.status >= 500 && domain !== serverName(saved!.home))) {
-      noteHomeAway(domain);
-      return;
-    }
+    const response = await up.published("profile", address.slice(0, at));
     if (response.status !== 200 && response.status !== 404) return;
     const profile =
       response.status === 200 ? openProfile(key, address, new Uint8Array(await response.arrayBuffer())) : null;
@@ -208,7 +201,7 @@ export function pushProfiles() {
       ? []
       : [
           ...present(saved!.blocked).map((e) => e.address),
-          ...[...allConns(), ...allSpaces()]
+          ...[...(conn ? [conn] : []), ...allSpaces()]
             .flatMap((k) => k.screen.view?.community?.members ?? [])
             .filter((m) => blocked().has(m.id))
             .map((m) => m.address),
@@ -249,32 +242,29 @@ export async function ownProfileKey(make: boolean): Promise<string | null> {
 export function setProfileKey(key: string) {
   if (!saved) return;
   saved.profileKey = key;
-  for (const c of allConns()) {
-    c.session?.set_profile_key(key);
-    for (const s of c.spaces.values()) s.session?.set_profile_key(key);
-  }
+  for (const k of conn ? [conn, ...allSpaces()] : []) k.session?.set_profile_key(key);
 }
 
-/// Stores the profile a move handed over at the new home, once.
-export async function moveProfile() {
-  const kept = saved?.profileToMove;
+/// Stores again the profile the account had before it was made again here.
+export async function storeKeptProfile() {
+  const kept = saved?.profileToStore;
   if (!kept || !saved) return;
   try {
-    // One the new home already holds (saved on another device since) is
-    // newer: the handed-over one goes.
+    // One the server already holds (saved on another device since) is
+    // newer: the kept one goes.
     const held = await fetch(`/.well-known/moose/profile/${encodeURIComponent(homeName(saved))}`, {
       cache: "no-store",
     });
     if (held.status !== 200 && held.status !== 404) throw new Error(`reading the profile answered ${held.status}`);
-    if (held.status === 404 && saved?.profileToMove === kept) {
+    if (held.status === 404 && saved?.profileToStore === kept) {
       await storeProfile({ ...kept, picture: kept.picture ? unb64(kept.picture) : null });
     }
   } catch (error) {
-    console.warn("moose: the profile didn't move yet:", error);
+    console.warn("moose: the profile wasn't stored again yet:", error);
     return;
   }
-  if (saved?.profileToMove === kept) {
-    delete saved.profileToMove;
+  if (saved?.profileToStore === kept) {
+    delete saved.profileToStore;
     await up.persist();
   }
 }

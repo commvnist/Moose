@@ -229,8 +229,6 @@ export class Client {
           location.reload();
         } else if (data.type === "anew") {
           void this.anew();
-        } else if (data.type === "making") {
-          platform.sayMoveMaking("making");
         } else if (data.type === "puttingBack") {
           this.puttingBack = data.part;
           for (const listener of this.puttingListeners) listener();

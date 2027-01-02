@@ -40,7 +40,7 @@ async function open(page: Page, changed: Partial<Community>, more: Partial<Scree
   const screen: Screen = {
     ...baseScreen(),
     host: "here.example",
-    servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
+    server: { host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, member: true, out: null, confirmed: true, heard: true },
     view: { me, member: true, removed: false, hubClears: true, serverAhead: 0, newestSent: 0, community: community(changed) },
     ready: [1, 2],
     ...more,
@@ -203,8 +203,8 @@ test("anyone in a group starts its name anew once nobody came for long", async (
     return {
       atHome: true,
       home: {
-        ...{ friends: [], requests: [], asked: [], dmsAtHome: false, devices: [], address: "ada@here.example", displayName: "Ada", moved: null, notice: null, passwordChanged: null, newSignIns: null },
-        ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+        ...{ friends: [], requests: [], asked: [], devices: [], address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null },
+        ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
         conversations: [{ ...listed, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
         conversation: {
           ...{ ...listed, connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, gone: false },

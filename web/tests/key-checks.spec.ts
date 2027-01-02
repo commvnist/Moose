@@ -43,7 +43,7 @@ function device(pins: Pin[] = [{ identity: "K", address: "ada@a.example", name: 
   const checks = new KeyChecks({
     now: () => at.now,
     compare,
-    async statement(_domain, key) {
+    async statement(key) {
       at.asked++;
       if (at.down) throw new Error("down");
       return at.statements.get(key) ?? null;

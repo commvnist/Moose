@@ -25,7 +25,7 @@ export async function setupLinkWorks(token: string, unsure = true): Promise<bool
     await up.api("/v1/account/password/register/start", {
       name: "setup",
       request: registration.request,
-      ...up.admissionBody({ claimToken: token }, "setup"),
+      ...up.admissionBody({ claimToken: token }),
     });
     return true;
   } catch (error) {

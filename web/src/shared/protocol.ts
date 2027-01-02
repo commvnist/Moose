@@ -7,14 +7,11 @@ import type { Unopened } from "./unopened";
 import type { Range } from "./ranges";
 import type { Change } from "./changes";
 import type { CleanCall } from "./cleaning";
-import type { KeyAskEntry } from "./keyAsk";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
-import type { PlaceEntry } from "./levels";
 import type { Source } from "./keyChecks";
 import type { NewChannel } from "./privateChannel";
-import type { Choice, MemberStatus, OwnStatus, Presence, StatusEntry } from "./status";
-import type { Strict, StrictChoice, StrictEntry } from "./strict";
-import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
+import type { Choice, MemberStatus, OwnStatus, Presence } from "./status";
+import type { Strict, StrictChoice } from "./strict";
 import type { FileInfo, PendingMessage, UploadChip, FilesRequest } from "./protocol/files";
 import type { SearchRequest } from "./protocol/search";
 import type { LibraryRequest } from "./protocol/library";
@@ -41,53 +38,9 @@ export type { NoticesRequest, NotifyState, PlaceChoice, PushTaken, WakeLevel } f
 /// How many people a group holds, as its log counts them.
 export const GROUP_SIZE = 10;
 
-/// What lets this browser make an account here: the setup link's token, an
-/// invite, or, for a move, the identity another page of this account
-/// handed over (`moveTake`).
-/// `open`: open sign-up, where the server allows it.
-export type Admission = { claimToken: string } | { inviteCode: string } | { move: true } | { open: true };
-
-/// What a moving account's page hands the new home's page: the identity
-/// and what its vault items hold, so the new home's page makes its own
-/// device and vault with them.
-export interface Handover {
-  identitySeed: string;
-  /// The account's secrets (worker/renewal.ts).
-  secrets: string;
-  /// The identity's current document, base64url.
-  document: string;
-  list: ListEntry[];
-  friends: FriendEntry[];
-  /// Absent from a page of a release before contact verification.
-  verified?: VerifiedEntry[];
-  /// Absent from a page of a release before blocking.
-  blocked?: BlockedEntry[];
-  /// Absent from a page of a release before levels by place.
-  places?: PlaceEntry[];
-  status?: StatusEntry[];
-  /// Absent from a page of a release before stricter choices.
-  strict?: StrictEntry[];
-  /// When the account last said that it has its recovery key.
-  keyasks?: KeyAskEntry[];
-  conversations: ConversationEntry[];
-  /// The key the account's profile is sealed with, and the profile itself
-  /// as last read, to seal again for the new address.
-  profileKey?: string;
-  profile?: Profile | null;
-  /// Member keys (the vault's `members`), so a community the account took
-  /// part in under one admits the move.
-  members?: MemberEntry[];
-  /// What the recovery key's holder says of the account, for its new home
-  /// (`Wraps.said`), where the key was at hand.
-  recoverySays?: string;
-  /// `Saved.accountUnsure`, for the new home's device.
-  accountUnsure?: true;
-  /// Its device asks for a PIN or a password, which stays with that page.
-  locked?: true;
-  /// Notifications are on in the Android app, which shows them for the new
-  /// home as well. In a browser each site is allowed them by itself.
-  notify?: { text: boolean };
-}
+/// What lets this browser make an account here: the setup link's token or an
+/// invite. `open`: open sign-up, where the server allows it.
+export type Admission = { claimToken: string } | { inviteCode: string } | { open: true };
 
 export type Request =
   | LibraryRequest
@@ -186,16 +139,15 @@ export type Request =
   | { op: "callNote"; where: string; channel: number; note: CallNote }
   /// The names of the people at `where` (as in CallEvent), by hex identity.
   | { op: "callNames"; where: string }
-  /// An invite's community; `host` names another server than this one.
-  | { op: "preview"; inviteCode: string; host?: string }
+  /// The community of an invite of this server's.
+  | { op: "preview"; inviteCode: string }
   /// The user name that `typed`, what a person is called, gives them here.
   | { op: "userName"; typed: string }
   /// `name`, here and below: the user name the person chose; without it, the
   /// one their display name gives. Both ways answer the one they got.
   | { op: "passwordRegister"; displayName: string; name?: string; admission: Admission; communityName?: string; password: string }
   /// Sends in a community's channel, or in a conversation's. `community`,
-  /// here and below: the host of the one the page showed, where another may
-  /// have been opened since.
+  /// here and below: the host of the one the page showed.
   /// `files`: uploads (ids `attach` answered) sent with the text, which
   /// may then be empty.
   /// `thread`: the root (as its message gave id and hash) of the thread
@@ -319,11 +271,11 @@ export type Request =
   | WhoSendsRequest
   /// The person leaves what `leftOpen` or `stillThere` of the community on
   /// `host` names `id` as it is: this device shows it no more.
-  | { op: "letBe"; host: string; id: string }
+  | { op: "letBe"; id: string }
   /// The person takes away themselves what `leftOpen` names `id` ("taken"), or
   /// gives it back ("given").
   /// Answers as "act".
-  | { op: "takeAgain"; host: string; id: string }
+  | { op: "takeAgain"; id: string }
   /// The person goes on with the state of a server that went back to an older
   /// one (`wentOn`): `where` is a server or a conversation.
   | { op: "goOn"; where: string; id: string }
@@ -373,35 +325,28 @@ export type Request =
   /// Answers the recovery key this device keeps, by the account's password.
   /// Where it is here plain, this makes the copy that stays after it.
   | { op: "recoveryOpen"; password: string }
-  /// The notice that a move gave the account another name was read.
+  /// The notice that the account got another name was read.
   | { op: "renamedRead" }
-  /// The person made the change this device heard of: it follows the move,
-  /// or deletes what it kept. It says what they were asked about.
-  | { op: "followMove"; address: string | null; removed: boolean }
+  /// The person took this device off the account, as it heard: it deletes what
+  /// it kept.
+  | { op: "followRemoval" }
   /// They didn't: the account keeps what it had.
-  | { op: "refuseMove" }
-  /// Whether this device can tell its home of a move: false once its
-  /// sign-in there has ended.
+  | { op: "refuseRemoval" }
+  /// Whether this device can tell its home anything: false once its sign-in
+  /// there has ended.
   | { op: "canTellHome" }
-  /// Whether this device may move the account: false where its home knows
-  /// another that was on the account before it.
-  | { op: "mayMove" }
-  /// Takes a server's door from a link; with `wait`, answers whether it lets
-  /// this device in, whether the account is in a community there, and whether
-  /// the server itself turned the link down.
-  | { op: "door"; host: string; door: string; wait?: boolean }
-  /// The link to `path` at `host`, with its door while it is private;
+  /// Takes this server's door from a link; with `wait`, answers whether it
+  /// lets this device in, and whether the server itself turned it down.
+  | { op: "door"; door: string; wait?: boolean }
+  /// The link to `path` here, with the server's door while it is private;
   /// `needsDoor` where it is and this device doesn't know it.
-  | { op: "linkTo"; host: string; path: string }
+  | { op: "linkTo"; path: string }
   /// This private server's own link and its QR code, or null.
   | { op: "ownLink" }
-  /// Takes the newest of the account's saved lists from its home, and answers
-  /// the names of those a move would lose, as neither has them; null for none.
-  | { op: "moveLoses" }
   /// A fresh recovery key, for the person to save before a renewal puts it in
   /// place of the one the account has: string.
   | { op: "newRecoveryKey" }
-  /// Brings `vaultLocked`  /// Brings `vaultLocked` up to date with the home.
+  /// Brings `vaultLocked` up to date with the home.
   | { op: "refreshRecovery" }
   /// Opens what the home keeps for the account with the recovery key. Answers
   /// as `askCompared` does. `compared`, here and with a renewal: the person compared safety numbers, where `askCompared` said to ask.
@@ -444,7 +389,7 @@ export type Request =
   /// the account. `anyway`, here and with `renew`: though the home left
   /// saved lists out (`LISTS_OLDER`).
   | { op: "signInRenew"; password: string; keep: string[]; anyway?: boolean }
-  /// Makes this device's account again  /// Makes this device's account again, with the same keys, at a home that
+  /// Makes this device's account again, with the same keys, at a home that
   /// went back to before it was made. Answers its new address where its
   /// name was taken.
   | { op: "signUpAgain"; password: string }
@@ -452,22 +397,6 @@ export type Request =
   /// none, asked before a locked device, which can't say whose it is, is
   /// erased.
   | { op: "hasAccount"; name: string }
-  /// Moving home. The two pages' workers talk over a message channel whose
-  /// ends the pages pass on, so the identity never reaches either page.
-  /// On the page of the account's current home: hands the identity over on
-  /// `port`; the move's document reaches this device through the new
-  /// home's community log.
-  | { op: "moveHandover"; port: MessagePort }
-  | { op: "moveTold" }
-  /// On the new home's page: takes what comes on `port`, sent by a page of
-  /// the origin `from`, and says which account it is.
-  | { op: "moveTake"; port: MessagePort; from: string }
-  /// The tries to make a moving account here that got no clear answer
-  /// (`MoveTry[]`, moveTries.ts): those of the account handed over, or before
-  /// that everybody's. And an end to telling of any. `has`: the
-  /// server just said that the account is here, asked for one of that name.
-  | { op: "moveTries"; has?: string }
-  | { op: "forgetMoveTries" }
   /** Links this browser from a signed-in device: `linkStart` answers the
    * link and its QR code (SVG), `linkCode` the code to type there once
    * that device opened the link, `linkFinish` the address of the account
@@ -491,30 +420,26 @@ export type Request =
    * typed matches. */
   | { op: "linkAccept"; link: string }
   | { op: "linkConfirm"; code: string }
-  /// Joins the community on `host` with an invite; settles once a member.
-  | { op: "join"; host: string; inviteCode: string }
+  /// Joins the community here with an invite; settles once a member.
+  | { op: "join"; inviteCode: string }
   /// Gives up a join still under way of a community this account was out
   /// of; what was kept of it comes back. Any other join goes on.
-  | { op: "cancelJoin"; host: string; inviteCode: string }
-  /// Shows another server's community.
-  | { op: "switch"; host: string }
-  /// Leaves the community shown; another server's is then forgotten.
+  | { op: "cancelJoin" }
+  /// Shows the community.
+  | { op: "community" }
+  /// Leaves the community.
   | { op: "leave" }
-  /// Drops a server this account was removed from, from every device.
-  | { op: "forget"; host: string }
   /// Shows Home: friends, requests and conversations; `conversation` opens
   /// one there.
   | { op: "home"; conversation?: string | null }
-  /// What the page shows: the channel of the server shown (`place` its
-  /// host) or the conversation shown (`place` its key), and whether the
+  /// What the page shows: the channel of the community (`place` the
+  /// server's host) or the conversation shown (`place` its key), and whether the
   /// page is seen. Messages shown while it is seen are read.
   | { op: "viewing"; place: string | null; channel: number | null; visible: boolean }
   /// The account's warning came on screen.
   | { op: "warningSeen"; warning: string }
   /// The person read when the lists this device signed in with changed.
   | { op: "listsFromSeen" }
-  /// The person has read that this device's lock didn't come along.
-  | { op: "lockLeftSeen" }
   /// The person has read the warning that `warningEnds` says ends so.
   | { op: "warningDone" }
   /// Makes the kept messages anew where they are damaged (`repairable`), with
@@ -576,12 +501,8 @@ export type Request =
   | { op: "removeFromGroup"; key: string; member: string }
   /// Leaves group `key`, and takes it off this account's list.
   | { op: "leaveGroup"; key: string }
-  /// Starts a group again with the same friends, on this account's home,
-  /// in place of `key`, whose server is gone.
-  | { op: "restartGroup"; key: string }
   /// Takes `key` off the list, deleting what each device kept of it: a
-  /// conversation that was replaced, or a group whose server is gone or
-  /// that this account is no longer in or hasn't got into.
+  /// conversation that was replaced, or a group that this account is no longer in or hasn't got into.
   | { op: "removeConversation"; key: string }
   /// Adds messages this device kept of `channel` to those shown, older or
   /// newer than the ones drawn, which `around` names by id.
@@ -605,7 +526,6 @@ export type Request =
   /// Shows the kept messages of `channel` around message `id`: answers
   /// whether it is now shown.
   | { op: "showFrom"; channel: number; thread?: number; id: number; conversation?: string }
-  | { op: "settings"; dmsAtHome: boolean }
   /** Contact verification; `identity` is the other person's hex identity
    * key. `contactCheck` answers `{ number, qr }`: the safety number both
    * see and the SVG of this side's QR code. `checkContactCode` checks text
@@ -631,7 +551,7 @@ export type Request =
   | { op: "erasable" }
   /// The person wrote down the account code that a renewal made.
   | { op: "newCodeSeen" }
-  /// Takes this device off the account and deletes  /// Takes this device off the account and deletes all it kept; `anyway`:
+  /// Takes this device off the account and deletes all it kept; `anyway`:
   /// even where the home can't be told, which then still lists it.
   | { op: "signOutHere"; anyway: boolean }
   /// Whether the account this device keeps is from before the server was set
@@ -647,16 +567,13 @@ export type Request =
   /// but those of devices on the account, which it answers (`NotMine`), for a
   /// renewal to take off. The notices stay.
   | { op: "notMine"; ids: number[] }
-  /// Has this home let the account move  /// Has this home let the account move to `host`; false where it can't be
-  /// reached.
-  | { op: "moveAllow"; host: string; way: WayIn }
   /// The person read that the last copy of the recovery key ended.
   | { op: "copyEndSeen" }
-  /// Leaves what it can reach, then deletes the account by the recovery key,
-  /// as typed (`Deleted`).
-  | { op: "deleteAccount"; recovery: string; confirmed: string[] }
+  /// Leaves what it can, then deletes the account by the recovery key, as
+  /// typed. Answers the community and groups that go on listing it: string[].
+  | { op: "deleteAccount"; recovery: string }
   /// Answers where the account is signed in (`SignedIn[]`), or null where
-  /// this device isn't signed in to it, or it moved.
+  /// this device isn't signed in to it.
   | { op: "signIns" }
   /// Ends one that `signIns` answered.
   | { op: "endSignIn"; id: number }
@@ -665,7 +582,7 @@ export type Request =
   | { op: "followKeys" }
   /// The account's names, which its password mustn't hold: string[].
   | { op: "ownNames" }
-  /// How many messages  /// How many messages written on this device weren't sent, or not yet.
+  /// How many messages written on this device weren't sent, or not yet.
   | { op: "unsentCount" };
 
 /// A change to the community the member asks for; members are hex
@@ -1416,32 +1333,29 @@ export interface LinkPreview {
 
 export type Connection = "connecting" | "online" | "offline";
 
-/// A server in the rail.
+/// The community as the rail shows it.
 export interface ServerTab {
   host: string;
   /// Its community's name, once known.
   name: string | null;
   connection: Connection;
   /// It holds messages this device hasn't shown (not counted while it is
-  /// the server shown).
+  /// shown).
   unread: boolean;
   /// Unread messages that mention this member, in all its channels.
   mentions: number;
   /// It notifies of something, so one new there is heard.
   heard: boolean;
-  /// The account lives here.
-  home: boolean;
   /// The account is a member of the community here, as far as this device
   /// knows: until the server answers, as it was when the app last ran (not
-  /// while joining, nor where the app halted on meeting another community).
+  /// while joining).
   member: boolean;
   /// It is, and the server has said so since the app was opened.
   confirmed: boolean;
   /// Why the account isn't in the community here, once that is known: it
   /// left, someone removed or banned it, it never joined, or it is out and
-  /// this device can't tell why. "waiting": it takes part there under a member
-  /// key that isn't on this device. Null while it is a member, is joining, or
-  /// the server hasn't said.
+  /// this device can't tell why. Null while it is a member, is joining, or the
+  /// server hasn't said.
   out: Out | null;
 }
 
@@ -1488,14 +1402,15 @@ export interface ThreadSpan extends Span {
   asking: Asking;
 }
 
-export type Out = "left" | "removed" | "banned" | "never" | "out" | "waiting";
+export type Out = "left" | "removed" | "banned" | "never" | "out";
 
 /// Everything the page shows, pushed by the worker after each change:
-/// the server rail, and the shown server's community.
+/// the account's community, and Home.
 export interface Screen {
-  /// The server shown.
+  /// The account's server.
   host: string;
-  servers: ServerTab[];
+  /// Its community, where the account is in it, or is told why it isn't.
+  server: ServerTab | null;
   connection: Connection;
   view: View | null;
   messages: Record<number, ChatMessage[]>;
@@ -1566,12 +1481,9 @@ export interface Screen {
   /// it can't, its sign-in at the home having lapsed.
   vaultLocked: "yes" | "unknown" | "signedOut";
   /// Where the account couldn't have the name it was to have: that name, and
-  /// its address now. `moved`: it had the name before it moved.
-  renamed: { from: string; address: string; moved: boolean } | null;
-  /// The communities where somebody else may be using this account's member
-  /// key.
-  keyTakenIn: string[];
-  /// A standing problem with the account  /// A standing problem with the account (not the server), shown until it
+  /// its address now.
+  renamed: { from: string; address: string } | null;
+  /// A standing problem with the account (not the server), shown until it
   /// clears.
   warning: string | null;
   /// `warning` tells of something that is over, and goes once read.
@@ -1581,7 +1493,7 @@ export interface Screen {
   /// "shut", none can.
   repairable: "torn" | "shut" | null;
   /// `warning` says that nothing can be stored on this device, so the app
-  /// connects to no server for now: as the device is full, or for something
+  /// connects to nothing for now: as the device is full, or for something
   /// else.
   storageFails: "full" | "other" | null;
   /// What ends `warning`: signing in to the account on this device, or
@@ -1592,9 +1504,6 @@ export interface Screen {
   /// account is a member of the community there now: it joined that since.
   startedOver: boolean;
   notice: string | null;
-  /// Why this server was stopped, when it serves another community than
-  /// the one this account joined there. Nothing reconnects to it.
-  halted: string | null;
   /// Why the join under way here isn't through yet, while it is tried again.
   joinWaits: string | null;
   /// This device's clock kept it out, as the notice says: it joins again by
@@ -1610,7 +1519,7 @@ export interface Screen {
   reports: Report[] | null;
   /// Those closed, newest first, until 30 days after they were filed.
   closedReports: Report[];
-  /// Home is shown in place of a server.
+  /// Home is shown in place of the community.
   atHome: boolean;
   /// People this account verified, and the key changes of friends and
   /// verified people not yet acknowledged.
@@ -1824,10 +1733,8 @@ export interface ConversationScreen {
   earlier: number[];
   spans: Record<number, Span>;
   notice: string | null;
-  /// Its server has been out of reach for a week, or it was replaced:
-  /// read-only, from what this device kept.
-  gone: boolean;
-  /// Another conversation took its place: kept listed until removed.
+  /// Another conversation took its place: read-only, from what this device
+  /// kept, and listed until removed.
   replaced: boolean;
   /// A group this account was added to and isn't in: "waiting" until its
   /// server takes the join, "refused" once it didn't. Null otherwise.
@@ -1869,11 +1776,6 @@ export interface AccountChange {
   at: number;
   device: string | null;
 }
-
-/// What became of `deleteAccount`: the communities and groups that go on
-/// listing the account, or, with nothing done, the servers whose community
-/// this device can't read now.
-export type Deleted = { deleted: true; listing: string[] } | { deleted: false; unread: string[] };
 
 /// What a renewal of the account asks for (worker/renewal.ts).
 export interface NewAccess {
@@ -1925,17 +1827,11 @@ export interface HomeScreen {
   keyDoubts?: ShownDoubt[];
   conversations: ConversationTab[];
   conversation: ConversationScreen | null;
-  dmsAtHome: boolean;
   /// The devices this account's identity document lists, oldest first.
   devices: { device: string; label: string; issuedAt: number; current: boolean }[];
   /// This account's address, which names its home, and its display name.
   address: string;
   displayName: string;
-  /// Where the account moved, when its address names another server than
-  /// this device's home: the device stops writing there and shows how to
-  /// sign in at the new home. `untold`: its old home, this device's, still
-  /// names the old address and can't be told from here.
-  moved: { address: string; host: string; untold: boolean } | null;
   /// The password changes another device made that this one hasn't
   /// answered.
   passwordChanged: AccountChange | null;
@@ -1947,18 +1843,14 @@ export interface HomeScreen {
   /// A renewal made here gave the account another code, which the person
   /// hasn't said they wrote down.
   newCode: boolean;
-  /// A change this device heard of and its home  /// A change this device heard of and its home has no word of: the person
-  /// is asked. `address`, where it moves the account; `removed`, that it
-  /// takes this device off the account.
-  heardMove: { address: string | null; removed: boolean } | null;
+  /// This device heard that it was taken off the account, and its home has no
+  /// word of that: the person is asked.
+  heardRemoval: boolean;
   /// When the account's saved lists last changed, on any device (Unix ms);
   /// null until its home has said.
   listsChangedAt: number | null;
   /// The same as this device signed in, while the person hasn't read it.
   listsFrom: number | null;
-  /// This device was locked at the home the account moved from, and isn't
-  /// here, until the person has read so.
-  lockLeft?: true;
   /// The vault's items of which neither the home nor this device has the
   /// newest copy known, and what the person knows them as; null where there
   /// are none.
@@ -2164,9 +2056,8 @@ export interface SystemState {
 ///   failed      it, or the account's server, didn't do its part this time
 ///   signedOut   not before the person signed in again
 ///   password    not before they entered their account's password here
-///   moved       not here: the account is another server's now
 ///   room        not before the disk has more room
-export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "password" | "moved" | "room";
+export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "password" | "room";
 
 export interface Envelope {
   id: number;

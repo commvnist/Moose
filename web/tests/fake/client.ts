@@ -215,9 +215,7 @@ const screen: Screen = {
   places: {},
   strict: strictOf([]),
   host: location.host,
-  servers: [
-    { host: location.host, name: "Perf", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true },
-  ] as unknown as Screen["servers"],
+  server: { host: location.host, name: "Perf", connection: "online", unread: false, mentions: 0, heard: true, member: true, out: null, confirmed: true },
   connection: "online",
   view: {
     me: ME,
@@ -269,7 +267,6 @@ const screen: Screen = {
     wrote: true,
   vaultLocked: "unknown",
   renamed: null,
-  keyTakenIn: [],
   warning: null,
   warningEnds: false,
   repairable: null,
@@ -277,7 +274,6 @@ const screen: Screen = {
   signIn: null,
   startedOver: false,
   notice: null,
-  halted: null,
   joinWaits: null,
     joinsAgain: false,
 
@@ -590,9 +586,9 @@ export class Client {
   request<T = unknown>(request: Request): Promise<T> {
     this.requests.push(request);
     if (request.op === "act") fake.acted.push(request.action);
-    if (request.op === "takeAgain") fake.taken.push(`${request.host} ${request.id}`);
+    if (request.op === "takeAgain") fake.taken.push(request.id);
     if (request.op === "goOn") fake.wentOn.push(`${request.where} ${request.id}`);
-    if (request.op === "letBe") fake.left.push(`${request.host} ${request.id}`);
+    if (request.op === "letBe") fake.left.push(request.id);
     if (request.op === "sendAgain") fake.again.push(request.key);
     if (request.op === "warningSeen") fake.warned.push(request.warning);
     const why = lost[request.op];
@@ -641,7 +637,7 @@ const fake = {
   starts: 0,
   /// What the page asked to change in the community.
   acted: [] as Action[],
-  /// What the person left as it is, by host and id.
+  /// What the person left as it is, by id.
   left: [] as string[],
   /// Where the person went on with an older state.
   wentOn: [] as string[],

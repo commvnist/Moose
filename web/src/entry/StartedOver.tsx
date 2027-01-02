@@ -5,7 +5,6 @@ import { client } from "../session";
 import { Centered, Logo } from "../ui/Card";
 import { Notice } from "../ui/Notice";
 import { useRun } from "../settingsState";
-import { listed } from "../Moderate";
 import { notingFirst } from "../keep";
 import { serverName } from "../shared/links";
 import { clearBrowser } from "../notify";
@@ -17,8 +16,7 @@ import type { Screen } from "../shared/protocol";
 export function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; next: string | null; onKeep: () => void; keep: string }) {
   const { busy, error, run } = useRun();
   const [waits, waitForIt] = useOnceLeft(() => begin());
-  const elsewhere = screen.servers.filter((s) => !s.home || s.confirmed).map((s) => s.name ?? serverName(s.host));
-  const moved = screen.home?.moved;
+  const joined = screen.server?.confirmed ? (screen.server.name ?? serverName(screen.host)) : null;
   const fresh = async () => {
     await notingFirst(() => client.request({ op: "signOutHere", anyway: true })).then(begin, onceLeft(waitForIt));
   };
@@ -38,15 +36,9 @@ export function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; nex
             ? ". Then you set up your new community."
             : ". Then you join with your invite link."}
       </p>
-      {moved && (
+      {joined && (
         <Notice kind="warning" still>
-          Your account moved to {moved.address} and stays there. Starting fresh takes it off this device only, so make
-          sure you can sign in there.
-        </Notice>
-      )}
-      {!moved && elsewhere.length > 0 && (
-        <Notice kind="warning" still>
-          You joined {listed(elsewhere)} with the old account too. Starting fresh gives up your place there.
+          You joined {joined} with the old account too. Starting fresh gives up your place there.
         </Notice>
       )}
       {error && <Notice kind="error">{error}</Notice>}

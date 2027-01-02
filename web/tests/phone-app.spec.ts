@@ -16,15 +16,15 @@ test.skip(!CHROMIUM, "the phone app's pages run in Android's WebView, which is C
 const LINK = "https://here.example/link#0123456789abcdef.0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
 
 const home = {
-  friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices: [],
-  address: "ada@here.example", displayName: "Ada", moved: null, notice: null,
-  passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
+  friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [],
+  address: "ada@here.example", displayName: "Ada", notice: null,
+  passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
 };
 const screen = {
   ...baseScreen(),
   host: "here.example",
   atHome: true,
-  servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
+  server: { host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, member: true, out: null, confirmed: true, heard: true },
   home,
 } as unknown as Screen;
 
@@ -87,7 +87,6 @@ test("every page of the app before sign-in leads back to the choice of a server,
   for (const [path, heading, more] of [
     ["/", "Welcome to Moose", {}],
     ["/link#id.key", "Open this on your signed-in device", {}],
-    ["/join?server=b.example#abc", "Sign in to join", {}],
     ["/claim#abc", "This setup link doesn't work", { setupLinkWorks: false }],
     ["/invite#abc", "This invite doesn't work", { preview: { fails: "This invite has expired.", code: "ENTRY_REFUSED" } }],
     ["/invite#abc", "Book club", {}],
@@ -105,23 +104,6 @@ test("every page of the app before sign-in leads back to the choice of a server,
   await open(website, "/", false, false);
   await expect(website.getByRole("heading", { name: "Welcome to Moose" })).toBeVisible();
   await expect(another(website)).toHaveCount(0);
-});
-
-test("the website, and not the app, offers an invite to those signed in only in the app", async ({ page, context }) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  await open(page, "/join?server=b.example#abc", false);
-  await expect(page.getByRole("heading", { name: "Sign in to join" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Copy the invite" })).toHaveCount(0);
-  const website = await context.newPage();
-  await open(website, "/join?server=b.example#abc", false, false, { linkTo: { link: "x", needsDoor: false } });
-  await website.getByRole("button", { name: "Copy the invite" }).click();
-  await expect.poll(() => website.evaluate(() => navigator.clipboard.readText())).toBe("http://b.example/invite#abc");
-  // A private server's, whose door this page doesn't have, would open nothing.
-  const closed = await context.newPage();
-  await open(closed, "/join?server=b.example#abc", false, false, { linkTo: { link: "x", needsDoor: true } });
-  await expect(closed.getByRole("heading", { name: "Sign in to join" })).toBeVisible();
-  await closed.waitForTimeout(300);
-  await expect(closed.getByRole("button", { name: "Copy the invite" })).toHaveCount(0);
 });
 
 for (const [agent, files] of [
@@ -171,96 +153,7 @@ test("an invite that doesn't work still lets someone with an account sign in", a
   expect(new URL(page.url()).pathname + new URL(page.url()).hash).toBe("/");
 });
 
-test("after a move the app leads to its first page with the new server filled in, and to paste a private one's link", async ({ page, context }) => {
-  const moved = { address: "ada@b.example", host: "b.example", untold: false };
-  await open(page, "/", true, true, { linkTo: { link: "https://b.example/", needsDoor: false } }, { moved });
-  await page.getByRole("button", { name: "Sign in there" }).click();
-  await expect.poll(() => told(page)).toEqual(["signed in", "show https://b.example/"]);
-  const closed = await context.newPage();
-  await open(closed, "/", true, true, { linkTo: { link: "https://b.example/", needsDoor: true } }, { moved });
-  await closed.getByRole("button", { name: "Sign in there" }).click();
-  await expect(closed.getByRole("alert")).toContainText("paste it on the next page");
-  expect(await told(closed)).toEqual(["signed in"]);
-  await closed.getByRole("button", { name: "Sign in there" }).click();
-  await expect.poll(() => told(closed)).toEqual(["signed in", "show "]);
-});
-
-/// The dialog "Move home" of an account that is in a second server's community
-/// too, whose private link this device has; `app`: whether the Android app has a
-/// window for the move, whose answers `answer` gives.
-async function moving(page: Page, app: boolean) {
-  if (app)
-    await page.addInitScript(() => {
-      const asked: string[] = [];
-      Object.assign(globalThis, { moveAsked: asked, mooseMove: { postMessage: (message: string) => void asked.push(message), onmessage: null } });
-    });
-  const there = { ...screen.servers[0], host: "there.example", name: "Chess club", home: false };
-  const link = `http://there.example/${"0123456789abcdef".repeat(2)}/move`;
-  const answers = { mayMove: true, canTellHome: true, moveAllow: true, linkTo: { link, needsDoor: false }, moveHandover: true, moveTold: true };
-  await open(page, "/", true, true, answers, {}, { servers: [...screen.servers, there], notify: { on: true, text: true, levels: {}, push: null, refused: [] } });
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
-  await page.getByRole("button", { name: "Move home…" }).click();
-  return page.getByRole("dialog", { name: "Move home" });
-}
-const moveAsked = (page: Page) => page.evaluate(() => (globalThis as unknown as { moveAsked: string[] }).moveAsked);
-const answer = (page: Page, data: string) =>
-  page.evaluate((data) => (globalThis as unknown as { mooseMove: { onmessage(event: { data: string }): void } }).mooseMove.onmessage({ data }), data);
-
-test("the Android app opens its one window for a move only once it is told where to, and goes on when the page is done", async ({ page, context }) => {
-  await context.route("http://there.example/**", (route) =>
-    route.fulfill({ contentType: "text/html", body: `<script>opener.postMessage({ type: "moose-move-ready" }, "*")</script>` }),
-  );
-  const dialog = await moving(page, true);
-  const agree = async () => {
-    await dialog.getByRole("button", { name: "Make this my home" }).last().click();
-    const agreeing = page.getByRole("dialog", { name: /^Make .* your home\?$/ });
-    await agreeing.getByLabel("Your password").fill("correct horse battery");
-    await agreeing.getByRole("button", { name: "Next" }).click();
-    await agreeing.getByRole("button", { name: "Hand over my account" }).click();
-  };
-  const url = `http://there.example/move#!${"0123456789abcdef".repeat(2)}`;
-  await agree();
-  await expect.poll(() => moveAsked(page)).toEqual([`open ${url}`]);
-  expect(context.pages().length, "a window before the app is ready").toBe(1);
-  await answer(page, "refused");
-  await expect(dialog.getByRole("alert")).toContainText("The window for the move couldn't open.");
-  expect([context.pages().length, await asked(page, "moveHandover")]).toEqual([1, []]);
-
-  await agree();
-  await expect.poll(() => moveAsked(page)).toHaveLength(2);
-  const [there] = await Promise.all([context.waitForEvent("page"), answer(page, "ready")]);
-  await expect(dialog.getByRole("status")).toContainText("Finish in the window that opened");
-  expect(there.url()).toBe(url);
-  // The new home's page has the phone's notifications from here on.
-  await expect.poll(async () => (await moveAsked(page)).slice(2)).toEqual(["done"]);
-  expect(await asked(page, "moveHandover")).toHaveLength(1);
-  expect(await asked(page, "notify")).toEqual([{ op: "notify", on: false }]);
-  await page.setViewportSize({ width: 390, height: 800 });
-  await page.screenshot({ path: "test-results/phone-move.png" });
-  // Stopped in the app, the person may choose again.
-  await answer(page, "ended");
-  await expect(dialog.getByRole("button", { name: "Make this my home" }).last()).toBeVisible();
-});
-
-test("an Android app without a window for a move says what to do instead, and hands nothing over", async ({ page }) => {
-  const dialog = await moving(page, false);
-  await expect(dialog).toContainText("This phone's Android System WebView is too old to move your account.");
-  await expect(dialog.getByRole("button", { name: "Make this my home" })).toHaveCount(0);
-  await page.setViewportSize({ width: 390, height: 800 });
-  await page.screenshot({ path: "test-results/phone-move-old.png" });
-});
-
-test("the page an account moves to stays where it is while the app has another account there", async ({ page }) => {
-  await open(page, "/move", true);
-  await expect(page.getByRole("heading", { name: "This app already has an account here" })).toBeVisible();
-  await expect(page.getByText("sign out of the one here first")).toBeVisible();
-  // The app takes a page that leaves this address for one that made the account (Moves.java).
-  await page.waitForTimeout(500);
-  expect(new URL(page.url()).pathname).toBe("/move");
-});
-
-test("a server's bare address under Add a server is explained, and an invite works without its https://", async ({ page }) => {
+test("a server's bare address under Add a server is explained, and an invite here works without its https://", async ({ page, baseURL }) => {
   await page.route("http://b.example/.well-known/moose/server", (route) =>
     route.fulfill({ contentType: "application/x-protobuf", headers: { "access-control-allow-origin": "*" }, body: "" }),
   );
@@ -280,15 +173,14 @@ test("a server's bare address under Add a server is explained, and an invite wor
   await expect(adding.getByRole("alert")).toContainText("No Moose server answers at mail.example.");
   await expect(adding.getByRole("alert")).toContainText("An e-mail address doesn't lead to one.");
   await expect(adding.getByRole("button", { name: "sign in to it" })).toHaveCount(0);
-  await adding.getByLabel("Invite link").fill("b.example/invite#abc");
-  await adding.getByRole("button", { name: "Continue" }).click();
+  await adding.getByLabel("Invite link").fill(`${new URL(baseURL!).host}/invite#abc`);
   expect(await asked(page, "preview")).toEqual([]);
-  await page.getByRole("button", { name: "Join with the account you have" }).click();
+  await adding.getByRole("button", { name: "Continue" }).click();
   await expect(page.getByRole("dialog", { name: "Join Book club" })).toBeVisible();
-  expect(await asked(page, "preview")).toEqual([{ op: "preview", inviteCode: "abc", host: "b.example" }]);
+  expect(await asked(page, "preview")).toEqual([{ op: "preview", inviteCode: "abc" }]);
 });
 
-test("a server too busy or out of reach says nothing against an invite or a link, which can be tried again", async ({ page, context }) => {
+test("a server too busy or out of reach says nothing against an invite or a link, which can be tried again", async ({ page, context, baseURL }) => {
   const preview = (page: Page, value: unknown) => page.workers()[0].evaluate((value) => void ((self as unknown as { later: unknown }).later = value), value);
   await open(page, "/invite#abc", false, true, { preview: { fails: "Slow down. Try again in a moment.", code: "RATE_LIMITED" } });
   await expect(page.getByRole("heading", { name: "This invite can't be opened right now" })).toBeVisible();
@@ -299,22 +191,22 @@ test("a server too busy or out of reach says nothing against an invite or a link
   await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
   expect(await asked(page, "preview")).toHaveLength(2);
 
+  const { host } = new URL(baseURL!);
   const inside = await context.newPage();
   await inside.route("http://busy.example/**", (route) => route.fulfill({ status: 503, headers: { "access-control-allow-origin": "*" }, body: "" }));
-  await open(inside, "/", true, true, { preview: { fails: "b.example can't be reached right now." }, door: { leads: false, known: false, refused: false } });
+  await open(inside, "/", true, true, { preview: { fails: "The server can't be reached right now." }, door: { leads: false, known: false, refused: false } });
   await inside.getByRole("button", { name: "Add a server" }).click();
   const adding = inside.getByRole("dialog", { name: "Add a server" });
   const field = adding.getByLabel("Invite link");
-  for (const [typed, says] of [["busy.example", "busy.example can't be reached right now."], [`b.example/${"ab".repeat(16)}/`, "b.example can't be reached right now."]]) {
+  for (const [typed, says] of [["busy.example", "busy.example can't be reached right now."], [`${host}/${"ab".repeat(16)}/`, "localhost can't be reached right now."]]) {
     await field.fill(typed);
     await adding.getByRole("button", { name: "Continue" }).click();
     await expect(adding.getByRole("alert")).toContainText(says);
     await expect(field).toHaveValue(typed);
   }
-  await field.fill("b.example/invite#abc");
+  await field.fill(`${host}/invite#abc`);
   await adding.getByRole("button", { name: "Continue" }).click();
-  await inside.getByRole("button", { name: "Join with the account you have" }).click();
-  const joining = inside.getByRole("dialog", { name: "Join a server" });
+  const joining = inside.getByRole("dialog", { name: "Join a community" });
   await expect(joining.getByRole("alert")).toContainText("can't be reached right now");
   await preview(inside, { name: "Book club", member_count: 3 });
   await joining.getByRole("button", { name: "Try again" }).click();
@@ -350,11 +242,11 @@ test("the apps' rail lists the other servers with a mark for news, and a press o
 });
 
 test("the app is told this server's name for the other servers' pages, unless names are to show nowhere", async ({ page, context, baseURL }) => {
-  const servers = [{ ...screen.servers[0], host: new URL(baseURL!).host }];
-  await open(page, "/", true, true, {}, {}, { servers });
+  const server = { ...screen.server!, host: new URL(baseURL!).host };
+  await open(page, "/", true, true, {}, {}, { server });
   await expect.poll(async () => (await told(page)).includes("called Book club")).toBe(true);
   const hides = await context.newPage();
-  await open(hides, "/", true, true, {}, {}, { servers, strict: { ...screen.strict, hidePush: true } });
+  await open(hides, "/", true, true, {}, {}, { server, strict: { ...screen.strict, hidePush: true } });
   await expect(hides.getByRole("button", { name: "Add a server" })).toBeVisible();
   await hides.waitForTimeout(300);
   expect(await told(hides)).toEqual(["signed in"]);

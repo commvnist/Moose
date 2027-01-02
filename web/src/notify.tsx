@@ -8,12 +8,11 @@ import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from "r
 import { askToKeep, forgetHadAccount, forgetsUnvisited } from "./keep";
 import { clearPage } from "./shared/leaving";
 import { localSettings } from "./localSettings";
-import { forgetMoveTries } from "./shared/moveTries";
 import { APP } from "./shared/name";
 import { useNotice } from "./notices";
 import type { PhoneState, PhoneSubscription, PushWay } from "./phonePush";
 import type { Client, Notice } from "./client";
-import type { NotifyState, PushTaken, Screen, ServerTab, WakeLevel } from "./shared/protocol";
+import type { NotifyState, PushTaken, Screen, WakeLevel } from "./shared/protocol";
 import { NOTIFY_OFFER } from "./shared/storageNames";
 import { platform } from "./platform";
 import { orSay, quietly, say } from "./ui/Notice";
@@ -99,7 +98,7 @@ const stayAwake = async () => phoneSaid(await phonePush!.battery());
 /// Opens the place a notification names.
 function open(client: Client, place: string, conversation: boolean) {
   window.focus();
-  orSay(client.request(conversation ? { op: "home", conversation: place } : { op: "switch", host: place }));
+  orSay(client.request(conversation ? { op: "home", conversation: place } : { op: "community" }));
 }
 
 /// The place a notification clicked while the app was closed names
@@ -150,7 +149,7 @@ export function useOpenedFor(client: Client, screen: Screen | null) {
     const { place, conversation } = openedFor;
     const ours = conversation
       ? screen.home?.conversations.some((t) => t.key === place)
-      : screen.servers.some((s) => s.host === place && s.member);
+      : screen.host === place && screen.server?.member;
     if (!ours) return;
     openedFor = null;
     open(client, place, conversation);
@@ -409,7 +408,6 @@ export async function clearBrowser() {
   try {
     forgetHadAccount();
     clearPage();
-    await forgetMoveTries();
     // The person waits for it, and it may hang.
     await Promise.race([unsubscribe(), new Promise((_, late) => setTimeout(() => late(new Error("It takes too long.")), CLEAR_MS))]);
   } catch (error) {
@@ -513,7 +511,7 @@ const offer = localSettings(NOTIFY_OFFER, (saved) => ({ over: (saved as { over?:
 export function NotificationOffer({ client, screen }: { client: Client; screen: Screen }) {
   const { over } = offer.use();
   useSyncExternalStore(onPhone, () => phoneState);
-  const talks = (screen.home?.conversations.length ?? 0) > 0 || screen.servers.some((s) => s.member);
+  const talks = (screen.home?.conversations.length ?? 0) > 0 || screen.server?.member === true;
   // The browser is asked last: it takes longer than all of the rest, at every
   // change to the screen.
   useNotice(
@@ -554,7 +552,7 @@ export function NotificationSettings({ client }: { client: Client }) {
   const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
   const notify = screen?.notify;
   const hidden = screen?.strict.hidePush === true;
-  const servers: ServerTab[] = screen?.servers.filter((s) => s.member) ?? [];
+  const community = screen?.server?.member ? screen.server : null;
   const [asked, setAsked] = useState(false);
   useSyncExternalStore(onPhone, () => phoneState);
   // Taken back in Android's settings, Android says it may ask again.
@@ -596,7 +594,7 @@ export function NotificationSettings({ client }: { client: Client }) {
         <span>
           <strong>Show notifications</strong>
           <small className="muted">
-            For direct messages and groups, and for what you choose below in your servers.
+            For direct messages and groups, and for what you choose below in your community.
           </small>
         </span>
       </label>
@@ -678,23 +676,20 @@ export function NotificationSettings({ client }: { client: Client }) {
           </small>
         </span>
       </label>
-      {servers.length > 0 && (
-        <fieldset className="stack" disabled={!notify?.on} aria-describedby={hint ? "notify-off" : undefined}>
-          <legend>Servers</legend>
-          {servers.map((s) => (
-            <label key={s.host} className="setting">
-              <span>{s.name ?? s.host}</span>
-              <select
-                value={screen?.places[s.host]?.level ?? notify?.levels[s.host] ?? "mentions"}
-                onChange={(e) => orSay(client.request({ op: "place", place: s.host, level: e.target.value as WakeLevel }))}
-              >
-                <option value="all">All messages</option>
-                <option value="mentions">Only mentions</option>
-                <option value="none">Nothing</option>
-              </select>
-            </label>
-          ))}
-        </fieldset>
+      {community && (
+        <label className="setting">
+          <span>{community.name ?? community.host}</span>
+          <select
+            disabled={!notify?.on}
+            aria-describedby={hint ? "notify-off" : undefined}
+            value={screen?.places[community.host]?.level ?? notify?.levels[community.host] ?? "mentions"}
+            onChange={(e) => orSay(client.request({ op: "place", place: community.host, level: e.target.value as WakeLevel }))}
+          >
+            <option value="all">All messages</option>
+            <option value="mentions">Only mentions</option>
+            <option value="none">Nothing</option>
+          </select>
+        </label>
       )}
     </>
   );

@@ -94,7 +94,7 @@ export function EditsWithout({ screen }: { screen: Screen }) {
   // The places and channels that were here since the app was opened.
   const seen = useRef(new Set<string>());
   const at = ({ where, channel }: Gone) => {
-    const server = screen.servers.find((s) => s.host === where);
+    const server = where === screen.host ? screen.server : null;
     const place = !!server || !screen.home || screen.home.conversation?.key === where || screen.home.conversations.some((c) => c.key === where);
     return { server, place, channel: where === screen.host && !!community?.channels.some((c) => c.id === channel && c.canView) };
   };
@@ -105,17 +105,17 @@ export function EditsWithout({ screen }: { screen: Screen }) {
       if (channel) seen.current.add(e.key);
     }
   });
-  // One that is only late isn't gone: as the app starts or a community moves,
-  // its servers and channels come one after another, and what this device
+  // One that is only late isn't gone: as the app starts, the
+  // community and its channels come one after another, and what this device
   // kept of them can be older than the edit. So only the server's word counts.
   const gone = (e: Gone) => {
     const { server, place, channel } = at(e);
-    if (!place) return (e.here || seen.current.has(e.where)) && (screen.servers.find((s) => s.home)?.connection ?? "online") === "online";
+    if (!place) return (e.here || seen.current.has(e.where)) && screen.connection === "online";
     if (!server) return false;
     if (server.connection !== "online") return server.out === "banned";
-    // One that waits for its key opens again, and "never" is said while the
-    // community of somebody who was in it isn't read yet.
-    if (server.out) return server.out !== "waiting" && server.out !== "never";
+    // "never" is said while the community of somebody who was in it isn't read
+    // yet.
+    if (server.out) return server.out !== "never";
     // A channel is ready only once this device follows the community again.
     return server.confirmed && e.where === screen.host && !!community && !channel && (e.here || seen.current.has(e.key) || screen.ready.length > 0);
   };

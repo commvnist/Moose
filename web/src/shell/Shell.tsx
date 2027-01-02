@@ -1,7 +1,7 @@
 // The signed-in app: the rail of servers and what is beside it.
 
 import { useEffect, useRef, useState } from "react";
-import { KeyTaken, ListsFrom, NewCode, NewSignIns, PasswordChanged, RenewalDue, useLockLeft } from "../AccountNotices";
+import { ListsFrom, NewCode, NewSignIns, PasswordChanged, RenewalDue } from "../AccountNotices";
 import { calls, useCallSounds, useInCall } from "../calls/live";
 import { Ringing } from "../calls/Ringing";
 import { useMuteKey, useTalkKey } from "../callHotkeys";
@@ -22,7 +22,6 @@ import { OwnSettings } from "../Settings";
 import { LinkDevice } from "../devices";
 import { LOCK_CHANGED } from "../settingsState";
 import { KeyDoubtNotices, openedLink } from "../KeyDoubts";
-import { platform } from "../platform";
 import { NotificationOffer } from "../notify";
 import type { LockState, Screen } from "../shared/protocol";
 import { forgetLink } from "../entry/route";
@@ -32,14 +31,13 @@ import { useUnreadSound } from "../conversation/arrivals";
 import { Home } from "../home/Home";
 import { ServerRail } from "./ServerRail";
 import { AddServer, JoinDialog } from "./AddServer";
-import { MoveNotices } from "./MoveNotices";
+import { HeardNotices } from "./HeardNotices";
 import { useRenamed, AccountWarning } from "./AccountWarning";
 
 /// Locks a locked device again after its chosen time without input, by
 /// reloading into the unlock screen, and after `AWAY_MINUTES` at most where the
 /// person chose that for all devices; never during a call, and the time counts
-/// from its end. What is done in the Android app's window for a move, which
-/// lies over this page, counts as input here.
+/// from its end.
 const AWAY_MINUTES = 5;
 
 function useIdleLock() {
@@ -58,7 +56,7 @@ function useIdleLock() {
     const seen = () => (last = Date.now());
     const check = () => {
       if (inCall.current) last = Date.now();
-      else if (idle !== null && Date.now() - Math.max(last, platform.moveUsed()) >= idle * 60_000) location.reload();
+      else if (idle !== null && Date.now() - last >= idle * 60_000) location.reload();
     };
     for (const name of INPUTS) addEventListener(name, seen, { capture: true, passive: true });
     addEventListener(LOCK_CHANGED, read);
@@ -73,20 +71,17 @@ function useIdleLock() {
   }, [away]);
 }
 
-/// The server rail beside the shown server's community, and a join the
-/// page was opened for.
+/// The rail beside what is shown, and a join the page was opened for.
 export function Shell({
   screen,
   join,
-  hosted,
   link,
   befriends,
 }: {
   screen: Screen;
-  join: { host: string; code: string } | null;
-  /// `join` is this server's own invite page, which an account already in
-  /// that community, or not yet known not to be, opens as its app.
-  hosted: boolean;
+  /// The code of the invite it was opened with, which an account already in
+  /// the community, or not yet known not to be, opens as its app.
+  join: string | null;
   link: string | null;
   /// Opened with a friend link, which Friends takes.
   befriends: boolean;
@@ -96,21 +91,20 @@ export function Shell({
   const [joining, setJoining] = useState(join);
   // Join was pressed: the dialog stays until the join is answered.
   const [taken, setTaken] = useState(false);
-  const invited = hosted && joining ? screen.servers.find((s) => s.host === joining.host) : undefined;
+  const { server } = screen;
   const [adding, setAdding] = useState(false);
   const [linkingFrom, setLinkingFrom] = useState(link);
   useEffect(() => {
     // Not before the server says so: an account taken out while the app
     // was closed still counts as a member here until then.
-    if (!invited?.confirmed || taken) return;
+    if (!server?.confirmed || taken) return;
     // It may hold the key of the names here, for one who lacks it.
-    if (joining && lacksNames(screen.view)) quietly(client.request({ op: "join", host: joining.host, inviteCode: joining.code }));
+    if (joining && lacksNames(screen.view)) quietly(client.request({ op: "join", inviteCode: joining }));
     setJoining(null);
-  }, [invited?.confirmed, taken]);
+  }, [server?.confirmed, taken]);
   useUnreadSound(screen);
   useCallSounds();
   useRenamed(screen.renamed);
-  useLockLeft(screen.home?.lockLeft);
   const conversation = screen.atHome ? (screen.home?.conversation ?? null) : null;
   useChangeLost(client, (screen.atHome ? conversation : screen)?.changesLost?.[0], conversation?.key);
   const inCall = useInCall();
@@ -132,7 +126,7 @@ export function Shell({
         <NoticeBar />
         <ListsFrom at={screen.home?.listsFrom ? screen.home.listsFrom / 1000 : null} />
         <KeyDoubtNotices home={screen.home} />
-        <MoveNotices home={screen.home} />
+        <HeardNotices home={screen.home} />
         <AccountWarning screen={screen} />
         <MachineNotices host={screen.home?.hostState} />
         <EditsWithout screen={screen} />
@@ -149,10 +143,9 @@ export function Shell({
           <Chat key={screen.host} screen={screen} onJoin={() => setAdding(true)} />
         )}
       </Part>
-      {joining && (!invited || invited.out !== null || taken) && (
+      {joining && (!server || server.out !== null || taken) && (
         <JoinDialog
-          host={joining.host}
-          code={joining.code}
+          code={joining}
           waits={screen.joinWaits}
           onJoin={() => setTaken(true)}
           onClose={() => setJoining(null)}
@@ -168,7 +161,6 @@ export function Shell({
         {screen.home && (
           <>
             <PasswordChanged home={screen.home} />
-            <KeyTaken places={screen.keyTakenIn} />
             <RenewalDue home={screen.home} />
             <NewCode home={screen.home} />
             <NewSignIns home={screen.home} />

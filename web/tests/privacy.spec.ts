@@ -25,16 +25,15 @@ const elsewhere: SignedIn = { id: 2, device: null, claims: null, current: false,
 
 const home = (devices: object[], lacking: object | null) =>
   ({
-    friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices,
-    address: "ada@here.example", displayName: "Ada", moved: null, notice: null,
-    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking, renewalDue: null, newCode: false,
+    friends: [], requests: [], asked: [], conversations: [], conversation: null, devices,
+    address: "ada@here.example", displayName: "Ada", notice: null,
+    passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking, renewalDue: null, newCode: false,
   }) as unknown as NonNullable<Screen["home"]>;
 
-const server = (connection: string) =>
-  ({ host: "here.example", name: "Book club", connection, unread: false, mentions: 0, home: true, member: false, out: "never", confirmed: true, heard: true }) as unknown as Screen["servers"][number];
+const server = { host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, member: false, out: "never", confirmed: true, heard: true } as unknown as NonNullable<Screen["server"]>;
 
 const STORES: (KeyStoreState | "unknown" | null)[] = [
-  null, "unknown", "used", "waits", "none", "failed", "signedOut", "password", "moved", "room",
+  null, "unknown", "used", "waits", "none", "failed", "signedOut", "password", "room",
 ];
 const notice = (level: NoticeItem["level"]): NoticeItem => ({ id: level, level, name: level, text: level, actions: [] });
 
@@ -55,7 +54,7 @@ test("every combination of states gives the right line, unknowns included", () =
                 for (const reached of [true, false])
                   for (const standing of [[], [notice("tip")], [notice("act")], [notice("ask"), notice("tip")]]) {
                     const facts = {
-                      screen: { recoveryState, vaultLocked, home: reached ? home(devices, lacking) : null, servers: [server(connection)] },
+                      screen: { recoveryState, vaultLocked, home: reached ? home(devices, lacking) : null, connection },
                       signIns,
                       system: store === null ? null : store === "unknown" ? undefined : { kind: null, state: store },
                       asks,
@@ -103,7 +102,7 @@ const lock = { pin: false, digits: false, asks: false, account: false, idle: nul
 
 async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<string, unknown> = {}) {
   const screen = {
-    ...baseScreen(), host: "here.example", atHome: true, vaultLocked: "yes", servers: [server("online")], home: home([me, other], null), ...changed,
+    ...baseScreen(), host: "here.example", atHome: true, vaultLocked: "yes", server, home: home([me, other], null), ...changed,
   };
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
@@ -163,8 +162,8 @@ const mallory = { identity: "b", name: "Mallory", address: "mallory@else.example
 const full = home([me, other], null);
 for (const [name, says, changed, answers] of [
   ["new", "One thing to do", { recoveryState: "plain", home: home([me], null) }, link],
-  ["to-do", "One thing to do", { home: { ...home([me, other], null), heardKeys: true, lockLeft: true } as unknown as Screen["home"] }, link],
-  ["three", "One thing to do", { home: { ...home([me, other], null), newSignIns: { ids: [1], at: 1_700_000_000, device: "Phone" }, listsFrom: 1_700_000_000_000, lockLeft: true } as unknown as Screen["home"] }, link],
+  ["to-do", "One thing to do", { home: { ...home([me, other], null), heardKeys: true } as unknown as Screen["home"] }, link],
+  ["three", "One thing to do", { home: { ...home([me, other], null), newSignIns: { ids: [1], at: 1_700_000_000, device: "Phone" }, listsFrom: 1_700_000_000_000 } as unknown as Screen["home"] }, link],
   ["everything", "You're protected", { strict: everything, blocked: { keys: [], people: [mallory] }, home: full }, { ...link, lockState: locked }],
 ] as [string, string, Partial<Screen>, Record<string, unknown>][]) {
   test(`the page stands whole at both widths: ${name}`, async ({ page }) => {
@@ -252,15 +251,14 @@ test("the page names what couldn't be checked, and doesn't say that all is well"
 });
 
 test("the most serious notice shows alone over the app, and all of them on the page", async ({ page }) => {
-  const heard = { ...home([me, other], null), heardKeys: true, lockLeft: true } as unknown as Screen["home"];
+  const heard = { ...home([me, other], null), heardKeys: true, listsFrom: 1_700_000_000_000 } as unknown as Screen["home"];
   await open(page, { home: heard });
   await expect(page.getByRole("region", { name: "Did you change your keys?" })).toHaveCount(1);
-  await expect(page.getByRole("region", { name: "This device isn't locked" })).toHaveCount(0);
   await look(page, "161-one-notice");
   const line = (await privacy(page)).getByRole("region", { name: "How you're protected" });
   await expect(line).toContainText("One thing to do");
   await expect(line).toContainText("knows nothing of it. Nothing was deleted here. Did you change them?");
-  await expect(line.getByRole("list", { name: "Other notices" })).toContainText("This device isn't locked here yet.");
+  await expect(line.getByRole("list", { name: "Other notices" })).toContainText("Your saved lists last changed");
   await look(page, "161-notices");
 });
 

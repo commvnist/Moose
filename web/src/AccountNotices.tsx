@@ -6,11 +6,11 @@ import { useEffect, useState } from "react";
 import { APP } from "./shared/name";
 import { full, sentence, when } from "./shared/dates";
 import { useNotice } from "./notices";
-import type { HomeScreen, NotMine, Screen } from "./shared/protocol";
+import type { HomeScreen, NotMine } from "./shared/protocol";
 import { client } from "./session";
 import { ShowAccountCode } from "./AccountCode";
 import { Renew } from "./renew";
-import { openSettings, useRun } from "./settingsState";
+import { useRun } from "./settingsState";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
@@ -106,28 +106,6 @@ export function NewCode({ home }: { home: HomeScreen }) {
 }
 
 const DAY_MS = 24 * 3600 * 1000;
-const inOne = new Intl.ListFormat("en");
-
-/// Somebody else may be using the account's key in a community: only the person
-/// can end that.
-export function KeyTaken({ places }: { places: Screen["keyTakenIn"] }) {
-  useNotice(
-    places.length > 0 && {
-      id: "key-taken",
-      level: "act",
-      name: "Somebody else may be using your key",
-      text: (
-        <>
-          <strong>Somebody else may be using your key in {inOne.format(places)}.</strong> They could write there as you, and others may see that it isn't
-          certain who you are. To get a new one, leave and join again with a new invite. Your roles have to be given to you again.
-        </>
-      ),
-      actions: [],
-      later: () => DAY_MS,
-    },
-  );
-  return null;
-}
 
 /// When the lists this device signed in with last changed, for someone to see
 /// whether that is all they did.
@@ -139,7 +117,7 @@ export function ListsFrom({ at }: { at: number | null }) {
       name: "Your saved lists",
       text: (
         <span title={full(at)}>
-          <strong>{sentence(`Your saved lists last changed ${when(at)}`)}</strong> If you added friends or servers, or blocked
+          <strong>{sentence(`Your saved lists last changed ${when(at)}`)}</strong> If you added friends, or blocked
           someone, after that, your server gave this device an older copy: open {APP} on a device you already use.
         </span>
       ),
@@ -147,27 +125,6 @@ export function ListsFrom({ at }: { at: number | null }) {
     },
   );
   return null;
-}
-
-/// After a move: the lock is each server's own page's.
-export function useLockLeft(left: true | undefined) {
-  useNotice(
-    left && {
-      id: "lock-left",
-      level: "ask",
-      name: "This device isn't locked",
-      text: (
-        <>
-          <strong>This device isn't locked here yet.</strong> The lock you set before your account moved didn't come along.
-          Until you set it again, whoever holds this device can open {APP}.
-        </>
-      ),
-      actions: [
-        { label: "Not now", run: () => client.request({ op: "lockLeftSeen" }) },
-        { label: "Lock this device…", run: () => openSettings("device") },
-      ],
-    },
-  );
 }
 
 /// A sign-in from elsewhere, or a device linked by another one: the question

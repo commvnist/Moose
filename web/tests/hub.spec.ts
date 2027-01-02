@@ -13,8 +13,7 @@ test("a call through the hub names what was called too early, and reaches the wo
     push: () => void called.push("push"),
     after: () => void called.push("after"),
     afterSpace: () => void called.push("afterSpace"),
-    published: async () => null,
-    tellFriends: async () => void called.push("tellFriends"),
+    published: async () => new Response(),
     syncInbox: async () => void called.push("syncInbox"),
     viewOf: () => {
       throw new Error("not called");

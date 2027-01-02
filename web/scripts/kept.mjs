@@ -49,8 +49,6 @@ const KEPT = {
     .concat(`"moose-lock"`, `"moose-key-store"`, `"moose-recovery"`, `"moose-recovery-copy"`)
     // In the account's vault, which every device of it reads.
     .concat(`"device-key/"`),
-  "web/src/entry/Onboarding.tsx": [`"moose-move"`, `"moose-move-ready"`],
-  "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
   "web/src/shared/store/connection.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`],
   "web/src/shared/store/lock.ts": [`RECOVERY_COPY = "recovery-copy"`],
@@ -72,7 +70,6 @@ const KEPT = {
     `DATA_SEEN = "moose.dataSeen"`,
     `ADMIN_SEEN = "moose.adminSeen"`,
   ],
-  "web/src/shared/moveTries.ts": [`"moose-move-tries"`],
   "web/sw/sw.js": [`\`moose-\${RELEASE}\``, `startsWith("moose-")`, `"moose-push"`],
   "web/public/manifest.webmanifest": ['"id": "/"'],
   // The apps: another id is another app beside the first, without its data.

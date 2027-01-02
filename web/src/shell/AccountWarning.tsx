@@ -15,20 +15,14 @@ import type { Screen } from "../shared/protocol";
 import { SignIn } from "../entry/SignInForms";
 import { StartFresh } from "../entry/StartedOver";
 
-/// Where the account's name was taken, after a move or as it was made: the
-/// name it has instead, which the person types to sign in.
+/// Where the account's name was taken as it was made: the name it has instead, which the person types to sign in.
 export function useRenamed(renamed: Screen["renamed"]) {
   useNotice(
     renamed && {
       id: "renamed",
       level: "ask",
-      name: renamed.moved ? "Your new name" : "The name you sign in with",
-      text: renamed.moved ? (
-        <>
-          Your address is now <strong>{renamed.address}</strong>. Someone here already has the name “{renamed.from}”: perhaps
-          you, with an account from before. Sign in with the new name from now on.
-        </>
-      ) : (
+      name: "The name you sign in with",
+      text: (
         <>
           You sign in here as <strong>{renamed.address.split("@")[0]}</strong>, because someone already has the name “
           {renamed.from}”.
