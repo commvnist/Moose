@@ -187,7 +187,7 @@ impl Releases<'_> {
     pub fn built_age(&self) -> Done {
         self.put_age(&|| {
             self.built_of(AGE, LONGEST_AGE).map_err(|fault| {
-                let how = "docker build --target age-file -o deploy -f deploy/Dockerfile .";
+                let how = "docker build --target built -o deploy -f deploy/Dockerfile .";
                 match fault.kind {
                     Kind::Gone => Fault {
                         what: format!("{}. It comes from: {how}", fault.what),

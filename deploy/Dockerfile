@@ -100,6 +100,12 @@ RUN tar -xzf /age.tar.gz --no-same-owner -C / age/age age/age-keygen age/LICENSE
 FROM scratch AS age-file
 COPY --from=age /moose-age.tar.gz /moose-age.tar.gz
 
+# What a server that its owner builds takes from beside its compose.yaml, for
+# `docker build --target built -o deploy`.
+FROM scratch AS built
+COPY --from=host /moose-host /moose-host-linux-amd64
+COPY --from=age-file / /
+
 FROM base AS runtime
 COPY --from=age /age/age /age/age-keygen /usr/local/bin/
 COPY --from=age /age/LICENSE /usr/share/doc/age/LICENSE

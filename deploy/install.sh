@@ -161,7 +161,7 @@ HELP
         built:/*)
             # Its owner built it, so there is no one else to ask about it.
             built="${MOOSE_SOURCE#built:}"
-            [ -f "$built/$PROGRAM" ] || stop "$built has no $PROGRAM. To build it: scripts/host-build.sh $built/$PROGRAM"
+            [ -f "$built/$PROGRAM" ] || stop "$built has no $PROGRAM. In the source, run: docker build --target built -o $built -f deploy/Dockerfile ."
             cp -- "$built/$PROGRAM" "$work/$PROGRAM"
             ;;
         *) get_release ;;
