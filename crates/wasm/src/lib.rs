@@ -2287,15 +2287,16 @@ impl Session {
         ) as f64)
     }
 
-    /// What files of the server's own community are asked for with, in the
-    /// header `moose-pass`; undefined while it is on its way, and empty where
-    /// the server gives this member no more for now, and "clock" where this
-    /// device's clock is too far off.
+    /// What files of this community or conversation are asked for with, in the
+    /// header `moose-pass`; undefined while it is on its way, empty where the
+    /// server gives this member no more for now, "left" where this person is no
+    /// member any more, and "clock" where this device's clock is too far off.
     pub fn read_pass(&mut self, now_ms: f64) -> Option<String> {
         match self.engine.read_pass(now_ms as u64) {
             ReadPass::Ready(pass) => Some(b64(&pass)),
             ReadPass::Coming => None,
             ReadPass::None => Some(String::new()),
+            ReadPass::Left => Some("left".into()),
             ReadPass::ClockOff => Some("clock".into()),
         }
     }

@@ -158,7 +158,7 @@ impl Engine {
         outbox.text_plan(&around, out, channel, files, wake, count)
     }
 
-    /// What files of the server's own community are asked for with now.
+    /// What files of this space are asked for with now.
     pub fn read_pass(&mut self, now_ms: u64) -> ReadPass {
         self.set_time(now_ms);
         let (outbox, around, out) = self.outbox_parts();

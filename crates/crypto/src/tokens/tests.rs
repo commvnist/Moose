@@ -107,3 +107,22 @@ fn batches_are_bounded_and_counted_by_size() {
     assert!(!period_open(8, 10 * 3600 + 5));
     assert!(!period_open(11, 10 * 3600 + 5));
 }
+
+#[test]
+fn whoever_asks_for_a_conversations_pass_gets_the_same_one() {
+    let key = TokenKey::generate();
+    let issued = info(9, Class::Read, 0, (40, 9), 500);
+    let pass = || {
+        let blinded = Blinded::of(vec![shared_input(9)]);
+        let asked = blinded.blinded.clone();
+        let answer = key.issue(&issued, &asked).unwrap();
+        let tokens = blinded.finish(&key.public(), &issued, &answer.evaluated, &answer.proof);
+        (asked, tokens.unwrap().remove(0))
+    };
+    let ((one, pass), (other, same)) = (pass(), pass());
+    assert_eq!(pass, same);
+    assert!(key.check(&issued, &pass));
+    // What is asked with still looks like anything.
+    assert_ne!(one, other);
+    assert_ne!(shared_input(9), shared_input(8));
+}

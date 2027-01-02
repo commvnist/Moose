@@ -2265,8 +2265,7 @@ function notice(
       screen.notice = hidingWords(host);
       break;
     case "trackingSenders":
-      screen.notice =
-        "This server may be tracking who sends: it gave another member different keys for sending without signing in.";
+      screen.notice = "This server may be tracking who sends messages or opens files: it gave another member other keys than you.";
       break;
     case "invalidState": {
       change(screen.messages[event.channel], event.id, { invalidState: true });

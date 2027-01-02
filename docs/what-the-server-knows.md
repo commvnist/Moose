@@ -141,6 +141,25 @@ is stored apart from it, and only for some:
 The files themselves are beside the database, sealed. Nothing in them or here
 says what they are or are called.
 
+To fetch a file, an app shows the file's secret, which came with the message,
+and a pass, which says that a member asks. Neither names anyone, and none of
+it is stored but what `read_passes` holds, below. Who was removed, banned or
+suspended gets no pass any more, and the one they had ends. Someone who
+controls the server while you fetch a file sees which file it is, when, and
+from which network address. Beyond that:
+
+- **In the community** each device has a pass of its own. So files fetched
+  with one pass within an hour can be seen to belong together, but not whose
+  pass it is.
+- **In a conversation** all members' apps get the same pass, so it doesn't
+  show which files one person fetched. Apps ask for it as they open the
+  conversation, each hour, and when somebody leaves it, not as a file is
+  opened. Only where a file is opened before the pass has come, as in the
+  first minutes after an account was suspended, does the app ask just then.
+  The time then tells whose device it is.
+- Few people are in a conversation. Of two, whoever fetches a file is most
+  likely the one who didn't send it. No pass changes that.
+
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `blobs` | `id`, `space`, `channel`, `message`, `size`, `created_at`, `attached_at`, `received`, `complete`, `removed`, `doomed` | Each file: where it was uploaded, with which message, when, how large it is with its padding, and how much of it has come. | With its message. One that was never sent, 24 hours. |
@@ -209,7 +228,7 @@ nobody more.
 | `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send without a name, so this tells where they may have written, not that they did. | The hour is over. |
 | `slow_turns` | `mark`, `space`, `channel`, `wrote_at`, `ends_at` | That somebody wrote in a channel with slow mode, when, and when they may again. Not which message, though while it is kept the time can point at one. `mark` is a hash of the member and the channel under the same key, so the database alone doesn't tell who. | The channel's interval is over: 6 hours at most. |
 | `spent_tokens` | `hash`, `period` | That a sending token was used, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
-| `read_passes` | `hash`, `period`, `used` | How much was fetched with a pass for files, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
+| `read_passes` | `hash`, `period`, `used` | How much was fetched with a pass for the community's files, and from which hour it is. Nothing ties it to who got it. Passes for files of conversations leave nothing here. | Its hour and the next are over. |
 | `tokens_ended` | `id`, `number`, `raised_at`, `raised_by_members_at`, `owed_since`, `owed_by_members` | How often all sending tokens were ended at once because somebody lost the right to send, and when lately. Not who it was. | The number for ever. Times older than about an hour go at the next one. |
 
 ## The server itself

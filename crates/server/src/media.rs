@@ -1,7 +1,8 @@
 //! Attachments: sealed files the apps upload over HTTPS and attach to
 //! messages. The server never holds a file's key; it stores the sealed bytes
 //! under `MOOSE_MEDIA_DIR`, named by the blob id, and serves them to
-//! whoever holds the read secret, while the message naming them is stored.
+//! whoever holds the read secret and a member's pass ([`passes`]), while the
+//! message naming them is stored.
 //!
 //! Every blob counts against the server-wide media cap (`media_usage`) from
 //! `CreateUpload` until it is removed or marked for deletion; that total
@@ -827,23 +828,24 @@ impl Media {
         Ok(true)
     }
 
-    /// Whether the holder of `secret` may read the file `id`: while a stored
+    /// The space of the file `id`, if `secret` is its read secret and a stored
     /// message names it.
-    async fn readable(&self, id: &[u8], secret: &[u8]) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM blobs WHERE id = $1 AND read_hash = $2
-               AND complete AND NOT doomed AND message > 0)",
+    async fn readable(&self, id: &[u8], secret: &[u8]) -> Result<Option<u64>, sqlx::Error> {
+        let space: Option<i64> = sqlx::query_scalar(
+            "SELECT space FROM blobs WHERE id = $1 AND read_hash = $2
+               AND complete AND NOT doomed AND message > 0",
         )
         .bind(id)
         .bind(moose_log::attachment::read_hash(secret).as_slice())
-        .fetch_one(&self.pool)
-        .await
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(space.map(|space| space as u64))
     }
 
     /// Serves a blob's sealed bytes to the holder of its read secret, while
-    /// a stored message names it; 404 otherwise, whatever the reason. One of
-    /// this server's community is given for a pass ([`passes`]) alone; 401
-    /// says to come back with a new one.
+    /// a stored message names it; 404 otherwise, whatever the reason. They
+    /// show a pass of its community or conversation too ([`passes`]); 401 says
+    /// to come back with a new one.
     async fn get(&self, app: &App, id: [u8; 16], request: Request) -> Response {
         let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
         let Some(secret) = bearer(request.headers()) else {
@@ -852,19 +854,21 @@ impl Media {
         let Ok(secret) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(secret) else {
             return not_found();
         };
-        match self.readable(&id, &secret).await {
-            Ok(true) => {}
-            Ok(false) => return not_found(),
+        let space = match self.readable(&id, &secret).await {
+            Ok(Some(space)) => space,
+            Ok(None) => return not_found(),
             Err(e) => return internal(e),
-        }
-        let pass = match self.of_the_community(&id).await {
-            Ok(false) => None,
-            Ok(true) => match passes::shown(app, request.headers()).await {
-                Ok(pass) => Some(pass),
-                Err(crate::community::Failure::Refused(_)) => return no_pass(),
-                Err(crate::community::Failure::Server(e)) => return internal(e),
-            },
+        };
+        let conversation = match app.spaces.get(space).await {
+            Ok(found) if found.is_some() || space == 0 => found,
+            Ok(_) => return not_found(),
             Err(e) => return internal(e),
+        };
+        let community = conversation.as_deref().unwrap_or(&app.community);
+        let pass = match passes::shown(app, community, request.headers()).await {
+            Ok(pass) => pass,
+            Err(Failure::Refused(_)) => return no_pass(),
+            Err(Failure::Server(e)) => return internal(e),
         };
         let (mut parts, body) = request.into_parts();
         // One range or the whole file: several ranges get the whole file.
@@ -885,14 +889,12 @@ impl Media {
         match served {
             Ok(response) if response.status() == StatusCode::NOT_FOUND => not_found(),
             Ok(response) => {
-                if let Some(pass) = &pass
-                    && response.status().is_success()
-                {
+                if space == 0 && response.status().is_success() {
                     // Before any of it goes, as the rest may never be asked
                     // for.
                     let length = response.headers().get(header::CONTENT_LENGTH);
                     let bytes = length.and_then(|l| l.to_str().ok()?.parse().ok());
-                    match passes::charge(&self.pool, pass, bytes.unwrap_or_default()).await {
+                    match passes::charge(&self.pool, &pass, bytes.unwrap_or_default()).await {
                         Ok(true) => {}
                         Ok(false) => return no_pass(),
                         Err(e) => return internal(e),
@@ -910,14 +912,6 @@ impl Media {
             }
             Err(e) => internal(e),
         }
-    }
-
-    /// Whether the blob is of this server's own community.
-    async fn of_the_community(&self, id: &[u8]) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM blobs WHERE id = $1 AND space = 0)")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
     }
 
     /// Forgets the release sets left alone, then marks for deletion, in one

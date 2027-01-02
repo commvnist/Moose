@@ -9,7 +9,7 @@ doesn't exist.
 ## [Unreleased]
 
 **If you run a server:** update the server and the apps together. An older app
-can't open the community's files with the new server. One server process now
+can't open files with the new server. One server process now
 serves a server, and Valkey is gone: `MOOSE_PROCESSES` and `MOOSE_VALKEY_URL`
 do nothing any more.
 
@@ -176,9 +176,11 @@ or before isn't carried over by it: install anew.
   counts too, whether or not it joins.
 - The invites of somebody you kick stop working, as those of somebody banned
   did already.
-- To open files of the server's own community one now has to be a member still.
-  One person can open about 200 GB of them an hour, or more where the files are
-  very large.
+- To open files one now has to be a member still, of the community or of the
+  conversation they are in. Who was removed, banned or suspended, or deleted
+  their account, gets no more of them from the server, though they once read
+  the message. One person can open about 200 GB of the community's files an
+  hour, or more where the files are very large.
 - Backups no longer hold who used how much of their hourly limits.
 - **The server no longer keeps who wrote a community's text,** also where it was
   sent signed in: in slow mode, over the hourly limit, or for want of another

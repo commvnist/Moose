@@ -32,6 +32,7 @@ pub const PERIOD_SECONDS: u64 = 3600;
 pub const MAX_BATCH: usize = 64;
 
 const INFO_LABEL: &[u8] = b"moose.v1 send-token";
+const SHARED_LABEL: &[u8] = b"moose.v1 shared-pass";
 
 /// What a token pays for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,7 +52,8 @@ pub enum Class {
     /// there: also @everyone and any role.
     MentionAll,
     /// Reading files of the space (channel 0). It isn't spent: it is shown
-    /// with each until it ends or was used for so many bytes.
+    /// with each until it ends or was used for so many bytes. In a
+    /// conversation all members are given the same ([`shared_input`]).
     Read,
 }
 
@@ -107,6 +109,18 @@ pub fn info(
     info.extend_from_slice(&ended.to_be_bytes());
     info.extend_from_slice(&period.to_be_bytes());
     info
+}
+
+/// The input of the READ token that every member of the conversation `space`
+/// asks for. A token's output follows from its input, [`info`] and the key
+/// alone, so they all get the same one, and showing it tells them apart no
+/// more than a file's own secret does.
+pub fn shared_input(space: u64) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(SHARED_LABEL);
+    hash.update(space.to_be_bytes());
+    hash.finalize().into()
 }
 
 /// The period a Unix time (seconds) falls in.
@@ -242,14 +256,16 @@ pub struct Blinded {
 impl Blinded {
     /// `count` random inputs, blinded.
     pub fn new(count: usize) -> Self {
-        let mut inputs = Vec::with_capacity(count);
-        let mut clients = Vec::with_capacity(count);
-        let mut blinded = Vec::with_capacity(count);
-        for _ in 0..count {
-            let input = random_bytes::<32>();
-            let result = PoprfClient::<Suite>::blind(&input, &mut OsRng)
+        Self::of((0..count).map(|_| random_bytes::<32>()).collect())
+    }
+
+    /// `inputs`, blinded.
+    pub fn of(inputs: Vec<[u8; 32]>) -> Self {
+        let mut clients = Vec::with_capacity(inputs.len());
+        let mut blinded = Vec::with_capacity(inputs.len());
+        for input in &inputs {
+            let result = PoprfClient::<Suite>::blind(input, &mut OsRng)
                 .expect("a 32-byte input is never empty or too long");
-            inputs.push(input);
             blinded.push(result.message.serialize().to_vec());
             clients.push(result.state);
         }
