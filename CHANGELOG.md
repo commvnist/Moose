@@ -87,6 +87,9 @@ signed sending need both.
 
 ### Fixed
 
+- **A backup taken just after the server's clock was put back no longer ends up
+  inside the one before it,** where it wasn't found again, and stayed readable
+  after you had backups encrypted.
 - **A message written while its sender was cut off can now be read by those who
   were away,** also after everybody else has restarted the app. In a channel
   where newcomers can't read the past, it could stay unreadable to them for good.

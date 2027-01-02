@@ -2280,6 +2280,9 @@ take_backup() {
     # Never a readable one because something is wrong with the key.
     if has_key; then encrypts=1; start_encrypting; fi
     BACKUP="$(date -u +%Y%m%dT%H%M%SZ)"
+    # A clock put back may give a name that is taken: the new backup would end
+    # up within that one, where nothing finds it or encrypts it.
+    while [ -e "$DIR/backups/$BACKUP" ]; do sleep 1; BACKUP="$(date -u +%Y%m%dT%H%M%SZ)"; done
     part="$DIR/backups/$BACKUP.part"
     old_umask="$(umask)"
     umask 077

@@ -630,6 +630,20 @@ does_here backup
 only_roots() { for f in .lock .copy-lock .tell-lock backup.log start.log; do [ ! -e "$WORK/stack/$f" ] || [ "$(stat -c %a "$WORK/stack/$f")" = 600 ] || { echo "$f"; return 1; }; done; }
 check "no other account of the machine can hold up the server's commands or read its logs" "only_roots && [ -e '$WORK/stack/.lock' ] && { [ -d /run/systemd/system ] || [ -e '$WORK/stack/backup.log' ]; }"
 
+# The clock was put back: it says the time of the newest backup once more.
+taken="$(basename "$(newest)")"
+cat > "$WORK/stand-in/date" <<EOF
+#!/bin/sh
+if [ "\$*" = '-u +%Y%m%dT%H%M%SZ' ] && [ ! -e "$WORK/told-time" ]; then : > "$WORK/told-time"; echo $taken; exit; fi
+exec "$(command -v date)" "\$@"
+EOF
+chmod +x "$WORK/stand-in/date"
+rm -f "$WORK/stand-in/docker"
+(PATH="$WORK/stand-in:$PATH"; does_here backup)
+rm "$WORK/stand-in/date"
+of_its_own() { [ -e "$WORK/told-time" ] && [ "$(basename "$(newest)")" != "$taken" ] && ! find "$WORK/stack/backups" -mindepth 2 -name '*.part' | grep .; }
+check "a backup at a time that another one has gets a name of its own" of_its_own
+
 # With a key, the readable files of the older backups are gone for good.
 does_here backup
 gets_key
@@ -640,4 +654,4 @@ check "a power cut brings back no readable backup that was encrypted" none_reada
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 111 112
+ends_well care 112 113
