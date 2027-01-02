@@ -2144,7 +2144,8 @@ impl Session {
     /// `unchecked` for a key kept from before keys recorded who vouched
     /// for them (both empty and false: confirmed):
     /// for [`Session::inherit_keys`] of the session a key change starts in
-    /// its place. Secret.
+    /// its place, and for the account's vault before its server goes to
+    /// another address. Secret.
     pub fn epoch_keys(&self) -> String {
         let keys: serde_json::Map<String, Value> = self
             .engine

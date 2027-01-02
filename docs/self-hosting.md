@@ -795,6 +795,7 @@ themselves once it does.
   other, write a file: `sudo moose export moose.export` on the old machine, which
   asks before it closes the server. Carry it over, and
   `sudo sh install.sh import moose.export` on the new one.
+- **To change the address too,** see [Move to another address](#move-to-another-address).
 - **To try it first,** `sudo moose export --keep-running moose.export` leaves the
   old server open. What people write after that isn't in the file.
 
@@ -824,6 +825,62 @@ then: a newer one doesn't work any more, and one you ended works again, until
 If the old machine copied its backups to another one, the new one doesn't yet:
 [set that up](#copies-on-another-machine) again there with `sudo moose backup-copy`.
 Its backups have the same key as before.
+
+## Move to another address
+
+Moose can go on under another domain, such as from `chat.old.org` to
+`chat.new.org`, on another machine or on the same one. Everything comes along.
+People's apps go after it, but only because you, the owner of the community, sign
+the new address with your password or recovery key. So nobody who took over the
+old domain or the server's machine can send your people elsewhere.
+
+**Everybody has to sign in once more** on each of their devices: to a browser,
+and to the apps too, the new address is another place, which has none of the keys.
+They need their name with their password and account code, or their recovery key.
+Who has none of these can't come along.
+
+1. **A day or more before,** open the community's settings in the app, and under
+   "Server address" press **Move…**. Type the new address, and sign it. The app
+   then tells everybody what they will need. Their apps save in their accounts the
+   keys that open older messages, so that those can be read at the new address. Who
+   doesn't open Moose between now and the move may lack some of them there. A
+   device locked with remote wipe on can't be unlocked any more once the old server
+   is closed.
+2. **Point the new domain** at the machine that Moose will be on
+   ([Before you start](#before-you-start)). Leave the old one as it is.
+3. **Close the old server:** `sudo moose export moose.export`. From then on all
+   that it says is where you went.
+4. **Install at the new address,** with the file and the key to your backups:
+
+   ```sh
+   sudo sh install.sh import moose.export --new-address chat.new.org
+   ```
+
+   This is for a machine without Moose. On the same machine, copy the export
+   somewhere safe and run `sudo moose uninstall --delete-data` first. The old
+   address then can't tell anybody where you went: tell people yourself.
+5. **Let the old machine run,** with its domain, until everybody has come: some
+   are away for months. It needs no care. People who come to it later find the way,
+   and its page sends old invites on.
+6. When you don't want it any more: `sudo moose uninstall --delete-data` there.
+
+Each app looks for itself before it goes: whether you signed the address, and
+whether the server there has the same key and the same history. Until then it
+stays where it is, and looks again. Once it went, it never goes back to the old
+address by itself, whatever runs there: an old server put back from a backup gets
+nobody.
+
+- **If you changed your mind,** press **It stays here…** in the same place before
+  the move. After the move, going back is another move.
+- **If the old server is gone,** with nothing that answers at its address, apps
+  only say that they can't reach it. Tell people the new address. They sign in
+  there as above.
+- **In [private mode](#private-mode)** the new address has the same secret link
+  behind the domain. Apps that know it take it along.
+- **Bots** need the new address in their `--server`.
+- **Notifications** start again on each device once somebody signs in there.
+- **The old copy on a device** stays until its person signs out at the old
+  address. What they wrote and didn't send is still there to copy.
 
 ## When something is wrong
 

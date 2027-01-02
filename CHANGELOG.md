@@ -80,6 +80,13 @@ or before isn't carried over by it: install anew.
 
 ### Added
 
+- **A server can move to another address.** The owner names it in the
+  community's settings and signs with their password or recovery key, and the
+  server moves with `moose export` and `moose import --new-address`. Everybody's
+  app then finds the new address by itself, and goes only where the owner signed
+  and the same server answers. Each device signs in there once more, so have your
+  password and account code, or your recovery key, at hand
+  ([docs/self-hosting.md](docs/self-hosting.md#move-to-another-address)).
 - **The server is backed up each hour,** always encrypted. An install shows the
   key that opens the backups and asks for it back before anything starts.
 - **A change that is cut off is finished or undone by itself,** at whatever
