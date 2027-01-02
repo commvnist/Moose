@@ -656,13 +656,14 @@ impl World {
                     let more = self.host.record(space).await > had;
                     self.tell(format!("while {name} reads it, more is done there: {more}"));
                 }
+                let way = self.approval(d);
                 let seat = &mut self.devices[d].seats[s];
                 let ticked = { lacks.missing.iter() }
                     .filter(|m| m.again == Again::Here && !m.by_right)
                     .map(|m| m.id.clone());
                 if seat
                     .engine
-                    .start_over(&lacks.id, &ticked.collect::<Vec<_>>())
+                    .start_over(&lacks.id, &ticked.collect::<Vec<_>>(), way)
                 {
                     seat.agreed = lacks.missing.into_iter().map(|m| m.text).collect();
                     seat.agreed.extend(lacks.also);

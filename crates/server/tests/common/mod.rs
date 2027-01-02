@@ -12,7 +12,7 @@ pub use moose_core::community::{
 };
 pub use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
 pub use moose_core::recovery::RecoveryKey;
-pub use moose_core::testing::adding;
+pub use moose_core::testing::{adding, sign_by};
 pub use moose_proto::Message;
 pub use moose_proto::v1::{
     self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
@@ -778,6 +778,13 @@ impl Client {
             now(),
             change,
         )
+    }
+
+    /// The same, approved by their password where it may give power.
+    pub async fn approved(&mut self, author: &Person, change: Change) -> Signed {
+        let head = self.head().await;
+        let previous = Some(head.hash.try_into().unwrap());
+        sign_by(author, head.sequence + 1, previous, now(), change)
     }
 }
 

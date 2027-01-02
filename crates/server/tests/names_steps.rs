@@ -611,13 +611,13 @@ async fn two_who_write_names_anew_at_once_read_each_others() {
         permissions: (Permissions::MANAGE_SERVER | Permissions::MANAGE_CHANNELS).0,
         ..Default::default()
     });
-    let entry = admin.entry(owner.signer(), role).await;
+    let entry = admin.approved(&owner, role).await;
     let keepers = admin.submit(entry).await.unwrap().sequence;
     let given = Change::SetMemberRoles(pb::SetMemberRoles {
         member: person.id().to_vec(),
         roles: vec![keepers],
     });
-    let entry = admin.entry(owner.signer(), given).await;
+    let entry = admin.approved(&owner, given).await;
     admin.submit(entry).await.unwrap();
     drop((before, admin));
     let mut app = back_with_nothing(&server, &mut owner).await;

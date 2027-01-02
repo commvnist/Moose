@@ -439,8 +439,20 @@ impl World {
     }
 
     pub fn change(&mut self, device: usize, place: usize, change: Change) -> bool {
+        let way = self.approval(device);
         let seat = self.devices[device].online_at(place);
-        seat.is_some_and(|seat| seat.engine.change(change, clock::now_ms()))
+        seat.is_some_and(|seat| match seat.engine.takes_approval(&change) {
+            true => seat
+                .engine
+                .change_approved(change, way, clock::now_ms(), false),
+            false => seat.engine.change(change, clock::now_ms()),
+        })
+    }
+
+    /// The key of the password of whoever uses `device`, as they type it.
+    pub fn approval(&self, device: usize) -> SigningKey {
+        let person = &self.people[self.devices[device].person].who;
+        copy(&person.password)
     }
 
     /// `device` writes `content` in `channel`; the message it will be.
