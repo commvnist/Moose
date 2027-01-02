@@ -70,6 +70,7 @@ fn name(pending: &Pending) -> &'static str {
         Pending::Sets { .. } => "Sets",
         Pending::Split { .. } => "Split",
         Pending::StartOver { .. } => "StartOver",
+        Pending::StepsThere { .. } => "StepsThere",
         Pending::Status { .. } => "Status",
         Pending::Statuses { .. } => "Statuses",
         Pending::Submit { .. } => "Submit",
@@ -174,6 +175,11 @@ fn cases() -> Vec<Case> {
         (
             || Pending::Split,
             Some(Reply::Entries(Default::default())),
+            false,
+        ),
+        (
+            || Pending::StepsThere,
+            Some(Reply::EntryAccepted(Default::default())),
             false,
         ),
         (

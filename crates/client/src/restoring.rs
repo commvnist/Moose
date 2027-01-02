@@ -60,6 +60,9 @@ pub(crate) struct Restoring {
     /// The person starts over from there.
     pub(crate) starting: Option<starting::Starting>,
     lost_known: starting::Lost,
+    /// The entry after which this account's steps were last handed in to a
+    /// log that went on, on this connection.
+    steps_given_at: Option<moose_core::community::Hash>,
     /// The slots whose group the server lost, until a group holds this
     /// device there again.
     lost: BTreeSet<Id>,
@@ -75,6 +78,7 @@ impl Restoring {
         self.split_looked = false;
         self.split_at = None;
         self.unreadable = false;
+        self.steps_given_at = None;
         self.starting_disconnected();
     }
 }

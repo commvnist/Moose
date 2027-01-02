@@ -271,6 +271,7 @@ impl Engine {
             | Pending::GiveBack
             | Pending::LostJoin
             | Pending::StartOver
+            | Pending::StepsThere
             | Pending::GiveLost
             | Pending::GetLost => self.restoring_answered(pending, reply),
             Pending::TokensOverdue(..)
@@ -353,6 +354,7 @@ impl Engine {
             | Pending::GiveBack
             | Pending::LostJoin
             | Pending::StartOver
+            | Pending::StepsThere
             | Pending::GiveLost
             | Pending::GetLost => self.restoring_refused(pending, e),
             Pending::TokensOverdue(..)

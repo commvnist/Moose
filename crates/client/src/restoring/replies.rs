@@ -15,6 +15,9 @@ impl Engine {
             (Pending::StartOver, Reply::EntryAccepted(_)) => {
                 self.with_restoring(|restoring, host| restoring.start_accepted(host));
             }
+            // The log tells of it, or has gone on meanwhile, and it is tried
+            // again after that.
+            (Pending::StepsThere, Reply::EntryAccepted(_)) => {}
             (Pending::GiveLost, Reply::Ok(_)) => {
                 self.with_restoring(|restoring, host| restoring.lost_taken(host));
             }
@@ -42,6 +45,7 @@ impl Engine {
             Pending::StartOver => {
                 self.with_restoring(|restoring, host| restoring.start_refused(host, code));
             }
+            Pending::StepsThere => {}
             // The server keeps no more of this member's.
             Pending::GiveLost => {}
             Pending::GetLost => {

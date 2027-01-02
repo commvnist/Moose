@@ -990,6 +990,8 @@ enum Pending {
     /// A change by which the owner starts over ([`starting`]), and what
     /// members hand in of what the log lacks.
     StartOver,
+    /// This account's steps, for a log that went on without them.
+    StepsThere,
     GiveLost,
     GetLost,
     Attestations,
