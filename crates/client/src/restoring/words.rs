@@ -37,8 +37,9 @@ impl Restoring {
         c: &mut Community,
         change: &Change,
     ) -> bool {
+        view.keys().list_in(c, view.next_time(c));
         let entry = moose_core::community::sign_entry(
-            view.signing_key(),
+            view.keys().signer(),
             c.head_sequence + 1,
             Some(c.head_hash),
             view.next_time(c),

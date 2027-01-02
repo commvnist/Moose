@@ -1700,6 +1700,7 @@ pub(crate) mod tests {
     use crate::names::names_keys::Read;
     use crate::out::Clock;
     use crate::session::Session;
+    use crate::signing::sign_entry;
     use moose_core::address::Address;
     use moose_core::community::invite_code_hash;
     use moose_core::identity::{
@@ -1720,7 +1721,7 @@ pub(crate) mod tests {
     impl Bare {
         fn new() -> Self {
             let identity = SigningKey::generate();
-            let device = SigningKey::generate();
+            let device = moose_core::community::first_device(&identity);
             let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
             let document = sign_document(
                 &identity,

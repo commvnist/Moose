@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use moose_core::community::invite_code_hash;
-use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::keys::{PublicKey, Signer, SigningKey};
 use moose_core::permissions::Permissions;
 use moose_e2ee::encryption::{commit_frame, committer_order, group_id, parse_group_id};
 use moose_proto::Message as _;
@@ -19,6 +19,7 @@ use moose_proto::v1::{self as pb, ErrorCode};
 use crate::engine::tests::engine;
 use crate::names::names_keys::Read;
 use crate::random_below;
+use crate::signing::sign_entry;
 use crate::{Assignment, Engine, Event, GroupMode, Reply, Request};
 
 /// A frame's way to the server or back.
@@ -1132,7 +1133,7 @@ impl World {
         let more = sequence as usize % 2;
         let (who, change) = listing(&self.apps[n], sequence, more);
         let at = self.now / 1000;
-        let entry = moose_core::community::sign_entry(&who, sequence, Some(head), at, change);
+        let entry = sign_entry(&who, sequence, Some(head), at, change);
         if !self.may_write(n, entry.encoded_len()) {
             return;
         }
@@ -1159,7 +1160,7 @@ impl World {
         };
         let who = SigningKey::from_seed(&new.keys().identity.to_seed());
         let (at, change) = (self.now / 1000, Change::Join(join));
-        let entry = moose_core::community::sign_entry(&who, sequence, Some(head), at, change);
+        let entry = sign_entry(&who, sequence, Some(head), at, change);
         (self.server.unfollowed).push((sequence, self.now, false));
         self.server.entry = (sequence, 0);
         self.appended(entry);
@@ -1339,7 +1340,11 @@ impl World {
             statement: Some(statement),
             new_document: Some(document.clone()),
         });
-        let entry = moose_core::community::sign_entry(&new, sequence, Some(head), at, change);
+        let signer = Signer {
+            account: new.public(),
+            device: &keys.device,
+        };
+        let entry = moose_core::community::sign_entry(signer, sequence, Some(head), at, change);
         let (old, renamed) = (keys.identity.public(), new.public());
         (keys.identity, keys.document, keys.certificate) = (new, document, certificate);
         for commit in &mut self.server.commits {

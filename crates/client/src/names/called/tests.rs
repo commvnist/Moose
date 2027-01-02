@@ -1,4 +1,4 @@
-use moose_core::community::{invite_code_hash, sign_card};
+use moose_core::community::{first_device, invite_code_hash};
 use moose_core::identity::{DocumentContent, RecoveryKey, sign_document, sign_rotation};
 use moose_core::keys::SigningKey;
 use moose_core::secrets::Secrets;
@@ -12,6 +12,7 @@ use crate::names::names_keys::Read;
 use crate::out::Clock;
 use crate::restoring::words::GONE;
 use crate::session::Session;
+use crate::signing::{first_certificate, sign_card};
 
 /// Whoever `key` is, as they sign it: any name goes, also under a member key.
 fn document(key: &SigningKey, name: &str, address: &str, version: u64) -> Signed {
@@ -19,7 +20,7 @@ fn document(key: &SigningKey, name: &str, address: &str, version: u64) -> Signed
         recovery: RecoveryKey::from_seed([7; 32]).public(),
         address: moose_core::address::Address::parse(address).unwrap(),
         display_name: name.into(),
-        devices: vec![],
+        devices: vec![first_certificate(key)],
         revoked: vec![],
         version,
     };
@@ -141,9 +142,9 @@ fn only_a_card_that_a_bot_signed_names_it_in_what_the_log_lost() {
     let (r, [bot, other]) = (Read::owned(), people());
     let own = document(&bot, "News", "news@bot.invalid", 1);
     for (signs, name) in [(&other, "nobody"), (&bot, "Weather")] {
-        let mut card = sign_card(&bot, own.clone(), "Weather", [0; 32], &[]);
+        let mut card = sign_card(&bot, own.clone());
         if signs.public() != bot.public() {
-            card = signs.sign(moose_core::keys::Purpose::BotCard, card.body);
+            card = first_device(signs).sign(moose_core::keys::Purpose::BotCard, card.body);
         }
         let add = Change::AddBot(pb::AddBot {
             card: Some(card),

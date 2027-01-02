@@ -2062,7 +2062,6 @@ dependencies = [
  "moose-identity",
  "moose-log",
  "moose-mls-wire",
- "moose-proto",
 ]
 
 [[package]]

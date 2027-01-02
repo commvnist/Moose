@@ -215,7 +215,7 @@ async fn an_inbox_item_pushes_a_signed_content_free_wake() {
     assert_eq!(status, 204);
 
     let item = sign_item(
-        &bea.identity,
+        bea.signer(),
         bea.document(1, vec![]),
         [1; 16],
         erin.id(),
@@ -284,7 +284,7 @@ async fn an_answer_from_who_is_a_friend_already_is_kept_and_wakes_nobody() {
     let answer = async |who: &Person, id: u8| {
         let kind = Kind::FriendAccept { dms_at_home: false };
         let item = sign_item(
-            &who.identity,
+            who.signer(),
             who.document(1, vec![]),
             [id; 16],
             erin.id(),

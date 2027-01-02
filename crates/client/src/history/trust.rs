@@ -160,6 +160,9 @@ pub(crate) struct Attestations {
     /// Each member's earliest one dated further ahead than counts: kept
     /// until it does, for a device whose clock runs slow.
     early: BTreeMap<PublicKey, Attested>,
+    /// Each member's newest one by a device the log doesn't list yet, naming a
+    /// head further on: kept until the log comes to list it.
+    unlisted: BTreeMap<PublicKey, Attested>,
     /// When this member last attested on this connection (ms).
     attested_ms: Option<u64>,
     /// The stored attestations were asked for on this connection, with
@@ -223,8 +226,18 @@ impl Attestations {
         }
     }
 
-    /// Counts each early one whose time has come.
-    fn settle(&mut self, now: u64) {
+    /// Counts each early one whose time has come and each whose device `c` lists
+    /// by now, and drops those by a device that is no longer its member's.
+    fn settle(&mut self, c: &Community, now: u64) {
+        let listed = |who: &PublicKey, a: &Attested| c.lists_device(who, &a.device);
+        self.latest.retain(|who, a| listed(who, a));
+        self.early.retain(|who, a| listed(who, a));
+        let known: Vec<_> = (self.unlisted)
+            .extract_if(.., |who, a| listed(who, a))
+            .collect();
+        for (signer, a) in known {
+            self.take(signer, a, now);
+        }
         let ripe: Vec<_> = self
             .early
             .extract_if(.., |_, a| !gossip::dated_ahead(a, now))
@@ -275,6 +288,10 @@ impl History {
         out: &mut Out,
         offline: Option<bool>,
     ) {
+        if !around.listed() {
+            // What it says counts for nobody yet.
+            return;
+        }
         let now_ms = around.clock.now_ms;
         let due = self
             .attestations
@@ -296,7 +313,7 @@ impl History {
         if speaks {
             let signed = around
                 .community()
-                .map(|c| sign_attestation(around.identity, c, around.clock.now));
+                .map(|c| sign_attestation(around.signer, c, around.clock.now));
             if let Some(signed) = signed {
                 self.attestations.attested_ms = Some(now_ms);
                 out.ask(
@@ -446,8 +463,12 @@ impl History {
             self.fetch(Some(c), out);
         }
         let now = around.clock.now;
-        self.attestations.settle(now);
-        self.attestations.take(signer, a, now);
+        if c.lists_device(&signer, &a.device) {
+            self.attestations.settle(c, now);
+            self.attestations.take(signer, a, now);
+        } else if ahead {
+            self.attestations.unlisted.insert(signer, a);
+        }
         self.update_trust(around, out)
     }
 
@@ -504,8 +525,9 @@ impl History {
 
     /// Shows the trust when it changes.
     pub(crate) fn update_trust(&mut self, around: &Around<'_>, out: &mut Out) -> Waiting {
-        let now = around.clock.now;
-        self.attestations.settle(now);
+        if let Some(c) = around.community() {
+            self.attestations.settle(c, around.clock.now);
+        }
         if !self.attestations.loaded {
             return Waiting::Stays;
         }
@@ -677,6 +699,7 @@ impl History {
             .map(|after| around.clock.waits_until((since + after + 1) * 1000))
             .find(|&at| at > now_ms);
         let attest = match self.attestations.attested_ms {
+            _ if !around.listed() => None,
             Some(at) => Some(at + ATTEST_EVERY_MS),
             // It waited for the app to say whether this member appears
             // offline, and that is known now.
@@ -718,4 +741,44 @@ fn own_texts<'a>(around: &Around<'a>, channel: Id) -> impl Iterator<Item = &'a Q
         Outgoing::Text(t) if t.deletes.is_empty() => Some(t),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use moose_core::keys::{Signer, SigningKey};
+
+    use super::*;
+    use crate::names::names_keys::Read;
+    use crate::signing::{listing, updates};
+
+    /// Each counts while the log lists the device that signed it.
+    #[test]
+    fn an_attestation_counts_only_while_the_log_lists_its_device() {
+        let mut r = Read::owned();
+        let (me, mine) = (r.owner_key(), r.e.keys().device.public());
+        let phone = SigningKey::generate();
+        let both = [mine, phone.public()];
+        let signer = Signer {
+            account: me.public(),
+            device: &phone,
+        };
+        let now = r.e.now();
+        let signed = sign_attestation(signer, r.log(), now);
+        let attested = verify_attestation(r.log(), &me.public(), &signed).unwrap();
+        let mut heard = Attestations::default();
+        heard.unlisted.insert(me.public(), attested);
+        heard.settle(r.log(), now);
+        assert!(heard.heard().is_empty(), "the log doesn't list it yet");
+
+        let with = listing(&r.e, 2, &both, &[]);
+        r.write(&me, updates(with), None);
+        heard.settle(r.log(), now);
+        assert_eq!(heard.heard().len(), 1);
+
+        let without = listing(&r.e, 3, &both, &both[1..]);
+        r.write(&me, updates(without), None);
+        heard.settle(r.log(), now);
+        assert!(heard.heard().is_empty(), "the phone left the account");
+        assert!(heard.unlisted.is_empty() && heard.early.is_empty());
+    }
 }

@@ -12,6 +12,7 @@ decision-makers: Nick (project owner)
 - 2026-12-16: accepted; both reviews passed, the build merged to main (pull request #21) and ships in 0.3.0 with `MOOSE_BOTS` off by default.
 - 2026-12-24: still off by default in 0.11. The step in item 9 that turns it on hasn't been taken: it is the owner's decision.
 - 2027-01-01: webhooks are removed. They were the one feature where the server saw text. Scripts and monitoring tools post with `moose-bot post` instead, so items 4 of the outcomes and 5 and 6 of the decision, and what else is said of webhooks here, no longer hold. Old `CreateWebhook`, `RotateWebhook` and `DeleteWebhook` log entries still replay, as nothing, and servers take no new one.
+- 2027-01-02: the card is signed by the bot's device, which the document in it lists, no longer by its identity key.
 
 ## Context and Problem Statement
 

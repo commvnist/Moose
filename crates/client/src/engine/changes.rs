@@ -41,8 +41,10 @@ impl Engine {
             self.fail(None, self.no_names_key());
             return false;
         }
+        let at = self.next_time(&c);
+        self.keys.list_in(&mut c, at);
         let entry = sign_entry(
-            &self.keys.identity,
+            self.keys.signer(),
             c.head_sequence + 1,
             Some(c.head_hash),
             self.next_time(&c),
@@ -57,6 +59,9 @@ impl Engine {
         }
         let asked = self.made_now(change);
         self.changes_mut().push_back(asked);
+        if !self.log_lists_this_device() {
+            self.queue_document();
+        }
         self.keep(Keep::Soon);
         self.submit_next();
         self.pump();
@@ -114,6 +119,10 @@ impl Engine {
             return;
         }
         self.look_at_changes();
+        if !self.log_lists_this_device() {
+            // Nothing else this device signs counts before that.
+            self.out.requests.identity_update_first();
+        }
         let Some(Asked { change, made }) = self.changes_mut().pop_front() else {
             self.out.requests.clear_changes_landed();
             return;
@@ -208,15 +217,7 @@ impl Engine {
                 let next = c.head_sequence + 1;
                 let (head, at) = (Some(c.head_hash), self.next_time(c));
                 let (change, step) = (change.clone(), step.clone());
-                sign_entry_with(
-                    &self.keys.identity,
-                    next,
-                    head,
-                    at,
-                    change,
-                    step,
-                    commitment,
-                )
+                sign_entry_with(self.keys.signer(), next, head, at, change, step, commitment)
             };
             let entry = signed(commitment.clone());
             // One with no room for it leaves it to the next.
@@ -319,7 +320,7 @@ impl Engine {
     pub(crate) fn look_at_changes(&mut self) {
         let lost = self.out.requests.look_at_changes(
             self.out.clock,
-            &self.keys.identity,
+            &self.keys,
             self.replay.community.as_ref(),
             &self.replay.log,
         );

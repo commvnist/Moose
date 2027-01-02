@@ -19,6 +19,7 @@ pub fn items() -> Seeds {
             sent_at: 100_000,
             kind: Some(kind),
             sealed_door: vec![7; 160],
+            device: people()[0].device.public().to_vec(),
         }
         .encode_to_vec()
     };

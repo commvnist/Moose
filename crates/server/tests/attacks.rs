@@ -148,7 +148,7 @@ async fn a_member_passes_no_wrong_key_off_as_one_the_log_names() {
         ..Default::default()
     });
     let entry = moose_core::community::sign_entry_with(
-        &mallory.identity,
+        mallory.signer(),
         log.head_sequence + 1,
         Some(log.head_hash),
         now(),

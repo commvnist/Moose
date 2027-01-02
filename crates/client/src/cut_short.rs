@@ -9,6 +9,7 @@ use super::*;
 use crate::engine::tests::engine;
 use crate::names::names_keys::{Read, channel};
 use crate::requests::failed::tests::{failure, told};
+use crate::signing::sign_entry;
 
 /// A slot goes on to its next step only by the answer to the one before:
 /// else a text goes out twice, and the second answer takes the text

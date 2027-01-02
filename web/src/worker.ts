@@ -318,7 +318,7 @@ import { noAnswer, refusalOf } from "./shared/refusal";
 import { SignIns, type Ordered } from "./shared/signins";
 import { ONE_AT_A_TIME } from "./shared/turns";
 import { ShutOut, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, spare, takeWays, waysOf } from "./shared/ways";
-import { account, Unknown, lookUp, documentAt, answerOf, knownHeld, unconfirmed, unanswered, confirmedNow, verified, confirmedVersion, HOME_TIMEOUT_MS, LOOK_BACK_MS, ACCOUNT_TIMEOUT_MS, begun, limitOf, allow, refusal, forgetContact, noteFriend, setFriend } from "./worker/friends";
+import { account, Unknown, lookUp, documentAt, answerOf, knownHeld, unconfirmed, unanswered, confirmedNow, verified, sentByTheirs, confirmedVersion, HOME_TIMEOUT_MS, LOOK_BACK_MS, ACCOUNT_TIMEOUT_MS, begun, limitOf, allow, refusal, forgetContact, noteFriend, setFriend } from "./worker/friends";
 import { within } from "./worker/waits";
 import { viewing, readTimer, marksOf, markSeen, badges, conversationBadge, startReading, setViewing, setReadTimer } from "./worker/reading";
 
@@ -507,13 +507,14 @@ function knownDoor(address: string): Pick<FriendEntry, "door"> {
 
 /// Takes the door the friend or the one who asks, `item`'s sender, gave of
 /// their home, to be tried where the one known leads in no longer: one given
-/// to nobody else would tell that server who comes with it.
-function doorFrom(item: { sender: string; address: string; door: string | null }) {
+/// to nobody else would tell that server who comes with it. `unsure`: it isn't
+/// known yet that a device of theirs sent it.
+function doorFrom(item: { sender: string; address: string; door: string | null }, unsure = false) {
   const host = domainOf(item.address);
   if (!host || !item.door || host === serverName(saved!.home)) return;
   const friend = present(saved!.friends).find((f) => f.identity === item.sender);
   // Anybody else may claim an address there: it is yet to be confirmed.
-  if (!friend || domainOf(friend.address) !== host) return spare(host, item.door, true);
+  if (unsure || !friend || domainOf(friend.address) !== host) return spare(host, item.door, true);
   spare(host, item.door);
   if (friend.door?.host !== host || friend.door.door !== item.door) noteFriend(item.sender, { door: { host, door: item.door } });
 }
@@ -7794,6 +7795,9 @@ function learnAddresses(members: { identity: string; address: string }[]) {
   }
 }
 
+/// Whether one of `addresses` is at another home than this account's.
+const atAnotherHome = (...addresses: (string | undefined)[]) => addresses.some((a) => a && domainOf(a) !== serverName(saved!.home));
+
 let inboxing: Promise<void> = Promise.resolve();
 
 /// Reads this account's inbox and handles what can be handled at once:
@@ -7822,6 +7826,7 @@ async function inboxOnce() {
     changed ||= changes;
   };
   type Opened = {
+    device: string;
     sender: string;
     senderHex: string;
     address: string;
@@ -7856,6 +7861,14 @@ async function inboxOnce() {
       if (blocked().has(who.hex) && !(friend && opened.kind.type === "conversationInvite" && opened.kind.kind !== "group")) {
         drop(id, false);
         continue;
+      }
+      // The home here took the item from a device its own account has. Another
+      // home has to be asked, maybe by the door the item brings.
+      if ((friend || asked) && atAnotherHome(opened.address, friend?.address)) {
+        doorFrom(opened, true);
+        const theirs = await sentByTheirs(opened.address, opened.sender, opened.device);
+        if (theirs === false) drop(id, false);
+        if (!theirs) continue;
       }
       doorFrom(opened);
       switch (opened.kind.type) {
@@ -7930,7 +7943,11 @@ async function inboxOnce() {
   // then it waits, unseen. Each is asked about by itself, and nothing waits
   // for all of them: a home that never answers holds only its own people up.
   const asked = strangers.map(async ({ id, opened }) => {
-    if (!(await verified(opened.address, opened.sender))) return false;
+    if (atAnotherHome(opened.address) && !requests.some((r) => r.id === id)) {
+      const theirs = await sentByTheirs(opened.address, opened.sender, opened.device);
+      if (theirs === false) await account("DELETE", `/v1/inbox/${id}`);
+      if (!theirs) return theirs === false;
+    } else if (!(await verified(opened.address, opened.sender))) return false;
     // Answered, or gone from the inbox, meanwhile; or shown already.
     if (inboxStrangers.has(id) && !requests.some((r) => r.id === id)) {
       const request = { id, identity: opened.sender, hex: opened.senderHex, address: opened.address, name: personName(opened.name), sentAt: opened.sentAt };

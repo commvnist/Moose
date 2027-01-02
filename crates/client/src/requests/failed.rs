@@ -380,7 +380,7 @@ pub(crate) mod tests {
         let update = Change::UpdateIdentity(pb::UpdateIdentity {
             document: Some(r.e.keys().document.clone()),
         });
-        let entry = crate::sign_entry(&me, at, Some(hash), r.e.now(), update);
+        let entry = crate::signing::sign_entry(&me, at, Some(hash), r.e.now(), update);
         r.e.submit(entry, String::new());
         r.e.pump();
         let submits = |r: &mut Read| {

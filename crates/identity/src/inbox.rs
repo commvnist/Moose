@@ -1,11 +1,11 @@
 //! Items for a person's home inbox: friend requests, their answers and
 //! invitations to conversations.
 //!
-//! An item is signed by its sender's identity key and carries the
-//! sender's identity document, so the recipient's home server can check
+//! An item is signed by a device of its sender and carries the sender's
+//! identity document, which lists that device, so the recipient's home server can check
 //! who sent it before storing it, and the recipient's app can check, by
 //! fetching the document from the sender's home, that the address it
-//! shows belongs to that key. [`open_item`] does the first check; it does
+//! shows belongs to that key and that the device is still listed. [`open_item`] does the first check; it does
 //! not judge the clock, which the server and app each hold.
 
 use moose_proto::Message;
@@ -13,7 +13,7 @@ use moose_proto::v1::{self as pb, Signed, inbox_item};
 
 use crate::address::Host;
 use crate::identity::{Document, IdentityError, MAX_DOCUMENT_BYTES, verify_document};
-use moose_crypto::keys::{KeyError, PublicKey, Purpose, SigningKey};
+use moose_crypto::keys::{KeyError, PublicKey, Purpose, Signer, SigningKey};
 use moose_crypto::sealed_box;
 
 /// Bytes in an item's id.
@@ -36,9 +36,9 @@ pub enum InboxError {
     TooLarge,
     #[error("the item is not a well-formed inbox item")]
     Malformed,
-    #[error("the sender's document does not verify: {0}")]
+    #[error("the sender's document does not verify or doesn't list the device: {0}")]
     Document(#[from] IdentityError),
-    #[error("the item's signature is not the sender's: {0}")]
+    #[error("the item's signature is not its device's: {0}")]
     Signature(#[from] KeyError),
 }
 
@@ -69,6 +69,8 @@ pub struct Item {
     /// The sender's document, verified on its own: its address is only a
     /// claim until fetched from the home it names.
     pub sender: Document,
+    /// The sender's device that signed the item, as that document lists it.
+    pub device: PublicKey,
     pub recipient: PublicKey,
     /// Unix seconds, as the sender's clock read.
     pub sent_at: u64,
@@ -103,24 +105,24 @@ fn is_door(text: &str) -> bool {
     text.len() == DOOR_CHARS && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Signs an item from the identity holding `identity`, whose current
-/// document is `document`.
+/// Signs an item from `signer`'s account, whose current document is
+/// `document` and lists the device that signs.
 pub fn sign_item(
-    identity: &SigningKey,
+    signer: Signer<'_>,
     document: Signed,
     id: [u8; ID_BYTES],
     recipient: PublicKey,
     sent_at: u64,
     kind: Kind,
 ) -> Signed {
-    sign_item_with_door(identity, document, id, recipient, sent_at, kind, None)
+    sign_item_with_door(signer, document, id, recipient, sent_at, kind, None)
 }
 
 /// As [`sign_item`], with `door`, that of the home `document` names, sealed
 /// for the recipient alone. Left out where it isn't a door, or where the
 /// recipient's key is one that anybody could open it with.
 pub fn sign_item_with_door(
-    identity: &SigningKey,
+    signer: Signer<'_>,
     document: Signed,
     id: [u8; ID_BYTES],
     recipient: PublicKey,
@@ -133,7 +135,7 @@ pub fn sign_item_with_door(
         .and_then(|door| {
             let home = pb::HomeDoor {
                 door: door.to_owned(),
-                sender: identity.public().to_vec(),
+                sender: signer.account.to_vec(),
                 item: id.to_vec(),
                 host: verify_document(&document).ok()?.address.host().to_string(),
             };
@@ -170,12 +172,13 @@ pub fn sign_item_with_door(
         sent_at,
         kind: Some(kind),
         sealed_door,
+        device: signer.device.public().to_vec(),
     };
-    identity.sign(Purpose::InboxItem, item.encode_to_vec())
+    signer.device.sign(Purpose::InboxItem, item.encode_to_vec())
 }
 
-/// Checks an item: its size, its sender's document, the sender's
-/// signature over it, and each field's form. Anything else (the clock,
+/// Checks an item: its size, its sender's document, that this lists the
+/// device the item names, that device's signature, and each field's form. Anything else (the clock,
 /// whether the recipient is who it should be) is the caller's to judge.
 pub fn open_item(signed: &Signed) -> Result<Item, InboxError> {
     if signed.body.len() > MAX_ITEM_BYTES {
@@ -184,7 +187,9 @@ pub fn open_item(signed: &Signed) -> Result<Item, InboxError> {
     let item = pb::InboxItem::decode(signed.body.as_slice()).map_err(|_| InboxError::Malformed)?;
     let document = item.sender_document.as_ref().ok_or(InboxError::Malformed)?;
     let sender = verify_document(document)?;
-    sender.identity_key.verify(Purpose::InboxItem, signed)?;
+    let device = PublicKey::from_bytes(&item.device).map_err(|_| InboxError::Malformed)?;
+    sender.device(&device)?;
+    device.verify(Purpose::InboxItem, signed)?;
     let id = item
         .id
         .as_slice()
@@ -230,6 +235,7 @@ pub fn open_item(signed: &Signed) -> Result<Item, InboxError> {
     Ok(Item {
         id,
         sender,
+        device,
         recipient,
         sent_at: item.sent_at,
         kind,

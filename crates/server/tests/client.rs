@@ -1931,7 +1931,7 @@ async fn devices_racing_to_start_a_group_end_in_one() {
     let mut admin = Client::login(&server, &owner).await.0;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "random".into(),
                 ..Default::default()
@@ -1957,7 +1957,7 @@ async fn a_kicked_member_reads_nothing_sent_after() {
     let mut admin = Client::login(&server, &owner).await.0;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::Kick(pb::Kick {
                 member: alice.id().to_vec(),
                 ..Default::default()
@@ -2012,7 +2012,7 @@ async fn a_commit_whose_answer_is_lost_is_found_after_reconnecting() {
     let mut admin = Client::login(&server, &owner).await.0;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "random".into(),
                 ..Default::default()
@@ -2511,7 +2511,7 @@ async fn a_restored_engine_joins_a_channel_whose_welcome_is_older_than_its_group
     let mut admin = Client::login(&server, &owner).await.0;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "second".into(),
                 ..Default::default()
@@ -2568,7 +2568,7 @@ async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
     let mut admin = Client::login(&server, &owner).await.0;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "second".into(),
                 ..Default::default()
@@ -2589,7 +2589,7 @@ async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
     alongside(&mut owner_peer, alice_peer.text(second, "with bob")).await;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(second)),
                 subject: Some(pb::set_overwrite::Subject::Member(bob.id().to_vec())),
@@ -2648,7 +2648,7 @@ async fn a_member_who_may_read_but_not_send_still_gets_the_history() {
         allow: 0,
         deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
     });
-    let entry = owner_client.entry(&owner.identity, read_only).await;
+    let entry = owner_client.entry(owner.signer(), read_only).await;
     owner_client.submit(entry).await.unwrap();
 
     let carol = Person::new();
@@ -2780,7 +2780,7 @@ async fn hidden_from_bob() -> (TestServer, Person, Peer, Peer, u64) {
     let mut admin = Client::login(&server, &owner).await.0;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 name: "plans".into(),
                 ..Default::default()
@@ -2912,7 +2912,7 @@ async fn a_member_gossiping_a_change_dated_in_the_future_stops_no_one() {
     let (_server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
     let c = owner_peer.engine.community().unwrap().clone();
     let future = sign_entry(
-        &owner.identity,
+        owner.signer(),
         c.head_sequence + 1,
         Some(c.head_hash),
         now_ms() / 1000 + 3_600,
@@ -2938,14 +2938,14 @@ async fn a_sender_whose_chain_does_not_replay_is_asked_once_and_marked() {
     let c = owner_peer.engine.community().unwrap().clone();
     let now = now_ms() / 1000;
     let x1 = sign_entry(
-        &owner.identity,
+        owner.signer(),
         c.head_sequence + 1,
         Some(c.head_hash),
         now,
         create_channel("x1"),
     );
     let x2 = sign_entry(
-        &owner.identity,
+        owner.signer(),
         c.head_sequence + 2,
         Some(entry_hash(&x1)),
         now,
@@ -2957,7 +2957,7 @@ async fn a_sender_whose_chain_does_not_replay_is_asked_once_and_marked() {
     // owner, who would tell a server on another log no more, doesn't see it.
     owner_peer.double.hide_from = Some(c.head_sequence + 1);
     let mut admin = Client::login(&server, &owner).await.0;
-    let y1 = admin.entry(&owner.identity, create_channel("y1")).await;
+    let y1 = admin.entry(owner.signer(), create_channel("y1")).await;
     admin.submit(y1).await.unwrap();
     alongside(&mut owner_peer, bob_peer.channel_after("y1")).await;
     owner_peer.engine.send_text(general, "hello", now_ms());
@@ -2984,7 +2984,7 @@ async fn a_members_app_giving_back_a_listing_the_server_refuses_goes_on_sending(
     let c = mallory_peer.engine.community().unwrap().clone();
     let document = document_listing(&mallory, &[&mallory.device, &owner.device], 2);
     let listing = sign_entry(
-        &mallory.identity,
+        mallory.signer(),
         c.head_sequence + 1,
         Some(c.head_hash),
         now_ms() / 1000,
@@ -3004,7 +3004,7 @@ async fn a_members_app_giving_back_a_listing_the_server_refuses_goes_on_sending(
 
     bob_peer.send(general, "still here").await;
     // The log goes on, and Bob's app with it.
-    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    let entry = admin.entry(owner.signer(), create_channel("plans")).await;
     admin.submit(entry).await.unwrap();
     alongside(&mut owner_peer, bob_peer.channel_after("plans")).await;
     bob_peer.send(general, "and here").await;
@@ -3037,7 +3037,7 @@ async fn a_members_app_giving_back_a_suspended_persons_new_keys_goes_on_sending(
     bob_peer.run_for(Duration::from_secs(1)).await;
     let c = bob_peer.engine.community().unwrap();
     let (next, before) = (c.head_sequence + 1, Some(c.head_hash));
-    let entry = sign_entry(&renewed.identity, next, before, at, rotation);
+    let entry = sign_entry(renewed.signer(), next, before, at, rotation);
     meddler.pass_on(&mut bob_peer, general, entry).await;
     bob_peer.run_for(Duration::from_secs(20)).await;
     assert_eq!(notices(&bob_peer), Vec::<&Notice>::new());
@@ -3046,7 +3046,7 @@ async fn a_members_app_giving_back_a_suspended_persons_new_keys_goes_on_sending(
     // The log goes on without it, and Bob's app with the log.
     let mut admin = Client::login(&server, &owner).await.0;
     assert_eq!(admin.head().await.sequence, next - 1);
-    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    let entry = admin.entry(owner.signer(), create_channel("plans")).await;
     admin.submit(entry).await.unwrap();
     alongside(&mut owner_peer, bob_peer.channel_after("plans")).await;
     bob_peer.send(general, "and here").await;
@@ -3095,7 +3095,7 @@ async fn a_members_app_giving_back_what_a_suspended_admin_signs_goes_on_sending(
         loop {
             let c = bob_peer.engine.community().unwrap();
             let (next, before) = (c.head_sequence + 1, Some(c.head_hash));
-            let entry = sign_entry(&ada.identity, next, before, now_ms() / 1000, change.clone());
+            let entry = sign_entry(ada.signer(), next, before, now_ms() / 1000, change.clone());
             if meddler.passed_on(&mut bob_peer, general, entry).await {
                 break;
             }
@@ -3159,7 +3159,7 @@ async fn a_member_passing_on_what_only_the_server_refuses_stops_no_one() {
         bob_peer.double.relays = 0;
         let c = bob_peer.engine.community().unwrap();
         let (at, before) = (c.head_sequence + 1, Some(c.head_hash));
-        let entry = sign_entry(&by.identity, at, before, now_ms() / 1000, change);
+        let entry = sign_entry(by.signer(), at, before, now_ms() / 1000, change);
         meddler.pass_on(&mut bob_peer, general, entry).await;
         assert!(bob_peer.double.relays >= 1, "never offered it");
         let settled = |e: &Event| {
@@ -3185,7 +3185,7 @@ async fn a_member_passing_on_what_only_the_server_refuses_stops_no_one() {
     bob_peer.double.relays = 0;
     let c = bob_peer.engine.community().unwrap();
     let (at, before) = (c.head_sequence + 1, Some(c.head_hash));
-    let kick = sign_entry(&owner.identity, at, before, now_ms() / 1000, kick);
+    let kick = sign_entry(owner.signer(), at, before, now_ms() / 1000, kick);
     meddler.pass_on(&mut bob_peer, general, kick).await;
     let hiding = |e: &Event| *e == Event::Notice(Notice::HidingChanges);
     bob_peer.until(hiding).await;
@@ -3205,7 +3205,7 @@ async fn a_server_that_refuses_a_members_own_removal_is_caught() {
     bob_peer.double.refuse_relays = true;
     let c = bob_peer.engine.community().unwrap();
     let (at, before) = (c.head_sequence + 1, Some(c.head_hash));
-    let kick = sign_entry(&owner.identity, at, before, now_ms() / 1000, kick);
+    let kick = sign_entry(owner.signer(), at, before, now_ms() / 1000, kick);
     meddler.pass_on(&mut bob_peer, general, kick).await;
     let settled = |e: &Event| {
         matches!(
@@ -3226,13 +3226,11 @@ async fn a_member_passing_on_a_handover_to_a_closed_account_stops_no_one() {
     let mut admin = Client::login(&server, &owner).await.0;
     let ada = Person::new();
     let mut ada_client = Client::login(&server, &ada).await.0;
-    let entry = ada_client
-        .entry(&ada.identity, join(&ada, b"welcome"))
-        .await;
+    let entry = ada_client.entry(ada.signer(), join(&ada, b"welcome")).await;
     ada_client.submit(entry).await.unwrap();
     let log = Community::replay(&admin.entries().await.unwrap()).unwrap();
     let offer = Change::SetCommunity(log.offer(&owner.recovery, &ada.id()).unwrap());
-    let entry = admin.entry(&owner.identity, offer).await;
+    let entry = admin.entry(owner.signer(), offer).await;
     admin.submit(entry).await.unwrap();
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
     let head = admin.head().await.sequence;
@@ -3245,7 +3243,7 @@ async fn a_member_passing_on_a_handover_to_a_closed_account_stops_no_one() {
 
     let from = owner.id().to_vec();
     let take_over = Change::TakeOver(pb::TakeOver { from });
-    let entry = admin.entry(&ada.identity, take_over).await;
+    let entry = admin.entry(ada.signer(), take_over).await;
     bob_peer.double.relays = 0;
     meddler.pass_on(&mut bob_peer, general, entry).await;
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(10))).await;
@@ -3314,14 +3312,14 @@ async fn every_message_naming_a_head_no_one_shows_is_marked() {
     let c = owner_peer.engine.community().unwrap().clone();
     let now = now_ms() / 1000;
     let x1 = sign_entry(
-        &owner.identity,
+        owner.signer(),
         c.head_sequence + 1,
         Some(c.head_hash),
         now,
         create_channel("x1"),
     );
     let x2 = sign_entry(
-        &owner.identity,
+        owner.signer(),
         c.head_sequence + 2,
         Some(entry_hash(&x1)),
         now,
@@ -3381,14 +3379,14 @@ async fn a_change_the_server_took_at_that_place_first_is_followed_not_called_hid
     bob_peer.double.hide_from = Some(c.head_sequence + 1);
     bob_peer.double.reveal_on_relay = true;
     let x1 = sign_entry(
-        &owner.identity,
+        owner.signer(),
         c.head_sequence + 1,
         Some(c.head_hash),
         now_ms() / 1000,
         create_channel("x1"),
     );
     let x2 = sign_entry(
-        &owner.identity,
+        owner.signer(),
         c.head_sequence + 2,
         Some(entry_hash(&x1)),
         now_ms() / 1000,
@@ -3401,7 +3399,7 @@ async fn a_change_the_server_took_at_that_place_first_is_followed_not_called_hid
     // another log no more, not at all.
     owner_peer.double.hide_from = Some(c.head_sequence + 1);
     let mut admin = Client::login(&server, &owner).await.0;
-    let y1 = admin.entry(&owner.identity, create_channel("y1")).await;
+    let y1 = admin.entry(owner.signer(), create_channel("y1")).await;
     admin.submit(y1).await.unwrap();
     owner_peer.engine.send_text(general, "hello", now_ms());
     let text = alongside(&mut owner_peer, bob_peer.text(general, "hello")).await;
@@ -3542,7 +3540,7 @@ async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
 async fn attested_later(server: &TestServer, who: &Person, peer: &Peer, ahead_ms: u64) -> Vec<u8> {
     let at = (now_ms() + ahead_ms) / 1000;
     let c = peer.engine.community().unwrap();
-    let signed = moose_core::community::sign_attestation(&who.identity, c, at);
+    let signed = moose_core::community::sign_attestation(who.signer(), c, at);
     let done = sqlx::query(
         "UPDATE attestations SET attestation = $2, created_at = $3 WHERE space = 0 AND signer = $1",
     )
@@ -3978,7 +3976,7 @@ async fn make_private(server: &TestServer, owner: &Person, channel: u64, member:
             allow,
             deny,
         });
-        let entry = admin.entry(&owner.identity, change).await;
+        let entry = admin.entry(owner.signer(), change).await;
         admin.submit(entry).await.unwrap();
     }
 }
@@ -4000,7 +3998,7 @@ async fn a_member_who_loses_view_while_online_says_nothing_and_reads_again_once_
         allow: 0,
         deny: view,
     });
-    let entry = admin.entry(&owner.identity, change).await;
+    let entry = admin.entry(owner.signer(), change).await;
     let denied = admin.submit(entry).await.unwrap().sequence;
     // The owner sends once its log shows Bob gone, so its commit removes
     // him first.
@@ -4027,7 +4025,7 @@ async fn a_member_who_loses_view_while_online_says_nothing_and_reads_again_once_
         allow: view,
         deny: 0,
     });
-    let entry = admin.entry(&owner.identity, change).await;
+    let entry = admin.entry(owner.signer(), change).await;
     admin.submit(entry).await.unwrap();
     alongside(&mut bob_peer, owner_peer.send(general, "welcome back")).await;
     alongside(&mut owner_peer, bob_peer.text(general, "welcome back")).await;
@@ -4463,7 +4461,7 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
             allow,
             deny,
         });
-        let entry = admin.entry(&owner.identity, change).await;
+        let entry = admin.entry(owner.signer(), change).await;
         admin.submit(entry).await.unwrap();
         owner_peer.send(general, text).await;
     }
@@ -4532,7 +4530,7 @@ async fn take_out(
         if space != 0 {
             client.open_space(space).await.unwrap();
         }
-        let entry = client.entry(&by.identity, change).await;
+        let entry = client.entry(by.signer(), change).await;
         let accepted = client.submit(entry).await.unwrap();
         if sequence == 0 {
             sequence = accepted.sequence;
@@ -4607,7 +4605,7 @@ async fn bob_comes_back(
         allow: 0,
         deny: moose_core::permissions::Permissions::READ_MESSAGE_HISTORY.0,
     });
-    let entry = admin.entry(&owner.identity, no_history).await;
+    let entry = admin.entry(owner.signer(), no_history).await;
     admin.submit(entry).await.unwrap();
     owner_peer.say_in(space, channel, "before").await;
     alongside(&mut owner_peer, bob_peer.hear_in(space, channel, "before")).await;
@@ -4772,7 +4770,7 @@ async fn said_while_a_phone_waits(history: bool, reply: bool) -> (bool, bool) {
             allow: 0,
             deny: moose_core::permissions::Permissions::READ_MESSAGE_HISTORY.0,
         });
-        let entry = admin.entry(&owner.identity, deny).await;
+        let entry = admin.entry(owner.signer(), deny).await;
         admin.submit(entry).await.unwrap();
     }
     let bob = Person::new();
@@ -4884,7 +4882,7 @@ impl Meddler {
         let who = Person::new();
         let (mut raw, _) = Client::login(server, &who).await;
         let device = device(&who);
-        let entry = raw.entry(&who.identity, join(&who, b"welcome")).await;
+        let entry = raw.entry(who.signer(), join(&who, b"welcome")).await;
         let packages = pb::PublishKeyPackages {
             packages: vec![device.key_package().unwrap()],
             last_resort: device.last_resort_key_package().unwrap(),
@@ -5669,7 +5667,7 @@ async fn whoever_is_let_in_by_a_wrong_welcome_reads_the_rest_later() {
         let who = Person::new();
         let (mut raw, _) = Client::login(&server, &who).await;
         let device = device(&who);
-        let entry = raw.entry(&who.identity, join(&who, b"welcome")).await;
+        let entry = raw.entry(who.signer(), join(&who, b"welcome")).await;
         let packages = pb::PublishKeyPackages {
             packages: vec![device.key_package().unwrap()],
             last_resort: device.last_resort_key_package().unwrap(),
@@ -6362,13 +6360,13 @@ async fn a_device_another_member_lists_starts_no_group_and_keeps_its_connection(
         let [lister, bob] = people;
         let (lister, bob) = if shared { (lister, bob) } else { (bob, lister) };
         let (mut raw, _) = Client::login(&server, &lister).await;
-        let entry = raw.entry(&lister.identity, join(&lister, b"welcome")).await;
+        let entry = raw.entry(lister.signer(), join(&lister, b"welcome")).await;
         raw.submit(entry).await.unwrap();
         let document = document_listing(&lister, &[&lister.device, &bob.device], 2);
         let list = Change::UpdateIdentity(pb::UpdateIdentity {
             document: Some(document),
         });
-        let entry = raw.entry(&lister.identity, list).await;
+        let entry = raw.entry(lister.signer(), list).await;
         raw.submit(entry).await.unwrap();
         let mut bob_peer = Peer::of(&server, &bob, joining()).await;
         for secs in [1, 5, 60, 60, 600, 3600] {
@@ -6384,7 +6382,7 @@ async fn a_device_another_member_lists_starts_no_group_and_keeps_its_connection(
 
         // Its listing gone, he is let in without coming back.
         let entry = raw
-            .entry(&lister.identity, Change::Leave(pb::Leave {}))
+            .entry(lister.signer(), Change::Leave(pb::Leave {}))
             .await;
         raw.submit(entry).await.unwrap();
         alongside(&mut owner_peer, bob_peer.ready(general)).await;
@@ -6413,7 +6411,7 @@ async fn a_device_listed_first_by_its_member_is_let_in() {
     let (lister, bob) = (Person::new(), Person::new());
     for who in [&bob, &lister] {
         let (mut raw, _) = Client::login(&server, who).await;
-        let entry = raw.entry(&who.identity, join(who, b"welcome")).await;
+        let entry = raw.entry(who.signer(), join(who, b"welcome")).await;
         raw.submit(entry).await.unwrap();
     }
     let (mut raw, _) = Client::login(&server, &lister).await;
@@ -6421,7 +6419,7 @@ async fn a_device_listed_first_by_its_member_is_let_in() {
     let list = Change::UpdateIdentity(pb::UpdateIdentity {
         document: Some(document),
     });
-    let entry = raw.entry(&lister.identity, list).await;
+    let entry = raw.entry(lister.signer(), list).await;
     raw.submit(entry).await.unwrap();
 
     let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
@@ -6448,13 +6446,13 @@ async fn absent_members(server: &TestServer, members: usize) {
         let phones: Vec<SigningKey> = (0..15).map(|_| SigningKey::generate()).collect();
         let devices: Vec<&SigningKey> = [&member.device].into_iter().chain(&phones).collect();
         let (mut raw, _) = Client::login(server, &member).await;
-        let entry = raw.entry(&member.identity, join(&member, b"welcome")).await;
+        let entry = raw.entry(member.signer(), join(&member, b"welcome")).await;
         raw.submit(entry).await.unwrap();
         let document = document_listing(&member, &devices, 2);
         let list = Change::UpdateIdentity(pb::UpdateIdentity {
             document: Some(document),
         });
-        let entry = raw.entry(&member.identity, list).await;
+        let entry = raw.entry(member.signer(), list).await;
         raw.submit(entry).await.unwrap();
     }
 }
@@ -6466,11 +6464,11 @@ async fn many_absent(server: &TestServer) {
         let member = Person::new();
         let phone = SigningKey::generate();
         let (mut raw, _) = Client::login(server, &member).await;
-        let entry = raw.entry(&member.identity, join(&member, b"welcome")).await;
+        let entry = raw.entry(member.signer(), join(&member, b"welcome")).await;
         raw.submit(entry).await.unwrap();
         let document = Some(document_listing(&member, &[&member.device, &phone], 2));
         let list = Change::UpdateIdentity(pb::UpdateIdentity { document });
-        let entry = raw.entry(&member.identity, list).await;
+        let entry = raw.entry(member.signer(), list).await;
         raw.submit(entry).await.unwrap();
     }
 }
@@ -6812,7 +6810,7 @@ async fn nobody_is_named_for_adding_a_returned_members_device_anew() {
             let mut raw = Client::login(&server, &owner).await.0;
             let member = bob.id().to_vec();
             let kick = raw.entry(
-                &owner.identity,
+                owner.signer(),
                 Change::Kick(pb::Kick {
                     member,
                     ..Default::default()
@@ -6854,7 +6852,7 @@ async fn a_text_refused_again_and_again_is_tried_ever_later_until_something_new_
     // The next would be 30 s later.
     owner_peer.double.refuse_sends = false;
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    let entry = admin.entry(owner.signer(), create_channel("plans")).await;
     admin.submit(entry).await.unwrap();
     let sent = owner_peer.text(general, "held up");
     tokio::time::timeout(Duration::from_secs(10), sent)
@@ -7033,7 +7031,7 @@ async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
     let mut admin = Client::login(&server, &owner).await.0;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::Kick(pb::Kick {
                 member: bob.to_vec(),
                 ..Default::default()
@@ -7572,7 +7570,7 @@ async fn a_text_is_shown_only_from_someone_who_was_a_member_then() {
         ..Default::default()
     });
     let mut admin = Client::login(&server, &owner).await.0;
-    let kick = admin.entry(&owner.identity, kick).await;
+    let kick = admin.entry(owner.signer(), kick).await;
     admin.submit(kick).await.unwrap();
     sqlx::query("UPDATE messages SET server_time = server_time + 3600 WHERE id = $1")
         .bind(texts[1] as i64)
@@ -7625,14 +7623,14 @@ async fn passed_on_in_a_group(change: impl Fn(&Community, u64) -> Change) {
         permissions: Some((held | moose_core::permissions::Permissions::MANAGE_SERVER).0),
         ..Default::default()
     });
-    let entry = admin.entry(&owner.identity, naming).await;
+    let entry = admin.entry(owner.signer(), naming).await;
     admin.submit(entry).await.unwrap();
     owner_peer.run_for(Duration::from_secs(1)).await;
     bob_peer.run_for(Duration::from_secs(1)).await;
 
     let c = bob_peer.in_space(space).community().unwrap().clone();
     let odd = sign_entry(
-        &bob.identity,
+        bob.signer(),
         c.head_sequence + 1,
         Some(c.head_hash),
         now_ms() / 1000,
@@ -7694,7 +7692,7 @@ async fn a_move_signed_by_a_group_member_stops_no_one() {
         reachability: vec![],
     });
     let entry = sign_entry(
-        &bob.identity,
+        bob.signer(),
         c.head_sequence + 1,
         Some(c.head_hash),
         now_ms() / 1000,
@@ -7993,7 +7991,7 @@ async fn set_up_shared() -> (TestServer, Person, Peer, u64, u64) {
         .await;
     let general = peer.channel("general");
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    let entry = admin.entry(owner.signer(), create_channel("random")).await;
     admin.submit(entry).await.unwrap();
     let random = peer.channel_after("random").await;
     peer.ready(random).await;
@@ -8070,7 +8068,7 @@ async fn a_channel_closed_to_a_member_splits_off_and_joins_again_when_opened() {
     let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(random)),
                 subject: Some(pb::set_overwrite::Subject::Role(
@@ -8110,7 +8108,7 @@ async fn a_joiner_names_groups_as_the_server_does_where_its_own_start_would_diff
     let mut admin = Client::login(&server, &owner).await.0;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::DeleteChannel(pb::DeleteChannel { channel: general }),
         )
         .await;
@@ -8138,7 +8136,7 @@ async fn a_members_new_device_names_groups_as_the_server_does_and_keeps_the_name
     alongside(&mut owner_peer, laptop.ready(random)).await;
     let mut admin = Client::login(&server, &owner).await.0;
     let gone = Change::DeleteChannel(pb::DeleteChannel { channel: general });
-    let entry = admin.entry(&owner.identity, gone).await;
+    let entry = admin.entry(owner.signer(), gone).await;
     admin.submit(entry).await.unwrap();
     owner_peer.send(random, "after the deletion").await;
     alongside(&mut owner_peer, laptop.text(random, "after the deletion")).await;
@@ -8161,7 +8159,7 @@ async fn a_members_new_device_names_groups_as_the_server_does_and_keeps_the_name
     let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
     let mut laptop = opened_from(&server, &laptop_state, 0, Double::default()).await;
     for name in ["third", "closed"] {
-        let entry = admin.entry(&owner.identity, create_channel(name)).await;
+        let entry = admin.entry(owner.signer(), create_channel(name)).await;
         admin.submit(entry).await.unwrap();
     }
     let third = alongside(&mut laptop, owner_peer.channel_after("third")).await;
@@ -8298,7 +8296,7 @@ async fn a_device_closed_as_soon_as_it_is_in_a_group_reads_it_after_the_groups_a
             println!("{from:?} to {to:?}, closed after {frames}");
             let (server, owner, mut owner_peer, general) = set_up_in(from).await;
             let mut admin = Client::login(&server, &owner).await.0;
-            let entry = admin.entry(&owner.identity, create_channel("random")).await;
+            let entry = admin.entry(owner.signer(), create_channel("random")).await;
             admin.submit(entry).await.unwrap();
             let random = owner_peer.channel_after("random").await;
             owner_peer.ready(random).await;
@@ -8454,7 +8452,7 @@ async fn overwrite(
         allow: allow.0,
         deny: deny.0,
     });
-    let entry = admin.entry(&owner.identity, change).await;
+    let entry = admin.entry(owner.signer(), change).await;
     admin.submit(entry).await.unwrap();
 }
 
@@ -8539,7 +8537,7 @@ async fn a_device_away_while_a_channel_moves_reads_what_was_said_before_it_did()
 async fn a_server_that_fails_for_a_moment_costs_no_keys() {
     let (server, owner, mut owner_peer, (general, _), _, state) = bob_away().await;
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, create_channel("made")).await;
+    let entry = admin.entry(owner.signer(), create_channel("made")).await;
     admin.submit(entry).await.unwrap();
     let made = owner_peer.channel_after("made").await;
     no_history(&server, &owner, &[made]).await;
@@ -8594,7 +8592,7 @@ async fn a_device_away_while_a_channel_is_made_reads_it_from_its_start() {
         println!("moved: {moved}");
         let (server, owner, mut owner_peer, _, bob, state) = bob_away().await;
         let mut admin = Client::login(&server, &owner).await.0;
-        let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+        let entry = admin.entry(owner.signer(), create_channel("plans")).await;
         admin.submit(entry).await.unwrap();
         let plans = owner_peer.channel_after("plans").await;
         no_history(&server, &owner, &[plans]).await;
@@ -8719,7 +8717,7 @@ async fn keys_from_another_member_are_saved_as_soon_as_a_message_opens_with_them
 async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_history() {
     let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    let entry = admin.entry(owner.signer(), create_channel("random")).await;
     admin.submit(entry).await.unwrap();
     let random = owner_peer.channel_after("random").await;
     owner_peer.ready(random).await;
@@ -8864,7 +8862,7 @@ async fn sends_after_there_and_back(mode: moose_core::encryption::GroupMode) {
     let other = if mode == Shared { PerChannel } else { Shared };
     let (server, owner, mut owner_peer, general) = set_up_in(mode).await;
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    let entry = admin.entry(owner.signer(), create_channel("random")).await;
     admin.submit(entry).await.unwrap();
     let random = owner_peer.channel_after("random").await;
     owner_peer.ready(random).await;
@@ -8943,7 +8941,7 @@ async fn groups_in_use_are_never_taken_for_left_behind() {
     take_out(&server, &owner, &carol, 0, Gone::Kicked).await;
     let state = away(bob_peer).await;
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    let entry = admin.entry(owner.signer(), create_channel("plans")).await;
     admin.submit(entry).await.unwrap();
     let plans = owner_peer.channel_after("plans").await;
     owner_peer.send(plans, "new").await;
@@ -8963,7 +8961,7 @@ async fn groups_in_use_are_never_taken_for_left_behind() {
 async fn a_channel_whose_epochs_were_counted_differently_works_again() {
     let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    let entry = admin.entry(owner.signer(), create_channel("random")).await;
     admin.submit(entry).await.unwrap();
     let random = owner_peer.channel_after("random").await;
     owner_peer.ready(random).await;
@@ -9033,7 +9031,7 @@ async fn a_channel_merging_into_a_group_a_member_is_not_in_waits_for_that_member
     drop(carol_peer);
     let mut admin = Client::login(&server, &owner).await.0;
     for name in ["mods", "staff"] {
-        let entry = admin.entry(&owner.identity, create_channel(name)).await;
+        let entry = admin.entry(owner.signer(), create_channel(name)).await;
         admin.submit(entry).await.unwrap();
     }
     let mods = owner_peer.channel_after("mods").await;
@@ -9051,7 +9049,7 @@ async fn a_channel_merging_into_a_group_a_member_is_not_in_waits_for_that_member
     let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(mods)),
                 subject: Some(pb::set_overwrite::Subject::Member(bob.id().to_vec())),
@@ -9087,7 +9085,7 @@ async fn a_server_that_keeps_refusing_a_shared_groups_commits_is_told_not_asked_
     bob_peer.double.refuse_commits = true;
     let entries_before = bob_peer.double.entries_asked;
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, create_channel("news")).await;
+    let entry = admin.entry(owner.signer(), create_channel("news")).await;
     admin.submit(entry).await.unwrap();
     owner_peer.channel_after("news").await;
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
@@ -9211,7 +9209,7 @@ async fn a_reader_who_may_not_send_never_takes_a_turn_to_commit() {
     let mut admin = Client::login(&server, &owner).await.0;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(general)),
                 subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
@@ -9289,7 +9287,7 @@ async fn with_a_reader() -> (TestServer, Person, Peer, Peer, Peer, u64) {
         deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
     });
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, deny).await;
+    let entry = admin.entry(owner.signer(), deny).await;
     let denied = admin.submit(entry).await.unwrap().sequence;
     alongside(&mut owner_peer, dave_peer.at_head(denied)).await;
     alongside(&mut owner_peer, carol_peer.at_head(denied)).await;
@@ -9309,7 +9307,7 @@ async fn a_reader_who_cannot_read_a_change_nor_make_one_is_added_anew() {
         member: dave_peer.engine.identity().to_vec(),
         ..Default::default()
     });
-    let entry = admin.entry(&owner.identity, kick).await;
+    let entry = admin.entry(owner.signer(), kick).await;
     admin.submit(entry).await.unwrap();
     alongside(&mut owner_peer, dave_peer.run_for(Duration::from_secs(2))).await;
     owner_peer.send(general, "without Dave").await;
@@ -9442,7 +9440,7 @@ async fn a_reader_who_may_send_in_another_of_the_groups_channels_commits_there()
     let (server, owner, mut owner_peer, general) = set_up().await;
     let mut admin = Client::login(&server, &owner).await.0;
     // #random has #general's readers, so it joins #general's group.
-    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    let entry = admin.entry(owner.signer(), create_channel("random")).await;
     admin.submit(entry).await.unwrap();
     owner_peer.channel_after("random").await;
     let carol = Person::new();
@@ -9450,7 +9448,7 @@ async fn a_reader_who_may_send_in_another_of_the_groups_channels_commits_there()
     alongside(&mut owner_peer, carol_peer.ready(general)).await;
     let entry = admin
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(general)),
                 subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
@@ -9487,7 +9485,7 @@ async fn a_shared_groups_commit_past_a_change_the_server_withholds_shows_it_hidi
     // the owner's commit names the entry the server keeps from Bob, so the
     // owner's next message opens only once he has it.
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    let entry = admin.entry(owner.signer(), create_channel("plans")).await;
     admin.submit(entry).await.unwrap();
     owner_peer.channel_after("plans").await;
     owner_peer.send(general, "see the new channel").await;
@@ -9519,7 +9517,7 @@ async fn a_slow_answer_for_the_log_is_waited_for_not_taken_for_hiding() {
     bob_peer.double.drop_entry_events = true;
     bob_peer.double.hold_entries = true;
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    let entry = admin.entry(owner.signer(), create_channel("plans")).await;
     admin.submit(entry).await.unwrap();
     owner_peer.channel_after("plans").await;
     owner_peer.send(general, "see the new channel").await;
@@ -9654,7 +9652,7 @@ async fn a_shared_group_ended_while_its_key_package_claims_are_out_is_let_go() {
     };
     let mut admin = Client::login(&server, &owner).await.0;
     let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
-    let entry = admin.entry(&owner.identity, overwrite_on_carol(view)).await;
+    let entry = admin.entry(owner.signer(), overwrite_on_carol(view)).await;
     admin.submit(entry).await.unwrap();
     owner_peer.send(random, "apart").await;
 
@@ -9665,7 +9663,7 @@ async fn a_shared_group_ended_while_its_key_package_claims_are_out_is_let_go() {
     let dave = Person::new();
     let mut dave_peer = Peer::of(&server, &dave, joining()).await;
     alongside(&mut dave_peer, owner_peer.until_held()).await;
-    let entry = admin.entry(&owner.identity, overwrite_on_carol(0)).await;
+    let entry = admin.entry(owner.signer(), overwrite_on_carol(0)).await;
     let sequence = admin.submit(entry).await.unwrap().sequence;
     owner_peer.at_head(sequence).await;
     owner_peer.release_held().await;
@@ -9716,7 +9714,7 @@ async fn history_shows_nothing_sealed_by_a_device_its_owner_revoked() {
     let mut admin = Client::login(&server, &alice).await.0;
     let entry = admin
         .entry(
-            &alice.identity,
+            alice.signer(),
             Change::UpdateIdentity(pb::UpdateIdentity {
                 document: Some(alice.document(3, vec![phone_key.public()])),
             }),
@@ -9817,7 +9815,7 @@ async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in
             _ => unreachable!(),
         }
     });
-    let entry = client.entry(&owner.identity, keyed).await;
+    let entry = client.entry(owner.signer(), keyed).await;
     client.submit(entry).await.unwrap();
 
     let bob = Person::new();
@@ -9834,7 +9832,7 @@ async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in
         identity_document: Some(bob.document(1, vec![])),
         ..Default::default()
     });
-    let entry = bobs.entry(&bob.identity, proven).await;
+    let entry = bobs.entry(bob.signer(), proven).await;
     bobs.submit(entry).await.unwrap();
 
     let entries = client.entries().await.unwrap();
@@ -10596,7 +10594,7 @@ fn add_bot_with(
     commands: &[(String, String)],
 ) -> Change {
     let card = moose_core::community::sign_card(
-        &bot.identity,
+        &bot.device,
         bot.document_at("weather@bot.invalid", 1),
         "Weather",
         command_key,
@@ -12551,7 +12549,7 @@ async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelop
 
 /// Submits `change` by `who` and returns its sequence.
 async fn submitted(client: &mut Client, who: &Person, change: Change) -> u64 {
-    let entry = client.entry(&who.identity, change).await;
+    let entry = client.entry(who.signer(), change).await;
     client.submit(entry).await.unwrap().sequence
 }
 
@@ -12929,7 +12927,7 @@ async fn a_head_too_far_past_the_servers_is_marked_without_asking_the_sender() {
     for i in 0..=MAX_MEMBER_ENTRIES {
         let c = owner_peer.engine.community().unwrap().clone();
         let rename = sign_entry(
-            &owner.identity,
+            owner.signer(),
             c.head_sequence + 1,
             Some(c.head_hash),
             now_ms() / 1000,
@@ -13073,7 +13071,7 @@ async fn a_message_sent_again_after_its_answer_was_lost_is_stored_and_shown_once
         forum: true,
         ..Default::default()
     });
-    let entry = admin.entry(&owner.identity, forum).await;
+    let entry = admin.entry(owner.signer(), forum).await;
     admin.submit(entry).await.unwrap();
     let forum = owner_peer.channel_after("ideas").await;
     owner_peer.ready(forum).await;
@@ -13224,7 +13222,7 @@ async fn a_refused_message_goes_out_when_sent_again_and_one_stored_is_never_refu
     };
     let mut admin = Client::login(&server, &owner).await.0;
     for (seconds, body) in [(60, "first"), (60, "second"), (0, "second")] {
-        let entry = admin.entry(&owner.identity, slow(seconds)).await;
+        let entry = admin.entry(owner.signer(), slow(seconds)).await;
         admin.submit(entry).await.unwrap();
         let head = admin.head().await.sequence;
         alongside(&mut owner_peer, bob_peer.at_head(head)).await;
@@ -13260,7 +13258,7 @@ async fn a_refused_message_goes_out_when_sent_again_and_one_stored_is_never_refu
             until: now_ms() / 1000 + 600,
             ..Default::default()
         });
-        let entry = admin.entry(&owner.identity, timeout).await;
+        let entry = admin.entry(owner.signer(), timeout).await;
         admin.submit(entry).await.unwrap();
         let mut frames = Vec::new();
         for send_id in [id, [1; 16]] {
@@ -13320,7 +13318,7 @@ async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message()
     let bob = Person::new();
     let code = b"bob";
     let mut admin = Client::login(&server, &owner).await.0;
-    let invited = admin.entry(&owner.identity, invite(code)).await;
+    let invited = admin.entry(owner.signer(), invite(code)).await;
     admin.submit(invited).await.unwrap();
     let nickname = |n: usize| {
         Change::SetNickname(pb::SetNickname {
@@ -13334,7 +13332,7 @@ async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message()
     let writes = async |change, then| {
         let head = log.head().await.unwrap();
         let previous = Some(head.hash.try_into().unwrap());
-        let entry = sign_entry(&bob.identity, head.sequence + 1, previous, now(), change);
+        let entry = sign_entry(bob.signer(), head.sequence + 1, previous, now(), change);
         let (id, device) = (bob.id(), bob.device.public());
         let submitted = log.submit(&id, &device, &entry, "", None, None, None, then);
         match submitted.await {
@@ -13649,7 +13647,7 @@ async fn a_removed_member_is_taken_out_within_seconds_whoever_claims_the_change(
         ..Default::default()
     };
     let (mut admin, _) = Client::login(&server, &owner).await;
-    let entry = admin.entry(&owner.identity, Change::Kick(kick)).await;
+    let entry = admin.entry(owner.signer(), Change::Kick(kick)).await;
     admin.submit(entry).await.unwrap();
     let claim = pb::ClaimCommit {
         group: general,
@@ -13838,7 +13836,7 @@ async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     let member = cleo.id().to_vec();
     let kick = raw
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::Kick(pb::Kick {
                 member,
                 ..Default::default()
@@ -14648,7 +14646,7 @@ async fn a_commit_received_is_saved_at_once_as_it_deleted_keys() {
         allow: 0,
         deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
     });
-    let entry = owner_client.entry(&owner.identity, read_only).await;
+    let entry = owner_client.entry(owner.signer(), read_only).await;
     owner_client.submit(entry).await.unwrap();
     let settle = Duration::from_millis(500);
     alongside(&mut bob_peer, owner_peer.run_for(settle)).await;
@@ -14893,7 +14891,7 @@ async fn read_only(
         allow: 0,
         deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
     });
-    let entry = owner_client.entry(&owner.identity, read_only).await;
+    let entry = owner_client.entry(owner.signer(), read_only).await;
     let sequence = owner_client.submit(entry).await.unwrap().sequence;
     alongside(owner_peer, bob_peer.at_head(sequence)).await;
 }
@@ -15000,7 +14998,7 @@ async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_takes_no_
         slowmode_seconds: Some(3600),
         ..Default::default()
     });
-    let entry = owner_client.entry(&owner.identity, slow).await;
+    let entry = owner_client.entry(owner.signer(), slow).await;
     let sequence = owner_client.submit(entry).await.unwrap().sequence;
     alongside(&mut owner_peer, bob_peer.at_head(sequence)).await;
     // His texts are older than a deletion made now, which would have him
@@ -15563,7 +15561,7 @@ async fn a_member_let_back_into_a_channel_reads_what_was_said_meanwhile() {
         name: "plans".into(),
         ..Default::default()
     });
-    let entry = admin.entry(&owner.identity, create).await;
+    let entry = admin.entry(owner.signer(), create).await;
     let plans = admin.submit(entry).await.unwrap().sequence;
     tokio::join!(owner_peer.ready(plans), bob_peer.ready(plans));
     let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
@@ -15578,13 +15576,13 @@ async fn a_member_let_back_into_a_channel_reads_what_was_said_meanwhile() {
         })
     };
     let hide = overwrite(pb::set_overwrite::Subject::Role(everyone), 0, view);
-    let entry = admin.entry(&owner.identity, hide).await;
+    let entry = admin.entry(owner.signer(), hide).await;
     let hidden = admin.submit(entry).await.unwrap().sequence;
     alongside(&mut bob_peer, owner_peer.at_head(hidden)).await;
     alongside(&mut bob_peer, owner_peer.send(plans, "without bob")).await;
 
     let show = overwrite(pb::set_overwrite::Subject::Member(bob), view, 0);
-    let entry = admin.entry(&owner.identity, show).await;
+    let entry = admin.entry(owner.signer(), show).await;
     admin.submit(entry).await.unwrap();
     let got = alongside(&mut owner_peer, bob_peer.text(plans, "without bob")).await;
     assert!(got.history);
@@ -15739,8 +15737,8 @@ async fn a_change_on_its_way_as_the_connection_drops_is_made_once_or_said_to_be_
             let theirs = match meanwhile {
                 Nothing => None,
                 Landed => Some(entry),
-                Another => Some(admin.entry(&owner.identity, create_channel("plans")).await),
-                TheSame => Some(admin.entry(&owner.identity, slow(general, 9)).await),
+                Another => Some(admin.entry(owner.signer(), create_channel("plans")).await),
+                TheSame => Some(admin.entry(owner.signer(), slow(general, 9)).await),
             };
             if let Some(entry) = theirs {
                 admin.submit(entry).await.unwrap();

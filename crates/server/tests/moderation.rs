@@ -88,7 +88,7 @@ impl Client {
         }
     }
 
-    async fn submit_change(&mut self, author: &SigningKey, change: Change) -> u64 {
+    async fn submit_change(&mut self, author: Signer<'_>, change: Change) -> u64 {
         let entry = self.entry(author, change).await;
         self.submit(entry).await.unwrap().sequence
     }
@@ -110,15 +110,15 @@ async fn shared_channel(
     slowmode_seconds: u32,
 ) -> (u64, Person, Client, u64) {
     let channel = owner_client
-        .submit_change(&owner.identity, text_channel(slowmode_seconds))
+        .submit_change(owner.signer(), text_channel(slowmode_seconds))
         .await;
     owner_client
-        .submit_change(&owner.identity, invite(b"welcome"))
+        .submit_change(owner.signer(), invite(b"welcome"))
         .await;
     let alice = Person::new();
     let (mut alice_client, _) = Client::login(server, &alice).await;
     let entry = alice_client
-        .entry(&alice.identity, join(&alice, b"welcome"))
+        .entry(alice.signer(), join(&alice, b"welcome"))
         .await;
     alice_client.submit(entry).await.unwrap();
     let package = device(&alice).key_package().unwrap();
@@ -235,9 +235,7 @@ async fn a_changed_interval_holds_for_those_who_wait() {
         .send_text(channel, epoch, vec![1; 32], false, vec![])
         .await
         .unwrap();
-    owner_client
-        .submit_change(&owner.identity, slow(3600))
-        .await;
+    owner_client.submit_change(owner.signer(), slow(3600)).await;
     passed(61).await.unwrap();
     let err = alice
         .send_text(channel, epoch, vec![2; 32], false, vec![])
@@ -245,15 +243,13 @@ async fn a_changed_interval_holds_for_those_who_wait() {
         .unwrap_err();
     let wait = err.slow_mode_seconds;
     assert!((3_400..=3_539).contains(&wait), "{wait}");
-    owner_client.submit_change(&owner.identity, slow(30)).await;
+    owner_client.submit_change(owner.signer(), slow(30)).await;
     alice
         .send_text(channel, epoch, vec![3; 32], false, vec![])
         .await
         .unwrap();
     passed(31).await.unwrap();
-    owner_client
-        .submit_change(&owner.identity, slow(3600))
-        .await;
+    owner_client.submit_change(owner.signer(), slow(3600)).await;
     alice
         .send_text(channel, epoch, vec![4; 32], false, vec![])
         .await
@@ -324,7 +320,7 @@ async fn the_verification_wait_counts_from_when_this_server_stored_a_join_dated_
     let mut previous = None;
     for (sequence, change) in changes.into_iter().enumerate() {
         let author = if sequence == 4 { &alice } else { &owner };
-        let signed = sign_entry(&author.identity, sequence as u64, previous, then, change);
+        let signed = sign_entry(author.signer(), sequence as u64, previous, then, change);
         let hash = entry_hash(&signed);
         sqlx::query(
             "INSERT INTO governance_log (space, sequence, hash, entry) VALUES (0, $1, $2, $3)",
@@ -463,7 +459,7 @@ async fn a_report_reaches_only_moderator_devices_and_goes_when_closed_or_its_mes
     assert_eq!(owner_client.reports().await.len(), 1);
     owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::DeleteMessage(pb::DeleteMessage {
                 channel,
                 message_id: message.to_be_bytes().to_vec(),
@@ -872,7 +868,7 @@ async fn one_who_may_not_send_gets_a_deletion_stored_only_for_a_message_of_their
         until: moose_server::gateway::now_seconds() + 3600,
         ..Default::default()
     });
-    owner_client.submit_change(&owner.identity, timeout).await;
+    owner_client.submit_change(owner.signer(), timeout).await;
     let before = ids(&server).await;
     for id in [4_000_000, sealed_old] {
         let err = alice_client
@@ -1143,7 +1139,7 @@ async fn who_wrote_a_message_neither_sees_nor_closes_reports_of_it_and_others_se
         shared_channel(&server, &owner, &mut owner_client, 0).await;
     let role = owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::CreateRole(pb::CreateRole {
                 name: "Moderators".into(),
                 permissions: Permissions::MANAGE_MESSAGES.0,
@@ -1153,7 +1149,7 @@ async fn who_wrote_a_message_neither_sees_nor_closes_reports_of_it_and_others_se
         .await;
     owner_client
         .submit_change(
-            &owner.identity,
+            owner.signer(),
             Change::SetMemberRoles(pb::SetMemberRoles {
                 member: alice.id().to_vec(),
                 roles: vec![role],
@@ -1215,12 +1211,12 @@ async fn a_moderator_given_no_copy_of_a_report_cant_close_it() {
         permissions: Permissions::MANAGE_MESSAGES.0,
         ..Default::default()
     });
-    let role = owner_client.submit_change(&owner.identity, role).await;
+    let role = owner_client.submit_change(owner.signer(), role).await;
     let give = Change::SetMemberRoles(pb::SetMemberRoles {
         member: alice.id().to_vec(),
         roles: vec![role],
     });
-    owner_client.submit_change(&owner.identity, give).await;
+    owner_client.submit_change(owner.signer(), give).await;
     let message = alice_client
         .send_text(channel, epoch, vec![1; 32], false, vec![])
         .await
@@ -1254,7 +1250,7 @@ async fn a_member_who_lists_anothers_device_as_revoked_deletes_none_of_their_mes
         .id;
     let update = alice_client
         .entry(
-            &alice.identity,
+            alice.signer(),
             Change::UpdateIdentity(pb::UpdateIdentity {
                 document: Some(alice.document(2, vec![owner.device.public()])),
             }),

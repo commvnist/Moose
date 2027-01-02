@@ -522,6 +522,23 @@ impl Document {
     }
 }
 
+/// Whether `document` says it is `identity`'s and lists `device` unrevoked.
+/// No signature is looked at: for whoever refuses a document that doesn't
+/// pass [`verify_document`] anyway.
+pub fn says_it_lists(document: &Signed, identity: &PublicKey, device: &PublicKey) -> bool {
+    let (identity, device) = (identity.as_bytes(), device.as_bytes());
+    let Ok(said) = decode::<IdentityDocument>(&document.body) else {
+        return false;
+    };
+    let certified = |d: &Signed| {
+        decode::<DeviceCertificate>(&d.body)
+            .is_ok_and(|c| c.device_key.as_slice() == device.as_slice())
+    };
+    said.identity_key.as_slice() == identity.as_slice()
+        && said.devices.iter().any(certified)
+        && !(said.revoked_devices.iter()).any(|d| d.as_slice() == device.as_slice())
+}
+
 /// What a document says, before it is signed.
 #[derive(Clone, Debug)]
 pub struct DocumentContent {

@@ -13,7 +13,7 @@ pub use moose_core::community::{
 pub use moose_core::identity::{
     DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
 };
-pub use moose_core::keys::{PublicKey, Purpose, SigningKey};
+pub use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
 pub use moose_proto::Message;
 pub use moose_proto::v1::{
     self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
@@ -366,6 +366,14 @@ impl Person {
         self.identity.public()
     }
 
+    /// Their device, signing for them.
+    pub fn signer(&self) -> Signer<'_> {
+        Signer {
+            account: self.id(),
+            device: &self.device,
+        }
+    }
+
     pub fn document(&self, version: u64, revoked: Vec<PublicKey>) -> Signed {
         self.document_with("someone@home.example", version, revoked)
     }
@@ -679,7 +687,7 @@ impl Client {
     }
 
     /// Signs `change` by `author` on top of the server's current head.
-    pub async fn entry(&mut self, author: &SigningKey, change: Change) -> Signed {
+    pub async fn entry(&mut self, author: Signer<'_>, change: Change) -> Signed {
         let head = self.head().await;
         sign_entry(
             author,
@@ -705,7 +713,7 @@ pub fn found(owner: &Person) -> Signed {
         owner_document: Some(owner.document(1, vec![])),
         ..Default::default()
     });
-    sign_entry(&owner.identity, 0, None, now(), change)
+    sign_entry(owner.signer(), 0, None, now(), change)
 }
 
 pub fn invite(code: &[u8]) -> Change {
@@ -950,7 +958,7 @@ pub fn found_conversation(owner: &Person, kind: pb::SpaceKind) -> Signed {
         owner_document: Some(owner.document(1, vec![])),
         kind: kind.into(),
     });
-    sign_entry(&owner.identity, 0, None, now(), change)
+    sign_entry(owner.signer(), 0, None, now(), change)
 }
 
 /// An invite only `invitee` may use.
@@ -1051,9 +1059,11 @@ pub fn vouch(attester: &Person, root: &[u8], sequence: u64, entry: &Signed) -> p
         head_sequence: sequence,
         head_hash: entry_hash(entry).to_vec(),
         created_at: now(),
+        account: attester.id().to_vec(),
+        device: attester.device.public().to_vec(),
     };
     let attestation = attester
-        .identity
+        .device
         .sign(Purpose::Vouch, attestation.encode_to_vec());
     pb::Relay {
         replaced: vec![],

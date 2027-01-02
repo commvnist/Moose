@@ -27,11 +27,11 @@ impl Append {
         let person = Person::new();
         let member = person.id();
         let invitation = member.to_vec();
-        let entry = submitter.entry(&owner.identity, invite(&invitation)).await;
+        let entry = submitter.entry(owner.signer(), invite(&invitation)).await;
         submitter.submit(entry).await.unwrap();
         let (mut joining, _) = Client::login(&server, &person).await;
         let entry = joining
-            .entry(&person.identity, join(&person, &invitation))
+            .entry(person.signer(), join(&person, &invitation))
             .await;
         joining.submit(entry).await.unwrap();
         joining
@@ -45,7 +45,7 @@ impl Append {
         let sequence = submitter.head().await.sequence + 1;
         let removal = submitter
             .entry(
-                &owner.identity,
+                owner.signer(),
                 Change::Kick(pb::Kick {
                     member: member.to_vec(),
                     ..Default::default()
@@ -133,7 +133,7 @@ async fn append_reconciles_lost_commit_acknowledgement() {
         stored(&database, sequence, member).await,
         (Some(accepted.hash), false)
     );
-    let following = submitter.entry(&owner.identity, invite(b"following")).await;
+    let following = submitter.entry(owner.signer(), invite(b"following")).await;
     submitter.submit(following.clone()).await.unwrap();
     assert_eq!(
         told(&mut observer, appended, "the next entry").await,
@@ -196,7 +196,7 @@ async fn append_reports_conflict_after_reconciling_a_competing_hash() {
     } = Append::ready(Lost::HeldRollback).await;
     let rival = TestServer::start_on(database.clone()).await;
     let (mut competing, _) = Client::login(&rival, &owner).await;
-    let winning = competing.entry(&owner.identity, invite(b"competing")).await;
+    let winning = competing.entry(owner.signer(), invite(b"competing")).await;
     unanswered.lose_next();
     let while_rolling_back = async {
         unanswered.intercepted().await;
@@ -265,7 +265,7 @@ async fn append_reads_the_log_again_after_a_commit_it_never_heard_of() {
     // At once, so before the server looks again for what became of the commit:
     // an entry that builds on the one it holds no answer about.
     let following = sign_entry(
-        &owner.identity,
+        owner.signer(),
         sequence + 1,
         Some(entry_hash(&removal)),
         now(),

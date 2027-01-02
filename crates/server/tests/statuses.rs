@@ -95,10 +95,10 @@ fn presence(person: &Person, online: bool) -> Event {
 async fn member(server: &TestServer, owner: &Person, at_owner: &mut Client) -> (Person, Client) {
     let person = Person::new();
     let code = person.id().to_vec();
-    let entry = at_owner.entry(&owner.identity, invite(&code)).await;
+    let entry = at_owner.entry(owner.signer(), invite(&code)).await;
     at_owner.submit(entry).await.unwrap();
     let (mut client, _) = Client::login(server, &person).await;
-    let entry = client.entry(&person.identity, join(&person, &code)).await;
+    let entry = client.entry(person.signer(), join(&person, &code)).await;
     client.submit(entry).await.unwrap();
     (person, client)
 }
@@ -133,13 +133,13 @@ async fn talks_with(
     let found = found_conversation(owner, pb::SpaceKind::Direct);
     at_owner.submit(found).await.unwrap();
     let entry = at_owner
-        .entry(&owner.identity, invite_for(b"alice", person))
+        .entry(owner.signer(), invite_for(b"alice", person))
         .await;
     at_owner.submit(entry).await.unwrap();
     at_owner.space = 0;
     at_person.open_space(space).await.unwrap();
     let entry = at_person
-        .entry(&person.identity, join(person, b"alice"))
+        .entry(person.signer(), join(person, b"alice"))
         .await;
     at_person.submit(entry).await.unwrap();
     space
@@ -392,15 +392,13 @@ async fn someone_who_appears_offline_joins_a_conversation_unseen() {
     let found = found_conversation(&owner, pb::SpaceKind::Direct);
     at_owner.submit(found).await.unwrap();
     let entry = at_owner
-        .entry(&owner.identity, invite_for(b"alice", &alice))
+        .entry(owner.signer(), invite_for(b"alice", &alice))
         .await;
     at_owner.submit(entry).await.unwrap();
     told_of(&mut at_owner, &alice, SOON).await;
 
     at_alice.open_space(space).await.unwrap();
-    let entry = at_alice
-        .entry(&alice.identity, join(&alice, b"alice"))
-        .await;
+    let entry = at_alice.entry(alice.signer(), join(&alice, b"alice")).await;
     at_alice.submit(entry).await.unwrap();
     assert_eq!(told_of(&mut at_owner, &alice, SOON).await, []);
     assert!(!online(&mut at_owner).await.contains(&alice.id().to_vec()));
@@ -550,7 +548,7 @@ async fn whoever_is_removed_gets_no_status_and_leaves_none() {
         member: alice.id().to_vec(),
         ..Default::default()
     });
-    let entry = at_owner.entry(&owner.identity, kick).await;
+    let entry = at_owner.entry(owner.signer(), kick).await;
     at_owner.submit(entry).await.unwrap();
     let of_alice = async || {
         let rows = rows(&server).await;
@@ -602,11 +600,11 @@ async fn what_is_left_of_former_members_and_conversations_goes() {
     // Nor where they are back before that.
     let code = b"back".to_vec();
     let (mut at_owner, _) = Client::login(&server, &owner).await;
-    let entry = at_owner.entry(&owner.identity, invite(&code)).await;
+    let entry = at_owner.entry(owner.signer(), invite(&code)).await;
     at_owner.submit(entry).await.unwrap();
     store(&server, 0, &left).await;
     let (mut at_left, _) = Client::login(&server, &left).await;
-    let entry = at_left.entry(&left.identity, join(&left, &code)).await;
+    let entry = at_left.entry(left.signer(), join(&left, &code)).await;
     at_left.submit(entry).await.unwrap();
     assert_eq!(rows(&server).await, kept);
     assert!(online(&mut at_owner).await.contains(&left.id().to_vec()));
@@ -672,7 +670,7 @@ async fn a_member_who_changes_their_key_stays_hidden() {
         new_document: Some(new.document(1, vec![])),
     });
     let (mut at_new, _) = Client::login(&server, &new).await;
-    let entry = at_new.entry(&new.identity, rotation).await;
+    let entry = at_new.entry(new.signer(), rotation).await;
     at_new.submit(entry).await.unwrap();
     assert_eq!(told_of(&mut at_owner, &new, SOON).await, []);
     assert!(!online(&mut at_owner).await.contains(&new.id().to_vec()));

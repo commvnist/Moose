@@ -76,21 +76,21 @@ async fn with_plans() -> Plans {
         permissions: Permissions::MANAGE_ROLES.0,
         ..Default::default()
     });
-    let entry = admin.entry(&owner.identity, role).await;
+    let entry = admin.entry(owner.signer(), role).await;
     let keepers = admin.submit(entry).await.unwrap().sequence;
     let given = Change::SetMemberRoles(pb::SetMemberRoles {
         member: mallory.id().to_vec(),
         roles: vec![keepers],
     });
-    let entry = admin.entry(&owner.identity, given).await;
+    let entry = admin.entry(owner.signer(), given).await;
     admin.submit(entry).await.unwrap();
     let plans = Change::CreateChannel(pb::CreateChannel {
         name: "plans".into(),
         ..Default::default()
     });
-    let entry = admin.entry(&owner.identity, plans).await;
+    let entry = admin.entry(owner.signer(), plans).await;
     let plans = admin.submit(entry).await.unwrap().sequence;
-    let entry = admin.entry(&owner.identity, view(plans, false)).await;
+    let entry = admin.entry(owner.signer(), view(plans, false)).await;
     let head = admin.submit(entry).await.unwrap().sequence;
     let everyone = [&mut owner_app, &mut mallory_app, &mut bob_app];
     run("the log", everyone, |apps| {
@@ -128,7 +128,7 @@ async fn opening_a_channel_unseen_is_refused_and_passed_on_stops_no_one() {
     let mut admin = Client::login(&server, &owner).await.0;
 
     // As an app from before the rule sends it, and as one passes it on.
-    let opening = admin.entry(&mallory.identity, view(plans, true)).await;
+    let opening = admin.entry(mallory.signer(), view(plans, true)).await;
     let mut raw = Client::login(&server, &mallory).await.0;
     let refused = raw.submit(opening.clone()).await.unwrap_err();
     assert!(
@@ -140,7 +140,7 @@ async fn opening_a_channel_unseen_is_refused_and_passed_on_stops_no_one() {
     let relay = pb::Relay {
         replaced: vec![],
         attester: bob.id().to_vec(),
-        attestation: Some(sign_vouch(&bob.identity, community, head + 1, hash, now())),
+        attestation: Some(sign_vouch(bob.signer(), community, head + 1, hash, now())),
     };
     let mut raw = Client::login(&server, &bob).await.0;
     // Put off: apps from before the rule take a refusal of what they pass on
@@ -196,7 +196,7 @@ async fn opened() -> Plans {
 /// anew.
 async fn let_in(mut p: Plans, channel: u64) -> Plans {
     let mut admin = Client::login(&p.server, &p.owner).await.0;
-    let opening = admin.entry(&p.mallory.identity, view(channel, true)).await;
+    let opening = admin.entry(p.mallory.signer(), view(channel, true)).await;
     drop(admin);
     sqlx::query("INSERT INTO governance_log (space, sequence, hash, entry) VALUES (0, $1, $2, $3)")
         .bind(p.head as i64 + 1)
@@ -255,7 +255,7 @@ async fn what_waited_goes_on_once_the_owner_sets_who_sees_the_channel() {
     }
     let mut p = opened().await;
     let mut admin = Client::login(&p.server, &p.owner).await.0;
-    let entry = admin.entry(&p.owner.identity, view(p.plans, false)).await;
+    let entry = admin.entry(p.owner.signer(), view(p.plans, false)).await;
     admin.submit(entry).await.unwrap();
     let all = [&mut p.owner_app, &mut p.mallory_app, &mut p.bob_app];
     run("the text", all, |[owner, ..]| owner.heard("secret")).await;
@@ -292,9 +292,9 @@ async fn somebody_a_server_let_into_a_call_hears_nothing_until_the_owner_lets_th
         name: "talks".into(),
         ..Default::default()
     });
-    let entry = admin.entry(&p.owner.identity, talks).await;
+    let entry = admin.entry(p.owner.signer(), talks).await;
     let talks = admin.submit(entry).await.unwrap().sequence;
-    let entry = admin.entry(&p.owner.identity, view(talks, false)).await;
+    let entry = admin.entry(p.owner.signer(), view(talks, false)).await;
     p.head = admin.submit(entry).await.unwrap().sequence;
     drop(admin);
     let head = p.head;
@@ -387,7 +387,7 @@ async fn an_app_added_before_the_newest_entry_reaches_it_comes_in_once_it_does()
             })
             .await;
         } else {
-            let entry = admin.entry(&owner.identity, invite(b"another")).await;
+            let entry = admin.entry(owner.signer(), invite(b"another")).await;
             admin.submit(entry).await.unwrap();
         }
         // The owner's app was away for both, and adds him at the newest entry.

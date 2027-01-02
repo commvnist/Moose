@@ -1,7 +1,7 @@
 //! Bots: members whose permissions are exactly the per-channel grants an
 //! admin signed (`AddBot`, `EditBot`), with no roles, no overwrites and no
-//! community-wide permission. A bot is added by its card, which only the
-//! bot can sign, so an admin adds exactly the keys the bot holds.
+//! community-wide permission. A bot is added by its card, which only a
+//! device of the bot can sign, so an admin adds exactly the keys the bot holds.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,7 +52,7 @@ pub struct Card {
     pub commands: BTreeMap<String, String>,
 }
 
-/// Opens a bot card: signed by the identity its document names, with a
+/// Opens a bot card: signed by a device its document lists, with a
 /// valid name, command key and commands.
 pub fn open_card(signed: &Signed) -> Result<Card, EntryError> {
     let card = pb::BotCard::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
@@ -61,8 +61,11 @@ pub fn open_card(signed: &Signed) -> Result<Card, EntryError> {
         .as_ref()
         .ok_or(EntryError::Malformed)?;
     let identity = KnownIdentity::first_seen(document)?;
-    identity
-        .current_key()
+    let device = key(&card.device)?;
+    if identity.document().device(&device).is_err() {
+        return Err(EntryError::UnlistedDevice);
+    }
+    device
         .verify(Purpose::BotCard, signed)
         .map_err(|_| EntryError::BadSignature)?;
     if !valid_bot_name(&card.name) {
@@ -109,9 +112,9 @@ pub fn valid_command_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// Signs a bot card with the bot's identity key.
+/// Signs a bot card with the key of the bot's device, which `document` lists.
 pub fn sign_card(
-    identity: &SigningKey,
+    device: &SigningKey,
     document: Signed,
     name: &str,
     command_key: [u8; 32],
@@ -128,8 +131,9 @@ pub fn sign_card(
                 description: description.clone(),
             })
             .collect(),
+        device: device.public().to_vec(),
     };
-    identity.sign(Purpose::BotCard, card.encode_to_vec())
+    device.sign(Purpose::BotCard, card.encode_to_vec())
 }
 
 impl Community {

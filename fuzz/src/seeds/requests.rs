@@ -48,6 +48,7 @@ pub fn requests() -> Seeds {
             dms_at_home: true,
         })),
         sealed_door: vec![7; 160],
+        device: me.device.public().to_vec(),
     };
     let packages = pb::PublishKeyPackages {
         packages: vec![vec![1; 40]],
