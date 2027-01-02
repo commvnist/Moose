@@ -20,6 +20,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use rules::{Account, Rules, Step, Way};
 
+#[path = "ways_model/real.rs"]
+mod real;
+
 /// The place of a step in the search's [`Tree`]: it stands for the whole row
 /// of steps that ends there.
 type Node = u32;

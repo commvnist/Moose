@@ -36,6 +36,7 @@ pub fn identity(data: &[u8]) {
                 } else {
                     vec![]
                 },
+                second: Vec::new(),
             },
         };
         match tag % KINDS {

@@ -635,7 +635,11 @@ const PINNED_IMPORTED = {
     [5, "singular uint64 allow"],
     [6, "singular uint64 deny"],
   ],
-  "Signed": [[1, "singular bytes body"], [2, "singular bytes signature"]],
+  "Signed": [
+    [1, "singular bytes body"],
+    [2, "singular bytes signature"],
+    [3, "singular bytes second"],
+  ],
   "TakeOver": [[1, "singular bytes from"]],
   "Text": [
     [1, "singular string body"],

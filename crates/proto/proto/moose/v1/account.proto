@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+// An account: an id and a chain of signed steps. Each step is the body of a
+// `Signed` and names the one before it, so the order is part of what is
+// signed (crates/identity/src/chain.rs holds the rules).
+package moose.v1;
+
+// The body of one step. The device that takes it signs it. What a stolen
+// device alone may not do carries a second signature over the same body
+// (`Signed.second`), by one of the account's ways: the password's key or the
+// recovery key.
+message AccountStep {
+  bytes account = 1;     // the account's id: an Ed25519 public key, 32 bytes
+  uint32 number = 2;     // from 0
+  bytes previous = 3;    // SHA-256 of the body before; empty in step 0
+  uint64 made_at = 4;    // Unix seconds; never before the last step's
+  bytes signer = 5;      // the device's key; in step 0 the account's id
+  bytes approver = 6;    // the way that made the second signature, or empty
+  repeated AddDevice add = 10; // one at most
+  repeated bytes remove = 11;  // device keys
+  // Set: takes the place of the one before.
+  Way password = 12;
+  Way recovery = 13;
+  Secrets secrets = 14;
+  // A recovery key that waits for its day is dropped.
+  bool stop_recovery = 15;
+  string display_name = 16; // empty: as before
+  string login_name = 17;   // in step 0 alone
+}
+
+message AddDevice {
+  bytes key = 1; // Ed25519 public key, 32 bytes
+  // The new device's signature over the account's id and its key: nobody can
+  // list a device that isn't theirs.
+  bytes consent = 2;
+  bytes sealed = 3; // what the account's own devices know of it
+  DeviceKind kind = 4;
+}
+
+// What made the device's key, by its own word.
+enum DeviceKind {
+  DEVICE_KIND_UNSPECIFIED = 0;
+  DEVICE_KIND_APP = 1;
+  DEVICE_KIND_BROWSER = 2;
+  // The only device of an account without ways.
+  DEVICE_KIND_BOT = 3;
+}
+
+// A way to get back into an account and to approve what a device alone may
+// not do.
+message Way {
+  bytes key = 1; // Ed25519 public key, 32 bytes
+  // That key's signature over the account's id, which way it is, and the
+  // place in the chain: the step's number and `previous`. So it stands for
+  // no other step.
+  bytes proof = 2;
+}
+
+// What each renewal makes new: the public traces of secrets that only the
+// account's devices hold.
+message Secrets {
+  bytes seal_key = 1; // X25519 public key, 32 bytes: what is sent to the person
+  bytes vault_id = 2; // 16 bytes, made from the vault's key: says which is right
+  bytes kept = 3;     // SHA-256 over the password's record and the wrapped keys
+}

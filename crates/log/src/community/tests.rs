@@ -176,6 +176,22 @@ fn an_entry_signed_by_someone_other_than_its_author_is_refused() {
 }
 
 #[test]
+fn an_entry_with_a_second_signature_is_refused() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let signed = log.next(&owner.key, channel("general", 0));
+    let way = SigningKey::generate();
+    let twice = way
+        .sign_second(Purpose::CommunityEntry, signed.clone())
+        .unwrap();
+    assert_eq!(
+        log.state.apply(&twice).unwrap_err(),
+        EntryError::BadSignature
+    );
+    log.state.apply(&signed).unwrap();
+}
+
+#[test]
 fn limits_are_enforced() {
     let owner = Person::new();
     let mut log = Log::found(&owner);

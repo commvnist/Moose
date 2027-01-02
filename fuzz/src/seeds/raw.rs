@@ -52,6 +52,7 @@ fn later(change: Change, timer: bool, wire: u8, value: &[u8]) -> (u8, Vec<u8>) {
     let both = Signed {
         body: entry(0, COMMUNITY, change),
         signature: [&[u8::from(timer) | wire << 2], value].concat(),
+        second: Vec::new(),
     };
     (tag(LATER_FIELD, 0), both.encode_to_vec())
 }

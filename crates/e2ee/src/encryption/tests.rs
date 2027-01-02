@@ -831,6 +831,7 @@ fn a_message_is_as_long_whoever_of_the_members_wrote_it() {
         let gossip = (entry > 0).then(|| Signed {
             body: vec![1; entry],
             signature: vec![2; 64],
+            second: Vec::new(),
         });
         let sizes = writers
             .iter()
@@ -2685,6 +2686,7 @@ fn the_largest_entries_answer_seals_beside_the_largest_gossiped_entry() {
     let largest = Signed {
         body: vec![7; moose_log::community::MAX_ENTRY_BYTES],
         signature: vec![0; 64],
+        second: Vec::new(),
     };
     let entries = moose_log::gossip::answer(&vec![largest.clone(); 20], 0, u64::MAX);
     assert!(entries.len() > 1);
@@ -2746,6 +2748,7 @@ fn a_keyring_pages_back_newest_first_and_its_largest_page_seals_beside_the_large
     let largest = Signed {
         body: vec![7; moose_log::community::MAX_ENTRY_BYTES],
         signature: vec![0; 64],
+        second: Vec::new(),
     };
     device
         .seal(&group, content, Some(largest), u64::MAX)

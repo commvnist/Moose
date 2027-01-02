@@ -83,6 +83,7 @@ pub fn engine() -> Seeds {
             attestation: Some(Signed {
                 body: attestation(which, start(which).time),
                 signature: vec![],
+                second: Vec::new(),
             }),
         }))
     };

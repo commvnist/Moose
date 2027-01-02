@@ -12,7 +12,7 @@ made. Designs are in `docs/design`, decisions in `docs/adr`.
 |---|---|
 | `crates/proto` | Wire and saved-state messages (`.proto`) |
 | `crates/crypto` | Keys, signed envelopes, sealed boxes, anonymous tokens |
-| `crates/identity` | Identity documents, addresses, devices, vault and recovery |
+| `crates/identity` | Identity documents, addresses, devices, vault and recovery; an account as a chain of signed steps (`chain.rs`) |
 | `crates/log` | The signed log and its replay, permissions, public limits; server and apps both apply it |
 | `crates/mls-wire` | Reading and checking MLS messages, with no group state |
 | `crates/e2ee` | Device and group encryption state, for apps alone |

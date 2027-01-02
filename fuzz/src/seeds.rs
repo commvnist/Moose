@@ -1,5 +1,6 @@
 //! The inputs the targets start from (examples/seeds.rs writes them).
 
+mod chain;
 mod engine;
 mod identities;
 mod items;
@@ -33,6 +34,7 @@ pub fn all() -> Vec<Target> {
             identities::identity(),
             crate::identities::identity,
         ),
+        ("chain", chain::chain(), crate::chain::chain),
         ("text_forms", identities::texts(), crate::texts::text),
         ("mls_in", messages::handed(), crate::group::handed),
         (

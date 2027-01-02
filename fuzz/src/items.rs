@@ -66,6 +66,7 @@ pub fn items(data: &[u8]) {
                 let mut card = Signed {
                     body: bytes.to_vec(),
                     signature: vec![],
+                    second: Vec::new(),
                 };
                 people::card(&mut card);
                 let _ = read("card", open_card(&card));
@@ -154,6 +155,7 @@ pub fn signed_item(bytes: &[u8]) -> Signed {
     let mut signed = Signed {
         body: bytes.to_vec(),
         signature: vec![],
+        second: Vec::new(),
     };
     if let Ok(mut item) = pb::InboxItem::decode(bytes)
         && let Some(document) = &mut item.sender_document

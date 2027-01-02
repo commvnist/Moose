@@ -14,6 +14,8 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 const PROTOCOL = [
   // Signatures (crates/crypto/src/keys.rs).
   ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,load-card,call-ticket,call-ask,call-setup,ticket-presentation,peer-request,copy-grant,hub-request,network-list,reachability,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
+    // An account's steps, its ways and its vault's id (crates/identity/src/chain.rs, ways.rs).
+    .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,way password,vault-id")
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
     .concat(",vault-wrap passkey,vault-wrap password,account-code,vault-wrap recovery,recovery sign,recovery seal,recovery account,member-device,member-recovery,member-salt,identity-commitment")
     .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive")

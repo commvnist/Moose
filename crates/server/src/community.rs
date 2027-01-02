@@ -4102,6 +4102,7 @@ mod tests {
             Signed {
                 body: [entry.encode_to_vec(), MALFORMED.to_vec()].concat(),
                 signature: vec![],
+                second: Vec::new(),
             }
         };
         let taken = entry(Change::TakeOver(Default::default()));

@@ -44,6 +44,7 @@ pub fn peer() -> Seeds {
     let signed_grant = pb::Signed {
         body: grant.clone(),
         signature: vec![1; 64],
+        second: Vec::new(),
     }
     .encode_to_vec();
     let card = pb::ServerCard {
