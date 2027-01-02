@@ -187,11 +187,6 @@ fn chain_begins_with_one_device_and_both_ways() {
             StepError::Contradiction,
         ),
         (
-            "a stop",
-            change(|d| d.stop_recovery()),
-            StepError::Contradiction,
-        ),
-        (
             "an approver",
             change(|d| d.but(|s| s.approver = pk(W).to_vec())),
             StepError::Contradiction,
@@ -288,7 +283,8 @@ fn chain_begins_with_one_device_and_both_ways() {
         signed.signature = [low, [0; 32]].concat();
         assert_eq!(AccountState::begin(&signed), Err(BAD));
         let bad = [low, [0; 32]].concat();
-        let places: [fn(&mut AccountStep) -> (&mut Vec<u8>, &mut Vec<u8>); 3] = [
+        type Place = fn(&mut AccountStep) -> (&mut Vec<u8>, &mut Vec<u8>);
+        let places: [Place; 3] = [
             |s| {
                 let add = &mut s.add[0];
                 (&mut add.key, &mut add.consent)
@@ -397,13 +393,6 @@ fn chain_a_device_alone_does_what_harms_nobody() {
                 T,
                 None,
                 change(|d| d.recovery(&sk(R + 1)).renew(1)),
-                needs_way(),
-            ),
-            (
-                "stops a recovery key",
-                T,
-                None,
-                change(|d| d.stop_recovery().renew(1)),
                 needs_way(),
             ),
             (
@@ -565,13 +554,6 @@ fn chain_a_way_approves_only_a_whole_renewal() {
                 Some(way),
                 change(|d| d.recovery(&sk(R + 1))),
                 needs_renewal(),
-            ),
-            (
-                "stops nothing",
-                P1,
-                Some(way),
-                change(|d| d.stop_recovery().renew(1)),
-                Err(StepError::NothingWaits),
             ),
             (
                 "takes itself off with another",
@@ -1032,7 +1014,7 @@ fn chain_a_recovery_key_by_the_password_waits_seven_days() {
     assert_eq!(by(DAY + WAIT, R), Err(StepError::UnknownWay));
     assert_eq!(by(DAY + WAIT, R + 1), Ok(()));
 
-    // While it waits no other joins it, unless the same step stops it.
+    // While it waits no other joins it, unless the device that brought it goes.
     let again = |d: StepDraft| d.recovery(&sk(R + 2)).renew(2);
     judge(
         &state,
@@ -1045,25 +1027,25 @@ fn chain_a_recovery_key_by_the_password_waits_seven_days() {
                 Err(StepError::Waits),
             ),
             (
-                "a second in its place",
+                "a second as its device goes",
                 P1,
                 Some(W + 1),
-                change(move |d| again(d).stop_recovery()),
+                change(move |d| again(d).remove(&pk(T))),
                 Ok(()),
             ),
             (
                 "the same again",
                 P1,
                 Some(W + 1),
-                change(|d| d.recovery(&sk(R + 1)).renew(2).stop_recovery()),
+                change(|d| d.recovery(&sk(R + 1)).renew(2).remove(&pk(T))),
                 Err(StepError::UsedBefore),
             ),
             ("by the old one", P1, Some(R), change(again), Ok(())),
             (
-                "the key that waits stops nothing",
+                "the key that waits approves nothing",
                 P1,
                 Some(R + 1),
-                change(|d| d.stop_recovery().renew(2)),
+                change(|d| d.renew(2)),
                 Err(StepError::UnknownWay),
             ),
         ],
@@ -1071,20 +1053,7 @@ fn chain_a_recovery_key_by_the_password_waits_seven_days() {
 
     // What ends the wait, and what doesn't.
     for (what, device, way, step, ends) in [
-        (
-            "stopped by the password",
-            P1,
-            Some(W + 1),
-            change(|d| d.stop_recovery().renew(2)),
-            true,
-        ),
-        (
-            "stopped by the old key",
-            P1,
-            Some(R),
-            change(|d| d.stop_recovery().renew(2)),
-            true,
-        ),
+        ("another by the old key", P1, Some(R), change(again), true),
         (
             "the device that asked is taken off",
             P1,
@@ -1255,7 +1224,7 @@ fn chain_ends_and_devices_are_counted() {
     assert_eq!(state.devices().len(), MAX_DEVICES);
     let taking_all_off = |d: StepDraft| {
         let devices: Vec<_> = state.devices().keys().copied().collect();
-        let d = d.with(T2).renew(1).recovery(&sk(R + 1)).stop_recovery();
+        let d = d.with(T2).renew(1).recovery(&sk(R + 1));
         let d = d.display_name(&"\u{1F98C}".repeat(MAX_DISPLAY_NAME));
         let d = d.but(|s| s.add[0].sealed = vec![1; MAX_SEALED]);
         devices.iter().fold(d, |d, device| d.remove(device))
@@ -1264,12 +1233,8 @@ fn chain_ends_and_devices_are_counted() {
         state.apply(&next(&state, P1, None, |d| d.with(T2))),
         Err(StepError::TooManyDevices)
     );
-    // The largest step there is fits; only the stop has nothing to stop.
+    // The largest step there is fits.
     let largest = next(&state, T2, Some(R), taking_all_off);
-    assert_eq!(state.apply(&largest), Err(StepError::NothingWaits));
-    let largest = next(&state, T2, Some(R), |d| {
-        taking_all_off(d).but(|s| s.stop_recovery = false)
-    });
     assert_eq!(listed(&state.apply(&largest).unwrap()), keys(&[T2]));
     let padded = Signed {
         body: vec![0; MAX_STEP_BYTES + 1],
@@ -1481,7 +1446,7 @@ fn chain_takes_no_changed_step() {
         vec![(0, T, Some(W), change(|d| d.recovery(&sk(R + 1)).renew(1)))],
     );
     let good = next(&state, P1, Some(R), |d| {
-        let d = d.remove(&pk(T)).renew(2).with(T2).stop_recovery();
+        let d = d.remove(&pk(T)).renew(2).with(T2);
         d.display_name("x")
     });
     assert!(state.apply(&good).is_ok());

@@ -9,7 +9,7 @@
 //! |---|---|
 //! | adds a device, signs its own device out, changes the name | a listed device |
 //! | adds its own device | that device, and a way |
-//! | takes off another device, brings a new password or recovery key, stops a recovery key that waits | a listed device or one that adds itself, and a way |
+//! | takes off another device, brings a new password or recovery key | a listed device or one that adds itself, and a way |
 //!
 //! A *way* is the password's key or the recovery key ([`crate::ways`]). What
 //! stands in the last row is a *renewal*: it always brings a new password key
@@ -89,8 +89,6 @@ pub enum StepError {
     TooManyDevices,
     #[error("a new recovery key waits already")]
     Waits,
-    #[error("no recovery key waits")]
-    NothingWaits,
     #[error("a signature in the step is not good: {0}")]
     Signature(#[from] KeyError),
 }
@@ -352,7 +350,7 @@ impl AccountState {
         if step.signer != step.account {
             return Err(StepError::UnknownDevice);
         }
-        if !step.approver.is_empty() || !step.remove.is_empty() || step.stop_recovery {
+        if !step.approver.is_empty() || !step.remove.is_empty() {
             return Err(StepError::Contradiction);
         }
         if step.login_name.len() > MAX_LOGIN_NAME {
@@ -474,7 +472,7 @@ impl AccountState {
             }
         }
         let new_keys = brought.password.is_some() || brought.secrets.is_some();
-        let renews = new_keys || brought.recovery.is_some() || step.stop_recovery;
+        let renews = new_keys || brought.recovery.is_some();
         if removed.contains(&signer) {
             // Signing out is all that such a step does.
             let more = renews || brought.device.is_some() || !step.display_name.is_empty();
@@ -516,9 +514,6 @@ impl AccountState {
             self.way(WayKind::Recovery, step.made_at),
             self.waiting(step.made_at).copied(),
         );
-        if step.stop_recovery && waiting.take().is_none() {
-            return Err(StepError::NothingWaits);
-        }
         waiting = waiting.filter(|w| !removed.contains(&w.by));
         match (brought.recovery, approver) {
             (Some(new), Some((_, WayKind::Recovery))) => {
@@ -853,11 +848,6 @@ impl StepDraft {
             vault_id: secrets.vault_id.to_vec(),
             kept: secrets.kept.to_vec(),
         });
-        self
-    }
-
-    pub fn stop_recovery(mut self) -> Self {
-        self.step.stop_recovery = true;
         self
     }
 

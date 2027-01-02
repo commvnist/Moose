@@ -116,7 +116,6 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
         "recovery waits and counts",
         &["begun", "renewed", "step"],
     ),
-    ("chain", "recovery stopped", &["begun", "renewed", "step"]),
     ("chain", "signed out", &["begun", "step"]),
     ("chain", "bot", &["begun"]),
     ("chain", "removal wins", &["parted", "renewed", "replaces"]),

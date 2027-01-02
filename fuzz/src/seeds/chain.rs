@@ -130,23 +130,8 @@ pub fn chain() -> Seeds {
             steps(&[
                 (STEP, first()),
                 (STEP, letting_in(0, 1)),
-                (STEP, waiting.clone()),
-                (STEP, itself),
-            ]),
-        ),
-        (
-            "recovery stopped",
-            steps(&[
-                (STEP, first()),
-                (STEP, letting_in(0, 1)),
                 (STEP, waiting),
-                (
-                    STEP,
-                    AccountStep {
-                        stop_recovery: true,
-                        ..renewal(0, recovery(0), 2)
-                    },
-                ),
+                (STEP, itself),
             ]),
         ),
         (

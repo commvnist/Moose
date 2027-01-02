@@ -71,9 +71,6 @@ fn write(before: &AccountState, small: &Account, s: &Step, me: Node) -> Signed {
     if s.recovery {
         draft = draft.recovery(&sk("recovery", me));
     }
-    if s.stop {
-        draft = draft.stop_recovery();
-    }
     match way(s.way, small, s.late) {
         Some(way) => draft.sign_with(&device(s.signer), &way),
         None => draft.sign(&device(s.signer)),
@@ -198,7 +195,6 @@ fn ways_model_has_the_real_rules() {
         remove: 0,
         renew: true,
         recovery: true,
-        stop: false,
         late: false,
         copy: NONE,
     };
@@ -214,7 +210,7 @@ fn ways_model_has_the_real_rules() {
     real.step(&rules::ALL, waiting, &with_p2, 2).unwrap();
     let mut counted = [0, 0];
     for parent in [0, 2] {
-        for n in 0..1 << 10 {
+        for n in 0..1 << 9 {
             let bit = |at: u32| n >> at & 1 == 1;
             let signer = (n & 3) as u8;
             let remove = (n >> 2 & 15) as u8;
@@ -233,8 +229,7 @@ fn ways_model_has_the_real_rules() {
                     remove,
                     renew: bit(6),
                     recovery: bit(7),
-                    stop: bit(8),
-                    late: bit(9),
+                    late: bit(8),
                     copy: NONE,
                 };
                 let (taken, _) = real.judge(parent, &step, 3);

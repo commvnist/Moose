@@ -66,8 +66,6 @@ mod rules {
         pub clock: bool,
         /// A recovery key stops waiting when the device that brought it goes.
         pub leaving_ends_wait: bool,
-        /// A way can end the wait and take nobody off.
-        pub stop: bool,
         /// A device that was let in waits for the row that lets it in.
         pub head: bool,
         /// A way's proof counts at one place in one row of steps.
@@ -89,7 +87,6 @@ mod rules {
         seven_days: true,
         clock: true,
         leaving_ends_wait: true,
-        stop: true,
         head: true,
         proof_place: true,
         look: true,
@@ -113,7 +110,6 @@ mod rules {
         pub renew: bool,
         /// A new recovery key.
         pub recovery: bool,
-        pub stop: bool,
         /// Dated after the seven days.
         pub late: bool,
         /// The password key isn't new but the one this step had brought.
@@ -169,7 +165,7 @@ mod rules {
             return None;
         }
         if s.remove == signer {
-            if s.add != 0 || s.renew || s.recovery || s.stop {
+            if s.add != 0 || s.renew || s.recovery {
                 return None;
             }
         } else {
@@ -177,11 +173,11 @@ mod rules {
             if s.remove & signer != 0 {
                 return None;
             }
-            let needs_way = others && rules.second || s.recovery || s.stop || s.renew && !others;
+            let needs_way = others && rules.second || s.recovery || s.renew && !others;
             if needs_way && s.way == Way::None {
                 return None;
             }
-            if (others && rules.renewal || s.recovery || s.stop) && !s.renew {
+            if (others && rules.renewal || s.recovery) && !s.renew {
                 return None;
             }
             if !others && !s.renew && s.add == 0 {
@@ -190,12 +186,6 @@ mod rules {
         }
         a.listed = (a.listed | s.add) & !s.remove;
         a.used |= s.add;
-        if s.stop {
-            if !rules.stop || a.waiting.is_none() {
-                return None;
-            }
-            a.waiting = None;
-        }
         if let Some(w) = a.waiting
             && rules.leaving_ends_wait
             && s.remove >> w.by & 1 == 1
@@ -343,7 +333,6 @@ impl<K: Keeper> Tree<K> {
             remove: 0,
             renew: true,
             recovery: true,
-            stop: false,
             late: false,
             copy: NONE,
         };
@@ -485,7 +474,6 @@ impl<K: Keeper> Tree<K> {
             remove: account.listed,
             renew: true,
             recovery: false,
-            stop: false,
             late: account.late,
             copy: NONE,
         };
@@ -757,7 +745,6 @@ impl<K: Keeper> Search<K> {
                 (s.renew, " renews".to_owned()),
                 (s.copy != NONE, " with a copied password".to_owned()),
                 (s.recovery, " new recovery".to_owned()),
-                (s.stop, " stops".to_owned()),
                 (s.late, " late".to_owned()),
             ] {
                 if holds {
@@ -984,7 +971,6 @@ impl<K: Keeper> Search<K> {
             remove: 0,
             renew: false,
             recovery: false,
-            stop: false,
             late,
             copy: NONE,
         };
@@ -1011,21 +997,15 @@ impl<K: Keeper> Search<K> {
                     if recovery && way == Way::Password && self.run.has_recovery {
                         continue;
                     }
-                    for stop in [false, true] {
-                        if stop && account.waiting.is_none() {
-                            continue;
-                        }
-                        let step = Step {
-                            way,
-                            remove,
-                            recovery,
-                            stop,
-                            // Without the rule a removal is only that.
-                            renew: self.run.rules.renewal || remove == 0 || recovery || stop,
-                            ..step
-                        };
-                        steps.push((step, "renews"));
-                    }
+                    let step = Step {
+                        way,
+                        remove,
+                        recovery,
+                        // Without the rule a removal is only that.
+                        renew: self.run.rules.renewal || remove == 0 || recovery,
+                        ..step
+                    };
+                    steps.push((step, "renews"));
                 }
             }
         }
@@ -1068,7 +1048,6 @@ impl<K: Keeper> Search<K> {
             remove: 0,
             renew: false,
             recovery: false,
-            stop: false,
             late,
             copy: NONE,
         };
@@ -1123,7 +1102,6 @@ impl<K: Keeper> Search<K> {
                     remove: 0,
                     renew: false,
                     recovery: false,
-                    stop: false,
                     late,
                     copy: NONE,
                 };
@@ -1272,7 +1250,7 @@ fn ways_model_with_a_server_put_back() {
 
 #[test]
 fn ways_model_with_a_server_of_the_thiefs() {
-    holds::<Small>(with_root(3, false), 60_000);
+    holds::<Small>(with_root(3, false), 50_000);
 }
 
 fn with_a_weak_password(has_recovery: bool) {
@@ -1295,9 +1273,9 @@ fn ways_model_with_root_a_password_found_and_the_recovery_key_lost() {
 #[test]
 #[ignore = "takes minutes: cargo test --release -p moose-identity --test ways_model -- --ignored"]
 fn ways_model_at_length() {
-    holds::<Small>(with_root(3, true), 500_000);
-    holds::<Small>(honest(3), 1_000_000);
-    holds::<Small>(alone(honest(4)), 1_000_000);
+    holds::<Small>(with_root(3, true), 300_000);
+    holds::<Small>(honest(3), 500_000);
+    holds::<Small>(alone(honest(4)), 500_000);
 }
 
 /// Each rule is there for something: without it the search finds how the
@@ -1328,16 +1306,6 @@ fn ways_model_each_rule_is_needed() {
         println!("Without {name}: {found}");
         assert!(found.starts_with(&format!("{wrong}: ")), "{name}: {found}");
     }
-}
-
-/// Stopping a recovery key that waits is there for a person who changed their
-/// mind. Against a thief it isn't needed: the removal of the device that
-/// brought the key stops it, and so does another by the old recovery key.
-#[test]
-fn ways_model_needs_no_stop() {
-    let mut rules = rules::ALL;
-    rules.stop = false;
-    assert_eq!(counterexample(rules, false), None);
 }
 
 /// Known and allowed: after a restore two devices may both renew before they

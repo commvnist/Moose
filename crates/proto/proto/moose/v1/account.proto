@@ -22,10 +22,8 @@ message AccountStep {
   Way password = 12;
   Way recovery = 13;
   Secrets secrets = 14;
-  // A recovery key that waits for its day is dropped.
-  bool stop_recovery = 15;
-  string display_name = 16; // empty: as before
-  string login_name = 17;   // in step 0 alone
+  string display_name = 15; // empty: as before
+  string login_name = 16;   // in step 0 alone
 }
 
 message AddDevice {
