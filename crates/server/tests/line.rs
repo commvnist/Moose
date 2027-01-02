@@ -365,7 +365,6 @@ async fn role_change_leaves_lines_alone() {
         let set = Change::SetMemberRoles(pb::SetMemberRoles {
             member: s.alice.id().to_vec(),
             roles,
-            ..Default::default()
         });
         let entry = c.approved(&s.alice, set).await;
         c.submit(entry).await.unwrap();
