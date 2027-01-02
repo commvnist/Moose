@@ -159,7 +159,7 @@ fn is_nothing(w: &World) -> Result<(), String> {
         .docker
         .volumes
         .iter()
-        .find(|name| name.as_str() != "moose_caddy");
+        .find(|name| name.as_str() != "moose_caddy_data");
     if let Some(volume) = data {
         return Err(format!("{volume} is left"));
     }
@@ -364,7 +364,7 @@ fn an_install_that_cannot_be_says_why_and_touches_nothing() {
         world.with(|w| {
             assert!(w.docker.containers.is_empty(), "{text}");
             assert!(try_known(w).good.is_none());
-            let caddy = "moose_caddy".to_string();
+            let caddy = "moose_caddy_data".to_string();
             let mut now = w.docker.volumes.clone();
             if !before.0.contains(&caddy) {
                 now.remove(&caddy);
@@ -618,4 +618,61 @@ fn what_is_to_be_deleted_goes_whole_wherever_it_breaks() {
     let delete = |machine: &Machine| uninstall::command(machine, true);
     assert_eq!(world.run(delete).ended(), Exit::NotDone);
     world.with(|w| is_installed(w, "").unwrap());
+}
+
+/// Somebody may have a project for Compose that is called `moose` too.
+#[test]
+fn a_volume_that_compose_yaml_does_not_name_is_nobodys_to_delete() {
+    let theirs = ["moose_files", "moose_media_old", "moose_postgres_old"];
+    let add = |w: &mut World| {
+        for volume in theirs {
+            w.docker.volumes.insert(volume.into());
+        }
+    };
+    let only_theirs = |world: &MadeUp| {
+        world.with(|w| {
+            assert!(
+                w.docker.volumes.iter().eq(theirs.iter()),
+                "{:?}",
+                w.docker.volumes
+            )
+        })
+    };
+    let world = installed(&[DOMAIN]);
+    world.with(add);
+    let delete = |machine: &Machine| uninstall::command(machine, true);
+    assert_eq!(world.run(delete).ended(), Exit::Done);
+    only_theirs(&world);
+
+    // An install that can't get well takes back only its own.
+    let world = machine(|w| {
+        add(w);
+        w.docker.volumes.insert("moose_caddy_data".into());
+        w.docker.healthy = Arc::new(|c| c.part.service != run::SERVER);
+    });
+    assert_eq!(world.run(install_it).ended(), Exit::NotDone);
+    world.with(|w| w.docker.volumes.remove("moose_caddy_data"));
+    only_theirs(&world);
+}
+
+#[test]
+fn the_volumes_that_go_are_those_of_compose_yaml() {
+    let text = include_str!("../../../deploy/compose.yaml");
+    let (_, named) = text.split_once("\nvolumes:\n").unwrap();
+    let mut names: Vec<String> = Vec::new();
+    for line in named.lines() {
+        if let Some(name) = line.strip_prefix("    name: ") {
+            assert_eq!(name, "${MOOSE_DATABASE_VOLUME:-moose_postgres}");
+        } else if let Some(name) = line.strip_suffix(':').and_then(|l| l.strip_prefix("  ")) {
+            names.push(format!("moose_{name}"));
+        }
+    }
+    assert_eq!(names.len(), 4, "{names:?}");
+    for name in &names {
+        assert!(crate::sets::is_our_volume(name), "{name}");
+    }
+    assert!(crate::sets::is_our_volume(
+        "moose_postgres_20270102T030405Z"
+    ));
+    assert!(!crate::sets::is_our_volume("moose_postgres_20270102"));
 }

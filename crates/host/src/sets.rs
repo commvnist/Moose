@@ -18,12 +18,14 @@
 //! so that Docker keeps it as long as the set stays.
 
 use crate::{
+    backup,
     fault::{Done, Fault, Kind},
     machine::{Access, Machine, Project, Secret, settings_in},
     pipe::Sum,
     release::{self, Release, Releases, Source},
     settings::{self, Settings},
     state::{SetNumber, State, Version},
+    time::Moment,
 };
 use std::path::Path;
 
@@ -42,6 +44,9 @@ const IMAGE: &str = "image";
 const VERSION: &str = "version";
 const BEFORE: &str = "env.before";
 const BACK_TO: &str = "back-to";
+
+/// The volumes that compose.yaml makes, but for the one with the databases.
+const VOLUMES: [&str; 3] = [backup::VOLUME, "moose_caddy_data", "moose_caddy_config"];
 
 const SET_IMAGE: &str = "moose-set:";
 const BUILD_IMAGE: &str = "moose-build:";
@@ -94,6 +99,23 @@ impl Files {
         }
         Ok(texts)
     }
+}
+
+/// Whether compose.yaml gives a volume this name. Another project for Compose may
+/// be called as the server's is, so its label alone doesn't say whose one is.
+pub fn is_our_volume(name: &str) -> bool {
+    VOLUMES.contains(&name) || is_database_volume(name)
+}
+
+/// The first one, or one that a restore made in the place of a damaged one.
+pub fn is_database_volume(name: &str) -> bool {
+    name.strip_prefix(settings::FIRST_VOLUME)
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('_')
+                    .is_some_and(|stamp| Moment::from_stamp(stamp).is_some())
+        })
 }
 
 /// What a new set is made of.
