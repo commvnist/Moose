@@ -2339,7 +2339,7 @@ test.describe.serial("a community from its setup link", () => {
     await bea2.getByRole("textbox", { name: "Password" }).fill("wrong horse battery");
     await signInCode(bea2, code);
     await bea2.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(bea2.getByRole("alert")).toContainText("That name and password don't match an account here.");
+    await expect(bea2.getByRole("alert")).toContainText("That name, password and account code don't match an account here.");
     await screen(bea2, "12a-sign-in");
 
     const homeVersion = () =>
@@ -3324,7 +3324,7 @@ test.describe.serial("friends at home on two servers", () => {
     await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
     await tablet.getByLabel("Your name here").fill("bea");
     await signIn(tablet, "correct horse battery", code);
-    await expect(tablet.getByRole("alert")).toContainText("That name and password don't match an account here.");
+    await expect(tablet.getByRole("alert")).toContainText("That name, password and account code don't match an account here.");
     // Nor does the code from before the change, with the new password.
     await signIn(tablet, "staple horse battery", code);
     await expect(tablet.getByRole("alert")).toContainText("That name, password and account code don't match an account here.");
@@ -13557,7 +13557,7 @@ test("in the apps the system's key store keeps a new device's key from its secon
     await screen(page, "77-keys-lost");
     await phones(page, page.locator("body"), "77-phone-keys-lost");
     await open("quinn", "not the password at all");
-    await expect(page.getByRole("alert")).toContainText("That name and password don't match an account here.", { timeout: 30_000 });
+    await expect(page.getByRole("alert")).toContainText("That name, password and account code don't match an account here.", { timeout: 30_000 });
     // The store back as it was opens it, with nothing deleted meanwhile.
     store.key = 1;
     await page.getByRole("button", { name: "Try your keyring again" }).click();
