@@ -802,7 +802,7 @@ fn answers(request: &Request, answer: &Answer) -> bool {
         return matches!(
             request,
             Request::PublishKeyPackages(_)
-                | Request::ClaimKeyringRequest(_)
+                | Request::PutKeyLinks(_)
                 | Request::Attest(_)
                 | Request::SetReportKey(_)
                 | Request::SetWake(_)
@@ -829,6 +829,7 @@ fn answers(request: &Request, answer: &Answer) -> bool {
             | (Request::GetGroups(_), Answer::Groups(_))
             | (Request::SendMessage(_), Answer::MessageAccepted(_))
             | (Request::GetHistory(_), Answer::Messages(_))
+            | (Request::GetKeyLinks(_), Answer::KeyLinks(_))
             | (Request::GetAttestations(_), Answer::Attestations(_))
             | (Request::GetPresence(_), Answer::Online(_))
             | (Request::GetVoice(_), Answer::Voice(_))

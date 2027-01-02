@@ -77,8 +77,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "keyring"
-path = "fuzz_targets/keyring.rs"
+name = "key_link"
+path = "fuzz_targets/key_link.rs"
 test = false
 doc = false
 bench = false

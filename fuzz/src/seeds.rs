@@ -38,7 +38,7 @@ pub fn all() -> Vec<Target> {
             messages::messages(),
             crate::messages::message,
         ),
-        ("keyring", messages::keyring(), crate::messages::keyring),
+        ("key_link", messages::key_link(), crate::messages::key_link),
         ("sealed", seals::sealed(), crate::seals::sealed),
         ("items", items::items(), crate::items::items),
         ("engine", engine::engine(), crate::engine::engine),

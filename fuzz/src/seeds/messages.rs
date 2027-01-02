@@ -5,9 +5,7 @@ use moose_proto::v1::{self as pb, Signed};
 use super::{Seeds, input};
 use crate::group::{self, COMMIT, PACKAGE, RAW, TREE, WELCOME, older_key, text};
 use crate::log::{COMMUNITY, start};
-use crate::messages::{
-    BOX, DELIVERY, ENVELOPE, HISTORY, KEYRING_KINDS, KINDS, LIVE, PAGE, PLAIN, REQUEST, STORED,
-};
+use crate::messages::{ENVELOPE, HISTORY, KINDS, LEADS, LINK, LINK_KINDS, LIVE, PLAIN, STORED};
 use crate::people::{people, unsigned};
 
 pub fn handed() -> Seeds {
@@ -242,17 +240,7 @@ pub fn messages() -> Seeds {
     ]
 }
 
-pub fn keyring() -> Seeds {
-    let page = |keys: &[(u64, [u8; 32])]| {
-        let keys = keys.iter().map(|&(epoch, key)| pb::EpochKey {
-            epoch,
-            key: key.to_vec(),
-        });
-        pb::Keyring {
-            keys: keys.collect(),
-        }
-        .encode_to_vec()
-    };
+pub fn key_link() -> Seeds {
     let stored = |epoch: u8, key: u8| {
         [
             vec![epoch, key],
@@ -263,65 +251,37 @@ pub fn keyring() -> Seeds {
         ]
         .concat()
     };
-    let ask = pb::KeyringRequest {
-        seal_key: vec![9; 32],
-        before_epoch: Some(3),
-        not_from: vec![people()[2].id()],
-        for_names: false,
-        epochs: vec![],
+    let leads = |from: u8, to: u8, key: u8| (LEADS, vec![from, to, 0, key]);
+    let by = |who: u8| STORED + LINK_KINDS * who;
+    let held = |epoch: u64| older_key(epoch)[0];
+    let raw = pb::KeyLink {
+        channel: group::OLDER,
+        from_epoch: 9,
+        to_epoch: 10,
+        sealed: vec![7; 72],
     };
-    let by = |who: u8, kind: u8| kind + KEYRING_KINDS * who;
     vec![
+        ("one", input(&[], &[leads(9, 10, 90)])),
         (
-            "page",
-            input(&[], &[(by(0, PAGE), page(&[(5, [50; 32]), (6, [60; 32])]))]),
+            "chain",
+            input(&[], &[leads(9, 10, 90), leads(8, 9, 80), leads(7, 8, 70)]),
         ),
+        ("good", input(&[], &[leads(2, 3, held(2))])),
+        ("false", input(&[], &[leads(2, 3, 50)])),
         (
-            "held already",
-            input(
-                &[],
-                &[(by(0, PAGE), page(&[(2, [1; 32]), (3, older_key(3))]))],
-            ),
-        ),
-        (
-            "two offers",
+            "two keys",
             input(
                 &[],
                 &[
-                    (by(0, PAGE), page(&[(5, [50; 32])])),
-                    (by(2, PAGE), page(&[(5, [51; 32])])),
-                    (by(2, STORED), stored(5, 50)),
-                    (by(0, STORED), stored(5, 51)),
+                    leads(9, 10, 90),
+                    leads(9, 10, 91),
+                    (by(2), stored(9, 90)),
+                    (by(0), stored(9, 91)),
+                    (by(0), stored(9, 90)),
                 ],
             ),
         ),
-        (
-            "of now",
-            input(&[], &[(by(0, PAGE), page(&[(10, [1; 32]), (11, [2; 32])]))]),
-        ),
-        (
-            "by a stranger",
-            input(&[], &[(by(3, PAGE), page(&[(5, [50; 32])]))]),
-        ),
-        ("box", input(&[], &[(by(0, BOX), vec![1; 90])])),
-        (
-            "delivery",
-            input(
-                &[],
-                &[(
-                    by(0, DELIVERY),
-                    pb::KeyringDelivery {
-                        device_key: people()[1].device.public().to_vec(),
-                        request_seal_key: vec![1; 32],
-                        sealed_keyring: vec![2; 80],
-                    }
-                    .encode_to_vec(),
-                )],
-            ),
-        ),
-        (
-            "request",
-            input(&[], &[(by(0, REQUEST), ask.encode_to_vec())]),
-        ),
+        ("ahead", input(&[], &[leads(10, 11, 1), leads(12, 3, 1)])),
+        ("as it is", input(&[], &[(LINK, raw.encode_to_vec())])),
     ]
 }

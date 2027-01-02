@@ -1,10 +1,13 @@
-//! Messages, and the keys members hand each other for older ones.
+//! Messages, and the links that lead to the keys of older ones.
 
 use std::cell::RefCell;
 
 use moose_client::{library, mentions, rich};
 use moose_crypto::keys::Purpose;
-use moose_e2ee::encryption::{EncryptionError, Opened, Readers, key_commitment, verify_sealed};
+use moose_e2ee::encryption::{
+    EncryptionError, LinkFound, Opened, Readers, key_commitment, verify_sealed,
+};
+use moose_e2ee::links::{self, Step};
 use moose_log::gossip::Heard;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb};
@@ -13,7 +16,7 @@ use crate::group::{CHANNEL, HISTORY_START, OLDER, Small, older_key};
 use crate::people::{self, PEOPLE, Person, people};
 use crate::reach::{reached, read, variant};
 use crate::records::Records;
-use crate::sealing::{NONCE, boxed, sealed};
+use crate::sealing::{NONCE, sealed};
 
 fn small<R>(use_it: impl FnOnce(&mut Small) -> R) -> R {
     thread_local! {
@@ -157,58 +160,45 @@ fn shows(opened: &Opened) {
     }
 }
 
-/// What a keyring record holds.
-pub const PAGE: u8 = 0;
-/// A page's seal and all.
-pub const BOX: u8 = 1;
-pub const DELIVERY: u8 = 2;
+/// What a link record holds.
+/// A link as it is.
+pub const LINK: u8 = 0;
+/// The steps it is between, the key it is sealed under and the one in it, a
+/// byte each: of a step whose key is held, that is what it is sealed under.
+pub const LEADS: u8 = 1;
 /// A `Sealed` stored at one of the older epochs; its first two bytes are the
 /// epoch and the key's.
-pub const STORED: u8 = 3;
-pub const REQUEST: u8 = 4;
-pub const KEYRING_KINDS: u8 = 5;
+pub const STORED: u8 = 2;
+pub const LINK_KINDS: u8 = 3;
 
-pub fn keyring(data: &[u8]) {
+pub fn key_link(data: &[u8]) {
     small(|small| {
         small.reset_older(&[1, 2, 3]);
-        let mine = people()[1].device.public().to_vec();
-        let (secret, asked) = small.second.keyring_request();
-        let Some(pb::content::Kind::KeyringRequest(ask)) = asked.kind else {
-            unreachable!("a request is one");
-        };
-        let to: [u8; 32] = ask.seal_key.as_slice().try_into().expect("32 bytes");
-        for (tag, bytes) in Records(data).take(8) {
-            let who = &people()[usize::from(tag / KEYRING_KINDS) % PEOPLE];
-            let delivery = |sealed_keyring| pb::KeyringDelivery {
-                device_key: mine.clone(),
-                request_seal_key: to.to_vec(),
-                sealed_keyring,
-            };
-            let deliver = |small: &mut Small, delivery| {
-                let held = confirmed(small);
-                let content = pb::content::Kind::KeyringDelivery(delivery);
-                let taken = small.second.accept_keyring_page(
-                    &mut small.seconds,
-                    &secret,
-                    &opened(who, content),
-                    &small.readers,
-                );
-                let entitled = small.readers.history.contains(&who.public());
-                assert!(taken.is_err() || entitled, "a stranger's keys were taken");
-                still_held(small, &held);
-                if taken.is_ok_and(|taken| taken.added > 0) {
-                    reached("page taken");
-                }
-            };
-            match tag % KEYRING_KINDS {
-                PAGE => deliver(small, delivery(boxed(b"moose.v1 keyring", &to, bytes))),
-                BOX => deliver(small, delivery(bytes.to_vec())),
-                DELIVERY => {
-                    if let Ok(whole) = pb::KeyringDelivery::decode(bytes) {
-                        deliver(small, whole);
+        for (tag, bytes) in Records(data).take(16) {
+            let who = &people()[usize::from(tag / LINK_KINDS) % PEOPLE];
+            match tag % LINK_KINDS {
+                LINK => {
+                    if let Ok(link) = pb::KeyLink::decode(bytes) {
+                        walks(small, &link);
                     }
                 }
-                STORED => {
+                LEADS => {
+                    let Some(&[from, to, under, key]) = bytes.first_chunk() else {
+                        continue;
+                    };
+                    let (from, to) = (u64::from(from % 16), u64::from(to % 16));
+                    let held = small.seconds.channel_keys(OLDER);
+                    let held = held.iter().find(|k| k.epoch == to);
+                    let step = Step {
+                        space: 0,
+                        channel: OLDER,
+                        from,
+                        to,
+                    };
+                    let under = held.map_or([under; 32], |k| k.key);
+                    walks(small, &links::seal(step, &[key; 32], &under));
+                }
+                _ => {
                     let Some((&[epoch, key], bytes)) = bytes.split_first_chunk() else {
                         continue;
                     };
@@ -216,27 +206,44 @@ pub fn keyring(data: &[u8]) {
                     let key = [key; 32];
                     let stored = envelope(place, &key, &signed(who, place, &key, bytes));
                     let _ = read("opened older", history(small, &stored, place.1));
-                    let _ = small.seconds.vouchers(OLDER, place.1);
-                }
-                _ => {
-                    if let Ok(ask) = pb::KeyringRequest::decode(bytes) {
-                        let request = opened(who, pb::content::Kind::KeyringRequest(ask));
-                        let _ = small
-                            .second
-                            .answers_claimed_request(&request, &small.readers);
-                        let answer: Result<_, EncryptionError> = small.second.answer_keyring(
-                            &small.seconds,
-                            &request,
-                            &small.readers,
-                            1,
-                        );
-                        let answer = read("answered", answer);
-                        assert!(answer.is_err() || small.readers.history.contains(&who.public()));
-                    }
                 }
             }
         }
     });
+}
+
+/// Goes back along a link, and judges it: it confirms no key and replaces none,
+/// and gives none of a step that is now or to come.
+fn walks(small: &mut Small, link: &pb::KeyLink) {
+    let (held, all) = (confirmed(small), small.seconds.channel_keys(OLDER).len());
+    let given = std::slice::from_ref(link);
+    let found = small.seconds.walk(0, OLDER, given);
+    assert!(confirmed(small) == held, "a link confirmed a key");
+    assert!(found.iter().all(|epoch| *epoch < HISTORY_START), "no past");
+    let more = small.seconds.channel_keys(OLDER).len() - all;
+    assert_eq!(more, found.len());
+    if more > 0 {
+        reached("led on");
+    }
+    let judged = (small.seconds).judge_links(0, OLDER, link.to_epoch, given);
+    match judged {
+        LinkFound::Good { from } => {
+            let key = held.iter().find(|(epoch, _)| *epoch == from);
+            let under = held.iter().find(|(epoch, _)| *epoch == link.to_epoch);
+            let (Some((_, key)), Some((_, under))) = (key, under) else {
+                panic!("good by a key that isn't sure");
+            };
+            let opened = links::open(0, link, under);
+            assert!(opened.is_some_and(|opened| *opened == *key));
+            reached("good");
+        }
+        LinkFound::Lacking(good) => {
+            let judged = (small.seconds).judge_links(0, OLDER, good.to_epoch, &[good.clone()]);
+            assert!(!matches!(judged, LinkFound::Lacking(_)), "a bad one is put");
+            reached("lacking");
+        }
+        LinkFound::Unknown => {}
+    }
 }
 
 /// The confirmed keys of the older channel.
@@ -252,25 +259,4 @@ fn still_held(small: &Small, before: &[(u64, [u8; 32])]) {
         before.iter().all(|key| now.contains(key)),
         "a confirmed key was replaced"
     );
-}
-
-fn opened(who: &Person, kind: pb::content::Kind) -> Opened {
-    Opened {
-        channel: OLDER,
-        identity: who.public(),
-        device: who.device.public(),
-        epoch: HISTORY_START,
-        sent_at: 0,
-        content: pb::Content { kind: Some(kind) },
-        gossip: None,
-        id: [0; 32],
-        body_id: [0; 32],
-        nonce: vec![0; 16],
-        names_key: None,
-        newest_names_key: None,
-        token_key: None,
-        tokens_ended: None,
-        secret: 0,
-        disappears_after: 0,
-    }
 }

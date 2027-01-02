@@ -8,7 +8,7 @@ use moose_proto::v1::member_status::State;
 use moose_proto::v1::response::Result as Answer;
 use moose_proto::v1::{self as pb, AccountStep, Signed, set_overwrite};
 
-use super::engine::{change, error, message, steps, text, with};
+use super::engine::{change, message, steps, text, with};
 use super::messages::holding;
 use super::{Seeds, input};
 use crate::engine::{
@@ -115,17 +115,20 @@ pub fn lies() -> Seeds {
         };
         control(0, Kind::EntriesRequest(wanted))
     };
-    let wants_keys = |n: u8, not_from: Vec<Vec<u8>>| {
-        let wanted = pb::KeyringRequest {
-            seal_key: vec![n; 32],
-            not_from,
-            ..Default::default()
+    let wants_keys = |n: u8| {
+        let text = pb::MarkedText {
+            epoch: u64::from(n % 4),
+            nonce: vec![n; 24],
+            key_mark: vec![n; 8],
         };
-        control(0, Kind::KeyringRequest(wanted))
+        let wanted = pb::KeysWanted { texts: vec![text] };
+        control(0, Kind::KeysWanted(wanted))
     };
-    let brings_keys = Kind::KeyringDelivery(pb::KeyringDelivery {
-        device_key: people()[0].device.public().to_vec(),
-        request_seal_key: vec![13; 32],
+    let tells_keys = Kind::KeysTold(pb::KeysTold {
+        keys: vec![pb::EpochKey {
+            epoch: 1,
+            key: vec![13; 32],
+        }],
         ..Default::default()
     });
     let spam = pb::ReportBody {
@@ -319,25 +322,18 @@ pub fn lies() -> Seeds {
             "keys wanted",
             input(
                 &[MEMBER],
-                &[&[
-                    settle(),
-                    wants_keys(1, vec![]),
-                    error(pb::ErrorCode::AlreadyDone),
-                    wants_keys(2, vec![people()[2].id()]),
-                    error(pb::ErrorCode::AlreadyDone),
-                    settle(),
-                ][..]]
-                .into_iter()
-                .chain([&(3..14).map(|n| wants_keys(n, vec![])).collect::<Vec<_>>()[..]])
-                .chain([&[
-                    settle(),
-                    control(2, brings_keys),
-                    settle(),
-                    later(4),
-                    later(4),
-                    settle(),
-                ][..]])
-                .collect::<Vec<_>>()
+                &[
+                    &[settle(), wants_keys(1), wants_keys(2), settle()][..],
+                    &(3..14).map(wants_keys).collect::<Vec<_>>(),
+                    &[
+                        settle(),
+                        control(2, tells_keys),
+                        settle(),
+                        later(4),
+                        later(4),
+                        settle(),
+                    ],
+                ]
                 .concat(),
             ),
         ),

@@ -133,10 +133,7 @@ pub fn engine() -> Seeds {
             ..people()[who].next_step(device)
         }
     };
-    let wants_keys = Kind::KeyringRequest(pb::KeyringRequest {
-        seal_key: vec![9; 32],
-        ..Default::default()
-    });
+    let wants_keys = Kind::NamesKeyWanted(pb::NamesKeyWanted {});
     let wants_entries = Kind::EntriesRequest(pb::EntriesRequest {
         after: 2,
         through: 5,
