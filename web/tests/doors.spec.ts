@@ -963,7 +963,7 @@ test("the Android app's own line brings its pushes at once through Caddy, also o
   expect(listening.got.text).not.toMatch(/content-encoding/i);
 
   // A new sign-in is said to every device at once.
-  const code = await accountCode(ada);
+  const code = await accountCode(page);
   const other = await (await browserOf(browser)).newPage();
   await other.goto(`${hidden.origin}/${FIRST}/`);
   await other.getByLabel("Your name here").fill("ada");
