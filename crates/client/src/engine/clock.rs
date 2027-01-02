@@ -31,6 +31,7 @@ impl Engine {
                     .map(|at| self.out.clock.waits_until(at)),
             )
             .chain(self.sealing_wakeup())
+            .chain(self.line_wakeup())
             .min()
             .map(|at| at.saturating_sub(self.out.clock.set_back_ms))
     }

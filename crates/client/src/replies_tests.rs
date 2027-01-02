@@ -75,6 +75,7 @@ fn name(pending: &Pending) -> &'static str {
         Pending::Statuses { .. } => "Statuses",
         Pending::Submit { .. } => "Submit",
         Pending::Thread { .. } => "Thread",
+        Pending::LineTokens { .. } => "LineTokens",
         Pending::Tokens { .. } => "Tokens",
         Pending::TokensOverdue { .. } => "TokensOverdue",
         Pending::Upload { .. } => "Upload",
@@ -499,6 +500,11 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
+            || Pending::LineTokens,
+            Some(Reply::SendTokens(Default::default())),
+            false,
+        ),
+        (
             || Pending::Tokens,
             Some(Reply::SendTokens(Default::default())),
             false,
@@ -537,5 +543,5 @@ fn every_request_has_its_answer_and_refusal_taken() {
             assert!(taken.is_ok(), "{of} refused: {taken:?}");
         }
     }
-    assert_eq!(seen.len(), 63, "a variant has no case: {seen:?}");
+    assert_eq!(seen.len(), 64, "a variant has no case: {seen:?}");
 }
