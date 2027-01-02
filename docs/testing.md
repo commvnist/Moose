@@ -42,6 +42,16 @@ that was migrated once, instead of running every migration again;
 `common::empty_database()` gives one without a schema. The migrated one is
 named after the migrations' checksums, so a new migration makes a new one.
 
+## Measurements
+
+A test that takes minutes, or whose numbers someone has to read, is marked as
+ignored and left out of every ordinary run. `scripts/rust-tests.mjs` runs one
+when it is given its whole name, and shows what it prints:
+
+| Name | What it measures |
+|---|---|
+| `a_server_holds_a_thousand_members_with_three_devices_each` | one server process with 3,000 devices connected: signing in, a text reaching the last device, memory, a ban |
+
 ## Tests that stay fast
 
 - Wait for what should happen, never for a time. A fixed pause is right only

@@ -38,7 +38,7 @@ struct Gate {
 }
 
 impl Front {
-    async fn start(&self) -> webauthn_rs::prelude::Url {
+    async fn start(&self) -> url::Url {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let front = self.clone();
@@ -535,7 +535,7 @@ type Asked = (String, Option<String>);
 #[derive(Clone)]
 struct Other {
     asked: Arc<Mutex<Vec<Asked>>>,
-    origin: webauthn_rs::prelude::Url,
+    origin: url::Url,
 }
 
 impl Other {

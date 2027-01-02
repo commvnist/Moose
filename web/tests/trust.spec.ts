@@ -6,8 +6,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
-import { MOBILE, passkeys } from "./engine";
+import { MOBILE } from "./engine";
 import type { StrictChoice } from "../src/shared/strict";
+import { accountCode, signInCode } from "./settings";
 
 const PASSWORD = "purple kettle runs north";
 
@@ -170,6 +171,7 @@ async function comes(page: Page, invite: string, community: string) {
   await page.getByRole("button", { name: "Add a server" }).click();
   await page.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
   await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("button", { name: "Join with the account you have" }).click();
   const dialog = page.getByRole("dialog", { name: `Join ${community}` });
   await dialog.getByRole("button", { name: `Join ${community}` }).click();
   await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: new RegExp(`^${community}`) }).click({ timeout: 60_000 });
@@ -562,10 +564,12 @@ test("nothing is said of an owner away for a day, of the server of a chat across
     await ada.keyboard.press("Escape");
 
     // A new device after an ordinary sign-in, a second one to the account.
+    const code = await accountCode(ada);
     const phone = await a.person(true);
     await phone.goto(a.origin);
     await phone.getByLabel(/^(User ?name|Address|Your name here)/i).fill("ada");
     await phone.getByLabel("Password", { exact: true }).fill(PASSWORD);
+    await signInCode(phone, code);
     await phone.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(phone.getByRole("button", { name: "Channels" }).or(box(phone)).first()).toBeVisible({ timeout: 60_000 });
     await expect(phone.getByRole("region", { name: "Your saved lists" })).toHaveCount(0);
@@ -727,7 +731,6 @@ test("someone verified who changes keys twice is asked about each time, also whe
     }
     await cleo.goto("about:blank");
 
-    await passkeys(ada);
     const recovery = await recoveryOf(ada);
     for (const [i, word] of ["first", "second"].entries()) {
       await changesKeys(ada, recovery, `staple horse battery ${i}`);
@@ -772,7 +775,6 @@ test("someone verified is asked about too where the key they take part under sta
     });
     await ada.reload();
     await expect(box(ada)).toBeVisible({ timeout: 60_000 });
-    await passkeys(ada);
     const recovery = await recoveryOf(ada);
     await changesKeys(ada, recovery, "staple horse battery");
     await opens(ada, "Bens place");
@@ -826,7 +828,6 @@ test("a friend who moved home and then changed keys while the app was closed is 
     await moving.getByRole("button", { name: "Move here" }).click();
     await expect(moving.getByRole("heading", { name: "Bens place" })).toBeVisible({ timeout: 60_000 });
     await expect(ada.getByRole("dialog", { name: "Move home" }).getByRole("status")).toContainText(`It's ada@${b.host} now.`, { timeout: 30_000 });
-    await passkeys(moving);
     await changesKeys(moving, recovery, "staple horse battery");
     await opens(moving, "Bens place");
     await says(moving, "moved, with new keys");
@@ -938,7 +939,6 @@ test("a friend's changed keys hold messages back only for whoever chose so for e
     }
     await chooses(ben, "anyKeyChange");
 
-    await passkeys(ada);
     await changesKeys(ada, await recoveryOf(ada), "staple horse battery");
 
     await expect(changed(ben)).toBeVisible({ timeout: 60_000 });

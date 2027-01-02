@@ -248,10 +248,9 @@ impl Media {
         max_library_file_mb: u64,
         cap_gb: u64,
         secret: [u8; 32],
-        bus: Option<Arc<crate::bus::Bus>>,
     ) -> Result<Self, ServerError> {
         let (max_sealed, cap) = limits(max_file_mb, cap_gb)?;
-        // A name of its own, so processes starting together on one folder
+        // A name of its own, so servers starting together on one folder
         // never delete each other's probe.
         let probe = dir.join(format!(".probe-{}", hex(&crate::random_bytes::<8>())));
         let written = async {
@@ -267,7 +266,7 @@ impl Media {
                 dir.display()
             )));
         }
-        let shares = Shares::new(pool.clone(), &dir, cap, bus).await?;
+        let shares = Shares::new(pool.clone(), &dir, cap).await?;
         let per_hour = ALLOWANCE_BYTES.max(2.0 * max_sealed as f64);
         let max_library_file = Libraries::largest(max_library_file_mb, cap);
         let max_library_sealed = sealed_len(padme(max_library_file));
@@ -474,7 +473,7 @@ impl Media {
             };
         }
         let marks = match who {
-            Uploader::Signed(session) => Some(self.shares.uploaders.marks(&session.identity).await),
+            Uploader::Signed(session) => Some(self.shares.uploaders.marks(&session.identity)),
             Uploader::Sealed(_) => None,
         };
         let libraries = match library {
@@ -705,8 +704,8 @@ impl Media {
     /// Attaches `blobs` to message `message`, inside the transaction that
     /// stores it, each only if `uploaders` (in the same order) uploaded it,
     /// or in a conversation the person with these `marks`. A conversation's
-    /// files no longer say who did, nor do those of a message that keeps
-    /// its sender only a while (`forget`). Answers with their bytes.
+    /// files no longer say who did, nor do those of a message sent signed in
+    /// and stored without its sender (`forget`). Answers with their bytes.
     #[allow(clippy::too_many_arguments)]
     pub async fn attach(
         tx: &mut sqlx::PgConnection,

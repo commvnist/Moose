@@ -15,16 +15,14 @@ const PROTOCOL = [
   // Signatures (crates/crypto/src/keys.rs).
   ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,load-card,call-ticket,call-ask,call-setup,ticket-presentation,peer-request,copy-grant,hub-request,network-list,reachability,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
-    .concat(",vault-wrap passkey,vault-wrap password,vault-wrap recovery,recovery sign,recovery seal,recovery account,member-device,member-recovery,member-salt,identity-commitment")
+    .concat(",vault-wrap password,account-code,vault-wrap recovery,recovery sign,recovery seal,recovery account,member-device,member-recovery,member-salt,identity-commitment")
     .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive")
     .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name profile,name older-key,name status,name tag")
     .concat(",friend door,bot command,invite code key,report seal,report,send-token,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id,allowances")
-    // Getting an account back through friends (crates/identity/src/helpers.rs).
-    .concat(",helper-token,helper-share,helper-answer,helper-box,helper-pass,helper-code,helper-code-mask,helper-tie,helper-set,helper-drop,helper-request")
     // Giving frame keys in a call (crates/e2ee/src/call_keys.rs).
     .concat(",call-setup\\0,call-key")
-    // The web app's passkeys and device lock.
-    .concat(",vault prf salt 000001,device-lock kek,device-lock auth,device-lock share,device-lock wrap,device-lock system-pin,device-lock finger,recovery-copy")
+    // The web app's device lock.
+    .concat(",device-lock kek,device-lock auth,device-lock share,device-lock wrap,device-lock system-pin,device-lock finger,recovery-copy")
     .split(",")
     .map((use) => `moose.v1 ${use}`),
   // Linking a device (crates/identity/src/link.rs).
@@ -36,8 +34,7 @@ const PROTOCOL = [
 const KEPT = {
   // Between servers, and between app and server.
   "crates/server/src/lib.rs": ["rotation/{key}", "profile/{name}", "id/{name}", "server", "load", "network"]
-    .map((path) => `"/.well-known/moose/${path}"`)
-    .concat(`"moose:{}:{database}:"`),
+    .map((path) => `"/.well-known/moose/${path}"`),
   "crates/server/src/federation/peer.rs": [`"moose-peer"`, `"moose-grant"`],
   "crates/server/src/federation/servers.rs": [`"/.well-known/moose/server"`],
   "crates/server/src/operations/config.rs": [`"moose-network:"`],
@@ -71,7 +68,6 @@ const KEPT = {
     `EMOJI_TONE = "moose.emoji.tone"`,
     `NOTICES = "moose.notices"`,
     `NOTIFY_OFFER = "moose-notify-offer"`,
-    `PASSWORD_LATER = "moose.passwordLater"`,
     `MACHINE = "moose.machine"`,
     `SETUP = "moose.setup"`,
     `DATA_SEEN = "moose.dataSeen"`,

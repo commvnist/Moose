@@ -7,7 +7,7 @@ import { LOCK_CHANGED } from "./lockChanged";
 /// Tells the desktop app whether it may end and open again by itself while
 /// nobody looks, to install an update: not in a `call`, nor while it `sends`
 /// (messages or files on their way, also those that failed), nor where opening
-/// asks for a PIN or a passkey, as no messages would come until somebody typed
+/// asks for a PIN or a password, as no messages would come until somebody typed
 /// it. What the person asks for waits for the end of a call alone.
 export function useRestartable(call: boolean, sends: boolean) {
   const busy = call || sends;

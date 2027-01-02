@@ -1,7 +1,7 @@
 // The signed-in app: the rail of servers and what is beside it.
 
 import { useEffect, useRef, useState } from "react";
-import { KeyTaken, ListsFrom, NewSignIns, NoPassword, PasskeysChanged, PasswordChanged, PasswordWaiting, useLockLeft } from "../AccountNotices";
+import { KeyTaken, ListsFrom, NewSignIns, PasswordChanged, PasswordWaiting, useLockLeft } from "../AccountNotices";
 import { calls, useCallSounds, useInCall } from "../calls/live";
 import { Ringing } from "../calls/Ringing";
 import { useMuteKey, useTalkKey } from "../callHotkeys";
@@ -14,7 +14,6 @@ import { orSay, quietly } from "../ui/Notice";
 import { NeedsOwner } from "../NeedsOwner";
 import { NoticeBar, NoticeDialogs } from "../NoticeBar";
 import { RecoveryNotices } from "../RecoveryNotices";
-import { HelperNotices } from "../HelpFromFriends";
 import { StrictLock, useStrict } from "../Stricter";
 import { EditsWithout, MachineNotices, useChangeLost } from "../MachineNotices";
 import { PlaceMenu } from "../PlaceMenu";
@@ -144,9 +143,7 @@ export function Shell({
         <NeedsOwner home={screen.home} />
         <StrictLock screen={screen} />
         <RecoveryNotices screen={screen} />
-        {screen.home && <HelperNotices screen={screen} home={screen.home} />}
         <NotificationOffer client={client} screen={screen} />
-        {screen.home && <NoPassword home={screen.home} />}
       </ErrorBoundary>
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       <Part what="the place shown" reset={screen.atHome ? null : screen.host}>
@@ -177,7 +174,6 @@ export function Shell({
             <PasswordChanged home={screen.home} />
             <KeyTaken places={screen.keyTakenIn} />
             <PasswordWaiting home={screen.home} />
-            <PasskeysChanged home={screen.home} />
             <NewSignIns home={screen.home} keyHere={keyHere(screen)} />
           </>
         )}

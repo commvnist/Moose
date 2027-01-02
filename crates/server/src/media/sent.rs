@@ -2,137 +2,159 @@
 //! sending a file doesn't free the share of file space it took
 //! ([`crate::shares`]): the stored file no longer says whose it is.
 //!
-//! Two sums an account, in whole megabytes, in Valkey alone: this period's
-//! and the last one's, which counts less each day. What goes by itself
-//! sooner, as a message that disappears does, is counted apart, by about
-//! when. The sums name no file, message or conversation, are never written
-//! to the database, a log or a backup, and are gone when Valkey restarts, as
-//! they are where there is none. Sending goes on then, bounded by the parts
-//! of the media cap.
-
-use std::sync::{Arc, LazyLock};
+//! Two sums an account, in whole megabytes: this period's and the last one's,
+//! which counts less each day. What goes by itself sooner, as a message that
+//! disappears does, is counted apart, by about when. The rows are named by a
+//! keyed mark of the account ([`crate::allowances::mark`]), name no file,
+//! message or conversation, are left out of backups and are dropped once they
+//! count no more.
 
 use moose_crypto::keys::PublicKey;
+use sqlx::PgPool;
 
-use crate::bus::Bus;
 use crate::limits::Episodes;
-use crate::media::hex;
 
 /// How long a sum is added to; it then counts for as long again, ever less.
 pub const PERIOD_SECONDS: u64 = 30 * 24 * 3600;
 const MEGABYTE: u64 = 1_000_000;
 
-/// KEYS: this period's sum, the last one's, and the sums of what goes by
-/// itself, by when it does. ARGV: megabytes to add, or below 0 to take off,
-/// never past nothing; the seconds until this period no longer counts; when
-/// those megabytes go, Unix seconds, or 0 for those of the periods, whose
-/// last is taken off after this one; and the time. Answers with all three.
-const SUMS_SCRIPT: &str = r"
-local more = tonumber(ARGV[1])
-local goes = tonumber(ARGV[3])
-local now = tonumber(ARGV[4])
-if goes > 0 and more ~= 0 then
-  local had = tonumber(redis.call('HGET', KEYS[3], ARGV[3]) or 0)
-  local has = math.max(had + more, 0)
-  if has > 0 then
-    redis.call('HSET', KEYS[3], ARGV[3], has)
-    if goes - now > redis.call('TTL', KEYS[3]) then
-      redis.call('EXPIRE', KEYS[3], goes - now)
-    end
-  else
-    redis.call('HDEL', KEYS[3], ARGV[3])
-  end
-  more = 0
-end
-if more > 0 then
-  redis.call('INCRBY', KEYS[1], more)
-  redis.call('EXPIRE', KEYS[1], ARGV[2])
-end
-local sums = {}
-for n = 1, 2 do
-  local key = KEYS[n]
-  local sum = tonumber(redis.call('GET', key) or 0)
-  local less = math.min(sum, math.max(-more, 0))
-  if less > 0 then
-    more = more + less
-    sum = sum - less
-    if sum == 0 then redis.call('DEL', key) else redis.call('DECRBY', key, less) end
-  end
-  sums[n] = sum
-end
-sums[3] = 0
-local timed = redis.call('HGETALL', KEYS[3])
-for n = 1, #timed, 2 do
-  if tonumber(timed[n]) <= now then
-    redis.call('HDEL', KEYS[3], timed[n])
-  else
-    sums[3] = sums[3] + tonumber(timed[n + 1])
-  end
-end
-return sums
-";
-
 pub struct Sent {
-    bus: Option<Arc<Bus>>,
+    pool: PgPool,
     /// Failures to count, so that the owner is told once of each spell.
     failing: Episodes<()>,
 }
 
 impl Sent {
-    pub fn new(bus: Option<Arc<Bus>>) -> Self {
+    pub fn new(pool: PgPool) -> Self {
         Self {
-            bus,
+            pool,
             failing: Episodes::default(),
         }
     }
 
     /// Adds `megabytes` to what `who` sent, or takes them off, at `now`
     /// (Unix seconds): of what goes at `goes` ([`goes`]), or else counts for
-    /// this period and the next.
+    /// this period and the next. Never below nothing.
     pub async fn add(&self, who: &PublicKey, megabytes: i64, goes: Option<u64>, now: u64) {
-        if megabytes != 0 {
-            self.sums(who, megabytes, goes, now).await;
+        if megabytes == 0 {
+            return;
+        }
+        if let Err(e) = self.store(who, megabytes, goes, now).await {
+            self.failed(&e);
         }
     }
 
-    /// The bytes that count as sent by `who` at `now`.
+    /// The bytes that count as sent by `who` at `now`; none where the
+    /// database fails to say.
     pub async fn by(&self, who: &PublicKey, now: u64) -> u64 {
-        let (this, last, timed) = self.sums(who, 0, None, now).await;
-        counted(this, last, now) + timed * MEGABYTE
+        self.read(who, now).await.unwrap_or_else(|e| {
+            self.failed(&e);
+            0
+        })
     }
 
-    /// Nothing where there is no Valkey, or this process is cut off from it,
-    /// which [`crate::bus`] logs; and nothing where it fails to count, which
-    /// is logged here.
-    async fn sums(
+    fn failed(&self, error: &sqlx::Error) {
+        if self.failing.first((), std::time::Instant::now()) {
+            tracing::warn!(%error, "what people sent in conversations can't be counted, so for now only the files they haven't sent may count against their share");
+        }
+    }
+
+    async fn read(&self, who: &PublicKey, now: u64) -> Result<u64, sqlx::Error> {
+        let period = (now / PERIOD_SECONDS) as i64;
+        let (this, last, timed): (i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                 COALESCE(SUM(megabytes) FILTER (WHERE goes = 0 AND period = $2), 0)::BIGINT,
+                 COALESCE(SUM(megabytes) FILTER (WHERE goes = 0 AND period = $2 - 1), 0)::BIGINT,
+                 COALESCE(SUM(megabytes) FILTER (WHERE goes > $3), 0)::BIGINT
+             FROM sent_sums WHERE mark = $1",
+        )
+        .bind(crate::allowances::mark(who.as_bytes()))
+        .bind(period)
+        .bind(now as i64)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(counted(this as u64, last as u64, now) + timed as u64 * MEGABYTE)
+    }
+
+    async fn store(
         &self,
         who: &PublicKey,
         more: i64,
         goes: Option<u64>,
         now: u64,
-    ) -> (u64, u64, u64) {
-        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(SUMS_SCRIPT));
-        let Some(bus) = self.bus.as_ref().filter(|bus| !bus.cut_off()) else {
-            return Default::default();
+    ) -> Result<(), sqlx::Error> {
+        let mark = crate::allowances::mark(who.as_bytes());
+        let this = (now / PERIOD_SECONDS) as i64;
+        // What goes by itself is one row, and the rest is taken off this
+        // period before the last.
+        let rows = match goes {
+            Some(goes) => vec![(0, goes as i64)],
+            None if more > 0 => vec![(this, 0)],
+            None => vec![(this, 0), (this - 1, 0)],
         };
-        let period = now / PERIOD_SECONDS;
-        let who = hex(who.as_bytes());
-        let mut call = SCRIPT.prepare_invoke();
-        for period in [period, period.saturating_sub(1)] {
-            call.key(bus.key(&format!("sent:{period}:{who}")));
+        if more > 0 {
+            let (period, goes) = rows[0];
+            sqlx::query(
+                "INSERT INTO sent_sums (mark, period, goes, megabytes) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (mark, period, goes)
+                 DO UPDATE SET megabytes = sent_sums.megabytes + excluded.megabytes",
+            )
+            .bind(&mark)
+            .bind(period)
+            .bind(goes)
+            .bind(more)
+            .execute(&self.pool)
+            .await?;
+            return Ok(());
         }
-        call.key(bus.key(&format!("sent:timed:{who}")));
-        call.arg(more)
-            .arg((period + 2) * PERIOD_SECONDS - now)
-            .arg(goes.unwrap_or(0))
-            .arg(now);
-        bus.run_script(call).await.unwrap_or_else(|error| {
-            if self.failing.first((), std::time::Instant::now()) {
-                tracing::warn!(%error, "what people sent in conversations can't be counted in Valkey, so for now only the files they haven't sent count against their share");
+        let mut less = -more;
+        let mut tx = self.pool.begin().await?;
+        for (period, goes) in rows {
+            let had: Option<i64> = sqlx::query_scalar(
+                "SELECT megabytes FROM sent_sums
+                 WHERE mark = $1 AND period = $2 AND goes = $3 FOR UPDATE",
+            )
+            .bind(&mark)
+            .bind(period)
+            .bind(goes)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(had) = had else { continue };
+            let taken = had.min(less);
+            less -= taken;
+            let change = if taken == had {
+                "DELETE FROM sent_sums
+                 WHERE mark = $1 AND period = $2 AND goes = $3 AND megabytes <= $4"
+            } else {
+                "UPDATE sent_sums SET megabytes = megabytes - $4
+                 WHERE mark = $1 AND period = $2 AND goes = $3"
+            };
+            sqlx::query(change)
+                .bind(&mark)
+                .bind(period)
+                .bind(goes)
+                .bind(taken)
+                .execute(&mut *tx)
+                .await?;
+            if less == 0 {
+                break;
             }
-            Default::default()
-        })
+        }
+        tx.commit().await
     }
+}
+
+/// Drops the sums that count no more at `now`.
+pub async fn expire(pool: &PgPool, now: u64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM sent_sums
+         WHERE (goes = 0 AND period < $1) OR (goes > 0 AND goes <= $2)",
+    )
+    .bind((now / PERIOD_SECONDS) as i64 - 1)
+    .bind(now as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Until when the files of a message stored at `stored_at`, which goes at

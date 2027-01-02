@@ -610,7 +610,7 @@ export class PasswordRegistration {
 }
 export const recovery_order = () => "an order";
 export const wrap_for_password = () => "AAAA";
-export const wrap_for_passkey = () => "AAAA";
+export const account_code = () => "0000-0000-0000-0000";
 export const user_name = (typed: string) => typed.toLowerCase();
 export const vault_key = () => "a vault key";
 export const new_identity = () => JSON.stringify({ identitySeed: "seed", deviceSeed: "seed", recovery: "my key", document: "", certificate: "c" });

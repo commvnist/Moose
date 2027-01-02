@@ -2170,7 +2170,7 @@ async fn a_connection_that_takes_in_no_events_is_let_go() {
                 envelope: vec![7; 64 * 1024],
                 ..Default::default()
             });
-            (server.app.events).send_here(moose_server::Outgoing::to_identity(person.id(), event));
+            (server.app.events).send(moose_server::Outgoing::to_identity(person.id(), event));
         }
         reading.event().await;
     }
@@ -2267,7 +2267,7 @@ async fn a_connection_that_waits_for_the_database_misses_no_event_and_stays_open
             };
             let event = pb::event::Event::Message(event);
             let out = moose_server::Outgoing::to_identity(owner.id(), event);
-            server.app.events.send_here(out);
+            server.app.events.send(out);
             if id % 100 == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }

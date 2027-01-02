@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page, type Route } from "@playwright/test";
 import { PORT } from "../playwright.config";
 import { MOBILE, NAMED } from "./engine";
+import { accountCode, signInCode } from "./settings";
 
 const PASSWORD = "purple kettle runs north";
 const DAY = 24 * 3600 * 1000;
@@ -326,6 +327,7 @@ async function comes(page: Page, invite: string, community: string) {
   await page.getByRole("button", { name: "Add a server" }).click();
   await page.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
   await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("button", { name: "Join with the account you have" }).click();
   await page.getByRole("dialog", { name: `Join ${community}` }).getByRole("button", { name: `Join ${community}` }).click();
   await rail(page, new RegExp(`^${community}`)).click({ timeout: 60_000 });
   await expect(box(page)).toBeVisible({ timeout: 60_000 });
@@ -525,10 +527,12 @@ test("a quiet month in a group across two servers brings no security notice but 
     await together(all);
 
     await world.goTo(2);
+    const code = await accountCode(ada);
     const phone = await a.person("Ada's phone", { phone: true });
     await phone.goto(a.origin);
     await phone.getByLabel("Your name here").fill("ada");
     await phone.getByRole("textbox", { name: "Password" }).fill(PASSWORD);
+    await signInCode(phone, code);
     await phone.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(phone.getByRole("button", { name: "Channels" })).toBeVisible({ timeout: 60_000 });
     await phone.waitForTimeout(3_000);
@@ -580,10 +584,12 @@ test("a sign-in answered for is not asked about again, though the app was closed
     const a = await world.server("ya", 344);
     await a.start();
     const ada = await a.founded("Book club", "Ada");
+    const code = await accountCode(ada);
     const phone = await a.person("Ada's phone", { phone: true });
     await phone.goto(a.origin);
     await phone.getByLabel("Your name here").fill("ada");
     await phone.getByRole("textbox", { name: "Password" }).fill(PASSWORD);
+    await signInCode(phone, code);
     await phone.getByRole("button", { name: "Sign in", exact: true }).click();
     const asked = ada.getByRole("region", { name: "New sign-in" });
     await expect(asked).toBeVisible({ timeout: 60_000 });

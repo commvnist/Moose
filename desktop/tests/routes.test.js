@@ -13,6 +13,7 @@ import {
   linkToOpen,
   mayMove,
   mayNavigate,
+  serverToOpen,
   typedLink,
   typedServer,
 } from "../src/setup/routes.js";
@@ -159,6 +160,26 @@ test("a server is found by its domain, however it was typed, or by an account on
     "file:///x",
   ]) {
     assert.equal(typedServer(text), null, text);
+  }
+});
+
+test("a page of the app opens another server at its front page or an invite, and nowhere else", () => {
+  for (const [text, page] of [
+    ["https://b.example", "https://b.example/"],
+    ["https://b.example/", "https://b.example/"],
+    ["https://b.example/invite#AbC&name=Ada", "https://b.example/invite#AbC&name=Ada"],
+    [behind("https://b.example/{D}/invite#AbC&name=Ada"), behind("https://b.example/invite#AbC&name=Ada!{D}")],
+    ["http://localhost:8008/invite#AbC", "http://localhost:8008/invite#AbC"],
+  ]) {
+    assert.equal(serverToOpen(text)?.href, page, text);
+  }
+  for (const text of [
+    "https://b.example/claim#AbC", "https://b.example/friend#AbC", "https://b.example/join?server=c.example#AbC", "https://b.example/move",
+    "https://b.example/v1/x", "https://b.example/?open=x", "https://b.example/#x", "https://b.example/invite", "https://b.example/invite?x=1#AbC",
+    behind("https://b.example/{D}/"), "http://b.example/", "http://b.example/invite#AbC", "https://ada:pw@b.example/", "moose-app://setup/", "file:///invite#AbC",
+    "javascript:alert(1)//invite#AbC", "b.example", "",
+  ]) {
+    assert.equal(serverToOpen(text), null, text);
   }
 });
 

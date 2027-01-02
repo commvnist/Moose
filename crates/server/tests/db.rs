@@ -439,7 +439,7 @@ async fn times_kept_by_0_13_become_days_and_it_can_go_on_writing_its_own() {
          DELETE FROM _sqlx_migrations WHERE version = 290;
          INSERT INTO identities (identity_key, document, version, recovery_key, address)
              VALUES (repeat('a', 32)::bytea, '', 1, '', 'ada@localhost');
-         INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ('ada', repeat('a', 32)::bytea, 'ada');
+         INSERT INTO home_accounts (name, identity_key) VALUES ('ada', repeat('a', 32)::bytea);
          INSERT INTO account_sessions (token_hash, name, created_at, used_at, expires_at) VALUES
              ('old', 'ada', '2026-12-01 09:10Z', '2026-12-05 11:12Z', '2027-01-04 11:12Z'),
              ('new', 'ada', '2026-12-05 09:10Z', '2026-12-05 11:12Z', '2027-01-04 11:12Z'),
@@ -698,8 +698,8 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
     }
 }
 
-/// Two processes that start on one database at the same moment, as after an
-/// install with `MOOSE_PROCESSES`, both start: while one waits for the
+/// Two processes that start on one database at the same moment, as a command
+/// run beside the server may, both start: while one waits for the
 /// other's migrations it holds nothing that an index built there waits for.
 #[tokio::test]
 async fn processes_starting_at_once_on_an_empty_database_all_start() {

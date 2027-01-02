@@ -41,7 +41,6 @@ export function browser(env: PlatformEnvironment): Platform {
     phonePointer,
     updates: null,
     finger: null,
-    passkey: null,
     push: null,
     openMoveWindow: async (_url, link) => window.open(link, "_blank"),
     moveWindowHandled: false,

@@ -55,7 +55,8 @@ use crate::identity::Session;
 use crate::json::Json;
 use crate::limits::{ClientLimiter, Limiter};
 use crate::notify::places::{Places, stored_level};
-use crate::servers::{Names, body_within};
+use crate::public_only::{Names, PublicOnly};
+use crate::servers::body_within;
 use crate::{App, push_line, random_bytes};
 
 /// The shortest time between two pushes to one device for one place: a
@@ -123,10 +124,6 @@ pub enum Kind {
     /// A new sign-in to the account, as with `Account`.
     #[serde(skip_deserializing)]
     SignIn,
-    /// Something about the friends who can give the account back, as with
-    /// `Account`.
-    #[serde(skip_deserializing)]
-    Friends,
 }
 
 impl Kind {
@@ -137,16 +134,15 @@ impl Kind {
 
     /// About the account's safety: these go whatever else holds pushes back.
     pub(crate) fn of_safety(self) -> bool {
-        matches!(self, Kind::Account | Kind::SignIn | Kind::Friends)
+        matches!(self, Kind::Account | Kind::SignIn)
     }
 
-    pub(crate) const EVERY: [Kind; 6] = [
+    pub(crate) const EVERY: [Kind; 5] = [
         Kind::Message,
         Kind::Mention,
         Kind::All,
         Kind::Account,
         Kind::SignIn,
-        Kind::Friends,
     ];
 
     /// The kind `name` names.
@@ -161,7 +157,6 @@ impl Kind {
             Kind::All => "all",
             Kind::Account => "account",
             Kind::SignIn => "sign-in",
-            Kind::Friends => "friends",
         }
     }
 }
@@ -625,7 +620,7 @@ pub(crate) fn outward(any_endpoint: bool) -> reqwest::Client {
     } else {
         builder
             .https_only(true)
-            .dns_resolver(Arc::new(crate::servers::PublicOnly))
+            .dns_resolver(Arc::new(PublicOnly))
             .build()
     }
     .expect("an HTTP client")
@@ -740,7 +735,7 @@ async fn endpoint_of(app: &App, session: &[u8]) -> Result<Option<String>, sqlx::
 /// Has the line of a subscription that changed or went look at it.
 fn look_again(app: &App, endpoint: Option<String>) {
     if let Some(line) = endpoint.as_deref().and_then(push_line::of_stored) {
-        push_line::tell(app, &line, push_line::News::Look);
+        app.lines.look(&line);
     }
 }
 

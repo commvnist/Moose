@@ -13,9 +13,9 @@ use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
 use sqlx::PgPool;
 
-use crate::bus::Events;
 use crate::community::CommunityService;
 use crate::error::{ApiError, ServerError};
+use crate::events::Events;
 use crate::limits::{Episodes, Limiter};
 use crate::told;
 

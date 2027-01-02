@@ -729,10 +729,9 @@ async fn a_conversation_s_messages_are_kept_and_passed_on_without_their_sender()
     assert_eq!(sent(&mut b, text).await.unwrap().deleted, [ids[0].0]);
 }
 
-/// Slow mode goes by who sent what is stored, so there the sender stays.
 #[tokio::test]
 async fn slow_mode_holds_a_conversation_s_member_back() {
-    let (server, alice, mut a, bob, mut b, _) = group_with_bob().await;
+    let (server, alice, mut a, _, mut b, _) = group_with_bob().await;
     let (channel, epoch) = channel_in(&mut a, &alice, 3600).await;
     let text = |n: u8| pb::SendMessage {
         channel,
@@ -743,8 +742,7 @@ async fn slow_mode_holds_a_conversation_s_member_back() {
         ..Default::default()
     };
     let first = sent(&mut b, text(1)).await.unwrap();
-    let device = bob.device.public().to_vec();
-    assert_eq!(stored_device(&server, first.id).await, Some(device));
+    assert_eq!(stored_device(&server, first.id).await, Some(vec![]));
     let refused = sent(&mut b, text(2)).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::RateLimited);
 }
@@ -839,8 +837,8 @@ async fn an_upload_to_a_conversation_ends_with_its_account_s_suspension() {
 type OldRow = (i64, i64, Vec<u8>, Option<Vec<u8>>);
 
 /// What an earlier version stored, also one run for a while after this one:
-/// cleared at the next start. Slow mode and texts without a tag keep their
-/// sender, and so does the community.
+/// cleared at the next start. Texts without a tag keep their sender, and so do
+/// the community's.
 #[tokio::test]
 async fn senders_stored_before_are_forgotten_at_the_next_start() {
     let (mut server, alice, mut a, bob, _, space) = group_with_bob().await;
@@ -892,7 +890,7 @@ async fn senders_stored_before_are_forgotten_at_the_next_start() {
                 (4, s, none(), sealed(4, &[])),
                 (5, s, none(), None),
                 (6, s, his.clone(), Some(vec![6; 16])),
-                (7, s, his.clone(), Some(vec![7; 16])),
+                (7, s, none(), sealed(7, &tag)),
                 (8, 0, his.clone(), Some(vec![8; 16])),
                 (9, 0, none(), control(9, &his)),
                 (10, 0, none(), control(9, &hers)),
@@ -999,7 +997,7 @@ async fn a_large_conversation_s_senders_are_forgotten_in_batches_with_none_left(
         .execute(&mut *used)
         .await
         .unwrap();
-    assert!(!moose_server::senders::forget(&server.app).await.unwrap());
+    assert!(!moose_server::senders::forget(db).await.unwrap());
     assert_eq!(still_named(db, space).await, 1);
     used.commit().await.unwrap();
     // PostgreSQL is told what the table holds meanwhile, not only after.
@@ -1023,14 +1021,13 @@ async fn a_large_conversation_s_senders_are_forgotten_in_batches_with_none_left(
         .execute(db)
         .await
         .unwrap();
-    assert!(moose_server::senders::forget(&server.app).await.unwrap());
+    assert!(moose_server::senders::forget(db).await.unwrap());
     assert_eq!(still_named(db, space).await, 0);
 }
 
-/// One conversation that can't be read keeps its own senders, and nothing of
-/// the others'.
+/// Also of a conversation that can't be read.
 #[tokio::test]
-async fn an_unreadable_conversation_keeps_no_other_s_senders() {
+async fn an_unreadable_conversation_s_senders_are_forgotten_too() {
     let (mut server, _, mut a, .., space) = group_with_bob().await;
     a.space = 0;
     let broken = a.create_space(pb::SpaceKind::Group).await.unwrap();
@@ -1047,7 +1044,7 @@ async fn an_unreadable_conversation_keeps_no_other_s_senders() {
     .unwrap();
     let server = TestServer::start_on(db.clone()).await;
     assert_eq!(still_named(&db, space).await, 0);
-    assert_eq!(still_named(&db, broken).await, 3);
+    assert_eq!(still_named(&db, broken).await, 0);
     let due: bool = sqlx::query_scalar("SELECT vacuum_due FROM senders_forgotten")
         .fetch_one(&db)
         .await
@@ -1058,8 +1055,9 @@ async fn an_unreadable_conversation_keeps_no_other_s_senders() {
 
 /// Every table that holds something of a conversation, by the column naming
 /// which one.
-const STORED: [(&str, &str); 16] = [
+const STORED: [(&str, &str); 17] = [
     ("messages", "space"),
+    ("slow_turns", "space"),
     ("deleted_sends", "space"),
     ("groups", "space"),
     ("group_segments", "space"),
@@ -1081,6 +1079,8 @@ const STORED: [(&str, &str); 16] = [
 /// anyway.
 async fn fill(pool: &PgPool, space: u64) {
     for insert in [
+        "INSERT INTO slow_turns (mark, space, channel, wrote_at, ends_at)
+             VALUES (decode(lpad(to_hex($1::bigint), 64, '0'), 'hex'), $1, 999, 0, 0)",
         "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time)
              VALUES ($1, 999, decode(repeat('07', 32), 'hex'), 0, '\\x01', 0)",
         "INSERT INTO deleted_sends (space, mark, message, server_time)
@@ -1177,21 +1177,6 @@ async fn deleting_an_unused_conversation_empties_every_table_of_it_alone() {
     let service = server.app.spaces.get(gone).await.unwrap().unwrap();
     assert!(service.delete_if_unused(false).await.unwrap());
     assert!(holding(&stored(&server.pool, gone).await).is_empty());
-    assert_eq!(stored(&server.pool, kept).await, before);
-}
-
-#[tokio::test]
-async fn purging_a_conversation_deleted_elsewhere_leaves_what_the_deleter_takes() {
-    let (server, gone, kept) = two_filled().await;
-    let before = stored(&server.pool, kept).await;
-    let service = server.app.spaces.get(gone).await.unwrap().unwrap();
-    // As on hearing that another process deleted the space.
-    service.sync_to(None, None).await.unwrap();
-    service.purge_if_deleted_elsewhere().await.unwrap();
-    assert_eq!(
-        holding(&stored(&server.pool, gone).await),
-        ["ban_prefixes", "governance_log", "spaces"]
-    );
     assert_eq!(stored(&server.pool, kept).await, before);
 }
 

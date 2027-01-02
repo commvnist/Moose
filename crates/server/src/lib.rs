@@ -6,13 +6,12 @@
 //! serves the gateway every device connects to.
 
 pub mod account;
-pub use account::{came_back, device_lock, doors, helpers, link, operator, places};
-pub mod android;
-pub mod bus;
+pub use account::{came_back, device_lock, doors, link, operator, places};
 pub mod calls;
-pub use calls::{crashed_calls, tickets};
+pub mod events;
+pub use calls::tickets;
 pub mod community;
-pub use community::{log_allowance, spaces, takeovers};
+pub use community::{collecting, log_allowance, spaces, takeovers};
 pub mod db;
 pub mod delivery;
 pub use delivery::{expiry, sealed, senders};
@@ -20,7 +19,7 @@ pub mod directory;
 pub use directory::{elsewhere, identity, inbox, profile};
 pub mod error;
 pub mod federation;
-pub use federation::{aside, collecting, failover, moves, network, peer, relay, replicas, servers};
+pub use federation::{aside, failover, moves, network, peer, relay, replicas, servers};
 pub mod front;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -32,7 +31,7 @@ pub mod media;
 pub use media::{sent, shares, uploaders};
 pub mod metered;
 pub mod notify;
-pub use notify::{missed, push, push_line};
+pub use notify::{missed, public_only, push, push_line};
 pub mod open_files;
 pub mod operations;
 pub(crate) use operations::allowances;
@@ -104,7 +103,7 @@ pub enum Audience {
     Devices(Keys),
 }
 
-/// Shared by the events that go to the same ones ([`bus::Events::send_here`]).
+/// Shared by the events that go to the same ones ([`events::Events::send`]).
 pub type Keys = Arc<std::collections::BTreeSet<moose_crypto::keys::PublicKey>>;
 
 impl Audience {
@@ -257,9 +256,7 @@ pub struct App {
     /// Moves whose new server is being asked whether its copy is ready, by
     /// that server: it may take half a minute to answer.
     pub move_checks: Arc<Places<moose_identity::address::Host>>,
-    pub events: Arc<bus::Events>,
-    /// Valkey, when several processes serve the community.
-    pub bus: Option<Arc<bus::Bus>>,
+    pub events: Arc<events::Events>,
     /// Signed-in connections to this process per identity, for presence.
     pub presence:
         std::sync::Mutex<std::collections::HashMap<moose_crypto::keys::PublicKey, presence::Here>>,
@@ -283,8 +280,6 @@ pub struct App {
     /// Call tickets presented here per client network: 30 a minute, 30
     /// at once. Each costs reads, and may cost reading the issuer's card.
     pub ticket_limits: ClientLimiter,
-    /// Requests for accounts, before anything is looked up for them.
-    pub helper_inbox: helpers::Inbox,
     /// Probes per client network: 2 a second, 60 at once (an app times 5
     /// per server it weighs for a call).
     pub probe_limits: Limiter<String>,
@@ -367,7 +362,7 @@ fn claim_link(config: &Config, token: &str) -> String {
 pub async fn new_claim_link(config: &Config) -> Result<Option<String>, ServerError> {
     let pool = db::open(config).await?;
     let community =
-        CommunityService::load(pool, bus::Events::local(1), config.domain.clone()).await?;
+        CommunityService::load(pool, events::Events::new(1), config.domain.clone()).await?;
     let token = community.new_claim_token().await?;
     Ok(token.map(|token| claim_link(config, &token)))
 }
@@ -381,21 +376,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     db::keep_domain(&pool, &config.domain).await?;
     db::after_restore(&pool).await?;
     came_back::settle(&pool).await?;
-    let (bus, events) = match &config.valkey_url {
-        Some(url) => {
-            // Processes that serve one community share its database, and
-            // its name keeps communities sharing one Valkey apart.
-            let database: String = sqlx::query_scalar("SELECT current_database()")
-                .fetch_one(&pool)
-                .await?;
-            let prefix = format!("moose:{}:{database}:", config.domain);
-            let (bus, events) = bus::Bus::connect(url, prefix, EVENTS)
-                .await
-                .map_err(|e| ServerError::Valkey(e.to_string()))?;
-            (Some(bus), events)
-        }
-        None => (None, bus::Events::local(EVENTS)),
-    };
+    let events = events::Events::new(EVENTS);
     events.set_group_mode(config.group_mode);
     if !config.network_bans {
         CommunityService::forget_networks(&pool).await?;
@@ -409,7 +390,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     } else {
         community.first_claim_token().await?
     };
-    let accounts = Accounts::load(&pool, &config.web_origin).await?;
+    let accounts = Accounts::load(&pool).await?;
     let spaces =
         crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let reports = reports::Reports::new(pool.clone(), events.clone());
@@ -432,7 +413,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         config.max_library_file_mb,
         config.media_max_gb,
         beside,
-        bus.clone(),
     )
     .await?;
     let places = places::Places::load(&config.media_dir)?;
@@ -453,13 +433,11 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         in_use: std::sync::Mutex::new(std::collections::HashMap::new()),
         statuses: Limiter::new(status::SET_PER_SECOND, status::SET_BURST),
         events,
-        bus,
         sign_ins: gateway::SignInLimits::default(),
         allowances: Arc::default(),
         signing_in: Arc::default(),
         sockets: gateway::SocketPlaces::default(),
         ticket_limits: ClientLimiter::new(30.0 / 60.0, 30.0),
-        helper_inbox: helpers::Inbox::default(),
         probe_limits: Limiter::new(2.0, 60.0),
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
@@ -502,22 +480,6 @@ pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/v1/gateway", get(gateway::upgrade))
         .route("/healthz", get(health))
-        .route(
-            "/v1/account/passkey/register/start",
-            post(account::passkey_register_start),
-        )
-        .route(
-            "/v1/account/passkey/register/finish",
-            post(account::passkey_register_finish),
-        )
-        .route(
-            "/v1/account/passkey/login/start",
-            post(account::passkey_login_start),
-        )
-        .route(
-            "/v1/account/passkey/login/finish",
-            post(account::passkey_login_finish),
-        )
         .route(
             "/v1/account/password/register/start",
             post(account::password_register_start),
@@ -568,16 +530,6 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/account/password/waiting",
             post(signin::password_waiting),
         )
-        .route("/v1/account/passkeys", get(signin::passkeys))
-        .route(
-            "/v1/account/passkeys/start",
-            post(signin::passkey_add_start),
-        )
-        .route(
-            "/v1/account/passkeys/finish",
-            post(signin::passkey_add_finish),
-        )
-        .route("/v1/account/passkeys/remove", post(signin::passkey_remove))
         .route("/v1/account/devices", get(account::devices))
         .route("/v1/account/remove-device", post(account::remove_device))
         .route("/v1/account/rotate/start", post(account::rotate_start))
@@ -601,43 +553,6 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/account/delete", post(account::delete))
         .route("/v1/account/sessions/{id}", delete(account::session_end))
-        .route("/v1/account/helpers", get(helpers::get).put(helpers::put))
-        .route("/v1/account/helpers/drop", post(helpers::drop))
-        .route("/v1/account/helpers/undo", post(helpers::undo))
-        .route("/v1/account/helpers/stop", post(helpers::stop))
-        // Friends' apps come from their own servers.
-        .merge(
-            Router::new()
-                .route(
-                    "/v1/helpers/ask",
-                    post(helpers::ask).options(account::invite_preflight),
-                )
-                .route(
-                    "/v1/helpers/look",
-                    post(helpers::look).options(account::invite_preflight),
-                )
-                .route(
-                    "/v1/helpers/yes",
-                    post(helpers::yes).options(account::invite_preflight),
-                )
-                .route(
-                    "/v1/helpers/no",
-                    post(helpers::no).options(account::invite_preflight),
-                )
-                .route(
-                    "/v1/helpers/share",
-                    post(helpers::share).options(account::invite_preflight),
-                )
-                .route(
-                    "/v1/helpers/pass",
-                    post(helpers::pass).options(account::invite_preflight),
-                )
-                .layer(axum::middleware::from_fn_with_state(
-                    app.clone(),
-                    helpers::evened,
-                ))
-                .layer(axum::middleware::map_response(account::any_origin)),
-        )
         .route("/v1/account/device-lock", put(device_lock::put))
         .route("/v1/account/device-lock/{id}", delete(device_lock::delete))
         .route("/v1/device-lock/open", post(device_lock::open))
@@ -717,7 +632,6 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable())
                 .layer(axum::middleware::map_response(media::any_origin)),
         )
-        .route("/.well-known/assetlinks.json", get(android::links))
         .route(
             "/.well-known/moose/server",
             get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
@@ -848,12 +762,8 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
 /// Whether this process can serve, and nothing more: Docker and Caddy act on
 /// it, and anyone can ask. What the owner should know is in health.rs.
 async fn health(State(app): State<Arc<App>>) -> StatusCode {
-    let trouble = if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
-        Some("cut off from the other processes through Valkey".to_string())
-    } else {
-        let asked = sqlx::query("SELECT 1").execute(&app.pool).await;
-        asked.err().map(|e| format!("database unreachable: {e}"))
-    };
+    let asked = sqlx::query("SELECT 1").execute(&app.pool).await;
+    let trouble = asked.err().map(|e| format!("database unreachable: {e}"));
     // Asked every few seconds, so each outage is logged once.
     if app.unable.now(trouble.is_some()) {
         match &trouble {
@@ -872,7 +782,8 @@ async fn health(State(app): State<Arc<App>>) -> StatusCode {
 /// read, since those it lists would go too.
 pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
     let spaces = app.spaces.all_stored().await?;
-    // With the members other processes took in since.
+    // With every entry stored, one whose commit the database gave no answer
+    // to among them.
     app.community.sync().await?;
     for space in &spaces {
         space.sync().await?;
@@ -889,7 +800,7 @@ pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
 
 /// How long requests under way are waited for as the server stops: a slow
 /// phone's download could take it past the 10 seconds Docker gives it, which
-/// then ends it before it told the other processes and noted the time.
+/// then ends it before it noted the time.
 const STOP_WITHIN: Duration = Duration::from_secs(5);
 
 type Running = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -901,7 +812,6 @@ pub async fn serve(
     app: Arc<App>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let bus = bus::spawn(app.clone());
     let calls = calls::Calls::spawn(app.clone());
     let kept = |what, run: fn(Arc<App>) -> Running| {
         let app = app.clone();
@@ -920,7 +830,7 @@ pub async fn serve(
         async move {
             let mut tick = tokio::time::interval(Duration::from_secs(3600));
             let mut told: Option<std::time::Instant> = None;
-            let mut senders = senders::Looks::default();
+            let mut named = true;
             let hold_ends = || {
                 let left = expiring.delivery.clock.hold_ends(gateway::now_seconds());
                 left.map(|left| tokio::time::Instant::now() + left)
@@ -967,11 +877,6 @@ pub async fn serve(
                     )
                     .await;
                     step(
-                        "expiring what friends were asked for",
-                        helpers::expire(&expiring.pool),
-                    )
-                    .await;
-                    step(
                         "forgetting servers not met any more",
                         servers::expire(&expiring),
                     )
@@ -1010,6 +915,16 @@ pub async fn serve(
                     .await;
                     step("forgetting allowances", allowances::expire(&expiring.pool)).await;
                     step(
+                        "forgetting what was sent long ago",
+                        media::sent::expire(&expiring.pool, gateway::now_seconds()),
+                    )
+                    .await;
+                    step(
+                        "forgetting who wrote where slow mode is on",
+                        delivery::slow::expire(&expiring.pool, gateway::now_seconds()),
+                    )
+                    .await;
+                    step(
                         "forgetting spent send tokens",
                         sealed::expire(&expiring.pool, gateway::now_seconds()),
                     )
@@ -1046,11 +961,6 @@ pub async fn serve(
                 // At time 0 none has waited too long for its message.
                 let now = if likely { gateway::now_seconds() } else { 0 };
                 step("deleting unused files", expiring.media.sweep(now)).await;
-                step(
-                    "forgetting who sent texts a week old",
-                    senders::forget_week_old(&expiring.pool, now),
-                )
-                .await;
                 // They are kept while a conversation here can't be read.
                 if sure {
                     step(
@@ -1065,11 +975,10 @@ pub async fn serve(
                         tracing::warn!(error = %e, "reading what files outside the community hold failed; retrying tomorrow");
                     }
                 }
-                if senders.due(std::time::Instant::now()) {
-                    match senders::forget(&expiring).await {
-                        Ok(done) => senders.found(done),
+                if named {
+                    match senders::forget(&expiring.pool).await {
+                        Ok(done) => named = !done,
                         Err(e) => {
-                            senders.found(false);
                             tracing::warn!(error = %e, "forgetting who sent what failed; retrying in an hour");
                         }
                     }
@@ -1119,7 +1028,6 @@ pub async fn serve(
         }
     });
     // The files of messages people delete go at once, not within the hour.
-    // Where another process took the deletion, its own loop does this.
     let emptying = app.clone();
     let emptied = keep_running("deleting deleted messages' files", move || {
         let emptying = emptying.clone();
@@ -1161,7 +1069,7 @@ pub async fn serve(
             }
         }
     });
-    // Replicas kept here, followed by every process.
+    // Replicas kept here.
     let replicas = kept("following replicas", |app| Box::pin(replicas::follow(app)));
     // The servers each failover that landed here names, told until each
     // answers.
@@ -1203,9 +1111,6 @@ pub async fn serve(
         Box::pin(servers::read_keys(app))
     });
     let greeting = kept("greeting other servers", |app| Box::pin(doors::follow(app)));
-    let asked = kept("taking requests for accounts' friends", |app| {
-        Box::pin(helpers::take_requests(app))
-    });
     // Streams never finish by themselves: they end as the server stops,
     // so its graceful shutdown doesn't wait on them.
     let stopping = app.clone();
@@ -1236,7 +1141,6 @@ pub async fn serve(
             Ok(())
         }
     };
-    bus::leave(&app_for_leave).await;
     expiry::note(&app_for_leave).await;
     expiry.abort();
     disappear.abort();
@@ -1255,13 +1159,12 @@ pub async fn serve(
     troubled.abort();
     reading.abort();
     greeting.abort();
-    asked.abort();
     pushing.abort();
     waking.abort();
     missing.abort();
     claims.abort();
     files.abort();
-    for task in bus.into_iter().chain(calls) {
+    for task in calls {
         task.abort();
     }
     result

@@ -82,7 +82,7 @@ pub async fn list(pool: &PgPool, domain: &Host) -> Result<Vec<Account>, ServerEr
 /// Signs `name` out here and lets none of its devices in here until
 /// [`resume`]. Its data stays, and people elsewhere still see it.
 pub async fn suspend(pool: &PgPool, name: &str) -> Result<(), Refusal> {
-    let mut tx = crate::helpers::begin(pool).await?;
+    let mut tx = pool.begin().await?;
     if !shut(&mut tx, name, false).await? {
         return Err(Refusal::Unknown(name.into()));
     }
@@ -115,7 +115,6 @@ async fn shut(tx: &mut sqlx::PgConnection, name: &str, by_ban: bool) -> Result<b
         .execute(&mut *tx)
         .await?;
     crate::account::signin::drop_password(&mut *tx, name).await?;
-    crate::helpers::settle(&mut *tx, name).await?;
     ended(tx, &keys).await?;
     Ok(true)
 }
@@ -165,24 +164,20 @@ pub(crate) async fn resume_unbanned(
     keys: &[Vec<u8>],
 ) -> Result<(), ServerError> {
     for name in named_by(&mut *tx, keys).await? {
-        let changed = sqlx::query(
+        sqlx::query(
             "UPDATE home_accounts SET suspended_at = NULL, suspended_by_ban = false
              WHERE name = $1 AND suspended_by_ban",
         )
         .bind(&name)
         .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if changed > 0 {
-            crate::helpers::settle(&mut *tx, &name).await?;
-        }
+        .await?;
     }
     Ok(())
 }
 
 /// Lets a suspended account sign in again.
 pub async fn resume(pool: &PgPool, name: &str) -> Result<(), Refusal> {
-    let mut tx = crate::helpers::begin(pool).await?;
+    let mut tx = pool.begin().await?;
     let changed = sqlx::query(
         "UPDATE home_accounts SET suspended_at = NULL, suspended_by_ban = false WHERE name = $1",
     )
@@ -193,7 +188,6 @@ pub async fn resume(pool: &PgPool, name: &str) -> Result<(), Refusal> {
     if changed == 0 {
         return Err(Refusal::Unknown(name.into()));
     }
-    crate::helpers::settle(&mut tx, name).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -226,7 +220,7 @@ async fn owns_a_community(pool: &PgPool, domain: &Host, name: &str) -> Result<bo
             .fetch_all(pool)
             .await?;
     for space in std::iter::once(0).chain(hosted) {
-        let (events, here) = (crate::bus::Events::local(1), Some(domain.clone()));
+        let (events, here) = (crate::events::Events::new(1), Some(domain.clone()));
         let community =
             CommunityService::load_space(pool.clone(), events, space as u64, None, here, None)
                 .await?;

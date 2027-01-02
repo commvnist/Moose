@@ -9,7 +9,9 @@ doesn't exist.
 ## [Unreleased]
 
 **If you run a server:** update the server and the apps together. An older app
-can't open the community's files with the new server.
+can't open the community's files with the new server. One server process now
+serves a server, and Valkey is gone: `MOOSE_PROCESSES` and `MOOSE_VALKEY_URL`
+do nothing any more, and the update removes the Valkey container.
 
 ### Removed
 
@@ -28,13 +30,45 @@ can't open the community's files with the new server.
   is. The box is ticked when you ban somebody. Unbanning lets them in again.
 - **Ban who they brought:** when you ban somebody, the app offers to ban
   everybody who joined by their invites.
+- **An account code** belongs to your password. Without it nobody can try
+  passwords against a copy of the server's data, however weak yours is. You
+  need it where you sign in with your password and none of your devices lets
+  the new one in: a signed-in device shows it under **Settings › Privacy and
+  security**. It changes with the password. The recovery key works without it.
+- **Your servers side by side** in the desktop and Android apps: the list at the
+  left also shows the other servers you are signed in to, and a press opens one.
+  On Android a dot marks a server that notified you since you last opened it, if
+  notifications are on there. On a computer it marks one where something was
+  unread when you left it. Only the app knows this list, and it tells no server.
+- **An invite to another server opens that server's own page,** where you make
+  an account of its own. Your name is filled in, and you can change it. The
+  other server isn't told of the account you have. You can still join with that
+  one instead.
 - [What the server knows](docs/what-the-server-knows.md) lists everything the
   server stores, what it tells of whom, and for how long.
+- **The app asks now and then whether you still have your recovery key:** 30
+  days after you saved it, 90 days after that, then twice a year.
+
+### Removed
+
+- **Passkeys.** You sign in with your name, password and account code, or with
+  your recovery key. If yours has only a passkey, set a password before you
+  update: after that only the recovery key signs it in. A device that a passkey locks
+  doesn't open after the update: lock it with a PIN or password first.
+- **Getting an account back through friends.** You get back in with another
+  device that is signed in, your password or your recovery key. If you chose
+  friends for this, they can't help any more: make sure you have your
+  recovery key.
 
 ### Changed
 
 - A second `moose-bot run` from one bot's folder is refused: the two spoiled
   each other's saved state.
+- One server process serves a server. A second one started on the same
+  database stops at once and says that another serves it.
+- How many megabytes of files each person sent lately is now kept in the
+  database, under a mark that doesn't name them, so a restart gives nobody
+  more room. Backups leave it out.
 - In a new community, members no longer make invites unless you let them. In
   one you have already, nothing changes: take **Create invites** from
   everyone under **Roles** if you want the same.
@@ -47,6 +81,20 @@ can't open the community's files with the new server.
   One person can open about 200 GB of them an hour, or more where the files are
   very large.
 - Backups no longer hold who used how much of their hourly limits.
+- **The server no longer keeps who wrote a community's text,** also where it was
+  sent signed in: in slow mode, over the hourly limit, or for want of another
+  way. It kept that for 7 days before, and in slow mode as long as the message.
+  Libraries, pin lists, bots and webhooks are as they were.
+- In slow mode the app says that the server sees who writes there while it is
+  on. Deleting a message doesn't let you write again sooner.
+- Where a server wants to see who writes in a channel without slow mode, your
+  message waits until you choose **Send** or **Keep as draft**.
+- Whoever moderates is still told when many messages can't be opened, and can
+  remove them. The app no longer says whom the server names as their sender.
+
+### Removed
+
+- **Signed sending for a while.** Use slow mode where a channel is misused.
 
 ### Fixed
 

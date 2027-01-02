@@ -251,9 +251,9 @@ async fn entitled(
     if community.is_bot(&session.identity).await {
         return false;
     }
-    // Where texts go signed in, no token pays for one.
+    // Where slow mode is on texts go signed in, and no token pays for one.
     let texts = matches!(class, Class::Send | Class::SendFiles | Class::MentionAll);
-    if texts && community.signed_only(channel, now).await {
+    if texts && community.slowmode_on(channel).await {
         return false;
     }
     match class {
@@ -345,7 +345,7 @@ pub async fn issue(
         }
         asked.push(class);
     }
-    community.catch_up().await?;
+    community.refuse_moved().await?;
     // Read before judging entitlement: an entry that narrows rights after
     // this read makes these tokens stale, never ones judged before it.
     let rights = community.rights().await;

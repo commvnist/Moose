@@ -6,6 +6,8 @@ decision-makers: project owner
 
 # Sign-ins that last by a device's key
 
+> **Passkeys removed since 0.19.0.** Passkeys are gone, in the apps and in Settings. Where this record asks for the password, a passkey or the recovery key, it is the password or the recovery key. What follows on passkeys is how it was.
+
 ## Context and Problem Statement
 
 A sign-in ended after 90 days, however much the device was used, and the person had to type a password they had long forgotten. Whoever had forgotten it, with a device still signed in, had only the recovery key left. How long should a sign-in last, and what may it do by itself?
@@ -32,6 +34,7 @@ Option 1. Options 2 and 3 only move the thing worth copying. Option 4 changes ev
 - **What a sign-in alone can't do:** link a device, ask for a new password, sign its device out for good, move the account, or change its passkeys. The first three need the device's signature; the last two also need a way into the account: the password, a passkey or the recovery key.
 - **A new password without the old one** counts after three days. Every device is told, and any of them, or any way in, stops it. A device under 30 days on the account can't ask, nor can any for 30 days after one was removed. A thief so can't add a device to ask with, nor remove those that would object.
 - **Moving without a way in** isn't offered: the person sets a new password first, by the same three days.
+- **An account code goes with each password** (added later). OPAQUE takes both, so what the server keeps can't be used to guess a weak password. The code is random (75 bits), new with every password, and lies beside the password's wrap of the vault key, sealed by that key: every device of the account has it, and server and thief of a backup don't. It is typed only where somebody signs in by password without another device.
 - **Passkeys in the apps:** the app hands over to the browser, where the server's own page uses the passkey and signs the app in, as linking a device does. A passkey is bound to that page's domain (record 0001, item 9).
 
 ### Consequences

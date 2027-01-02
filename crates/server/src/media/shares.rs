@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use moose_crypto::keys::PublicKey;
 use sqlx::PgPool;
 
-use crate::bus::Bus;
 use crate::error::ServerError;
 use crate::limits::Episodes;
 use crate::media::hex;
@@ -326,20 +325,15 @@ pub struct Shares {
 }
 
 impl Shares {
-    pub async fn new(
-        pool: PgPool,
-        dir: &Path,
-        cap: u64,
-        bus: Option<Arc<Bus>>,
-    ) -> Result<Arc<Self>, ServerError> {
+    pub async fn new(pool: PgPool, dir: &Path, cap: u64) -> Result<Arc<Self>, ServerError> {
         Ok(Arc::new(Self {
+            sent: Sent::new(pool.clone()),
             pool,
             cap,
             since: parts_since(dir).await?,
             sums: Mutex::default(),
             storing: Mutex::default(),
-            sent: Sent::new(bus.clone()),
-            uploaders: Uploaders::new(bus),
+            uploaders: Uploaders::new(),
             on_the_way: Mutex::default(),
             judging: tokio::sync::RwLock::default(),
             reading: tokio::sync::Mutex::default(),
@@ -398,7 +392,7 @@ impl Shares {
         let read_at = sums.read_at;
         let mut left = size;
         let mut unsent = Vec::new();
-        for mark in self.uploaders.known(who).theirs {
+        for mark in self.uploaders.marks(who).theirs {
             if let Some(sum) = sums.people.get_mut(&mark) {
                 let of_it = left.min(sum.all.saturating_sub(sum.before));
                 sum.all -= of_it;
@@ -501,7 +495,7 @@ impl Shares {
                 _ => self.read(within.unwrap_or(SUMS_KEPT_TO_REFUSE)).await?,
             }
             let theirs = match holder {
-                Holder::Person(p, _) => self.uploaders.marks(p).await.theirs,
+                Holder::Person(p, _) => self.uploaders.marks(p).theirs,
                 Holder::Server(..) => Vec::new(),
             };
             let _judging = self.judging.read().await;
@@ -783,10 +777,14 @@ mod tests {
     }
 
     async fn shares() -> Arc<Shares> {
-        let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        // No database answers there: what asks it fails soon.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
         let dir = std::env::temp_dir().join(hex(&crate::random_bytes::<8>()));
         std::fs::create_dir(&dir).unwrap();
-        let shares = Shares::new(pool, &dir, 1_000_000_000, None).await.unwrap();
+        let shares = Shares::new(pool, &dir, 1_000_000_000).await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         shares
     }

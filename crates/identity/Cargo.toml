@@ -1,6 +1,6 @@
 [package]
 name = "moose-identity"
-description = "Moose identity documents, addresses, device keys, vault and recovery helpers"
+description = "Moose identity documents, addresses, device keys, vault and recovery"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true

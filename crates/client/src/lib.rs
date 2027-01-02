@@ -634,9 +634,6 @@ pub enum Event {
         channel: Id,
         message: u64,
         server_time: u64,
-        /// The server's word for which device sent it; none for one that
-        /// went sealed.
-        device: Option<PublicKey>,
     },
     /// The message that roots a thread was deleted by its sender, and its
     /// replies remain: what the server keeps of it, in history. Its word
@@ -785,10 +782,6 @@ pub enum Notice {
     /// apart by their keys (decision record 0006): "This server may be
     /// tracking who sends."
     TrackingSenders,
-    /// The server took a text only signed in, where nobody in the community
-    /// asked it to: "This server asked to see who sends here, and nobody in
-    /// the community turned that on."
-    AsksWhoSends,
     /// The message was sent with a community state neither the server nor
     /// its sender could show: "Sent with an invalid community state."
     InvalidState { channel: Id, id: u64 },
@@ -869,8 +862,8 @@ pub struct Message {
     pub call: pb::CallNote,
     /// The poll it is, its question being `text`.
     pub poll: Option<pb::Poll>,
-    /// The server knows its sender: this device sent it signed in. Not set
-    /// on what comes from the server, whose word on it would have a later
+    /// The server keeps who sent it: this device did, signed in, where that
+    /// is kept. Not set on what comes from the server, whose word on it would have a later
     /// deletion tell what the server didn't know.
     pub server_knows: bool,
     /// Its sender has Manage Messages in this forum channel, judged as it
@@ -924,9 +917,6 @@ pub struct Sending {
     /// The release set it publishes ([`Engine::open_set`]): a version of a
     /// library, or files added to one.
     pub set: Option<Vec<u8>>,
-    /// Whether it was written knowing that signed sending is on, so that it
-    /// goes signed in without asking. `None`: as it is when queued.
-    pub saw_signed: Option<bool>,
 }
 
 impl Sending {
@@ -938,7 +928,6 @@ impl Sending {
             again: false,
             lasting: None,
             set: None,
-            saw_signed: None,
         }
     }
 }
@@ -1038,11 +1027,10 @@ impl Message {
 }
 
 impl Message {
-    /// Whether slow mode counts it, stored as `m`: a text (sent signed in
-    /// where slow mode is on), or a deletion the server says it knows the
-    /// sender of.
-    fn counts_for_slow_mode(&self, m: &pb::StoredMessage) -> bool {
-        !m.sender_device.is_empty() || !matches!(self.kind, rich::Kind::Deletion { .. })
+    /// Whether slow mode counts it: all but a deletion, which takes a text
+    /// back and no turn.
+    fn counts_for_slow_mode(&self) -> bool {
+        !matches!(self.kind, rich::Kind::Deletion { .. })
     }
 }
 
@@ -1415,10 +1403,9 @@ struct Queued {
     quiet: bool,
     /// How long it stays, fixed as it was queued.
     lasting: Lasting,
-    /// Whether it may go signed in where signed sending asks for that: the
-    /// person wrote it knowing it is on, or agreed since. `None` until it is
-    /// queued.
-    saw_signed: Option<bool>,
+    /// The person agreed that it goes signed in, with no slow mode to
+    /// explain why ([`Engine::send_signed`]).
+    agreed: bool,
     /// The attach secret of each of its files, empty for one uploaded signed
     /// in; none where all were.
     secrets: Vec<Vec<u8>>,
@@ -1447,7 +1434,7 @@ impl Queued {
             pay: Pay::Control,
             quiet: false,
             lasting: Lasting::default(),
-            saw_signed: None,
+            agreed: false,
             secrets: Vec::new(),
             set: Vec::new(),
         }
@@ -1557,7 +1544,7 @@ impl Queued {
             edited_in: self.edited_in,
             attach_secrets: self.secrets.clone(),
             set: self.set.clone(),
-            saw_signed: self.saw_signed == Some(true),
+            agreed_signed: self.agreed,
         }
     }
 
@@ -1590,7 +1577,7 @@ impl Queued {
                 after: timer::counted(q.disappears_after),
                 since: q.target_time,
             },
-            saw_signed: Some(q.saw_signed),
+            agreed: q.agreed_signed,
             secrets: q.attach_secrets,
             set: q.set,
         }

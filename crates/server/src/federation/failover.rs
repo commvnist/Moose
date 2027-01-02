@@ -81,7 +81,7 @@ use moose_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
 use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 
 use crate::App;
-use crate::community::{CommunityService, Failure};
+use crate::community::{CommunityService, Failure, REPLAY_PAGE};
 use crate::doors::Give;
 use crate::error::{ApiError, ServerError};
 use crate::peer;
@@ -835,10 +835,8 @@ async fn split_of(
     let mut ours = Vec::new();
     loop {
         let next = base + 1 + ours.len() as u64;
-        let (page, _) = service
-            .stored_entries(next, crate::moves::REPLAY_PAGE)
-            .await?;
-        let last = (page.len() as i64) < crate::moves::REPLAY_PAGE;
+        let (page, _) = service.stored_entries(next, REPLAY_PAGE).await?;
+        let last = (page.len() as i64) < REPLAY_PAGE;
         ours.extend(page);
         if last {
             break;
@@ -2210,10 +2208,10 @@ async fn entries_after(service: &CommunityService, sequence: u64) -> Result<Vec<
     loop {
         let next = sequence + 1 + all.len() as u64;
         let (page, _) = service
-            .stored_entries(next, crate::moves::REPLAY_PAGE)
+            .stored_entries(next, REPLAY_PAGE)
             .await
             .map_err(|e| e.to_string())?;
-        let last = (page.len() as i64) < crate::moves::REPLAY_PAGE;
+        let last = (page.len() as i64) < REPLAY_PAGE;
         for entry in page {
             let Some(rest) = left.checked_sub(entry.encoded_len()) else {
                 return Ok(all);

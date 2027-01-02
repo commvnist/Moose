@@ -11,7 +11,6 @@ import { act, roleName, type Community } from "./community";
 import { useNamed } from "./memberGroups";
 import { APP } from "./shared/name";
 import { useShownNotice } from "./notices";
-import { Cancelled, openWithPasskey } from "./passkey";
 import { P } from "./shared/permissions";
 import type { Action, Member, Role, Screen } from "./shared/protocol";
 import { endsAlike, goesSoon, keyText, printText } from "./savedKey";
@@ -348,7 +347,7 @@ export function LastSight({ screen }: { screen: Screen }) {
 }
 
 /// The recovery key, to be kept elsewhere; this device forgets it then. Once
-/// only a copy is left here, it shows by the password or passkey. `last`:
+/// only a copy is left here, it shows by the password. `last`:
 /// where no copy could be kept and this is the last sight of it.
 export function SaveRecoveryKey({ screen, last, onClose }: { screen: Screen; last?: Last; onClose: () => void }) {
   const [opened, setOpened] = useState<string | null>(null);
@@ -360,7 +359,7 @@ export function SaveRecoveryKey({ screen, last, onClose }: { screen: Screen; las
       {recovery ? (
         <ShownKey screen={screen} recovery={recovery} last={last?.after} onClose={onClose} />
       ) : (
-        <GiveSignIn about="see your recovery key" action="Show key" by={screen.recoveryCopied} onGiven={setOpened} onClose={onClose} />
+        <GivePassword about="see your recovery key" action="Show key" onGiven={setOpened} onClose={onClose} />
       )}
     </Dialog>
   );
@@ -427,7 +426,7 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
       </form>
     );
   }
-  if (copy) return <GiveSignIn about="keep a copy on this device that only it opens" action="Keep a copy" onGiven={() => setCopy(false)} onClose={() => setCopy(false)} />;
+  if (copy) return <GivePassword about="keep a copy on this device that only it opens" action="Keep a copy" onGiven={() => setCopy(false)} onClose={() => setCopy(false)} />;
   return (
     <div className="stack">
       {last && (
@@ -465,9 +464,9 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
       {!last && (
         <p className="fine">
           {!plain
-            ? "This is a copy that your password or passkey opens, so it doesn't help if you lose that."
+            ? "This is a copy that your password opens, so it doesn't help if you lose that."
             : `This device shows it until ${date(Math.floor(screen.recoveryUntil / 1000))}, or until you've saved it.${
-                screen.recoveryCopied ? " A copy stays that only your password or passkey opens, which doesn't help if you lose that." : ""
+                screen.recoveryCopied ? " A copy stays that only your password opens, which doesn't help if you lose that." : ""
               }`}
           {goesSoon(screen) && !screen.recoveryCopied && (
             <>
@@ -485,64 +484,32 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
   );
 }
 
-/// Asks for what the account signs in with, to do `about`, and gives the
-/// recovery key kept here.
-function GiveSignIn({
-  about,
-  action,
-  by = null,
-  onGiven,
-  onClose,
-}: {
-  about: string;
-  action: string;
-  /// Which of the two it takes; else a password where the account has one.
-  by?: "password" | "passkey" | null;
-  onGiven: (key: string) => void;
-  onClose: () => void;
-}) {
-  const [byPassword, setByPassword] = useState(by && by === "password");
+/// Asks for the account's password, to do `about`, and gives the recovery key
+/// kept here.
+function GivePassword({ about, action, onGiven, onClose }: { about: string; action: string; onGiven: (key: string) => void; onClose: () => void }) {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    if (byPassword !== null) return;
-    client.request<{ password: boolean }>({ op: "keyChangeNeeds" }).then(
-      (needs) => setByPassword(needs.password),
-      (e: Error) => setError(e.message),
-    );
-  }, []);
   async function submit(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      onGiven(await client.request<string>({ op: "recoveryOpen", by: byPassword ? { password } : await openWithPasskey() }));
+      onGiven(await client.request<string>({ op: "recoveryOpen", password }));
     } catch (e) {
-      setError(e instanceof Cancelled ? "The passkey prompt was closed. Try again." : (e as Error).message);
+      setError((e as Error).message);
       setBusy(false);
     }
   }
   return (
     <form className="stack" onSubmit={(e) => void submit(e)}>
-      <p>
-        {byPassword === false ? "Use your passkey" : "Enter your password"} to {about}.
-      </p>
-      {byPassword !== false && (
-        <label>
-          <span>Password</span>
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            autoComplete="current-password"
-            disabled={busy}
-            data-autofocus
-          />
-        </label>
-      )}
+      <p>Enter your password to {about}.</p>
+      <label>
+        <span>Password</span>
+        <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" disabled={busy} data-autofocus />
+      </label>
       {error && <Notice kind="error">{error}</Notice>}
-      <FormEnd action={action} busy={busy && "Checking…"} disabled={byPassword === null || (byPassword && !password)} cancel="Later" onCancel={onClose} />
+      <FormEnd action={action} busy={busy && "Checking…"} disabled={!password} cancel="Later" onCancel={onClose} />
     </form>
   );
 }

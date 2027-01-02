@@ -1,6 +1,9 @@
 //! The database pool and its schema.
 
 pub mod line;
+mod only;
+
+pub use only::{LOOKED_EVERY, Only, SERVING, WAIT};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -515,7 +518,6 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
                     "moving the encryption groups' steps on after a restore; apps start the \
                      groups again by themselves"
                 );
-                crate::helpers::put_back(&mut connection).await?;
                 sqlx::raw_sql(MOVE_STEPS).execute(&mut *connection).await?;
             } else {
                 tracing::warn!(
@@ -582,9 +584,9 @@ pub async fn settled(pool: &PgPool, name: &str, first: &[u8]) -> Result<Vec<u8>,
 pub const DOMAIN: &str = "domain";
 
 /// Refuses a name other than the one this database's community was set up
-/// under: its members' accounts, links and passkeys carry that name, so
-/// under another they'd all be stranded. A server set up before the name
-/// was kept keeps the one it runs under now.
+/// under: its members' accounts and links carry that name, so under
+/// another they'd all be stranded. A server set up before the name was kept
+/// keeps the one it runs under now.
 pub async fn keep_domain(
     pool: &PgPool,
     domain: &moose_identity::address::Host,

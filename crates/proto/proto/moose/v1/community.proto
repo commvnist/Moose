@@ -250,7 +250,8 @@ message EditChannel {
   // which may be empty; absent: no change. The log refuses it on a channel
   // that is no forum, and more than 20 tags.
   ForumTags tags = 60;
-  // Until when texts here go signed in, Unix seconds; 0: off.
+  // In entries of earlier versions alone: it changes nothing, and no new
+  // entry may hold it.
   optional uint64 signed_until = 70;
 }
 

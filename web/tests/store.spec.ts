@@ -32,7 +32,6 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
         /// A secret of its own for each kind of way.
         const secrets: Record<string, Uint8Array> = {
           pin: secret,
-          passkey: new Uint8Array(32).fill(1),
           system: new Uint8Array(32).fill(2),
           account: new Uint8Array(32).fill(3),
           finger: new Uint8Array(32).fill(4),
@@ -41,7 +40,6 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
         const cost = { salt: new Uint8Array(16), m: 1, t: 1, p: 1 };
         const ways: Record<string, object> = {
           pin: { kind: "pin", ...cost, digits: false },
-          passkey: { kind: "passkey", credentialId: "c", salt: new Uint8Array(32) },
           finger: { kind: "finger", sealed: new Uint8Array([4, 4]), salt: new Uint8Array(32) },
           system: { kind: "system" },
           account: { kind: "account", item: "device-key/00" },
@@ -70,7 +68,7 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
           lock: (history: unknown = false) =>
             store.relock(
               null,
-              { pin: { secret, way: { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true } }, passkey: null },
+              { pin: { secret, way: { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true } } },
               history,
               null,
               null,
@@ -1271,7 +1269,7 @@ test("the key from before a lock is gone from the browser's files once they are 
         if (id % 25 === 0) await history.newest({ where: "w", root: "r" }, 1);
       }
       const way = { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true };
-      await store.relock(null, { pin: { secret: new Uint8Array(32).fill(7), way }, passkey: null }, history, null, null);
+      await store.relock(null, { pin: { secret: new Uint8Array(32).fill(7), way } }, history, null, null);
     }, [...key]);
     await first.context.close();
     expect(found()).toBeGreaterThan(0);
@@ -2242,7 +2240,7 @@ test("a device kept by the system's key store changes how it opens, by the secre
     return said;
   });
   expect(said).toEqual([
-    ["no proof", "Enter your current PIN or use your passkey."],
+    ["no proof", "Enter your current PIN or password."],
     ["a wrong one", WRONG.system],
     ["a device password", "changed"],
     ["asked each time", "changed"],
@@ -2302,18 +2300,16 @@ test("a finger opens beside the PIN, whatever becomes of the PIN, and goes with 
     await is.lock();
     said.push(await change(null, { ...store.asIs(), finger: is.way("finger") }));
     said.push(await change(is.proof("pin"), { ...store.asIs(), finger: is.way("finger") }));
-    said.push(await is.opens("finger"), await is.opens("pin"), await is.opens("finger", is.secrets.passkey));
+    said.push(await is.opens("finger"), await is.opens("pin"), await is.opens("finger", is.secrets.account));
     // As the page changes a PIN: it names no finger.
-    said.push(await change(is.proof("pin"), { pin: { ...is.way("pin"), secret: is.secrets.passkey }, passkey: null }));
-    said.push(await is.opens("finger"), await is.opens("pin"), await is.opens("pin", is.secrets.passkey));
-    said.push(await change(is.proof("finger"), { pin: "keep", passkey: is.way("passkey") }), await kinds());
-    // Never without a PIN, and never beside what asks for nothing.
-    said.push(await change(is.proof("finger"), { pin: null, passkey: "keep" }), await kinds());
-    said.push(await change(is.proof("passkey"), { passkey: "keep", finger: is.way("finger") }), await kinds());
+    said.push(await change(is.proof("pin"), { pin: { ...is.way("pin"), secret: is.secrets.account } }));
+    said.push(await is.opens("finger"), await is.opens("pin"), await is.opens("pin", is.secrets.account));
+    // Never without a PIN.
+    said.push(await change(is.proof("finger"), { pin: null, finger: "keep" }), await kinds());
     return said;
   });
   expect(said).toEqual([
-    "Enter your current PIN or use your passkey.",
+    "Enter your current PIN or password.",
     "changed",
     "here.example",
     "here.example",
@@ -2323,12 +2319,34 @@ test("a finger opens beside the PIN, whatever becomes of the PIN, and goes with 
     "That password isn't right.",
     "here.example",
     "changed",
-    ["passkey", "finger", "pin"],
-    "changed",
-    ["passkey"],
-    "changed",
-    ["passkey"],
+    ["device"],
   ]);
+});
+
+test("a PIN changed while its proof wasn't kept never gives the home the old PIN's proof", async ({ tab }) => {
+  const page = await tab();
+  const said = await page.evaluate(async () => {
+    const said: unknown[] = [];
+    const change = (proof: unknown, next: object, home: unknown = null) => store.relock(proof, next, false, home, home).then(() => "changed", (error: Error) => error.message);
+    const puts: unknown[] = [];
+    const home = { put: async (...all: unknown[]) => void puts.push(all), open: async () => Promise.reject(new Error("no share")), remove: async () => {} };
+    await store.save({ home: "here.example" }, []);
+    await is.lock();
+    said.push(await change(is.proof("pin"), { ...store.asIs(), finger: is.way("finger") }));
+    // As a tab closed right after the change was written leaves it.
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (key === "lock-auths@2") throw new Error("crashed after the lock changed");
+      return put.call(this, value, key);
+    };
+    said.push(await change(is.proof("finger"), { ...store.asIs(), pin: { secret: is.secrets.account, way: { ...is.way("pin").way, salt: new Uint8Array(16).fill(5) } } }));
+    IDBObjectStore.prototype.put = put;
+    // Remote wipe, proven by the finger, needs the PIN's proof too.
+    said.push(await change(is.proof("finger"), store.asIs(), home));
+    said.push(puts.length, await is.opens("pin", is.secrets.account));
+    return said;
+  });
+  expect(said).toEqual(["changed", expect.stringContaining("crashed after the lock changed"), "Unlock once in each of your ways, then try again.", 0, "here.example"]);
 });
 
 test("a finger has a proof of its own for remote wipe, and opens nothing once the home's share is gone", async ({ tab }) => {

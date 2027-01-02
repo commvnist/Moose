@@ -338,6 +338,17 @@ impl Engine {
 }
 
 impl Engine {
+    /// Whether the server keeps who sent this member's messages in
+    /// `channel`: in a conversation or a library, and a bot's anywhere.
+    fn server_keeps_sender(&self, channel: Id) -> bool {
+        let me = self.identity();
+        self.community().is_none_or(|c| {
+            c.is_conversation()
+                || c.members.get(&me).is_some_and(|m| m.bot.is_some())
+                || c.channels.get(&channel).is_some_and(|ch| ch.library)
+        })
+    }
+
     pub(crate) fn outbox_answered(
         &mut self,
         pending: Pending,
@@ -373,11 +384,10 @@ impl Engine {
                     let send_id = text.send_id;
                     self.outbox.sealed_accepted(&send_id);
                 }
-                // Slow mode counts what the server knows this member sent:
-                // texts, which go signed in where it is on, and deletions.
+                // Slow mode counts texts, not what takes one back.
                 if matches!(
                     self.outbox.front(channel),
-                    Some(Outgoing::Text(t)) if t.deletes.is_empty() || !sealed
+                    Some(Outgoing::Text(t)) if t.deletes.is_empty()
                 ) {
                     self.sent_at(channel, a.server_time);
                 }
@@ -411,8 +421,7 @@ impl Engine {
                 }
                 self.messages.know(channel);
                 if !sealed && matches!(&sent, Some(Outgoing::Text(t)) if t.deletes.is_empty()) {
-                    let (outbox, around, out) = self.outbox_parts();
-                    outbox.signed_taken(&around, out, channel);
+                    self.outbox.answered_who(channel);
                 }
                 if let Some(Outgoing::Pins(content)) = &sent
                     && self.messages.see(channel, a.id)
@@ -480,7 +489,7 @@ impl Engine {
                             hash,
                         };
                         let mut message = Message::new(at, shown, false);
-                        message.server_knows = !sealed;
+                        message.server_knows = !sealed && self.server_keeps_sender(channel);
                         let me = self.identity();
                         message.by_moderator = self.is_moderator(channel, &me);
                         if matches!(message.kind, rich::Kind::Text) {
@@ -657,9 +666,8 @@ impl Engine {
                 let now = self.out.clock.now_ms;
                 match code {
                     _ if again => {
-                        // The log may say that somebody turned signed
-                        // sending on, and then the text waits to be asked
-                        // about rather than going signed in at once.
+                        // The log may have slow mode there, which explains
+                        // it. Otherwise the text waits for the person.
                         if code == ErrorCode::SendSignedIn && !deletion {
                             self.fetch_entries();
                         }

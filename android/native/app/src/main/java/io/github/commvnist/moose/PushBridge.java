@@ -151,11 +151,28 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         WORK.execute(() -> {
             try {
                 book.front(origin);
+                book.seen(origin);
                 throughDoor(origin);
             } catch (IOException e) {
                 // At worst a push shows for the page the person looks at.
             }
         });
+    }
+
+    /** The person looks at the page of `origin`, or left it for good: nothing there is news any more. */
+    void seen(String origin) {
+        WORK.execute(() -> {
+            try {
+                book.seen(origin);
+            } catch (IOException e) {
+                // At worst its mark stays until the next time.
+            }
+        });
+    }
+
+    /** Whether pushes came for `origin` that its page hasn't shown. */
+    boolean news(String origin) {
+        return book.news(origin);
     }
 
     /** The app goes out of sight: from now on the line needs the door the page of `origin` has by now. */
@@ -469,7 +486,7 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
     }
 
     /** `text` as JSON. */
-    private static String quoted(String text) {
+    static String quoted(String text) {
         if (text == null) return "null";
         StringBuilder out = new StringBuilder("\"");
         for (char c : text.toCharArray()) {

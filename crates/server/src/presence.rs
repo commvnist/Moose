@@ -22,7 +22,7 @@ const UNDECIDED: Duration = Duration::from_secs(10);
 /// don't: the app says so again once it is through reading.
 const CONTRADICTED: Duration = Duration::from_secs(60);
 
-/// One identity's signed-in connections to this process.
+/// One identity's signed-in connections.
 #[derive(Default)]
 pub struct Here {
     connections: usize,
@@ -145,7 +145,7 @@ async fn show(app: &Arc<App>, identity: PublicKey) {
         }
     };
     if first {
-        crate::bus::connection_opened(app, identity).await;
+        announce(app, identity, true).await;
     }
 }
 
@@ -181,18 +181,18 @@ impl Drop for Connected {
         if told {
             let app = self.app.clone();
             let identity = self.identity;
-            tokio::spawn(async move { crate::bus::connection_closed(&app, identity).await });
+            tokio::spawn(async move { announce(&app, identity, false).await });
         }
     }
 }
 
-/// Whether `identity` is connected to this process, and members may know.
-fn is_shown_here(app: &App, identity: &PublicKey) -> bool {
+/// Whether `identity` is connected, and members may know.
+pub(crate) fn is_shown(app: &App, identity: &PublicKey) -> bool {
     let all = app.presence.lock().expect("presence lock");
     all.get(identity).is_some_and(Here::shown)
 }
 
-/// Tells the members, connected to this process, of the community and of
+/// Tells the connected members of the community and of
 /// every conversation that `identity` belongs to that it came online or
 /// went offline, but where it appears offline. The community's members
 /// learn nothing of who uses the server's conversations.
@@ -201,39 +201,26 @@ pub(crate) async fn announce(app: &App, identity: PublicKey, online: bool) {
     for space in status::hosted(app, &identity).await {
         app.events.room().await;
         // Meanwhile it may have come or gone again, which is told by itself:
-        // this, told later, would be what members go on seeing. What Valkey
-        // announces comes one after the other.
-        if app.bus.is_none() && is_shown_here(app, &identity) != online {
+        // this, told later, would be what members go on seeing.
+        if is_shown(app, &identity) != online {
             return;
         }
-        tell(app, &space, identity, online, hides, false).await;
+        tell(app, &space, identity, online, hides).await;
     }
 }
 
-/// Tells `space`'s members of `identity`, unless it appears offline there;
-/// `everywhere`: on the other processes too.
-async fn tell(
-    app: &App,
-    space: &CommunityService,
-    identity: PublicKey,
-    online: bool,
-    hides: bool,
-    everywhere: bool,
-) {
+/// Tells `space`'s members of `identity`, unless it appears offline there.
+async fn tell(app: &App, space: &CommunityService, identity: PublicKey, online: bool, hides: bool) {
     status::settle(app, space).await;
     let send = |out| {
-        space.statuses.tell(&identity, online, hides, || {
-            if everywhere {
-                app.events.send(out);
-            } else {
-                app.events.send_here(out);
-            }
-        });
+        space
+            .statuses
+            .tell(&identity, online, hides, || app.events.send(out));
     };
     space.tell_members(event(identity, online), send).await;
 }
 
-/// `identity`, connected here, became a member of `space`: shown to its
+/// `identity`, connected, became a member of `space`: shown to its
 /// members from now, unless it appears offline or that is yet to be said.
 pub(crate) async fn joined(app: &App, space: &CommunityService, identity: PublicKey) {
     if status::opened(app, space, &identity).await {
@@ -245,7 +232,7 @@ pub(crate) async fn joined(app: &App, space: &CommunityService, identity: Public
     };
     if shown {
         space.statuses.note_shown(&identity);
-        tell(app, space, identity, true, false, true).await;
+        tell(app, space, identity, true, false).await;
     }
 }
 
@@ -257,7 +244,7 @@ pub(crate) async fn online(app: &App, space: &CommunityService) -> Vec<PublicKey
         return Vec::new();
     }
     status::settle(app, space).await;
-    let connected = crate::bus::connected(app).await.into_iter().collect();
+    let connected = shown(app).into_iter().collect();
     let mut online = space.members_among(&connected).await;
     let unknown = online.iter().copied();
     let unknown = unknown.filter(|m| space.statuses.hidden(m).is_none());
@@ -337,20 +324,29 @@ fn count_use(app: &App, identity: PublicKey, used: bool) {
     }
     // Under the lock, so that changes go out as they were made.
     if (before == 0) != (after == 0) {
-        crate::bus::use_changed(app, identity, used);
+        tell_use(app, identity, used);
     }
 }
 
-/// The identities whose accounts are in use on this process.
-pub(crate) fn in_use(app: &App) -> Vec<PublicKey> {
-    let all = app.in_use.lock().expect("in use lock");
-    all.keys().copied().collect()
+/// Identities connected, but those members aren't told of yet.
+fn shown(app: &App) -> Vec<PublicKey> {
+    let all = app.presence.lock().expect("presence lock");
+    let shown = all.iter().filter(|(_, here)| here.shown());
+    shown.map(|(identity, _)| *identity).collect()
 }
 
-/// Tells `identity`'s devices connected here whether any device of theirs
-/// is in use.
+/// Whether `identity`'s account is in use.
+pub(crate) fn is_used(app: &App, identity: &PublicKey) -> bool {
+    app.in_use
+        .lock()
+        .expect("in use lock")
+        .contains_key(identity)
+}
+
+/// Tells `identity`'s connected devices whether any device of theirs is in
+/// use.
 pub(crate) fn tell_use(app: &App, identity: PublicKey, active: bool) {
-    app.events.send_here(use_event(identity, active));
+    app.events.send(use_event(identity, active));
 }
 
 pub(crate) fn use_event(identity: PublicKey, active: bool) -> Arc<Outgoing> {

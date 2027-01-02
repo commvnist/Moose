@@ -498,23 +498,3 @@ fn tags_keep_their_names_going_onward() {
     assert_eq!(channel.slowmode_seconds, 30);
     assert_eq!(channel.tags[0].name, "bug");
 }
-
-/// Signed sending that a server's record turned on is off here: it lasts a
-/// while, and somebody here can turn it on.
-#[test]
-fn going_onward_leaves_it_off() {
-    let b = Base::new();
-    let mut there = b.log.clone();
-    let on = PbChange::EditChannel(pb::EditChannel {
-        channel: b.room,
-        signed_until: Some(there.time + 3600),
-        ..Default::default()
-    });
-    there.by(&b.owner, on);
-    assert!(there.state.channels[&b.room].signed_until > 0);
-    let mut onward = Onward::new(b.log.state.clone(), b.log.state.clone(), &[]);
-    for signed in after_fork(&there, &b.log) {
-        onward.take(&signed).unwrap();
-    }
-    assert_eq!(onward.here().channels[&b.room].signed_until, 0);
-}

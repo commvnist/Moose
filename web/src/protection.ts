@@ -37,8 +37,6 @@ const STORE_TODO: Partial<Record<KeyStoreState, string>> = {
   waits: "Quit Moose and open it again, so your system protects what's stored here.",
   signedOut: "Sign in again, so your system protects what's stored here.",
   password: "Let your system protect what's stored on this device.",
-  own: "Let your system protect what's stored on this device.",
-  noPassword: "Set a device password, so your system can protect what's stored here.",
   room: "Free up some space on this device, so your system can protect what's stored here.",
 };
 
@@ -47,8 +45,8 @@ const check = (id: string, state: Check["state"], text = "", fix?: Fix): Check =
 export function checksOf({ screen, signIns, system, asks, forgets }: Facts): Check[] {
   const { home, recoveryState, vaultLocked } = screen;
   if (!home) return [check("account", "unknown", "Your home server hasn't been reached yet, so nothing could be checked.")];
-  // A second device, or enough friends chosen for it, is a way back in.
-  const alone = home.devices.length < 2 && !(home.helpers?.set && !home.helpers.lapsed);
+  // A second device is a way back in.
+  const alone = home.devices.length < 2;
   const recovery: Check =
     recoveryState === "held"
       ? check("recovery", "ok")

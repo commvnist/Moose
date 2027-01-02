@@ -1,9 +1,7 @@
 //! What devices in a call tell each other about their frame keys
 //! (docs/design/0014-call-keys.md), as the server passes it on: from and to whom,
-//! how much of it, and between two processes of one server. Nobody sends a real
+//! how much of it. Nobody sends a real
 //! key here: to the server they are bytes. tests/client/in_calls.rs runs the apps.
-//!
-//! Set MOOSE_TEST_DATABASE_URL and MOOSE_TEST_VALKEY_URL as tests/fanout.rs says.
 
 mod common;
 
@@ -215,35 +213,4 @@ async fn a_members_devices_are_counted_each_for_itself_and_all_together() {
     for _ in 0..all {
         assert!(hear_call_keys(&mut b, SOON).await.is_some());
     }
-}
-
-#[tokio::test]
-async fn call_keys_reach_a_device_that_another_process_serves() {
-    let shared = |config: &mut Config| {
-        with_calls(config);
-        config.valkey_url = Some(std::env::var("MOOSE_TEST_VALKEY_URL").unwrap());
-    };
-    let (one, owner, mut a) = founded_with(shared).await;
-    let lounge = channel(&mut a, &owner, pb::ChannelKind::Voice).await;
-    let two = TestServer::start_configured(one.pool.clone(), shared).await;
-    let (bob, _on_one) = member(&one, &owner, &mut a).await;
-    let mut b = Client::login(&two, &bob).await.0;
-    let head = a.head().await.sequence;
-    while b.head().await.sequence < head {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tell_call_keys(&mut a, lounge, &[(&bob, b"\0any bytes\xff")])
-        .await
-        .unwrap();
-    let from = hear_call_keys(&mut b, SOON).await.unwrap();
-    assert_eq!(from.message, b"\0any bytes\xff");
-    assert_eq!(from.device, owner.device.public().to_vec());
-    tell_call_keys(&mut b, lounge, &[(&owner, b"and back")])
-        .await
-        .unwrap();
-    let from = hear_call_keys(&mut a, SOON).await.unwrap();
-    assert_eq!(
-        (&from.message[..], from.channel),
-        (&b"and back"[..], lounge)
-    );
 }

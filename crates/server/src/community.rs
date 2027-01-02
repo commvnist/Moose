@@ -2,11 +2,10 @@
 //! shared core's replay before it is stored, and the replayed state is kept
 //! in memory.
 //!
-//! Appends are serialised by the state lock within a process and by the
-//! table's primary key across processes, so two writers can never store two
-//! entries at one sequence. When several processes serve the server, each
-//! catches up from the table before appending, when another process says it
-//! appended, and after any fan-out it may have missed.
+//! Appends are serialised by the state lock, and the table's primary key
+//! keeps two entries from ever being stored at one sequence. After a commit
+//! the database gave no answer to, the state catches up from the table before
+//! the next append.
 
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -26,19 +25,20 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::sync::{Mutex, RwLock};
 
+use self::collecting::{Collecting, Waits};
 use crate::Outgoing;
-use crate::bus::Events;
 use crate::calls;
-use crate::collecting::{self, Collecting, Waits};
 use crate::db;
 use crate::delivery::{self, check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
+use crate::events::Events;
 use crate::gateway::now_seconds;
 use crate::log_allowance::{LogAllowance, Over, Whose};
 use crate::presence;
 use crate::told::{self, Stamp};
 
 mod append;
+pub mod collecting;
 pub mod log_allowance;
 pub mod spaces;
 pub mod takeovers;
@@ -46,6 +46,9 @@ pub mod takeovers;
 /// How far an entry's own time may be from the server's clock.
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
 pub const MAX_ENTRIES_PER_PAGE: u32 = 500;
+/// Entries of a stored log read at once, 16 KiB each at most: a log is
+/// replayed page by page, so that several at once hold little.
+pub(crate) const REPLAY_PAGE: i64 = 500;
 /// How long an entry given back that this server refuses by rules of its
 /// own is refused unread, and how many of those are kept.
 const PUT_OFF_SECONDS: u64 = 60;
@@ -316,9 +319,6 @@ pub struct CommunityService {
     /// Held while a commit or message here is stored and its event sent
     /// (delivery.rs), so both go in one order.
     pub(crate) order: Mutex<()>,
-    /// Set once what writes here stored for a space another process
-    /// deleted is gone too.
-    purged: std::sync::atomic::AtomicBool,
     /// The side of a split that won against this copy by a failover's
     /// rule (failover.rs), if one did: writes here are refused, naming its
     /// hub.
@@ -603,7 +603,6 @@ impl CommunityService {
             events,
             statuses,
             deleted: std::sync::atomic::AtomicBool::new(false),
-            purged: std::sync::atomic::AtomicBool::new(false),
             landed: std::sync::atomic::AtomicBool::new(landed),
             writes: RwLock::new(()),
             order: Mutex::new(()),
@@ -642,7 +641,6 @@ impl CommunityService {
                 }
                 tokio::time::sleep(told::ASKED_EVERY).await;
             }
-            service.events.log_advanced(service.space);
             if let Some((member, devices)) = joined {
                 service
                     .events
@@ -821,20 +819,6 @@ impl CommunityService {
         send(Outgoing::to_these(self.space, members, event));
     }
 
-    /// Takes the lost side another process kept, if this one doesn't hold
-    /// it yet.
-    pub async fn adopt_lost_side(&self, entries: Option<Vec<Signed>>) {
-        let Some(entries) = entries else { return };
-        if self.lost_side.read().expect("lost side lock").as_ref() == Some(&entries) {
-            return;
-        }
-        let guard = self.state.read().await;
-        *self.lost_side.write().expect("lost side lock") = Some(entries);
-        if let Some(c) = guard.as_ref() {
-            self.rehold(c);
-        }
-    }
-
     /// Works out again, for `state`, what the kept lost side still holds
     /// members to.
     fn rehold(&self, state: &Community) {
@@ -926,11 +910,7 @@ impl CommunityService {
     /// entry nor any other write lands between. True if deleted.
     pub async fn delete_if_unused(&self, stale: bool) -> Result<bool, ServerError> {
         let _writes = self.writes.write().await;
-        let mut guard = self.write_state().await;
-        if self.space != 0 && self.events.is_shared() {
-            // Another process may have stored entries (a join) since.
-            self.sync_locked(&mut guard).await?;
-        }
+        let guard = self.write_state().await;
         let unused = match guard.as_ref() {
             None => stale,
             Some(c) => c.members.is_empty(),
@@ -976,12 +956,8 @@ impl CommunityService {
             sqlx::query(delete).bind(space).execute(&mut *tx).await?;
         }
         tx.commit().await?;
-        self.purged
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.deleted
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        // Other processes drop it at once rather than at their next beat.
-        self.events.log_advanced(self.space);
         Ok(true)
     }
 
@@ -1048,9 +1024,8 @@ impl CommunityService {
                 waiting,
                 now,
             );
-            // Every process derives this from the log itself, ranking the
-            // devices connected to it.
-            self.events.send_here(Outgoing::to_readers(
+            // Derived from the log itself, ranking the devices connected.
+            self.events.send(Outgoing::to_readers(
                 self.space,
                 readers,
                 pb::event::Event::GroupBehind(pb::GroupBehind {
@@ -1223,20 +1198,12 @@ impl CommunityService {
         self.tell_members(event, |out| self.events.send(out)).await;
     }
 
-    /// Sends `event` to every member connected to this process: for events
-    /// each process makes itself, such as presence that Valkey announced.
-    pub async fn announce_here(&self, event: pb::event::Event) {
-        self.tell_members(event, |out| self.events.send_here(out))
-            .await;
-    }
-
-    /// Takes in the entries other processes stored since this one's head,
-    /// announcing each to the connections here as if submitted here.
-    /// A conversation another process deleted is marked deleted here.
+    /// Takes in the entries stored since this state's head, announcing each
+    /// to the connections as if submitted just now. A conversation deleted
+    /// meanwhile is marked deleted here.
     pub async fn sync(&self) -> Result<(), ServerError> {
         if self.space == 0 {
-            // A failover's split another process settled; a numbered
-            // space's is read with the others (`Spaces::sync_all`).
+            // What a failover's split was settled as.
             let side = founding_superseded(&self.pool)
                 .await?
                 .and_then(|b| pb::Superseded::decode(b.as_slice()).ok());
@@ -1249,17 +1216,6 @@ impl CommunityService {
         .bind(self.sql_space())
         .fetch_one(&self.pool)
         .await?;
-        self.sync_to(stored.map(|s| s as u64), landed).await
-    }
-
-    /// As [`Self::sync`], given the stored head and whether the space
-    /// landed (`None` if it no longer exists), as read for many spaces at
-    /// once.
-    pub async fn sync_to(
-        &self,
-        stored: Option<u64>,
-        landed: Option<bool>,
-    ) -> Result<(), ServerError> {
         let Some(landed) = landed else {
             let _guard = self.write_state().await;
             self.deleted
@@ -1271,38 +1227,11 @@ impl CommunityService {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let head = self.state.read().await.as_ref().map(|c| c.head_sequence);
-        if stored == head {
+        if stored.map(|s| s as u64) == head {
             return Ok(());
         }
         let mut guard = self.write_state().await;
         self.sync_locked(&mut guard).await
-    }
-
-    /// Once another process deleted this space, deletes what writes here
-    /// that passed their checks just before stored for it. Waits for
-    /// those writes, so never call it holding the write gate.
-    pub async fn purge_if_deleted_elsewhere(&self) -> Result<(), ServerError> {
-        use std::sync::atomic::Ordering::Relaxed;
-        if !self.is_deleted() || self.purged.load(Relaxed) {
-            return Ok(());
-        }
-        let _writes = self.writes.write().await;
-        let mut tx = self.pool.begin().await?;
-        delivery::purge_space(&mut tx, self.sql_space()).await?;
-        for delete in [
-            "DELETE FROM attestations WHERE space = $1",
-            "DELETE FROM member_presence WHERE space = $1",
-        ] {
-            sqlx::query(delete)
-                .bind(self.sql_space())
-                .execute(&mut *tx)
-                .await?;
-        }
-        presence::purge_space(&mut tx, self.sql_space()).await?;
-        calls::purge_space(&mut tx, self.sql_space()).await?;
-        tx.commit().await?;
-        self.purged.store(true, Relaxed);
-        Ok(())
     }
 
     /// Deletes what this conversation stored here besides its log, a week
@@ -1344,42 +1273,21 @@ impl CommunityService {
         Ok(())
     }
 
-    /// Whether what writes here stored for this deleted space is gone.
-    pub fn is_purged(&self) -> bool {
-        self.purged.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Marks this space deleted once what was stored for it is gone (a
     /// replica dropped), so a request still holding it finds it gone.
     pub async fn forget(&self) {
         let _guard = self.write_state().await;
-        self.purged
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.deleted
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Whether the sweep, here or on another process, deleted this space.
+    /// Whether the sweep deleted this space.
     pub fn is_deleted(&self) -> bool {
         self.deleted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// As [`Self::sync`], when there are other processes.
-    pub async fn hear_others(&self) -> Result<(), ServerError> {
-        if self.events.is_shared() {
-            self.sync().await?;
-        }
-        Ok(())
-    }
-
-    /// Catches up with entries other processes stored, when there are
-    /// others: before a write whose check rests on who may read. Refused
-    /// once another process deleted the space.
-    pub async fn catch_up(&self) -> Result<(), Failure> {
-        self.hear_others().await?;
-        if self.events.is_shared() && self.is_deleted() {
-            return Err(gone().into());
-        }
+    /// Refuses a write once the space has moved elsewhere.
+    pub async fn refuse_moved(&self) -> Result<(), Failure> {
         if let Some(refusal) = self.moved_refusal().await {
             return Err(refusal.into());
         }
@@ -1392,7 +1300,7 @@ impl CommunityService {
         let taken = self.take_stored(guard, &mut removed).await;
         removed.retain(|m| guard.as_ref().is_none_or(|c| !c.is_member(m)));
         if !removed.is_empty() {
-            // What this process stored of them since the other deleted it.
+            // What was stored of them since they were removed.
             let removed: Vec<Vec<u8>> = removed.iter().map(PublicKey::to_vec).collect();
             let deleted =
                 sqlx::query("DELETE FROM member_statuses WHERE space = $1 AND member = ANY($2)")
@@ -1423,10 +1331,10 @@ impl CommunityService {
             )
             .bind(after)
             .bind(self.sql_space())
-            .bind(crate::moves::REPLAY_PAGE)
+            .bind(REPLAY_PAGE)
             .fetch_all(&self.pool)
             .await?;
-            let last = (rows.len() as i64) < crate::moves::REPLAY_PAGE;
+            let last = (rows.len() as i64) < REPLAY_PAGE;
             for (sequence, row, stored_at) in rows {
                 let corrupt = |e: EntryError| {
                     ServerError::Corrupt(format!(
@@ -1471,7 +1379,7 @@ impl CommunityService {
                         event
                     }
                 };
-                self.events.send_here(event);
+                self.events.send(event);
             }
             if last {
                 break;
@@ -1721,46 +1629,6 @@ impl CommunityService {
             .collect()
     }
 
-    /// Whether a text in `channel` goes only signed in at `now`: it has
-    /// slow mode on, or a moderator asked for signed sending there.
-    pub async fn signed_only(&self, channel: Id, now: u64) -> bool {
-        let guard = self.state.read().await;
-        let held = self.held.read().expect("held lock");
-        let state = held.as_ref().map(|h| &h.access).or(guard.as_ref());
-        state.is_some_and(|c| {
-            let slow = c.channels.get(&channel).map(|c| c.slowmode_seconds);
-            slow.is_some_and(|s| s > 0) || c.signed_now(channel, now)
-        })
-    }
-
-    /// Whether a moderator asked for signed sending in `channel` at `now`.
-    pub async fn signed_on(&self, channel: Id, now: u64) -> bool {
-        let guard = self.state.read().await;
-        guard.as_ref().is_some_and(|c| c.signed_now(channel, now))
-    }
-
-    /// Whether `channel` is one whose texts keep their sender: it has slow
-    /// mode on or is a library.
-    pub async fn keeps_senders(&self, channel: Id) -> bool {
-        let guard = self.state.read().await;
-        guard.as_ref().is_some_and(|c| {
-            let channel = c.channels.get(&channel);
-            channel.is_some_and(|c| c.library || c.slowmode_seconds > 0)
-        })
-    }
-
-    /// The channels in slow mode now, as stored.
-    pub async fn slow_channels(&self) -> Vec<i64> {
-        let guard = self.state.read().await;
-        let held = self.held.read().expect("held lock");
-        let state = held.as_ref().map(|h| &h.access).or(guard.as_ref());
-        let channels = state.map(|c| &c.channels).into_iter().flatten();
-        channels
-            .filter(|(_, c)| c.slowmode_seconds > 0)
-            .map(|(id, _)| *id as i64)
-            .collect()
-    }
-
     /// Whether waking all that `wake` names takes the right to mention
     /// everyone (moose-client `mentions::needs_all`).
     pub async fn needs_mention_all(&self, wake: &pb::Wake) -> bool {
@@ -1785,21 +1653,15 @@ impl CommunityService {
         })
     }
 
-    /// Seconds `member` must still wait to send text in `channel` under
-    /// its slow mode, their last text there stored at `last_sent`.
-    pub async fn slowmode_wait(
-        &self,
-        member: &PublicKey,
-        channel: Id,
-        last_sent: u64,
-        now: u64,
-    ) -> u64 {
+    /// Seconds between two texts of `member` in `channel` under its slow
+    /// mode; 0 where it is off, or never holds them back.
+    pub async fn slow_interval(&self, member: &PublicKey, channel: Id, now: u64) -> u64 {
         let guard = self.state.read().await;
         let held = self.held.read().expect("held lock");
         held.as_ref()
             .map(|h| &h.access)
             .or(guard.as_ref())
-            .map_or(0, |c| c.slowmode_wait(member, channel, last_sent, now))
+            .map_or(0, |c| c.slowmode_wait(member, channel, now, now))
     }
 
     /// The members holding Manage Messages in `channel` now, each with
@@ -2887,8 +2749,7 @@ impl CommunityService {
                 let gone = gone_from(c, &next);
                 *c = next;
                 self.track(c, &applied.effect, &gone);
-                self.events.send_here(event);
-                self.events.log_advanced(self.space);
+                self.events.send(event);
                 // Who joined, not who wrote it: an admin adds a bot.
                 if let Effect::MemberJoined(member) = &applied.effect {
                     self.events.devices_rejoined(self.space, *member, dropped);
@@ -2995,7 +2856,7 @@ impl CommunityService {
         if all.is_subset(&handed) {
             return Ok(None);
         }
-        // Another process may have been answered since.
+        // Another request may have been answered since.
         let stored: Option<Option<Vec<u8>>> =
             sqlx::query_scalar("SELECT lost_side FROM spaces WHERE id = $1")
                 .bind(self.sql_space())
@@ -3178,9 +3039,6 @@ impl CommunityService {
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(gone().into());
         }
-        if self.events.is_shared() {
-            self.sync_locked(&mut guard).await?;
-        }
         let c = guard.as_mut().ok_or_else(not_founded)?;
         community::open_entry(signed)
             .and_then(|(entry, _)| community::check_lengths(&entry, signed.body.len()))
@@ -3288,8 +3146,7 @@ impl CommunityService {
         let gone = gone_from(c, &next);
         *c = next;
         self.track(c, &applied.effect, &gone);
-        self.events.send_here(event);
-        self.events.log_advanced(self.space);
+        self.events.send(event);
         Ok(pb::EntryAccepted {
             sequence: applied.sequence,
             hash: applied.hash.to_vec(),
@@ -3364,8 +3221,7 @@ impl CommunityService {
         let gone = gone_from(c, &next);
         *c = next;
         self.track(c, &applied.effect, &gone);
-        self.events.send_here(event);
-        self.events.log_advanced(self.space);
+        self.events.send(event);
         Ok(true)
     }
 
@@ -3466,8 +3322,7 @@ impl CommunityService {
         allowance.follow(effect, now);
     }
 
-    /// Takes the superseding side another process stored, if this one
-    /// doesn't hold it yet.
+    /// Takes a stored superseding side, if this state doesn't hold it yet.
     pub fn adopt_superseded(&self, side: Option<pb::Superseded>) {
         let mut held = self.superseded.write().expect("superseded lock");
         if side.is_some() && *held != side {
@@ -3592,8 +3447,7 @@ impl CommunityService {
             pb::event::Event::EntryAppended(signed.clone()),
         );
         *guard = Some(community);
-        self.events.send_here(event);
-        self.events.log_advanced(self.space);
+        self.events.send(event);
         Ok(accepted)
     }
 
@@ -3875,10 +3729,10 @@ async fn replay(
         )
         .bind(space as i64)
         .bind(after)
-        .bind(crate::moves::REPLAY_PAGE)
+        .bind(REPLAY_PAGE)
         .fetch_all(pool)
         .await?;
-        let last = (rows.len() as i64) < crate::moves::REPLAY_PAGE;
+        let last = (rows.len() as i64) < REPLAY_PAGE;
         after = rows.last().map_or(after, |(sequence, ..)| *sequence);
         // A long log takes seconds: on a thread of its own, not one that
         // serves.

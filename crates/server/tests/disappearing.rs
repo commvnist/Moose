@@ -545,9 +545,9 @@ async fn noting_the_clock_changes_no_hold() {
     assert_eq!(kept().await, noted, "a jump is kept as a look");
 }
 
-/// The last text of a member stays for as long as slow mode can go by it.
+/// Slow mode needs no text to stay: each goes when it is to.
 #[tokio::test]
-async fn a_short_lifetime_doesn_t_end_slow_mode_s_wait() {
+async fn slow_mode_keeps_no_text_longer_than_it_is_to_stay() {
     let (server, alice, mut a, channel, epoch) = chat(true).await;
     let text = pb::SendMessage {
         channel,
@@ -570,7 +570,7 @@ async fn a_short_lifetime_doesn_t_end_slow_mode_s_wait() {
         async move { stored(server, id).await.unwrap().2.unwrap() as u64 - server_time }
     };
     assert!(stays(before.id, before.server_time).await <= 3_600);
-    assert!(stays(during.id, during.server_time).await >= 6 * 3600);
+    assert!(stays(during.id, during.server_time).await <= 3_600);
 }
 
 /// A conversation's log may come from another server, which can hold a

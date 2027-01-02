@@ -10,8 +10,8 @@ use super::{Seeds, input};
 use crate::people::people;
 use crate::server::{
     ADDRESS, BEARER, BLOB, CARD, CLAIMS, DOOR, FAILOVER, FRAME, FROM, GRANT, GRANT_HEADER, HEADER,
-    HERE, LIST, LIVEKIT, NETWORK, NOTICE, NOW, PART, PARTICIPANT, POST, RELAYED, ROOM, SPACE,
-    SUBSCRIPTION, TOKEN, status_tag,
+    HERE, LIST, LIVEKIT, NETWORK, NOW, PART, PARTICIPANT, POST, RELAYED, ROOM, SPACE, SUBSCRIPTION,
+    TOKEN, status_tag,
 };
 
 /// The key of a browser, from RFC 8291's example.
@@ -84,19 +84,6 @@ pub fn peer() -> Seeds {
             input(
                 &[],
                 &[(HEADER, format!("other.example:8443 now {signature}"))],
-            ),
-        ),
-        (
-            "status stored",
-            input(
-                &[],
-                &[
-                    (
-                        NOTICE,
-                        [&[0, 0, 0, 0, 0, 0, 0, 5][..], &people()[1].id(), &[1]].concat(),
-                    ),
-                    (NOTICE, vec![0, 0, 0, 0, 0, 0, 0, 5]),
-                ],
             ),
         ),
         ("failover", input(&[], &[(FAILOVER, moved.encode_to_vec())])),

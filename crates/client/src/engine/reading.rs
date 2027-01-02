@@ -508,7 +508,7 @@ impl Engine {
                 self.delete_gone(&m, &o);
                 shown += 1;
             } else if let Some(mut message) = self.opened_content(&m, &o, true) {
-                if message.sender == me && message.counts_for_slow_mode(&m) {
+                if message.sender == me && message.counts_for_slow_mode() {
                     self.sent_at(channel, m.server_time);
                 }
                 let words = polls::judged(&message.text, message.poll.as_ref());

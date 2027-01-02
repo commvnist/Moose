@@ -19,11 +19,12 @@ import java.util.regex.Pattern;
  * processes read: a file for each server's page that turned notifications on,
  * named by the token its distributor knows it by. The app writes those, and
  * PushReceiver, in its own process, writes what it hears beside them, so no
- * file has two writers.
+ * file has two writers. A mark for news is a file without content.
  */
 final class PushBook {
     private static final Pattern TOKEN = Pattern.compile("[0-9a-f]{64}");
     private static final String HEARD = ".heard";
+    private static final String NEWS = ".news";
     private static final String FRONT = "front";
     private static final String NEXT = ".new";
 
@@ -143,6 +144,7 @@ final class PushBook {
         Files.deleteIfExists(new File(at, token).toPath());
         Files.deleteIfExists(new File(at, token + HEARD).toPath());
         Files.deleteIfExists(new File(at, token + HEARD + NEXT).toPath());
+        Files.deleteIfExists(new File(at, token + NEWS).toPath());
         sweep();
         String[] left = at.list();
         if (left != null && Arrays.stream(left).noneMatch(name -> TOKEN.matcher(name).matches())) Files.deleteIfExists(new File(at, FRONT).toPath());
@@ -162,6 +164,25 @@ final class PushBook {
         write(token + HEARD, kept);
         // Forgotten meanwhile. What the app writes is left alone: this runs in the other process.
         if (!new File(at, token).exists()) Files.deleteIfExists(new File(at, token + HEARD).toPath());
+    }
+
+    /** A push came that the person didn't see on the page it is for. An empty file says so: one process makes it, the other deletes it. */
+    void arrived(String token) throws IOException {
+        File file = new File(at, token + NEWS);
+        file.createNewFile();
+        // Forgotten meanwhile.
+        if (!new File(at, token).exists()) Files.deleteIfExists(file.toPath());
+    }
+
+    /** Whether one came for the page at `origin` since `seen`. */
+    boolean news(String origin) {
+        Entry entry = of(origin);
+        return entry != null && new File(at, entry.token() + NEWS).exists();
+    }
+
+    void seen(String origin) throws IOException {
+        Entry entry = of(origin);
+        if (entry != null) Files.deleteIfExists(new File(at, entry.token() + NEWS).toPath());
     }
 
     /** The server whose page the app shows, or showed last; kept only where there are pushes. */

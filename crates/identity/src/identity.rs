@@ -86,7 +86,7 @@ const ACCOUNT_FIXED: usize = 32 + 32 + 8;
 /// The X25519 secret derived from a recovery key.
 pub type SealSecret = x25519_dalek::StaticSecret;
 
-const RECOVERY_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub(crate) const RECOVERY_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 impl RecoveryKey {
     pub fn generate() -> Self {

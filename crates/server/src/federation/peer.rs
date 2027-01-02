@@ -262,7 +262,7 @@ impl PeerHeader {
     async fn tell_the_time(&self, app: &App) {
         let clock = &app.delivery.clock;
         let now = now_seconds();
-        if !clock.waits(now) || !crate::servers::public_address(self.ip) {
+        if !clock.waits(now) || !crate::public_only::public_address(self.ip) {
             return;
         }
         let known = app.network.lists(&self.from)
@@ -807,13 +807,9 @@ pub async fn messages(
         Option<Vec<u8>>,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        // A sender kept only a while goes to no other server: such a row is
-        // sent as one with none (delivery::sealed_send_id).
-        "SELECT id, channel, CASE WHEN sender_until IS NULL THEN sender_device ELSE '' END, epoch,
+        "SELECT id, channel, sender_device, epoch,
                 CASE WHEN deleted_hash IS NULL THEN envelope ELSE '' END, server_time, control,
-                CASE WHEN sender_until IS NULL THEN send_id
-                     ELSE substring(sha256('moose.v1 sealed-send-id'::bytea || send_id || coalesce(delete_tag, '')) FOR 16) END,
-                thread, pins, delete_tag, deletes, deleted_hash, expires_at,
+                send_id, thread, pins, delete_tag, deletes, deleted_hash, expires_at,
                 ARRAY[headline, adds_files], release
          FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
     )

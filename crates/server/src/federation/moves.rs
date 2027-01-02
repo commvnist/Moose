@@ -62,7 +62,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::App;
-use crate::community::Failure;
+use crate::community::{Failure, REPLAY_PAGE};
 use crate::doors::{Give, Named};
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
@@ -127,9 +127,6 @@ const MAX_ENTRIES: u64 = 100_000;
 /// copier holds while it first reads it: at `COPIES_AT_ONCE` copies, a quarter
 /// of a GiB per process.
 const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
-/// Entries of a stored log read at once, 16 KiB each at most: a log is
-/// replayed page by page, so that several at once hold little.
-pub(crate) const REPLAY_PAGE: i64 = 500;
 /// The most groups and segments a conversation copied here may have: one
 /// segment for each time a channel moved to another group.
 const MAX_GROUP_ROWS: usize = 200_000;
@@ -3286,15 +3283,7 @@ async fn store_messages(
         let unkept_control = named && m.control && !copied.state.is_conversation();
         let nameless = named
             && copied.state.is_conversation()
-            && !crate::delivery::keeps_sender(
-                copied
-                    .state
-                    .channels
-                    .get(&m.channel)
-                    .is_some_and(|c| c.slowmode_seconds > 0),
-                ordinary,
-                &m.delete_tag,
-            );
+            && !crate::delivery::keeps_sender(ordinary, &m.delete_tag);
         let (sender_device, send_id) = if nameless {
             let id = crate::delivery::sealed_send_id(&m.send_id, &m.delete_tag);
             (&[][..], id)
@@ -4356,7 +4345,6 @@ pub(crate) async fn pass_statuses(
     crate::status::replace(&mut tx, source.id, &statuses).await?;
     tx.commit().await?;
     crate::status::heard_all(app, source.id).await;
-    app.events.statuses_stored(source.id);
     Ok(held)
 }
 
@@ -4818,7 +4806,7 @@ pub async fn note_given(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 
 /// Runs [`note_given`] shortly, once for all that asks for it until then. A
 /// server that stops before does it within its first hour.
-pub(crate) fn note_soon(pool: &sqlx::PgPool, events: &Arc<crate::bus::Events>) {
+pub(crate) fn note_soon(pool: &sqlx::PgPool, events: &Arc<crate::events::Events>) {
     use std::sync::atomic::Ordering::SeqCst;
     if events.noting.swap(true, SeqCst) {
         return;

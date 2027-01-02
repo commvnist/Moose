@@ -973,7 +973,7 @@ async fn federation_with(hub_livekit: bool) -> Federation {
     bob_client.submit(entry).await.unwrap();
 
     let port = free_port();
-    let hub_origin = webauthn_rs::prelude::Url::parse(&format!("http://{}", hub.addr)).unwrap();
+    let hub_origin = url::Url::parse(&format!("http://{}", hub.addr)).unwrap();
     let via = TestServer::start_configured(fresh_database().await, |c| {
         c.domain = Host::parse(VIA).unwrap();
         c.federated_calls = true;

@@ -727,15 +727,6 @@ test("a file waits for a server that starts again, and is sent again where its c
     .toEqual({ puts: 3, files: [true], notice: null });
 });
 
-test("the recovery key used to get back in isn't kept once the account has new keys", async ({ context }) => {
-  await device(context, false, { cameBack: { recovery: "the old key", identity: "" } });
-  const app = await tab(context);
-  const kept = () => app.worker.evaluate(() => (globalThis as any).inside.saved().cameBack ?? null);
-  expect(await kept()).not.toBeNull();
-  await app.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: btoa("new keys") }), vaultKey: null }));
-  expect(await kept()).toBeNull();
-});
-
 for (const [code, again] of [["NOT_AUTHENTICATED", true], ["BAD_SIGNATURE", false]] as const) test(`a request that went as another tab renewed the sign-in goes ${again ? "again with the new one" : "once where its proof was refused"}`, async ({ context }) => {
   await device(context, false, { token: "the old", vaultKey: null });
   const app = await tab(context);
@@ -2764,7 +2755,7 @@ test("the person's word that they didn't sign out holds from then on, on a locke
   await device(context, false, { token: "a token", identity: JSON.stringify({ document: "AQ" }) });
   const app = await tab(context);
   const { signIn, epoch } = await marksOf(app.page);
-  await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "lockSet", current: null, pin: { pin: "482913" }, passkey: null }));
+  await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "lockSet", current: null, pin: { pin: "482913" } }));
   // Left by a sign-out that the end of the app cut short.
   const at = await app.page.evaluate(
     async ([signIn, epoch]) => {
@@ -2919,7 +2910,7 @@ test("where the account itself went with a damage and only its sign-in is left, 
 test("a device that went back to before a damage says so while it is locked", async ({ context }) => {
   await device(context);
   const app = await tab(context);
-  await ask(app, { op: "lockSet", pin: null, passkey: { credentialId: "AQID", salt: Buffer.alloc(32, 1).toString("base64url"), prf: Buffer.alloc(32, 2).toString("base64url") } });
+  await ask(app, { op: "lockSet", pin: { pin: "482913" } });
   await app.page.close();
   for (const [more, back] of [[{}, undefined], [{ back: Date.now() - 86_400_000, kept: "/home/ada/Mended", made: Date.now() - 86_400_000 }, true]] as const) {
     await context.addInitScript((more) => Object.assign(globalThis, { ways: { mendStart: { mended: 1, whole: true, ...more } } }), more);
@@ -6950,7 +6941,7 @@ const walkOfLeaving = async (browser: Browser, seed: number): Promise<string | n
       async () => {
         const tab = tabs.find((t) => t.opened && t.asks === 0);
         if (!tab || disk.full || disk.store !== "well") return;
-        did.push(`  ${await tab.worker.evaluate(() => (globalThis as any).inside.serve({ op: "lockSet", current: null, pin: { pin: "482913" }, passkey: null }).then(() => "set", (e: any) => e.message))}`);
+        did.push(`  ${await tab.worker.evaluate(() => (globalThis as any).inside.serve({ op: "lockSet", current: null, pin: { pin: "482913" } }).then(() => "set", (e: any) => e.message))}`);
       },
     ],
   ];
@@ -7074,8 +7065,11 @@ test("no server is asked to make an account where this device has no room for it
     const g = globalThis as any;
     g.asked = [];
     g.fetch = async (url: string) => {
-      g.asked.push(String(url).split("/").at(-1));
-      return Response.json({ ceremony: "c", options: {}, token: "t" });
+      const step = String(url).split("/").at(-1);
+      g.asked.push(step);
+      // Until the test lets it go on.
+      if (step === "start") await g.held;
+      return Response.json({ ceremony: "c", response: "r", token: "t" });
     };
     await g.inside.serve({ op: "init" });
     g.asked = [];
@@ -7087,17 +7081,22 @@ test("no server is asked to make an account where this device has no room for it
       const said = await g.inside.serve(request).then(() => "done", (e: Error) => e.message);
       return [said, g.asked.filter((each: string) => /^(start|finish)$/.test(each))];
     }, request);
-  const start = { op: "passkeyStart", displayName: "Ada", admission: { open: true } };
-  const finish = { op: "passkeyFinish", credentialId: "AQ", prfOutput: "AQ", credential: {} };
+  const make = { op: "passwordRegister", displayName: "Ada", admission: { open: true }, password: "correct horse battery staple" };
   await free(30e6);
-  expect(await asks(start)).toEqual(["The disk is full.", []]);
+  expect(await asks(make)).toEqual(["The disk is full.", []]);
   await free(3e9);
-  expect(await asks(start)).toEqual(["done", ["start"]]);
+  await app.worker.evaluate(() => {
+    const g = globalThis as any;
+    g.held = new Promise<void>((goOn) => (g.goOn = goOn));
+  });
+  const making = asks(make);
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).asked.includes("start"))).toBe(true);
   // As it has been full before, clearly more is to be free again; what is free is asked for only now and then while there is plenty.
   await app.page.waitForTimeout(2_100);
   await free(30e6);
   await app.page.waitForTimeout(8_100);
-  expect(await asks(finish)).toEqual(["The disk is full.", ["start"]]);
+  await app.worker.evaluate(() => (globalThis as any).goOn());
+  expect(await making).toEqual(["The disk is full.", ["start"]]);
   await free(3e9);
   // Something was made for it by then, so nothing says that nothing was.
   const refused = await app.worker.evaluate(async () => {
@@ -7110,10 +7109,9 @@ test("no server is asked to make an account where this device has no room for it
   });
   expect(refused).toMatch(/^This device is full\. .* on it, then try again\.$/);
   await app.page.evaluate(() => ((globalThis as any).ways.mendNew = { error: "later" }));
-  expect(await asks(finish)).toEqual([expect.stringMatching(/couldn't put away what was stored here before/), ["start"]]);
-  // The passkey made for it is still good.
+  expect(await asks(make)).toEqual([expect.stringMatching(/couldn't put away what was stored here before/), ["start", "start"]]);
   await app.page.evaluate(() => ((globalThis as any).ways.mendNew = { mended: 0 }));
-  expect(await asks(finish)).toEqual(["done", ["start", "finish"]]);
+  expect(await asks(make)).toEqual(["done", ["start", "start", "start", "finish"]]);
 });
 
 test("no server is asked to make an account where the browser doesn't take what one needs", async ({ context }) => {
@@ -7122,7 +7120,7 @@ test("no server is asked to make an account where the browser doesn't take what 
     const g = globalThis as any;
     await g.inside.serve({ op: "init" });
     g.asked = [];
-    g.fetch = async (url: string) => (g.asked.push(String(url).split("/").at(-1)), Response.json({ ceremony: "c", options: {} }));
+    g.fetch = async (url: string) => (g.asked.push(String(url).split("/").at(-1)), Response.json({ code: "NO", message: "Not today." }, { status: 400 }));
     const { put } = IDBObjectStore.prototype;
     IDBObjectStore.prototype.put = function (...args) {
       if (g.full && args[0]?.length > 500_000) throw new DOMException("No room.", "QuotaExceededError");
@@ -7133,14 +7131,14 @@ test("no server is asked to make an account where the browser doesn't take what 
     app.worker.evaluate(async (full) => {
       const g = globalThis as any;
       g.full = full;
-      const said = await g.inside.serve({ op: "passkeyStart", displayName: "Ada", admission: { open: true } }).then(() => "done", (e: Error) => e.message);
+      const said = await g.inside.serve({ op: "passwordRegister", displayName: "Ada", admission: { open: true }, password: "correct horse battery staple" }).then(() => "done", (e: Error) => e.message);
       return [said, g.asked.filter((each: string) => each === "start")];
     }, full);
   expect(await asks(true)).toEqual(["This device is full. Free up some space on it, then try again. Nothing was changed.", []]);
   // Nor where this tab's storage was closed for good.
   await app.worker.evaluate(() => (globalThis as any).inside.store().close());
   expect(await asks(true)).toEqual([expect.stringContaining("This device is full."), []]);
-  expect(await asks(false)).toEqual(["done", ["start"]]);
+  expect(await asks(false)).toEqual(["Not today.", ["start"]]);
   // Nothing of the try is left.
   expect(
     await app.page.evaluate(
@@ -7162,13 +7160,13 @@ test("a first page whose storage was closed for good makes no account over one m
     const g = globalThis as any;
     await g.inside.serve({ op: "init" });
     g.asked = [];
-    g.fetch = async (url: string) => (g.asked.push(String(url).split("/").at(-1)), Response.json({ ceremony: "c", options: {} }));
+    g.fetch = async (url: string) => (g.asked.push(String(url).split("/").at(-1)), Response.json({ ceremony: "c", response: "r" }));
     g.inside.store().close();
   });
   await device(context);
   const said = await app.worker.evaluate(async () => {
     const g = globalThis as any;
-    const said = await g.inside.serve({ op: "passkeyStart", displayName: "Ada", admission: { open: true } }).then(() => "done", (e: Error) => e.message);
+    const said = await g.inside.serve({ op: "passwordRegister", displayName: "Ada", admission: { open: true }, password: "correct horse battery staple" }).then(() => "done", (e: Error) => e.message);
     return [said, g.asked.includes("start")];
   });
   expect(said).toEqual([expect.not.stringMatching(/^done$/), false]);
@@ -7533,7 +7531,7 @@ test("a vault that never comes holds up neither a move nor what the recovery key
       left,
       checked: await does({ op: "checkRecovery", recovery: "key one" }),
       password: await does({ op: "changePassword", current: "", next: password, recovery: "key one" }),
-      keys: await does({ op: "changeKeysStart", recovery: "key one", passkey: false, password }),
+      keys: await does({ op: "changeKeys", recovery: "key one", password }),
       recovery: await does({ op: "changeRecovery", recovery: "key one" }),
       now: saved().recovery,
       marked: saved().accountUnsure,

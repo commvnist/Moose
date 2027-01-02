@@ -161,7 +161,7 @@ impl Outbox {
             if let Outgoing::Text(text) = item
                 && send_ids.contains(&text.send_id)
             {
-                text.saw_signed = Some(true);
+                text.agreed = true;
                 agreed.push(text.saved());
             }
         }

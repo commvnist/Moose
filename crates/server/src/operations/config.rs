@@ -8,17 +8,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
 use sha2::{Digest, Sha256};
-use webauthn_rs::prelude::Url;
+use url::Url;
 
 /// The most files a release may be allowed.
 pub(crate) const MOST_RELEASE_FILES: u32 = 1000;
 /// The longest endpoint taken for a push or a notice.
 const MAX_ENDPOINT: usize = 2048;
 const INVITE_SCHEME: &str = "moose-network:";
-
-/// How long a friend's or device's answer waits at least (`helpers::evened`).
-/// A test that asks thousands of times shortens it in the configuration.
-pub(crate) const HELPER_STEP: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The addresses of a name.
 pub type LookUp = fn(&str) -> std::io::Result<Vec<std::net::IpAddr>>;
@@ -82,7 +78,7 @@ impl fmt::Display for Invite {
 }
 
 /// `said` as an address this server may send to: over HTTPS to a host given by
-/// name, for a client that resolves names by [`crate::servers::PublicOnly`].
+/// name, for a client that resolves names by [`crate::public_only::PublicOnly`].
 pub(crate) fn https_by_name(said: &str) -> Option<reqwest::Url> {
     address(said, false)
 }
@@ -123,10 +119,6 @@ pub struct Config {
     /// How long a connection may send nothing before it is closed. Not read
     /// from the environment: clients are built around 120 seconds.
     pub idle_timeout: std::time::Duration,
-    /// How long an answer to a device or friend that isn't signed in takes at
-    /// least (`helpers::evened`). Not read from the environment: a test that
-    /// asks thousands of times shortens it.
-    pub helper_step: std::time::Duration,
     /// How long a device may take to answer a ping before what it was sent
     /// counts as missed, and to come back after its connection ended
     /// (missed.rs). Not read from the environment.
@@ -146,16 +138,13 @@ pub struct Config {
     /// (`MOOSE_GROUP_MODE=shared`, the default), or one each
     /// (`per-channel`, the way back if sharing must be turned off).
     pub group_mode: moose_log::encryption::GroupMode,
-    /// Where the web app runs; passkeys are bound to its host. Defaults to
+    /// Where the web app runs. Defaults to
     /// `https://{domain}`.
     pub web_origin: Url,
     /// The built web app, served at every path the API doesn't use.
     /// Defaults to `/usr/share/moose/web`, where the image puts it; a
     /// missing folder serves no app.
     pub web_dir: std::path::PathBuf,
-    /// Valkey, through which several processes serve one community
-    /// (`redis://host:6379`). Unset, one process serves it alone.
-    pub valkey_url: Option<String>,
     /// The call service. Unset, calls are unavailable and text works.
     pub livekit: Option<LiveKitConfig>,
     /// The secret first part of this server's addresses' path
@@ -388,7 +377,6 @@ impl Config {
         let web_dir = lookup("MOOSE_WEB_DIR")
             .unwrap_or_else(|| "/usr/share/moose/web".into())
             .into();
-        let valkey_url = lookup("MOOSE_VALKEY_URL").filter(|url| !url.is_empty());
         let livekit = livekit(&lookup)?;
         let (door, door_before, private) = private_mode(&lookup)?;
         let federated_calls = switch(&lookup, "MOOSE_FEDERATED_CALLS", true)?;
@@ -486,7 +474,6 @@ impl Config {
             peer_origins,
             push_any_endpoint: false,
             push_look_up: None,
-            valkey_url,
             web_origin,
             web_dir,
             domain,
@@ -494,7 +481,6 @@ impl Config {
             listen,
             behind_proxy,
             idle_timeout: std::time::Duration::from_secs(120),
-            helper_step: HELPER_STEP,
             answer_within: std::time::Duration::from_secs(15),
             large_reply_timeout: std::time::Duration::from_secs(30),
             slowest_link_bytes_per_second: 131_072,

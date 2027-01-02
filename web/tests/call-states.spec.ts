@@ -67,7 +67,7 @@ const worker = (screen: Screen, names: object) => `
       held = null;
     } else postMessage(data);
   };
-  const answers = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, callNames: ${JSON.stringify(names)}, invites: [], recentOf: { hour: 0, day: 0, week: 0 } };
+  const answers = { init: { account: true }, lockState: { pin: null, idle: 0, remote: false }, callNames: ${JSON.stringify(names)}, invites: [], recentOf: { hour: 0, day: 0, week: 0 } };
   onmessage = ({ data: { id, request } }) => {
     test.postMessage(request);
     if (held?.op === request.op) return held.ids.push(id);

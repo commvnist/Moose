@@ -17,7 +17,7 @@ use moose_client::{
     Awaits, Engine, Event, Intent, Keep, Keys, Lasting, MoveStage, Notice, Place, ReadPass,
     Restored, Sending, Signing, Trust, Unsent, UnsentEdit, Unsure, library, rich,
 };
-use moose_core::account::{Suite, VaultKey};
+use moose_core::account::{AccountCode, Suite, VaultKey};
 use moose_core::address::{self, Address, Host};
 use moose_core::attachment;
 use moose_core::community::{Channel, Community, Id, Joined, Subject};
@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -51,7 +52,6 @@ mod audit;
 #[cfg(test)]
 mod called_tests;
 mod held;
-mod helpers;
 mod inbox;
 mod manage;
 mod servers;
@@ -850,10 +850,8 @@ pub fn notice_answer(device_seed: &str, host: &str, ids: &str) -> Result<String,
 /// `subject` becomes the account's password. `delete`: the account of the
 /// identity key `subject` is deleted. `sign-in`: `subject` is the server's
 /// challenge, and `token` the account's name as it is written. `move`: the
-/// account may move to the server `subject`, a host. `add-passkey` and
-/// `remove-passkey`: of the credential id `subject`. `helpers` and
-/// `drop-helpers`: `subject` is their digest. `account`: the vault keeps
-/// `subject` as the key's word on whose it is. All else but the order,
+/// account may move to the server `subject`, a host. `account`: the vault
+/// keeps `subject` as the key's word on whose it is. All else but the order,
 /// the key and the host is unpadded base64url.
 #[wasm_bindgen]
 pub fn recovery_order(
@@ -879,16 +877,6 @@ pub fn recovery_order(
         "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
         "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
         "account" => signed(RecoveryOrder::Account(&subject), &unb64(token)?),
-        "add-passkey" => signed(RecoveryOrder::AddPasskey(&subject), &unb64(token)?),
-        "remove-passkey" => signed(RecoveryOrder::RemovePasskey(&subject), &unb64(token)?),
-        "helpers" => signed(
-            RecoveryOrder::Helpers(&key32(&b64(&subject))?),
-            &unb64(token)?,
-        ),
-        "drop-helpers" => signed(
-            RecoveryOrder::DropHelpers(&key32(&b64(&subject))?),
-            &unb64(token)?,
-        ),
         "sign-in" => {
             let challenge = subject.as_slice().try_into().map_err(err)?;
             signed(RecoveryOrder::SignIn(&challenge), token.as_bytes())
@@ -900,8 +888,7 @@ pub fn recovery_order(
 /// The order `order` signed by the device of `device_seed` for its account's
 /// home at `host`, in answer to that one's `challenge`
 /// (`moose_core::account::DeviceOrder`). `subject`: the new device's key for
-/// `link`, the credential id for `add-passkey` and `remove-passkey`, the
-/// OPAQUE upload for `password`, whose `wrapped` is the vault key under it;
+/// `link`, the OPAQUE upload for `password`, whose `wrapped` is the vault key under it;
 /// else empty. All but the order and the host is unpadded base64url.
 #[wasm_bindgen]
 pub fn device_order(
@@ -931,8 +918,6 @@ pub fn device_order(
             upload: &subject,
             wrapped: &wrapped,
         },
-        "add-passkey" => DeviceOrder::AddPasskey(&subject),
-        "remove-passkey" => DeviceOrder::RemovePasskey(&subject),
         _ => return Err(JsError::new("no such order")),
     };
     Ok(b64(&order.sign(&device, &host, &challenge)))
@@ -1284,36 +1269,6 @@ pub fn vault_key() -> String {
     b64(VaultKey::generate().as_bytes())
 }
 
-/// The vault key wrapped under a passkey's PRF output.
-#[wasm_bindgen]
-pub fn wrap_for_passkey(
-    vault_key: &str,
-    prf_output: &str,
-    credential_id: &str,
-) -> Result<String, JsError> {
-    let key = VaultKey::from_bytes(key32(vault_key)?);
-    Ok(b64(&key.wrap_for_passkey(
-        &unb64(prf_output)?,
-        &unb64(credential_id)?,
-    )))
-}
-
-/// The vault key from its passkey wrap; fails for another passkey.
-#[wasm_bindgen]
-pub fn unwrap_for_passkey(
-    wrapped: &str,
-    prf_output: &str,
-    credential_id: &str,
-) -> Result<String, JsError> {
-    let key = VaultKey::unwrap_with_passkey(
-        &unb64(prf_output)?,
-        &unb64(credential_id)?,
-        &unb64(wrapped)?,
-    )
-    .map_err(err)?;
-    Ok(b64(key.as_bytes()))
-}
-
 /// The vault key from its password wrap, with a sign-in's export key.
 #[wasm_bindgen]
 pub fn unwrap_for_password(wrapped: &str, export_key: &str) -> Result<String, JsError> {
@@ -1464,23 +1419,48 @@ pub fn merge_entries(a: &str, b: &str, key: &str) -> Result<String, JsError> {
 
 // -- Passwords (OPAQUE) ---------------------------------------------------------
 
-/// A password sign-in (OPAQUE): send [`PasswordLogin::request`] to
-/// `/v1/account/password/login/start`, then finish with the response.
+/// The account code as typed. Said where it can't be one.
+fn code_typed(text: &str) -> Result<AccountCode, JsError> {
+    AccountCode::parse(text).ok_or_else(|| JsError::new("not an account code"))
+}
+
+/// Whether `text` can be an account code: one mistyped is found here, before
+/// a server counts a wrong try.
+#[wasm_bindgen]
+pub fn is_account_code(text: &str) -> bool {
+    AccountCode::parse(text).is_some()
+}
+
+/// The account code that goes with the password whose wrap (`wrap/password`)
+/// this is.
+#[wasm_bindgen]
+pub fn account_code(wrapped: &str, vault_key: &str) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    let code = key.account_code(&unb64(wrapped)?).map_err(err)?;
+    Ok(code.to_display().to_string())
+}
+
+/// A password sign-in (OPAQUE), with the account code: send
+/// [`PasswordLogin::request`] to `/v1/account/password/login/start`, then
+/// finish with the response.
 #[wasm_bindgen]
 pub struct PasswordLogin {
     state: Option<ClientLogin<Suite>>,
+    /// The password with the code.
+    secret: Zeroizing<Vec<u8>>,
     request: String,
 }
 
 #[wasm_bindgen]
 impl PasswordLogin {
     #[wasm_bindgen(constructor)]
-    pub fn new(password: &str) -> Result<PasswordLogin, JsError> {
-        let started =
-            ClientLogin::<Suite>::start(&mut rand_core::OsRng, password.as_bytes()).map_err(err)?;
+    pub fn new(password: &str, code: &str) -> Result<PasswordLogin, JsError> {
+        let secret = code_typed(code)?.with_password(password);
+        let started = ClientLogin::<Suite>::start(&mut rand_core::OsRng, &secret).map_err(err)?;
         Ok(Self {
             request: b64(&started.message.serialize()),
             state: Some(started.state),
+            secret,
         })
     }
 
@@ -1490,8 +1470,8 @@ impl PasswordLogin {
     }
 
     /// Finishes with the server's response; returns JSON `{finalization,
-    /// exportKey}`, or fails for a wrong password. Usable once.
-    pub fn finish(&mut self, password: &str, response: &str) -> Result<String, JsError> {
+    /// exportKey}`, or fails for a wrong password or code. Usable once.
+    pub fn finish(&mut self, response: &str) -> Result<String, JsError> {
         let state = self
             .state
             .take()
@@ -1500,7 +1480,7 @@ impl PasswordLogin {
         let finished = state
             .finish(
                 &mut rand_core::OsRng,
-                password.as_bytes(),
+                &self.secret,
                 response,
                 ClientLoginFinishParameters::default(),
             )
@@ -1513,10 +1493,13 @@ impl PasswordLogin {
     }
 }
 
-/// One OPAQUE registration in progress.
+/// One OPAQUE registration in progress, with a new account code.
 #[wasm_bindgen]
 pub struct PasswordRegistration {
     state: Option<ClientRegistration<Suite>>,
+    code: AccountCode,
+    /// The password with the code.
+    secret: Zeroizing<Vec<u8>>,
     request: String,
 }
 
@@ -1524,12 +1507,15 @@ pub struct PasswordRegistration {
 impl PasswordRegistration {
     #[wasm_bindgen(constructor)]
     pub fn new(password: &str) -> Result<PasswordRegistration, JsError> {
+        let code = AccountCode::generate();
+        let secret = code.with_password(password);
         let started =
-            ClientRegistration::<Suite>::start(&mut rand_core::OsRng, password.as_bytes())
-                .map_err(err)?;
+            ClientRegistration::<Suite>::start(&mut rand_core::OsRng, &secret).map_err(err)?;
         Ok(Self {
             request: b64(&started.message.serialize()),
             state: Some(started.state),
+            code,
+            secret,
         })
     }
 
@@ -1539,19 +1525,21 @@ impl PasswordRegistration {
         self.request.clone()
     }
 
-    /// Finishes with the server's response; returns JSON `{upload,
-    /// exportKey}`. Usable once.
-    pub fn finish(&mut self, password: &str, response: &str) -> Result<String, JsError> {
+    /// Finishes with the server's response; returns JSON `{upload, exportKey,
+    /// wrapped}`, the last of them `vault_key` under the password with the
+    /// code beside it, for the vault's `wrap/password`. Usable once.
+    pub fn finish(&mut self, response: &str, vault_key: &str) -> Result<String, JsError> {
         let state = self
             .state
             .take()
             .ok_or_else(|| JsError::new("already finished"))?;
+        let key = VaultKey::from_bytes(key32(vault_key)?);
         let response =
             RegistrationResponse::<Suite>::deserialize(&unb64(response)?).map_err(err)?;
         let finished = state
             .finish(
                 &mut rand_core::OsRng,
-                password.as_bytes(),
+                &self.secret,
                 response,
                 ClientRegistrationFinishParameters::default(),
             )
@@ -1559,6 +1547,7 @@ impl PasswordRegistration {
         Ok(json!({
             "upload": b64(&finished.message.serialize()),
             "exportKey": b64(&finished.export_key),
+            "wrapped": b64(&key.wrap_for_account(&finished.export_key, &self.code)),
         })
         .to_string())
     }
@@ -1590,20 +1579,6 @@ impl Session {
     fn changing(&mut self) -> &mut Engine {
         self.changed = true;
         &mut self.engine
-    }
-
-    /// [`event_json`], saying whose device the log holds an unopened
-    /// message's to be, where it knows one.
-    fn with_member(&self, event: &Event) -> Value {
-        let mut json = event_json(event);
-        if let Event::Unopened { device, .. } = event {
-            let member = device.as_ref().and_then(|device| {
-                let mut members = self.engine.community()?.members.iter();
-                members.find(|(_, m)| m.identity.document().device(device).is_ok())
-            });
-            json["member"] = json!(member.map(|(id, _)| hex(id)));
-        }
-        json
     }
 }
 
@@ -2398,7 +2373,6 @@ impl Session {
             again: send_id.is_some() && m["again"].as_bool().unwrap_or_default(),
             lasting,
             set: m["set"].as_str().map(unb64).transpose()?,
-            saw_signed: m["sawSigned"].as_bool(),
             ..Sending::new(content)
         };
         let reference = self.engine.send(channel, sending, now_ms);
@@ -2783,14 +2757,6 @@ impl Session {
     /// (`mayNameAnew` in the view): only where the person said so.
     pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
         let action: Value = serde_json::from_str(action).map_err(err)?;
-        // `{kind: "signedSending", channel, hours: 0 | 1 | 8 | 24}`: texts
-        // there go signed in for so long, or no more.
-        if action["kind"] == "signedSending" {
-            let (channel, hours) = manage::signed_sending(&action)?;
-            self.changing()
-                .signed_sending(channel, hours, now_ms as u64);
-            return Ok(());
-        }
         let change = match (action["kind"].as_str(), self.engine.community()) {
             // `{kind: "approve", member}`: lets a member held back by the
             // approval level take part.
@@ -3086,7 +3052,7 @@ impl Session {
                 JsValue::from(item)
             })
             .collect();
-        let events = events.iter().map(|event| self.with_member(event));
+        let events = events.iter().map(event_json);
         let events = Value::Array(events.collect()).to_string();
         let out = js_sys::Object::new();
         js_sys::Reflect::set(&out, &"frames".into(), &frames)
@@ -3232,8 +3198,7 @@ impl Session {
                         "forum": ch.forum,
                         "library": ch.library,
                         "tags": ch.tags.iter().map(|t| json!({"id": t.id, "name": t.name})).collect::<Vec<_>>(),
-                        "signedUntil": ch.signed_until,
-                        // Something written before waits to be asked about.
+                        // The server asks who wrote what waits here.
                         "signedAsks": !self.engine.held_for_signed(*id).is_empty(),
                         "category": ch.category,
                         "position": ch.position,
@@ -4327,7 +4292,6 @@ fn event_json(event: &Event) -> Value {
             channel,
             message,
             server_time,
-            ..
         } => json!({
             "type": "unopened",
             "channel": channel,
@@ -4441,9 +4405,6 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Notice(Notice::TrackingSenders) => {
             json!({"type": "notice", "notice": "trackingSenders"})
-        }
-        Event::Notice(Notice::AsksWhoSends) => {
-            json!({"type": "notice", "notice": "asksWhoSends"})
         }
         Event::Notice(Notice::InvalidState { channel, id }) => {
             json!({"type": "notice", "notice": "invalidState", "channel": channel, "id": id})
@@ -4818,7 +4779,6 @@ mod tests {
                 forum: false,
                 library: false,
                 tags: Vec::new(),
-                signed_until: 0,
                 synced,
                 overwrites: rules[id as usize % 4].clone(),
                 slowmode_seconds: 0,

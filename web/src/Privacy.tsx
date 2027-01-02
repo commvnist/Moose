@@ -4,8 +4,6 @@
 
 import { useEffect, useState } from "react";
 import { BlockedPeople } from "./Blocking";
-import { HelpersSetting } from "./HelpFromFriends";
-import { ChooseHelpers } from "./chooseHelpers";
 import { ShieldCheckIcon } from "./icons/index";
 import { atRisk, forgetsUnvisited } from "./keep";
 import { YourFriendLink } from "./KeyDoubts";
@@ -17,7 +15,6 @@ import { AppUpdates } from "./phoneSettings";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { checksOf, headline, type Check, type Fix } from "./protection";
 import type { HomeScreen, Screen, SignedIn, SystemState } from "./shared/protocol";
-import { Passkeys } from "./Passkeys";
 import { CheckRecoveryKey, isUnsaved, RecoverySetting, ReplaceRecoveryKey } from "./recovery";
 import { client } from "./session";
 import { ChangeKeys } from "./changeKeys";
@@ -25,6 +22,7 @@ import { Devices, LinkDevice } from "./devices";
 import { DeviceLock, KeptByBrowser } from "./deviceLock";
 import { LOCK_CHANGED, useRun, type Part } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
+import { AccountCodeSetting } from "./AccountCode";
 import { ChangePassword } from "./SignIn";
 import { StricterDialog, StrictToggle, useLockState } from "./Stricter";
 import { NewRecoveryKey } from "./profiles";
@@ -34,7 +32,7 @@ import { Notice, orSay } from "./ui/Notice";
 
 export type { Part };
 
-type Open = "save" | "check" | "recovery" | "keys" | "password" | "passkeys" | "link" | "stricter" | "helpers" | null;
+type Open = "save" | "check" | "recovery" | "keys" | "password" | "link" | "stricter" | null;
 
 const LOOK_AGAIN_MS = 10_000;
 
@@ -136,33 +134,22 @@ function Standing({ screen, onFix }: { screen: Screen; onFix: (fix: Fix) => void
   );
 }
 
-function GettingBackIn({ home, screen, onOpen, onDistrust }: { home: HomeScreen; screen: Screen; onOpen: (open: Open) => void; onDistrust: () => void }) {
+function GettingBackIn({ screen, covered, onOpen }: { screen: Screen; covered: boolean; onOpen: (open: Open) => void }) {
   return (
     <>
-      <Setting
-        name="Password"
-        about={
-          home.noPassword
-            ? "You have none: you sign in with a passkey, which the desktop app and older Android phones can't use."
-            : "What you sign in with on a new device."
-        }
-      >
-        <button type="button" aria-label={home.noPassword ? "Set a password…" : "Change password…"} onClick={() => onOpen("password")}>
-          {home.noPassword ? "Set…" : "Change…"}
+      <Setting name="Password" about="What you sign in with on a new device.">
+        <button type="button" aria-label="Change password…" onClick={() => onOpen("password")}>
+          Change…
         </button>
       </Setting>
-      <Setting name="Passkeys" about="Sign in with your phone, computer or security key.">
-        <button type="button" aria-label="Manage your passkeys…" onClick={() => onOpen("passkeys")}>
-          Manage…
-        </button>
-      </Setting>
+      {/* Hidden again after a dialog over it, which may change it. */}
+      <AccountCodeSetting key={String(covered)} />
       <RecoverySetting
         client={client}
         screen={screen}
         onSave={() => onOpen("save")}
         onCheck={() => onOpen("check")}
       />
-      <HelpersSetting screen={screen} home={home} onDistrust={onDistrust} />
     </>
   );
 }
@@ -220,20 +207,8 @@ const heading = (part: Part, name: string) => (
 /// `at`: the part to begin at.
 export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | null }) {
   const [open, setOpen] = useState<Open>(null);
-  /// Someone who could get them back in is distrusted: new keys come after
-  /// the new recovery key.
-  const [thenKeys, setThenKeys] = useState(false);
   const { home } = screen;
-  const close = () => {
-    setThenKeys(false);
-    setOpen(null);
-  };
-  /// A new recovery key ended what the friends had, while it is at hand.
-  const afterKey = () => (thenKeys ? setOpen("keys") : home?.helpers?.ended ? setOpen("helpers") : close());
-  const distrust = () => {
-    setThenKeys(true);
-    setOpen("recovery");
-  };
+  const close = () => setOpen(null);
   const show = (part: Part) => document.getElementById(`privacy-${part}`)?.scrollIntoView({ block: "start" });
   useEffect(() => {
     if (at) show(at);
@@ -248,7 +223,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
     <>
       <Standing screen={screen} onFix={fix} />
       {heading("keys", "Getting back in")}
-      {home ? <GettingBackIn home={home} screen={screen} onOpen={setOpen} onDistrust={distrust} /> : waits}
+      {home ? <GettingBackIn screen={screen} covered={open !== null} onOpen={setOpen} /> : waits}
       <section className="stack" id="privacy-device">
         <DeviceLock />
         <KeptByBrowser />
@@ -276,13 +251,11 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
       {home && <ReplaceRecoveryKey unsaved={isUnsaved(screen)} onReplace={() => setOpen("recovery")} />}
       {open === "stricter" && <StricterDialog screen={screen} onClose={close} />}
       {open === "recovery" && <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setOpen("save")} onClose={close} />}
-      {open === "save" && <SaveRecoveryKey screen={screen} onClose={afterKey} />}
-      {open === "helpers" && home && <ChooseHelpers screen={screen} home={home} onClose={close} />}
+      {open === "save" && <SaveRecoveryKey screen={screen} onClose={close} />}
       {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
       {open === "link" && <LinkDevice onClose={close} />}
       {open === "password" && home && <ChangePassword home={home} onClose={close} />}
-      {open === "passkeys" && home && <Passkeys home={home} onClose={close} />}
     </>
   );
 }

@@ -268,7 +268,7 @@ const screen: Screen = {
   recoveryUntil: 0,
     recoveryState: "held",
     wrote: true,
-    recoveryCopied: null,
+    recoveryCopied: false,
   vaultLocked: "unknown",
   renamed: null,
   stuckIn: [],
@@ -466,7 +466,7 @@ async function serve(r: Request): Promise<unknown> {
       setTimeout(push);
       return { account: true };
     case "lockState":
-      return { pin: false, passkey: null, idle: null, remote: false, remoteOffered: false };
+      return { pin: false, idle: null, remote: false, remoteOffered: false };
     case "earlier":
       return read(r).up(r.around).then(() => null);
     case "later":

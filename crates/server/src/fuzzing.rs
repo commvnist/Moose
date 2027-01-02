@@ -12,8 +12,8 @@ use moose_proto::v1 as pb;
 
 use crate::peer::{self, PeerHeader};
 use crate::{
-    account, bus, calls, device_lock, doors, failover, gateway, helpers, identity, inbox, link,
-    media, moves, network, push, relay, sealed, servers, status, tickets,
+    account, calls, device_lock, doors, failover, gateway, identity, inbox, link, media, moves,
+    network, push, relay, sealed, servers, status, tickets,
 };
 
 fn with(name: HeaderName, value: &[u8]) -> Option<HeaderMap> {
@@ -192,13 +192,6 @@ pub fn copied_statuses(state: &Community, page: pb::PeerStatuses) -> Vec<StoredS
         .collect()
 }
 
-/// What another process says of a status it stored, and that written again.
-pub fn status_notice(body: &[u8]) -> Option<(Option<bool>, Vec<u8>)> {
-    let (space, of) = bus::read_status_notice(body)?;
-    let again = bus::status_notice(space, of.as_ref().map(|(who, here)| (who, *here)));
-    Some((of.map(|(_, here)| here), again))
-}
-
 /// Until when a body quiets an account's pushes, as stored.
 pub fn quiet_ends(body: &[u8]) -> Option<i64> {
     serde_json::from_slice::<account::Quiet>(body).ok()?.ends()
@@ -225,13 +218,6 @@ pub fn inbox_post(body: &[u8], now: u64) -> Option<PublicKey> {
 pub fn link_message(body: &[u8]) -> Option<usize> {
     let message = serde_json::from_slice(body).ok()?;
     link::read_message(&message).ok().map(|m| m.len())
-}
-
-/// How many friends a set of those who can give an account back holds, and
-/// how many of them must agree.
-pub fn helper_set(body: &[u8]) -> Option<(usize, usize)> {
-    let (set, needed) = helpers::set_of(&serde_json::from_slice(body).ok()?).ok()?;
-    Some((set.slots.len(), needed))
 }
 
 /// How many items a vault sent whole holds.
@@ -270,8 +256,7 @@ fn again<T: serde::Serialize + serde::de::DeserializeOwned>(body: &[u8]) -> Opti
 }
 
 bodies! {
-    account: PasskeyRegisterStart, PasskeyRegisterFinish, PasskeyLoginFinish,
-        PasswordRegisterStart, PasswordRegisterFinish, PasswordLoginStart, PasswordLoginFinish,
+    account: PasswordRegisterStart, PasswordRegisterFinish, PasswordLoginStart, PasswordLoginFinish,
         PasswordChangeStart, PasswordChangeFinish, RecoveryLoginStart, RecoveryLoginFinish,
         AccountDeletion, NoticesSeen, InviteCode, SessionDevice, SessionProof, DeviceRemoval,
         Move, VaultPut, SessionRequest, IdentityPut, RotateStart, RotateFinish;
@@ -279,5 +264,4 @@ bodies! {
     device_lock: LockPut, LockOpen;
     push: Wakes, WakesAnswer;
     account: Quiet;
-    helpers: SetPut, Drop, Ask, Look, Answer;
 }

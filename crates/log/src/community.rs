@@ -58,9 +58,6 @@ const MAX_MEMBERS: usize = 10_000;
 pub const MAX_TAGS: usize = 20;
 /// The longest slow mode: one text per member every 6 hours.
 pub const MAX_SLOWMODE_SECONDS: u32 = 6 * 3600;
-/// How long past an entry's own time it may have a channel's texts go
-/// signed in.
-pub const MAX_SIGNED_SECONDS: u64 = 24 * 3600;
 /// How long a message that disappears may stay, in seconds: a day to a year.
 /// Of any other length it is taken to stay for good.
 pub const MESSAGE_TIMER: std::ops::RangeInclusive<u32> = 86_400..=31_536_000;
@@ -210,8 +207,6 @@ pub struct Channel {
     pub library: bool,
     /// The tags a forum's posts may carry, at most [`MAX_TAGS`].
     pub tags: Vec<Tag>,
-    /// Until when texts here go signed in, Unix seconds; 0: off.
-    pub signed_until: u64,
     /// When true, the channel uses its category's overwrites.
     pub synced: bool,
     pub overwrites: BTreeMap<Subject, Overwrite>,
@@ -1378,10 +1373,9 @@ impl Community {
         let entry =
             CommunityEntry::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
         if let Some(PbChange::EditChannel(c)) = &entry.change
-            && c.signed_until
-                .is_some_and(|until| until > entry.created_at.saturating_add(MAX_SIGNED_SECONDS))
+            && c.signed_until.is_some()
         {
-            return Err(EntryError::Limit("signed sending"));
+            return Err(EntryError::Invalid("no channel asks who sends"));
         }
         if let Some(PbChange::DeleteMessage(c)) = &entry.change
             && message_number(&c.message_id).is_none()
@@ -1893,13 +1887,6 @@ impl Community {
         (last_sent + u64::from(c.slowmode_seconds)).saturating_sub(now)
     }
 
-    /// Whether texts in `channel` go signed in at `now`, as a moderator
-    /// asked.
-    pub fn signed_now(&self, channel: Id, now: u64) -> bool {
-        let channel = self.channels.get(&channel);
-        channel.is_some_and(|c| c.signed_until > now)
-    }
-
     /// Whether slow mode never holds `member` back in `channel`.
     pub fn slowmode_exempt(&self, member: &PublicKey, channel: Id, now: u64) -> bool {
         self.channel_permissions(member, channel, now)
@@ -2192,7 +2179,6 @@ impl Community {
                         forum: c.forum && kind == ChannelKind::Text,
                         library: c.library && !c.forum && kind == ChannelKind::Text,
                         tags: Vec::new(),
-                        signed_until: 0,
                         kind,
                         name: c.name,
                         topic: c.topic,
@@ -2212,8 +2198,9 @@ impl Community {
                 Ok(Effect::ChannelsChanged(vec![cx.sequence]))
             }
             PbChange::EditChannel(c) => {
-                // Who moderates a channel may ask for signed sending there,
-                // and change nothing else with it.
+                // An entry of an earlier version may set `signed_until`,
+                // which changes nothing. Who moderates the channel could
+                // write one that sets nothing else.
                 let signed_alone = pb::EditChannel {
                     channel: c.channel,
                     signed_until: c.signed_until,
@@ -2249,7 +2236,7 @@ impl Community {
                 }
                 if c.signed_until.is_some() && (conversation || channel.kind != ChannelKind::Text) {
                     return Err(EntryError::Invalid(
-                        "only a community's text channel has signed sending",
+                        "only a community's text channel had `signed_until`",
                     ));
                 }
                 let access_before = (channel.category, channel.synced);
@@ -2285,9 +2272,6 @@ impl Community {
                     && seconds <= MAX_SLOWMODE_SECONDS
                 {
                     channel.slowmode_seconds = seconds;
-                }
-                if let Some(until) = c.signed_until {
-                    channel.signed_until = until.min(cx.time.saturating_add(MAX_SIGNED_SECONDS));
                 }
                 if channel.category.is_none() {
                     channel.synced = false;

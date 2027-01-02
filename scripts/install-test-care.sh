@@ -390,10 +390,7 @@ rm "$WORK/stack/filler"
 does_here backup
 
 # A part that runs and no longer answers: Docker starts only one that ended.
-# What is first in the link's container only starts the program that does the work.
-hangs() { # hangs <service>
-    if [ "$1" = valkey ]; then docker exec moose-valkey-1 killall -STOP valkey-server; else docker kill -s STOP "moose-$1-1" > /dev/null; fi
-}
+hangs() { docker kill -s STOP "moose-$1-1" > /dev/null; } # hangs <service>
 stops_answering() { # stops_answering [<service>]
     hangs "${1:-moosed}"
     i=0
@@ -413,23 +410,19 @@ MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
 check "one that goes on not answering is restarted, and looked at again" "[ \"\$(tried)\" = 1 ] && flock -n '$WORK/stack/.lock' true && looks_again"
 check "one that goes on not answering is started again, and doctor says so" "docker exec moose-moosed-1 moosed status | grep -q 'database: ok' && told restarted | grep -q 'Z moosed\$' && doctor_says 'a part no longer answered and was started again: moosed'"
 # The one door to everything, which needs neither the server nor the database to be well.
-hangs valkey
 stops_answering caddy
-stops_answering valkey
 check "doctor says that the web server doesn't answer" "doctor_says 'The web server (HTTPS) runs but doesn.t answer (caddy)'"
 MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
 i=0; until curl -sSk -o /dev/null --max-time 5 "https://$DOMAIN/healthz" 2>/dev/null || [ "$i" -ge 30 ]; do i=$((i + 1)); sleep 1; done
-check "a web server that hangs is started again, whatever else is wrong" "told restarted | grep -q 'Z.* caddy' && [ \"\$(docker inspect -f '{{.State.Health.Status}}' moose-caddy-1)\" != unhealthy ] && curl -sSk -o /dev/null --max-time 10 https://$DOMAIN/healthz"
+check "a web server that hangs is started again" "told restarted | grep -q 'Z.* caddy' && [ \"\$(docker inspect -f '{{.State.Health.Status}}' moose-caddy-1)\" != unhealthy ] && curl -sSk -o /dev/null --max-time 10 https://$DOMAIN/healthz"
 does_here start
 stops_answering
 check "doctor says how to start one that doesn't answer" "doctor_says 'The server runs but doesn.t answer (moosed)' && doctor_says 'To start it again: sudo moose start'"
 does_here start
 check "and that works" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
-hangs valkey
 stops_answering postgres
-stops_answering valkey
 does_here start
-check "so does it where the database and what links the processes hang" "curl -fsSk https://$DOMAIN/healthz >/dev/null && docker exec moose-moosed-1 moosed status | grep -q 'database: ok'"
+check "so does it where the database hangs" "curl -fsSk https://$DOMAIN/healthz >/dev/null && docker exec moose-moosed-1 moosed status | grep -q 'database: ok'"
 docker ps -q --filter label=com.docker.compose.project=moose | xargs docker restart > /dev/null
 check "just after a start, doctor waits for the parts to be up" "moose_here doctor > '$WORK/out' 2>&1 && ! grep -q 'doesn.t answer' '$WORK/out'"
 
@@ -530,14 +523,21 @@ rm "$WORK/stack/.seen"
 does_here auto-update on
 night; night; night
 check "turned on, one first seen two days ago waits" "runs 99.2.0 && [ \"\$(told newest) \$(told updates) \$(told offer)\" = '99.3.0 on 99.3.0' ] && [ -n \"\$(told offer-due)\" ]"
-docker exec moose-valkey-1 valkey-cli hset rooms a b >/dev/null
-night
+# A night on which the server says that somebody is in a call.
+night_in_call() {
+    cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$*" in *'moosed in-call') exit 0 ;; esac
+exec "$docker" "\$@"
+EOF
+    (PATH="$WORK/stand-in:$PATH"; night) || exit 1
+}
+night_in_call
 check "so does any while people are in a call" "runs 99.2.0 && grep -q 'People were in a call' '$WORK/out' && [ \"\$(told call-nights)\" = 1 ]"
-docker exec moose-valkey-1 valkey-cli del rooms >/dev/null
 # Nobody is in one when it is about to start, and then somebody is.
 cat > "$WORK/stand-in/docker" <<EOF
 #!/bin/sh
-case "\$*" in *' hlen '*) if [ -e "$WORK/called" ]; then echo 1; else : > "$WORK/called"; echo 0; fi; exit ;; esac
+case "\$*" in *'moosed in-call') [ -e "$WORK/called" ] && exit 0; : > "$WORK/called"; exit 1 ;; esac
 exec "$docker" "\$@"
 EOF
 (PATH="$WORK/stand-in:$PATH"; night) || exit 1
@@ -551,13 +551,11 @@ EOF
 docker rmi -f moose-release:99.3.0 >/dev/null 2>&1 || true
 (PATH="$WORK/stand-in:$PATH"; night) || exit 1
 check "one that can't even be fetched is said, and isn't noted as one that failed" "runs 99.2.0 && [ -z \"\$(told update-failed)\" ] && told update-stuck | grep -q Z && doctor_says 'get as far as starting the new version'"
-docker exec moose-valkey-1 valkey-cli hset rooms a b >/dev/null
-night
+night_in_call
 check "a third night in a call puts it off too" "runs 99.2.0 && [ \"\$(told call-nights)\" = 3 ]"
 keeps_running update
-night
+night_in_call
 check "then it is installed, call or not, and the server hears of it" "runs 99.3.0 && told updated | grep -q 'Z 99.2.0 99.3.0\$' && [ -z \"\$(told call-nights)\$(told update-stuck)\$(told offer)\" ]"
-docker exec moose-valkey-1 valkey-cli del rooms >/dev/null
 # With updates off, the owner asks for one.
 does_here auto-update off
 release "$WORK/r4" 99.4.0 "$WORK/key" "$WORK/key"

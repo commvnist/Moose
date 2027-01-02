@@ -27,6 +27,13 @@ as does "Servers and invites" when you long-press the app icon: it opens another
 link, switches to another server you have an account on, or takes one off the list, which deletes nothing
 (`ServersBridge.java`).
 
+A page's rail lists the other servers somebody is signed in to and opens one in
+its place, as in the desktop app. Only a page whose server is on the list is told
+of the others. A server has a mark once a push came for it while its page wasn't
+looked at, until that page is open again: `PushReceiver` leaves an empty file
+beside what it keeps of that server (`PushBook.java`). Without notifications on
+there, no push comes and it has no mark.
+
 An account that moves home takes two servers' pages at once, which message each
 other as a browser's window and its `opener`. So the account's page asks the app
 (`mooseMove`, `web/src/phoneMove.ts`) for one window at one address, `/move` on
@@ -57,16 +64,8 @@ packages that count as Chromium does (`CHROMIUM` there). Any other, such as
 Huawei's, is let in whatever its age, and the app may then not start: its
 Chromium version is known only once it runs in the app.
 
-The app signs in with a password (OPAQUE: the server never learns it), or from
-Android 14 on with a passkey that the person's passkey app keeps
-(`PasskeyBridge.java`, over Android's own calls). Such an app gives one only
-where the server names Moose in `/.well-known/assetlinks.json`, as servers do:
-this app, and the certificate releases are signed with. So a debug build offers
-none, and neither does the app with a private server, whose file nobody can
-read without its link. A page can ask for its own server's passkeys only.
-Whether a passkey needs the finger or takes the phone's PIN is up to the
-passkey app. Where the app offers none, "Use your passkey in the browser" signs
-it in with one there.
+The app signs in with a password (OPAQUE: the server never learns it) and the
+account code.
 
 Room on the phone: the WebView deletes what its pages stored when the phone
 has less free than 2 GB, or a tenth of a smaller disk, unless little is stored

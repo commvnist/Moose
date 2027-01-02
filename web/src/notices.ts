@@ -58,45 +58,31 @@ export interface NoticeItem {
 export const ORDER = [
   "storage",
   // Someone else may be taking the account, and there is only so long.
-  "friends-given",
-  "friends-asked",
   "password-reset",
-  "friends-finish",
   "keys-heard",
   "moved",
   "signed-out",
-  "friends-lapsed",
   "warning",
   "change-lost",
   "edit-left",
   "password-changed",
   "key-taken",
-  "passkey-added",
-  "passkey-removed",
   "new-sign-in",
-  // Another device, or someone with one, changed who can get back in.
-  "friends-changed",
-  "friends-were-asked",
   // Where nobody saw it on their first day (RecoveryNotices.tsx).
   "forgets-unseen",
   // What to type to sign in, which a phone shows before the card.
   "renamed",
-  // Someone's account may be given away for want of an answer.
-  "friends-wrote",
-  "friends-helping",
   "key-doubt",
   "lists-from",
   "battery",
   "recovery-key",
   "recovery-key-gone",
-  "friends-ended",
-  "friends-few",
+  "recovery-key-ask",
   "lock-left",
   "strict-lock",
   "low-room",
   "server-trouble",
   "server-needs-owner",
-  "no-password",
   // It never ends in a browser's tab, so all that does goes before it: what
   // gets someone back in once their data is deleted most of all. But it goes
   // before tips.
@@ -106,7 +92,7 @@ export const ORDER = [
 
 /// Those that lose nothing by waiting, on a phone, while something else stands
 /// open in the conversation. One about someone else in the account never waits.
-const WAIT = ["forgets-unvisited", "battery", "low-room", "server-trouble", "server-needs-owner", "no-password", "notifications"];
+const WAIT = ["recovery-key-ask", "forgets-unvisited", "battery", "low-room", "server-trouble", "server-needs-owner", "notifications"];
 export const canWait = ({ id }: NoticeItem) => WAIT.includes(id.split(":")[0]);
 
 const placeOf = ({ id, place }: NoticeItem) => (ORDER.indexOf(place ?? id.split(":")[0]) + 1 || ORDER.length + 1);

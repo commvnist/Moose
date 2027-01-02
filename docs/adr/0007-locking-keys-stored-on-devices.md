@@ -6,6 +6,8 @@ decision-makers: Nick (project owner; chose the recommendation on 2026-12-15)
 
 # Locking the keys stored on devices
 
+> **Passkeys removed since 0.19.0.** A passkey locks no device any more. A PIN or password does, and on Android a finger or face beside it. What follows on passkeys is how it was.
+
 ## Context and Problem Statement
 
 Every client (the website, the desktop app and the Android app, which all run the same web app) keeps the account's device state in IndexedDB: the identity seed and document, the device key, every engine's MLS state and epoch keys, the vault key, the account session token, an unsaved recovery key, and every message the device received (`web/src/store.ts`). All of it is sealed with AES-GCM under one key that the browser generated as non-extractable and keeps in the same database.

@@ -27,18 +27,6 @@ export interface DeviceWay {
   wrap: Sealed;
 }
 
-/// A passkey's PRF output, for a salt of this lock's own (never the
-/// vault's), is the way's secret.
-export interface PasskeyWay {
-  kind: "passkey";
-  /// The credential's id, base64url, so the prompt offers only it.
-  credentialId: string;
-  salt: Uint8Array<ArrayBuffer>;
-  wrap: Sealed;
-  /// As `PinWay.shared`.
-  shared?: Uint8Array<ArrayBuffer>;
-}
-
 /// The secret that the system's key store seals (`Lock.system`) opens the
 /// device with nothing asked.
 export interface SystemWay {
@@ -81,7 +69,7 @@ export interface AccountWay {
   shared?: Uint8Array<ArrayBuffer>;
 }
 
-export type Way = PinWay | PasskeyWay | DeviceWay | SystemWay | SystemPinWay | FingerWay | AccountWay;
+export type Way = PinWay | DeviceWay | SystemWay | SystemPinWay | FingerWay | AccountWay;
 export type Kind = Exclude<Way["kind"], "device">;
 type Bare<W> = W extends Way ? Omit<W, "wrap" | "shared"> : never;
 
@@ -110,9 +98,8 @@ export interface SystemSeal {
 /// is seen to open in another run of the app.
 export interface Trial {
   system: SystemSeal;
-  /// The vault item, with the SHA-256 of its secret; none for an account
-  /// without a password.
-  account: { item: string; hash: Uint8Array<ArrayBuffer> } | null;
+  /// The vault item, with the SHA-256 of its secret.
+  account: { item: string; hash: Uint8Array<ArrayBuffer> };
   /// The run of the app that made it.
   run: string;
 }
@@ -180,7 +167,6 @@ export interface Lock {
 export interface LockInfo {
   remote?: boolean;
   pin?: { digits: boolean };
-  passkey?: { credentialId: string; salt: Uint8Array<ArrayBuffer> };
   /// The phone's fingerprint or face, by what it sealed.
   finger?: { sealed: Uint8Array<ArrayBuffer> };
   /// The system's key store opens it with nothing asked.
@@ -210,8 +196,8 @@ type KeptAuth = { salt: number[]; auth: number[] };
 export type Auths = Partial<Record<Salted["kind"], KeptAuth>> & { seen?: { id: string; failures: number } };
 /// The ways with a salt. The account's proof isn't kept beside theirs: its
 /// secret is (`RECOVERY`).
-type Salted = PinWay | PasskeyWay | SystemPinWay | FingerWay;
-export const SALTED = ["pin", "passkey", "system-pin", "finger"] as const;
+type Salted = PinWay | SystemPinWay | FingerWay;
+export const SALTED = ["pin", "system-pin", "finger"] as const;
 export type NewAuths = Partial<Record<Kind, Uint8Array<ArrayBuffer>>>;
 
 /// Whether `kept` was noted for `way`, by its salt.
@@ -333,13 +319,13 @@ export async function authsOf(news: NewWay[]): Promise<NewAuths> {
   return auths;
 }
 
-/// Each way of `news` with `key` wrapped under its secret, passkey first.
+/// Each way of `news` with `key` wrapped under its secret.
 export async function wrapEach(news: NewWay[], key: CryptoKey): Promise<Way[]> {
   const ways: Way[] = [];
   for (const { secret, way } of news) {
     ways.push({ ...way, wrap: await wrapUnder(await kekOf(secret), key) } as Way);
   }
-  return ways.sort((a, b) => (a.kind === "passkey" ? -1 : 0) - (b.kind === "passkey" ? -1 : 0));
+  return ways;
 }
 
 /// Whether two lists of ways are the same ways, by their wraps.

@@ -5,6 +5,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { NoticeItem } from "../src/notices";
 import { checksOf, headline, type Facts } from "../src/protection";
+import { keyAskAt } from "../src/shared/keyAsk";
 import type { KeyStoreState, Screen, SignedIn } from "../src/shared/protocol";
 import { STRICT_CHOICES, strictOf } from "../src/shared/strict";
 import { watchConsole } from "./console";
@@ -33,7 +34,7 @@ const server = (connection: string) =>
   ({ host: "here.example", name: "Book club", connection, unread: false, mentions: 0, home: true, member: false, out: "never", confirmed: true, heard: true }) as unknown as Screen["servers"][number];
 
 const STORES: (KeyStoreState | "unknown" | null)[] = [
-  null, "unknown", "used", "waits", "none", "failed", "signedOut", "password", "own", "noPassword", "moved", "passkey", "room",
+  null, "unknown", "used", "waits", "none", "failed", "signedOut", "password", "moved", "room",
 ];
 const notice = (level: NoticeItem["level"]): NoticeItem => ({ id: level, level, name: level, text: level, actions: [] });
 
@@ -70,7 +71,7 @@ test("every combination of states gives the right line, unknowns included", () =
                         (recoveryState === "held" && vaultLocked === "signedOut") ||
                         (["shut", "gone"].includes(recoveryState) && devices.length < 2) ||
                         (connection === "online" && !!signIns && signIns.length > 1) ||
-                        ["waits", "signedOut", "password", "own", "noPassword", "room"].includes(store ?? "") ||
+                        ["waits", "signedOut", "password", "room"].includes(store ?? "") ||
                         (store === "none" && asks === false) ||
                         forgets ||
                         lacking !== null);
@@ -82,14 +83,23 @@ test("every combination of states gives the right line, unknowns included", () =
                     if (line.is === "protected") well++;
                   }
   expect(wrong.slice(0, 3)).toEqual([]);
-  expect(seen).toBe(3 * 6 * 2 * 3 * 2 * 13 * 2 * 3 * 2 * 2 * 4);
+  expect(seen).toBe(3 * 6 * 2 * 3 * 2 * 10 * 2 * 3 * 2 * 2 * 4);
   expect(well).toBeGreaterThan(0);
   expect(headline([], []).is).toBe("unknown");
 });
 
+test("the recovery key is asked about 30 days after it was saved, then after 90, then every 180", () => {
+  const day = 86_400_000;
+  const entry = (times: number) => [{ id: "asked" as const, of: "key", times, addedAt: 1000 * day }];
+  expect([0, 1, 2, 3, 9].map((times) => keyAskAt(entry(times), "key")! / day - 1000)).toEqual([30, 90, 180, 180, 180]);
+  // Nothing is known of a key that was never shown to be at hand, such as a new one.
+  expect(keyAskAt(entry(0), "another")).toBeNull();
+  expect(keyAskAt([], "key")).toBeNull();
+});
+
 // -- The page ------------------------------------------------------------------
 
-const lock = { pin: false, digits: false, passkey: null, asks: false, account: false, idle: null, remote: false, remoteOffered: true };
+const lock = { pin: false, digits: false, asks: false, account: false, idle: null, remote: false, remoteOffered: true };
 
 async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<string, unknown> = {}) {
   const screen = {
@@ -147,15 +157,10 @@ async function look(page: Page, name: string, whole = false) {
 
 const everything = strictOf(STRICT_CHOICES.map((choice) => ({ choice, addedAt: 1 })));
 const locked = { ...lock, pin: true, digits: true, asks: true, idle: 5, remote: true };
-const friend = (name: string, slot: number) => ({ slot, identity: name, name, address: `${name.toLowerCase()}@else.example`, trouble: null, dropsAt: null });
-const helpers = {
-  set: { of: "S", friends: ["Ben", "Cleo", "Dan", "Eve", "Finn"].map(friend), needed: 3, dropsAt: null },
-  ended: false, lapsed: false, givesAt: null, changed: [], asked: [], handed: [], ownServer: false, candidates: [], helping: [], finishing: false,
-};
 const off = { on: false, text: true, levels: {}, push: null, refused: [] };
 const link = { friendLink: "https://here.example/friend#ada@here.example" };
 const mallory = { identity: "b", name: "Mallory", address: "mallory@else.example", since: 1_700_000_000 };
-const full = { ...home([me, other], null), helpers } as unknown as Screen["home"];
+const full = home([me, other], null);
 for (const [name, says, changed, answers] of [
   ["new", "One thing to do", { recoveryState: "plain", recoveryUntil: Date.now() + 365 * 86_400_000, home: home([me], null) }, link],
   ["to-do", "One thing to do", { home: { ...home([me, other], null), heardKeys: true, lockLeft: true } as unknown as Screen["home"] }, link],
@@ -179,42 +184,28 @@ for (const [name, says, changed, answers] of [
   });
 }
 
-test("friends who can give the account back are a way in, unless too few were chosen", () => {
-  const recovery = (more: object) =>
-    checksOf({
-      screen: { recoveryState: "gone", vaultLocked: "yes", home: { ...home([me], null), ...more }, servers: [server("online")] },
-      signIns: [here], system: null, asks: false, forgets: false,
-    } as unknown as Facts).find((c) => c.id === "recovery")!.state;
-  expect(recovery({})).toBe("todo");
-  expect(recovery({ helpers: { ...helpers, set: null } })).toBe("todo");
-  expect(recovery({ helpers: { ...helpers, lapsed: true } })).toBe("todo");
-  expect(recovery({ helpers })).toBe("ok");
+test("the app asks whether the recovery key is still at hand, and takes yes for an answer", async ({ page }) => {
+  await open(page, { home: { ...full, keyAskAt: Date.now() - 1000 } });
+  const asks = page.getByRole("region", { name: "Recovery key", exact: true });
+  await expect(asks).toContainText("Do you still have your recovery key?");
+  await expect(asks.getByRole("button", { name: "Later" })).toBeVisible();
+  await asks.getByRole("button", { name: "Yes" }).click();
+  await expect.poll(() => askedFor(page, "keyAsked")).toHaveLength(1);
 });
 
-test("the friends chosen are named in one line, and open where one can't help any more", async ({ page, context }) => {
-  await open(page, { home: full }, link);
-  const list = (p: Page) => p.getByRole("list", { name: "Friends who can get you back in" });
-  const its = await privacy(page);
-  await expect(its.getByText("Ben, Cleo, Dan, Eve, and Finn")).toBeVisible();
-  await expect(list(page)).toHaveCount(0);
-  await its.getByText("Ben, Cleo, Dan, Eve, and Finn").click();
-  await expect(list(page).getByRole("listitem")).toHaveCount(5);
-  const other = await context.newPage();
-  const friends = helpers.set.friends.map((f, at) => (at === 1 ? { ...f, trouble: "changed" } : f));
-  await open(other, { home: { ...full, helpers: { ...helpers, set: { ...helpers.set, friends } } } as unknown as Screen["home"] }, link);
-  await privacy(other);
-  await expect(list(other).getByRole("listitem")).toHaveCount(5);
+test("whoever misplaced the recovery key is led on from the question about it", async ({ page }) => {
+  await open(page, { home: { ...full, keyAskAt: Date.now() - 1000 }, recoveryState: "held" });
+  await page.getByRole("region", { name: "Recovery key", exact: true }).getByRole("button", { name: "I can't find it" }).click();
+  const making = page.getByRole("dialog", { name: "New recovery key" });
+  await making.getByLabel("Your current recovery key").fill("the old key");
+  await making.getByRole("button", { name: "Make a new key" }).click();
+  await expect.poll(() => askedFor(page, "changeRecovery")).toEqual([{ op: "changeRecovery", recovery: "the old key" }]);
+  expect(await askedFor(page, "keyAsked")).toEqual([]);
 });
 
-test("removing one of the friends removes that one, also after another left", async ({ page }) => {
-  const friends = helpers.set.friends.filter((f) => f.name !== "Cleo");
-  await open(page, { home: { ...full, helpers: { ...helpers, set: { ...helpers.set, friends } } } as unknown as Screen["home"] }, link);
-  const its = await privacy(page);
-  await its.getByText("Ben, Dan, Eve, and Finn").click();
-  await its.getByRole("button", { name: "Remove Dan from those who can get you back in…" }).click();
-  const dialog = page.getByRole("dialog", { name: "Remove Dan?" });
-  await dialog.locator("button[type=submit], .actions button.primary, .actions button.danger").last().click();
-  await expect.poll(() => askedFor(page, "helpers")).toContainEqual({ op: "helpers", ask: { do: "drop", set: "S", slot: 2, recovery: null } });
+test("the recovery key isn't asked about before its time", async ({ page }) => {
+  await open(page, { home: { ...full, keyAskAt: Date.now() + 86_400_000 } });
+  await expect(page.getByRole("region", { name: "Recovery key", exact: true })).toHaveCount(0);
 });
 
 test("in the Android app the page has what only a phone needs", async ({ page }) => {
@@ -275,16 +266,13 @@ test("the most serious notice shows alone over the app, and all of them on the p
   await look(page, "161-notices");
 });
 
-test("a question about the account doesn't wait behind the disk, the server or a missing password", async ({ page }) => {
+test("a question about the account doesn't wait behind the disk or the server", async ({ page }) => {
   await inDesktopApp(page, () => ({ freeSpace: async () => ({ bytes: 1e8 }) }));
-  const at = { ...home([me], null), noPassword: true } as unknown as NonNullable<Screen["home"]>;
+  const at = home([me], null);
   await open(page, { home: at });
-  // Both stand: the more urgent one over the app, the other on the page.
   await expect(page.getByRole("region", { name: "This computer's disk" })).toBeVisible();
   await expect(page.locator(".shell > .banner")).toHaveCount(1);
-  const its = await privacy(page);
-  await expect(its.getByRole("region", { name: "How you're protected" })).toContainText("disk is almost full");
-  await expect(its.getByRole("region", { name: "How you're protected" })).toContainText("password");
+  await expect((await privacy(page)).getByRole("region", { name: "How you're protected" })).toContainText("disk is almost full");
   for (const change of ["newSignIns", "passwordChanged"]) {
     await page.unrouteAll();
     await open(page, { home: { ...at, [change]: { ids: [1], at: 1_700_000_000, device: "Phone" } } as unknown as Screen["home"] });

@@ -4,8 +4,8 @@
 // (web/src/desktop.ts), link previews made on this device (preview.js,
 // web/src/previews.ts), the unread count on the app's icon, for how long
 // the computer wasn't used (idle.js), the system's key store (keys.js,
-// web/src/system.ts), the room on the disk (space.js), and the way back to
-// the setup page (web/src/appServers.ts). main.js answers only the app's own pages.
+// web/src/system.ts), the room on the disk (space.js), and the list of
+// servers with the way to them (web/src/appServers.ts). main.js answers only the app's own pages.
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("mooseDesktop", {
@@ -36,6 +36,18 @@ contextBridge.exposeInMainWorld("mooseDesktop", {
   restartable: (can, busy, call = busy) => void ipcRenderer.invoke("moose:restartable", can === true, busy === true, call === true),
   servers: {
     signedIn: () => void ipcRenderer.invoke("moose:signed-in"),
+    signedOut: () => void ipcRenderer.invoke("moose:signed-out"),
+    /** @param {string} name this server's own community's */
+    called: (name) => void ipcRenderer.invoke("moose:called", String(name)),
+    /** @param {(servers: unknown) => void} listener told the other servers, now and after each change */
+    list: (listener) => {
+      const ask = () => void ipcRenderer.invoke("moose:servers").then((servers) => listener(servers));
+      ipcRenderer.on("moose:servers-changed", ask);
+      ask();
+      return () => void ipcRenderer.off("moose:servers-changed", ask);
+    },
+    /** @param {string} link an invite to a server, or the address of one on the list */
+    open: (link) => void ipcRenderer.invoke("moose:open-server", String(link)),
     /** @param {string} server filled in on the setup page */
     show: (server) => void ipcRenderer.invoke("moose:show-servers", String(server)),
     /** For the setup page alone. @param {string} origin taken off the list */
