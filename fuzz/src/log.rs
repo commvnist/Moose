@@ -3,11 +3,12 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use moose_crypto::keys::{PublicKey, Signer};
+use moose_crypto::keys::{PublicKey, Signer, SigningKey};
 use moose_e2ee::names::{self, Field, NamesKey, NamesKeys};
+use moose_identity::chain::WayKind;
 use moose_log::community::{
     Community, EntryError, check_lengths, decode_entry, invite_code_hash, invite_code_key,
-    invite_proof, sign_entry, sign_entry_with,
+    invite_proof, sign_approved, sign_entry,
 };
 use moose_log::permissions::Permissions;
 use moose_proto::Message;
@@ -57,9 +58,15 @@ impl Log {
         signer: Signer<'_>,
         change: Change,
         names_key: Option<pb::NamesKeyStep>,
+        approver: &[u8],
     ) -> Signed {
-        sign_entry_with(
+        let way = match approver.is_empty() {
+            true => self.way(&signer.account, &change),
+            false => people::holder(approver),
+        };
+        sign_approved(
             signer,
+            way,
             self.state.head_sequence + 1,
             Some(self.state.head_hash),
             self.time,
@@ -68,12 +75,22 @@ impl Log {
         )
     }
 
+    /// What `author` approves `change` with where it takes that: the password's
+    /// or the recovery key's half that counts now.
+    fn way(&self, author: &PublicKey, change: &Change) -> Option<&'static SigningKey> {
+        let needs = self.state.needs_second(author, change, self.time);
+        let account = self.state.account(author).filter(|_| needs)?;
+        [WayKind::Password, WayKind::Recovery]
+            .into_iter()
+            .find_map(|kind| people::holder(account.way(kind, self.time)?.as_bytes()))
+    }
+
     /// Adds a change that must stand and gives its entry's sequence.
     pub fn by(&mut self, who: usize, mut change: Change) -> u64 {
         self.time += 10;
         let who = &people()[who];
         self.complete(who, &mut change);
-        let signed = self.sign(who.signer(), change, None);
+        let signed = self.sign(who.signer(), change, None, &[]);
         if let Err(e) = self.state.apply(&signed) {
             panic!("the change is refused: {e}");
         }
@@ -83,7 +100,8 @@ impl Log {
 
     /// The change `bytes` hold, signed on this log as it stands: who makes it
     /// and how much later is in the record's tag. Their own device signs it
-    /// unless it names another.
+    /// unless it names another. Where it gives power they approve it, unless the
+    /// entry names who does, be it nobody here.
     pub fn next(&mut self, tag: u8, bytes: &[u8]) -> Option<Signed> {
         let entry = pb::CommunityEntry::decode(bytes).ok()?;
         let (mut change, mut step) = (entry.change?, entry.names_key);
@@ -95,7 +113,7 @@ impl Log {
             account: who.public(),
             device: people::holder(&entry.device).unwrap_or(&who.device),
         };
-        Some(self.sign(signer, change, step))
+        Some(self.sign(signer, change, step, &entry.approver))
     }
 
     /// Fills in what no input could hold of a change by `author`: signatures,
@@ -123,23 +141,6 @@ impl Log {
                 c.names_key_id.iter_mut().for_each(|id| {
                     known_key(id);
                 });
-                if let (Some(order), Some(to)) = (&mut c.offer_order, &c.offer_to) {
-                    let owner = people::person(state.owner.as_bytes());
-                    let to = PublicKey::from_bytes(to);
-                    let offer = |owner: &Person, to| {
-                        let keys = [&owner.recovery, &owner.next_recovery];
-                        keys.into_iter()
-                            .find_map(|key| state.offer(key, to, self.time))
-                    };
-                    if order.body.is_empty()
-                        && let (Some(owner), Ok(to)) = (owner, to)
-                        && let Some(offer) = offer(owner, &to)
-                    {
-                        *order = offer.offer_order.expect("an offer carries its order");
-                    } else {
-                        people::hand_over(order);
-                    }
-                }
             }
             _ => {}
         }
@@ -554,7 +555,7 @@ fn opens_nothing_unseen(before: &Community, after: &Community, signed: &Signed, 
     let Ok(entry) = pb::CommunityEntry::decode(signed.body.as_slice()) else {
         return;
     };
-    // The owner's order lets a new owner in.
+    // The owner's offer lets a new owner in.
     let hands_over = matches!(
         entry.change,
         Some(Change::TakeOver(_) | Change::NewBeginning(_))
