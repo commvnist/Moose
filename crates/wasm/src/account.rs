@@ -14,7 +14,7 @@ use moose_client::{Took, offered};
 use moose_core::account::{self, VaultKey};
 use moose_core::address::Host;
 use moose_core::chain::{
-    self, AccountState, Device, StepDraft, StepError, WayKind, consent as consent_of,
+    self, AccountState, Device, StepDraft, StepError, Waiting, WayKind, consent as consent_of,
 };
 use moose_core::details::Details;
 use moose_core::keys::{PublicKey, SigningKey};
@@ -413,6 +413,8 @@ fn devices_json(state: &AccountState, secrets: Option<&Secrets>) -> Vec<Value> {
 ///   `now_ms`.
 /// - `waiting`: a recovery key that doesn't count yet, `{key, by, since, due}`,
 ///   or null.
+/// - `byPassword`: the same of the newest recovery key where the password alone
+///   brought it, also once it counts.
 /// - `owesRenewal`: a device that knows the secrets signed out.
 /// - `vaultId`, `kept`: of the vault key that is right and what the server keeps
 ///   beside it ([`vault_id`], [`kept`]), null for a bot.
@@ -428,6 +430,14 @@ pub fn read_account(
     let (state, now) = (state_of(account)?, seconds(now_ms));
     let secrets = secrets.map(|s| secrets_of(&s)).transpose()?;
     let way = |kind| state.way(kind, now).map(|key| b64(key.as_bytes()));
+    let brought = |w: &Waiting| {
+        json!({
+            "key": b64(w.key.as_bytes()),
+            "by": b64(w.by.as_bytes()),
+            "since": w.since,
+            "due": w.due(),
+        })
+    };
     let traces = state.secrets();
     Ok(json!({
         "id": b64(state.account().as_bytes()),
@@ -441,12 +451,8 @@ pub fn read_account(
             "password": way(WayKind::Password),
             "recovery": way(WayKind::Recovery),
         },
-        "waiting": state.waiting(now).map(|w| json!({
-            "key": b64(w.key.as_bytes()),
-            "by": b64(w.by.as_bytes()),
-            "since": w.since,
-            "due": w.due(),
-        })),
+        "waiting": state.waiting(now).map(brought),
+        "byPassword": state.recovery_by_password().map(brought),
         "owesRenewal": state.owes_renewal(),
         "vaultId": traces.map(|s| b64(&s.vault_id)),
         "kept": traces.map(|s| b64(&s.kept)),

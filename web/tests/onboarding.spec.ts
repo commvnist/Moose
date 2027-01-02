@@ -6434,16 +6434,16 @@ test("a recovery key nobody saved is kept only as a copy that the password opens
     const account = await settingsOf(page, "Recovery");
     await expect(account.getByText("The copy on this device can't be opened any more")).toBeVisible({ timeout: 30_000 });
     await screen(page, "85-copy-shut");
-    // Whoever lost the key hears that it takes the key to make a new one.
-    await expect(account.getByText("If you lost it, nobody can give you a new one.")).toBeVisible();
+    // Whoever lost the key hears how to make a new one.
+    await expect(account.getByText("with your password alone after 7 days.")).toBeVisible();
     await page.setViewportSize({ width: 390, height: 844 });
     await screen(page, "85-phone-copy-shut");
     await page.setViewportSize({ width: 1280, height: 800 });
-    await expect(account.getByText("Nobody can make you another. Keep your password and account code safe, and stay signed in on a second device.")).toBeVisible();
+    await expect(account.getByText("Make a new one under “Advanced” below: with your password it counts after 7 days.")).toBeVisible();
     // The key typed says that its owner has it.
     await account.getByRole("button", { name: "Check recovery key…" }).click();
     const check = page.getByRole("dialog", { name: "Check your recovery key" });
-    await expect(check).toContainText("nobody can make you another");
+    await expect(check).toContainText("make a new one instead");
     await check.getByLabel("Recovery key").fill(key);
     await check.getByRole("button", { name: "Check", exact: true }).click();
     await check.getByRole("button", { name: "Done" }).click({ timeout: 30_000 });
