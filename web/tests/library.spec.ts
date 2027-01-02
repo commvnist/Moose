@@ -531,12 +531,12 @@ test.describe.serial("a library's pages", () => {
       return page;
     };
 
+    const code = await accountCode(erin);
     await openLibrary(erin);
     await newItem(erin, "Releases", "Field kit");
     await cutOff(erin, "9.0");
 
     // Erin's other device, signed in by password, can only delete it.
-    const code = await accountCode(erin);
     const other = await browser.newContext();
     const laptop = await other.newPage();
     await laptop.goto(ORIGIN);
