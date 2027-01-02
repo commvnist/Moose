@@ -7391,7 +7391,7 @@ async fn devices_a_member_goes_on_removing_leave_room_to_end_a_suspended_members
     let lost: Vec<_> = (0..4).map(|_| who.add_device().public()).collect();
     let mut changes = vec![who.steps()];
     // Only their name is another: nobody lost anything.
-    who.rename("Someone else");
+    who.step();
     changes.push(who.steps());
     for device in &lost {
         who.remove(device);

@@ -60,17 +60,17 @@ impl Writer<'_> {
 }
 
 /// The longest nickname there is, sealed.
-fn nickname(of: &Person, n: usize) -> Change {
+fn nickname(of: &Person) -> Change {
     Change::SetNickname(pb::SetNickname {
         member: of.id().to_vec(),
-        nickname: format!("n{n}"),
+        nickname: names::PLACEHOLDER.into(),
         sealed_nickname: names::seal(&[7; 32], Field::Nickname, "🦊".repeat(32).as_bytes()),
     })
 }
 
 /// A nickname change as the fault was found with: 16 KB.
-fn overlong(of: &Person, n: usize) -> Change {
-    let Change::SetNickname(nickname) = nickname(of, n) else {
+fn overlong(of: &Person) -> Change {
+    let Change::SetNickname(nickname) = nickname(of) else {
         unreachable!()
     };
     Change::SetNickname(pb::SetNickname {
@@ -79,23 +79,29 @@ fn overlong(of: &Person, n: usize) -> Change {
     })
 }
 
-/// Goes on with `person`'s account by a new name that their password approves.
-fn renamed(person: &mut Person, n: usize) {
+/// Goes on with `person`'s account by a step that their password approves: a
+/// device more, or one fewer.
+fn a_step(person: &mut Person) {
     let way = Some(&person.password);
-    let step = person.draft(&person.device, way, |d| d.display_name(&format!("n{n}")));
+    let devices = person.state.devices();
+    let own = person.device.public();
+    let other = devices.keys().find(|key| **key != own);
+    let step = person.draft(&person.device, way, |draft| match other {
+        Some(other) if devices.len() > DEVICES => draft.remove(other),
+        _ => adding(draft, &SigningKey::generate(), "another", &person.secrets),
+    });
     person.take(step);
 }
 
+const DEVICES: usize = 12;
+
 /// Makes `person`'s account long: 7,500 bytes, with a dozen devices.
 fn lengthen(person: &mut Person) {
-    while person.state.devices().len() < 12 {
+    while person.state.devices().len() < DEVICES {
         person.add_device();
     }
-    for n in 0.. {
-        if person.account().encoded_len() >= 7_500 {
-            break;
-        }
-        renamed(person, n);
+    while person.account().encoded_len() < 7_500 {
+        a_step(person);
     }
 }
 
@@ -164,16 +170,16 @@ async fn a_field_longer_than_it_seals_is_refused_when_new_and_read_when_old() {
     .joined(&owner)
     .await;
     let (mut at_bob, _) = Client::login(&server, &bob).await;
-    let entry = at_bob.entry(bob.signer(), overlong(&bob, 0)).await;
+    let entry = at_bob.entry(bob.signer(), overlong(&bob)).await;
     let refused = at_bob.submit(entry.clone()).await;
     let refused = refused.expect_err("16 KB for a nickname was taken");
     assert_eq!(code(&refused), ErrorCode::EntryRefused);
-    let longest = at_bob.entry(bob.signer(), nickname(&bob, 0)).await;
+    let longest = at_bob.entry(bob.signer(), nickname(&bob)).await;
     at_bob.submit(longest).await.unwrap();
 
     // One taken before there was a limit still opens, here and for members.
     let root = entry_hash(&at_bob.entries().await.unwrap()[0]);
-    let old = at_bob.entry(bob.signer(), overlong(&bob, 1)).await;
+    let old = at_bob.entry(bob.signer(), overlong(&bob)).await;
     let sequence = at_bob.head().await.sequence + 1;
     store(&server, sequence, std::slice::from_ref(&old)).await;
     let server = server.restart().await;
@@ -208,11 +214,11 @@ async fn one_person_grows_the_log_only_so_fast_however_they_write() {
     let mut devices = [bob.device.to_seed(), bob.add_device().to_seed()];
     writer.write(&bob, bob.steps()).await.unwrap();
     let before = size(&server).await;
-    for n in 0..300 {
+    for _ in 0..300 {
         devices.reverse();
         let device = SigningKey::from_seed(&devices[0]);
         let there = bob.on(&device);
-        let entry = writer.signed(&there, began, nickname(&bob, n)).await;
+        let entry = writer.signed(&there, began, nickname(&bob)).await;
         if let Err(code) = writer.submit(&bob, &device, &entry, None).await {
             // The app offers it again, as it fits before it is too old.
             assert_eq!(code, ErrorCode::RateLimited);
@@ -240,8 +246,8 @@ async fn one_person_grows_the_log_only_so_fast_however_they_write() {
     let head = server.app.community.head().await.unwrap();
     for (attester, most) in [(&bob, 2), (&mallory, 202)] {
         let mut taken = 0;
-        for n in 300..600 {
-            let entry = later.signed(&bob, began, nickname(&bob, n)).await;
+        for _ in 300..600 {
+            let entry = later.signed(&bob, began, nickname(&bob)).await;
             let sequence = server.app.community.head().await.unwrap().sequence + 1;
             let relay = vouch(attester, &head.root_hash, sequence, &entry);
             let device = &attester.device;
@@ -256,7 +262,7 @@ async fn one_person_grows_the_log_only_so_fast_however_they_write() {
         server: &server,
         now: began,
     };
-    let refused = writer.write(&bob, nickname(&bob, 900)).await;
+    let refused = writer.write(&bob, nickname(&bob)).await;
     assert_eq!(
         refused,
         Err(ErrorCode::RateLimited),
@@ -267,8 +273,8 @@ async fn one_person_grows_the_log_only_so_fast_however_they_write() {
         server: &server,
         now: began + 12 * 3600 + 301,
     };
-    for n in 1000..1100 {
-        writer.write(&bob, nickname(&bob, n)).await.unwrap();
+    for _ in 1000..1100 {
+        writer.write(&bob, nickname(&bob)).await.unwrap();
     }
 }
 
@@ -284,8 +290,8 @@ async fn one_person_grows_the_log_only_so_far_by_long_steps_and_renewals() {
     let mut bob = writer.joined(&owner).await;
     lengthen(&mut bob);
     let before = size(&server).await;
-    for n in 0..60 {
-        let _ = goes_on(&writer, &mut bob, true, |bob| renamed(bob, n)).await;
+    for _ in 0..60 {
+        let _ = goes_on(&writer, &mut bob, true, a_step).await;
     }
     let wrote = size(&server).await.1 - before.1;
     assert!(
@@ -330,6 +336,7 @@ async fn many_accounts_together_grow_the_log_only_so_fast() {
         lengthen(&mut last);
         let change = Change::Join(pb::Join {
             steps: last.state.signed(),
+            sealed_name: sealed_name(),
             ..Default::default()
         });
         let previous = head.hash.try_into().unwrap();
@@ -409,7 +416,7 @@ async fn setting_up_and_moderating_a_large_community_meets_no_limit() {
         });
         writer.write(&moderator, delete).await.unwrap();
     }
-    let renamed = writer.write(&moderator, nickname(&moderator, 0)).await;
+    let renamed = writer.write(&moderator, nickname(&moderator)).await;
     renamed.expect("clearing a channel left them nothing for themselves");
 }
 
@@ -427,10 +434,10 @@ async fn a_thousand_newcomers_in_an_hour_meet_no_limit() {
         writer.write(&host, invite(&[b'n', n])).await.unwrap();
     }
     writer.write(&owner, invite(b"event")).await.unwrap();
-    for n in 0..1_000 {
+    for _ in 0..1_000 {
         let mut guest = Person::new();
         writer.write(&guest, join(&guest, b"event")).await.unwrap();
-        writer.write(&guest, nickname(&guest, n)).await.unwrap();
+        writer.write(&guest, nickname(&guest)).await.unwrap();
         guest.add_device();
         writer.write(&guest, guest.steps()).await.unwrap();
     }
@@ -475,14 +482,14 @@ async fn established(prepared: usize) -> (TestServer, Person, Vec<Person>, u64) 
 async fn spend_all(writer: &Writer<'_>, people: &mut [Person]) {
     for person in people.iter_mut() {
         lengthen(person);
-        for n in 0..60 {
-            let taken = goes_on(writer, person, true, |person| renamed(person, n)).await;
+        for _ in 0..60 {
+            let taken = goes_on(writer, person, true, a_step).await;
             if taken.is_err() {
                 break;
             }
         }
-        for n in 0..40 {
-            if writer.write(person, nickname(person, n)).await.is_err() {
+        for _ in 0..40 {
+            if writer.write(person, nickname(person)).await.is_err() {
                 break;
             }
         }
@@ -507,6 +514,7 @@ async fn new_identities_hold_up_only_other_newcomers() {
         Change::Join(pb::Join {
             invite_code: b"all".to_vec(),
             steps: person.state.signed(),
+            sealed_name: sealed_name(),
             ..Default::default()
         })
     };
@@ -533,7 +541,7 @@ async fn new_identities_hold_up_only_other_newcomers() {
     }
 
     let (moderator, mut member) = (people.pop().unwrap(), people.pop().unwrap());
-    writer.write(&member, nickname(&member, 0)).await.unwrap();
+    writer.write(&member, nickname(&member)).await.unwrap();
     let back = goes_on(&writer, &mut member, true, comes_back).await;
     back.unwrap();
     let delete = Change::DeleteMessage(pb::DeleteMessage {
@@ -561,7 +569,7 @@ async fn new_identities_hold_up_only_other_newcomers() {
     lengthen(&mut long);
     let waits = writer.write(&long, joins_at_length(&long)).await;
     assert!(waits.is_err(), "a restart left room");
-    writer.write(&owner, nickname(&owner, 1)).await.unwrap();
+    writer.write(&owner, nickname(&owner)).await.unwrap();
 
     // Room comes back from then on, for few at a time: no one new is shut
     // out for the day.
@@ -610,10 +618,7 @@ async fn someone_made_admin_may_write_as_one_at_once() {
         now: now(),
     };
     let bob = writer.joined(&owner).await;
-    let mut n = 0;
-    while writer.write(&bob, nickname(&bob, n)).await.is_ok() {
-        n += 1;
-    }
+    while writer.write(&bob, nickname(&bob)).await.is_ok() {}
     let role = Change::CreateRole(pb::CreateRole {
         name: "admin".into(),
         permissions: Permissions::ADMINISTRATOR.0,
@@ -625,8 +630,8 @@ async fn someone_made_admin_may_write_as_one_at_once() {
         roles: vec![role],
     });
     writer.write(&owner, give).await.unwrap();
-    for n in 0..100 {
-        writer.write(&bob, nickname(&bob, 1000 + n)).await.unwrap();
+    for _ in 0..100 {
+        writer.write(&bob, nickname(&bob)).await.unwrap();
     }
 }
 
@@ -643,10 +648,7 @@ async fn a_stolen_device_is_removed_though_it_spent_all_its_owner_may() {
     let stolen = bob.add_device();
     writer.write(&bob, bob.steps()).await.unwrap();
     let thief = bob.on(&stolen);
-    let mut n = 0;
-    while writer.write(&thief, nickname(&thief, n)).await.is_ok() {
-        n += 1;
-    }
+    while writer.write(&thief, nickname(&thief)).await.is_ok() {}
     let added = goes_on(&writer, &mut bob, false, |bob| {
         bob.add_device();
     });
@@ -675,7 +677,7 @@ async fn an_author_s_own_entry_dated_back_is_held_to_the_lengths() {
     };
     let head = server.app.community.head().await.unwrap();
     let sequence = head.sequence + 1;
-    for (change, taken) in [(overlong(&bob, 0), false), (nickname(&bob, 1), true)] {
+    for (change, taken) in [(overlong(&bob), false), (nickname(&bob), true)] {
         let entry = later.signed(&bob, began, change).await;
         let relay = vouch(&bob, &head.root_hash, sequence, &entry);
         let done = later.submit(&bob, &bob.device, &entry, Some(&relay)).await;
@@ -712,7 +714,7 @@ async fn what_one_process_took_counts_at_another() {
     late.stop.take().unwrap().send(()).unwrap();
     let _ = (&mut late.task).await;
     let mut n = 0;
-    while n < 300 && writer.write(&bob, nickname(&bob, n)).await.is_ok() {
+    while n < 300 && writer.write(&bob, nickname(&bob)).await.is_ok() {
         n += 1;
     }
     other.app.community.sync().await.unwrap();
@@ -721,7 +723,7 @@ async fn what_one_process_took_counts_at_another() {
         now: began,
     };
     let mut more = 0;
-    while writer.write(&bob, nickname(&bob, 900 + more)).await.is_ok() {
+    while writer.write(&bob, nickname(&bob)).await.is_ok() {
         more += 1;
         assert!(more < 5, "he writes on at another process");
     }
@@ -732,8 +734,8 @@ async fn what_one_process_took_counts_at_another() {
         server: &late,
         now: began,
     };
-    for n in 1000..1100 {
-        writer.write(&bob, nickname(&bob, n)).await.unwrap();
+    for _ in 1000..1100 {
+        writer.write(&bob, nickname(&bob)).await.unwrap();
     }
 }
 
@@ -835,7 +837,7 @@ async fn what_a_thief_put_before_a_renewal_holds_it_up_no_more() {
         while member.state.devices().len() < moose_core::chain::MAX_DEVICES {
             member.add_device();
         }
-        member.rename("x");
+        member.step();
         member.come_back();
     });
     renewed.await.unwrap();

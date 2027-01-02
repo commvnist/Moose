@@ -12,7 +12,7 @@ pub use moose_core::community::{
 };
 pub use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
 pub use moose_core::recovery::RecoveryKey;
-pub use moose_core::testing::adding;
+pub use moose_core::testing::{adding, sealed_name};
 pub use moose_proto::Message;
 pub use moose_proto::v1::{
     self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
@@ -787,6 +787,7 @@ pub fn code(e: &pb::Error) -> ErrorCode {
 
 pub fn found(owner: &Person) -> Signed {
     let change = Change::Found(pb::Found {
+        sealed_own_name: sealed_name(),
         name: "Friends".into(),
         steps: owner.state.signed(),
         ..Default::default()
@@ -805,6 +806,7 @@ pub fn invite(code: &[u8]) -> Change {
 
 pub fn join(person: &Person, code: &[u8]) -> Change {
     Change::Join(pb::Join {
+        sealed_name: sealed_name(),
         invite_code: code.to_vec(),
         steps: person.state.signed(),
         ..Default::default()
@@ -1070,7 +1072,7 @@ pub async fn session_of_device(server: &TestServer, name: &str, device: &PublicK
 pub async fn takes_steps_dated_back(server: &TestServer) -> bool {
     let mut person = Person::at(now() - 3_600);
     let (mut client, _) = Client::login(server, &person).await;
-    person.rename("Before");
+    person.step();
     client.give_steps(person.account()).await.is_ok()
 }
 
@@ -1109,6 +1111,7 @@ impl Client {
 /// The founding entry of a conversation of `kind`.
 pub fn found_conversation(owner: &Person, kind: pb::SpaceKind) -> Signed {
     let change = Change::Found(pb::Found {
+        sealed_own_name: sealed_name(),
         everyone: None,
         names_key_id: Default::default(),
         sealed_name: Default::default(),

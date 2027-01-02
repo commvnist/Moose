@@ -15,10 +15,10 @@ import { Setting } from "../ui/Setting";
 import { ConversationTimer } from "../Disappearing";
 import { P } from "../shared/permissions";
 import { GROUP_SIZE } from "../shared/protocol";
-import { shownName } from "../shared/names";
 import type { HomeScreen } from "../shared/protocol";
 import { label } from "../memberLabel";
 import { plural } from "../counts";
+import { markOf } from "../shared/names";
 
 /// Whether nobody in charge was seen lately, in the details of a group or chat.
 export function Away({ community }: { community: Community }) {
@@ -130,13 +130,13 @@ export function GroupDetails({
           <ul className="group-people">
             {community.members.map((m) => (
               <li key={m.id}>
-                <Avatar name={label(m)} of={m.address} />
+                <Avatar name={label(m)} of={m.id} />
                 <span>
                   <strong>
-                    {shownName(m)}
+                    {m.name}
                   </strong>
                   <small className="muted">
-                    {m.address}
+                    {markOf(m.id)}
                     {m.id === me?.id ? " · You" : ""}
                     {m.owner ? " · Owner" : ""}
                   </small>
@@ -146,10 +146,10 @@ export function GroupDetails({
             ))}
             {invited.map((f) => (
               <li key={f.hex} className="invited">
-                <Avatar name={f.name} of={f.address} />
+                <Avatar name={f.name} of={f.hex} />
                 <span>
                   <strong>{f.name}</strong>
-                  <small className="muted">Invited · {f.address}</small>
+                  <small className="muted">Invited</small>
                 </span>
                 {me?.owner && !fixed && remove(f.hex, f.name)}
               </li>

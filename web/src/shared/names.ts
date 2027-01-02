@@ -1,4 +1,4 @@
-import type { Member, View } from "./protocol";
+import type { View } from "./protocol";
 
 /// What a log shows for a name sealed under a key this device lacks
 /// (moose-core `names`).
@@ -8,7 +8,7 @@ const LOADING = "Loading…";
 export const CLOSED = "Name not here yet";
 
 /// `view` with a word in place of each name this device can't open yet,
-/// and nothing in place of a topic or nickname. Its key comes with the first
+/// and nothing in place of a topic. Its key comes with the first
 /// sealed message it reads; this device may hold others already. `closed`:
 /// with none that would.
 export function readable(view: View, closed = false): View {
@@ -18,7 +18,7 @@ export function readable(view: View, closed = false): View {
     if (SEALED_PLACEHOLDERS.includes(named.name)) named.name = closed ? CLOSED : LOADING;
   }
   for (const channel of c.channels) if (SEALED_PLACEHOLDERS.includes(channel.topic)) channel.topic = "";
-  for (const member of c.members ?? []) if (SEALED_PLACEHOLDERS.includes(member.nickname)) member.nickname = "";
+  for (const member of c.members ?? []) if (!member.named) member.name = nameless(member.id);
   return view;
 }
 
@@ -58,11 +58,15 @@ export function withNames(link: string, view: View | null): string {
   return `${link}.${key}`;
 }
 
-/// What a member is called wherever they are named.
-export const shownName = (m: Pick<Member, "name" | "nickname">): string => m.nickname || m.name;
+/// The start of the id (hex) of somebody's account, which tells them from
+/// others who go by a name like theirs: everybody chooses their own.
+export const markOf = (id: string): string => id.slice(0, 12).replace(/(.{4})(?=.)/g, "$1 ");
 
-/// Somebody banned: with the start of their key where nothing gives a name.
-export const nameOfBan = ({ id, name }: NonNullable<View["community"]>["bans"][number]): string => name || `Someone ${id.slice(0, 8)}`;
+/// Somebody whose name can't be read here.
+const nameless = (id: string): string => `Someone ${id.slice(0, 8)}`;
+
+/// Somebody banned: with the start of their id where nothing gives a name.
+export const nameOfBan = ({ id, name }: NonNullable<View["community"]>["bans"][number]): string => name || nameless(id);
 
 /// The name a device gave itself, for a sentence of the app's own: one line
 /// of at most 40 characters, with no quotes or marks that turn the direction

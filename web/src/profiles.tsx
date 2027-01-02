@@ -6,6 +6,7 @@ import { useEffect, useId, useState, type FormEvent, type ReactNode } from "reac
 import type { Client } from "./client";
 import { Avatar } from "./ui/Avatar";
 import { chosenPicture, smallUrl } from "./paint";
+import { NAME_MAX } from "./shared/ownName";
 import { PROFILE_ABOUT_MAX, PROFILE_PICTURE_MAX } from "./shared/protocol";
 import { Notice } from "./ui/Notice";
 import { SectionEnd } from "./ui/SettingsSurface";
@@ -68,22 +69,23 @@ async function shrinkPicture(file: File): Promise<{ bytes: Uint8Array; type: str
   throw new Error("That picture couldn't be made small enough. Try another.");
 }
 
-/// This account's display name, picture and description: a
+/// What this account's person is called, their picture and description: a
 /// section of the settings.
 export function ProfileSettings({
   client,
   profiles,
-  address,
-  displayName,
+  id,
+  called,
 }: {
   client: Client;
   profiles: Profiles;
-  address: string;
-  displayName: string;
+  /// This account, hex.
+  id: string;
+  called: string;
 }) {
-  const shown = useProfile(profiles, address);
+  const shown = useProfile(profiles, id);
   const kept = {
-    name: displayName,
+    name: called,
     about: shown?.profile.about ?? "",
     picture:
       shown?.profile.picture && shown.profile.pictureType
@@ -132,7 +134,7 @@ export function ProfileSettings({
     try {
       await client.request({
         op: "saveProfile",
-        displayName: name,
+        name,
         // Written elsewhere (Status.tsx): what an older app put here stays.
         status: shown?.profile.status ?? "",
         about,
@@ -149,7 +151,7 @@ export function ProfileSettings({
   return (
     <form className="stack" id={form} onSubmit={(e) => void save(e)}>
       <div className="profile-picture-row">
-        <Avatar name={name} of={address} size="large" picture={mine === undefined ? shown?.picture : mine && preview} />
+        <Avatar name={name} of={id} size="large" picture={mine === undefined ? shown?.picture : mine && preview} />
         <div className="stack">
           <label className="button-like">
             <span>{picture ? "Change picture" : "Add a picture"}</span>
@@ -173,8 +175,8 @@ export function ProfileSettings({
         </div>
       </div>
       <label>
-        <span>Display name</span>
-        <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={64} disabled={busy} />
+        <span>Your name</span>
+        <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={NAME_MAX} disabled={busy} />
       </label>
       <label>
         <span>About you</span>
@@ -187,8 +189,8 @@ export function ProfileSettings({
         />
       </label>
       <p className="fine">
-        Your picture and description are end-to-end encrypted: only people who can read your messages see them.
-        Your display name is public, so people can find you by your address.
+        These are end-to-end encrypted: members of your community and your friends see them, and no server does. A
+        community may not let members change their name there, and a moderator can change it.
       </p>
       {error && <Notice kind="error">{error}</Notice>}
       <SectionEnd

@@ -43,8 +43,7 @@ const channel = (id: number, name: string): Channel => ({
 const member: Member = {
   id: me,
   name: "Ada",
-  address: "ada@here.example",
-  nickname: "",
+  named: true,
   owner: true,
   roles: [],
   timeoutUntil: 0,
@@ -73,7 +72,7 @@ const screen: Screen = {
   ready: [1, 2],
   home: {
     friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [],
-    address: "ada@here.example", displayName: "Ada", notice: null,
+    address: "ada@here.example", hex: "01".repeat(32), name: "Ada", notice: null,
     passwordChanged: null, newSignIns: null, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false,
   },
 };
@@ -101,7 +100,7 @@ async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<s
 }
 
 test("what a friend is written to by stays in its place once it shows, while the server forgets their request", async ({ page }) => {
-  const cora = { identity: "cora", hex: "cc", name: "Cora", address: "cora@here.example" };
+  const cora = { identity: "cora", hex: "cc", name: "Cora" };
   const home = { ...screen.home!, requests: [{ ...cora, id: 1 }] as never };
   await open(page, { home, atHome: true }, {}, "Your friends");
   // The answer to the request waits for the server.
@@ -152,7 +151,7 @@ test("every emoji can be chosen once they load, however often they didn't before
 /// The home of someone with four friend requests, and four sent. The server
 /// takes a while over each answer, and the row goes. Answers how many were given.
 async function withRequests(page: Page) {
-  const person = (n: number, name: string) => ({ id: n, identity: `${n}`, hex: `0${n}`, name, address: `${name}@here.example`, waiting: false });
+  const person = (n: number, name: string) => ({ id: n, identity: `${n}`, hex: `0${n}`, name, waiting: false });
   const people = [person(1, "Ann"), person(2, "Bea"), person(3, "Cem"), person(4, "Dov")];
   const home = { ...screen.home!, requests: people as never, asked: people.map((p) => ({ ...p, identity: `a${p.id}` })) as never };
   await open(page, { home, atHome: true }, {}, "Your friends");
@@ -495,14 +494,14 @@ test("what a browser that deletes unvisited data says of it comes after what can
     await expect(shown).toHaveAttribute("aria-label", name);
     await shown.getByRole("button", { name: answer }).click();
   };
-  // A key to save, a name to sign in with, and a tip.
+  // A key to save, and a tip.
   const asks: Partial<Screen> = {
     ...{ recoveryState: "plain", wrote: true },
-    ...{ renamed: { from: "ada", address: "ada1234@here.example" }, notify: { on: false } },
+    notify: { on: false },
   } as never;
   const here = "This device's data";
   await open(page, asks);
-  await expect(shown).toHaveAttribute("aria-label", "The name you sign in with");
+  await expect(shown).toHaveAttribute("aria-label", "Recovery key");
   // Left as it is that day, and so never seen.
   await page.clock.setSystemTime(Date.now() + 2 * 86_400_000);
   await open(page, asks);
@@ -511,14 +510,13 @@ test("what a browser that deletes unvisited data says of it comes after what can
   await expect.poll(() => page.evaluate(() => localStorage.getItem("moose.forgetsTold"))).toContain('"seen":true');
   // Seen once, it waits for the others.
   await open(page, asks);
-  await expect(shown).toHaveAttribute("aria-label", "The name you sign in with");
-  await open(page, { ...asks, renamed: null });
+  await expect(shown).toHaveAttribute("aria-label", "Recovery key");
   await next("Recovery key", "Later");
   await next(here, "Later");
   await expect(shown).toHaveAttribute("aria-label", "Notifications");
   // Back before 7 days are over.
   await page.clock.setSystemTime(Date.now() + 8 * 86_400_000 - 3_600_000);
-  await open(page, { ...asks, renamed: null, recoveryState: "held" });
+  await open(page, { ...asks, recoveryState: "held" });
   await expect(shown).toHaveAttribute("aria-label", here);
   await context.close();
 });
@@ -557,15 +555,14 @@ test("a device signed out, removed or erased leaves no setting and no push subsc
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",
-      body: `const answers = { init: { locked: { pin: { digits: true } } }, hasAccount: true };
+      body: `const answers = { init: { locked: { pin: { digits: true } } } };
         onmessage = ({ data: { id, request } }) => postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });`,
     }),
   );
   await page.goto("/");
   await keep();
   await page.getByRole("button", { name: "Forgot your PIN?" }).click();
-  await page.getByLabel("Your name here").fill("ada");
-  await page.getByRole("button", { name: "Look for my account" }).click();
+  await page.getByLabel("I'm signed in to this account somewhere else").check();
   await page.getByRole("button", { name: "Erase and sign in again" }).click();
   await gone("erased");
 });
@@ -627,24 +624,22 @@ test("signing out that couldn't delete what is stored here says so, and ends by 
   await expect.poll(() => loads.length).toBe(1);
 });
 
+const ELSEWHERE = "I'm signed in to this account somewhere else";
 for (const { op, init, asks, noted, known } of [
   // After the last the next start says where the app's copy is.
-  { op: "eraseDevice", init: { ok: true, value: { locked: { pin: { digits: true } } } }, asks: ["Forgot your PIN?", "Look for my account", "Erase and sign in again"], noted: null, known: true },
-  // A server set up anew doesn't have it: nobody is shut out by that.
-  { op: "eraseDevice", init: { ok: true, value: { locked: { pin: { digits: true } } } }, asks: ["Forgot your PIN?", "Look for my account", "Erase it all the same…", "Erase it for good"], noted: null, known: false },
-  // Nor by one that is gone and can't be asked.
-  { op: "eraseDevice", init: { ok: true, value: { locked: { pin: { digits: true } } } }, asks: ["Forgot your PIN?", "Look for my account", "Erase it all the same…", "Keep it", "Erase it all the same…", "Erase it for good"], noted: null, known: null },
+  { op: "eraseDevice", init: { ok: true, value: { locked: { pin: { digits: true } } } }, asks: ["Forgot your PIN?", ELSEWHERE, "Erase and sign in again"], noted: null, known: true },
+  // A server that is gone or set up anew lets nobody sign in: none is shut out by that.
+  { op: "eraseDevice", init: { ok: true, value: { locked: { pin: { digits: true } } } }, asks: ["Forgot your PIN?", "Erase it all the same…", "Keep it", "Erase it all the same…", "Erase it for good"], noted: null, known: false },
   { op: "eraseDamaged", init: { ok: false, message: "It is damaged.", code: "UNREAD" }, asks: ["Sign in again instead…", "Delete it and sign in again"], noted: "damaged", known: true },
 ])
-  test(`where ${op}${known ? "" : known === null ? " while the server can't be asked" : " of an account the server doesn't have"} can't delete what is stored here yet the page says so, stays, and goes on by itself`, async ({ page }) => {
+  test(`where ${op}${known ? "" : " of an account that opens nowhere else"} can't delete what is stored here yet the page says so, stays, and goes on by itself`, async ({ page }) => {
     await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
       route.fulfill({
         contentType: "text/javascript",
         body: `const init = ${JSON.stringify(init)};
           onmessage = ({ data: { id, request } }) => {
             if (request.op === "init") return postMessage({ id, reply: init });
-            if (request.op === "hasAccount" && ${known} === null) return postMessage({ id, reply: { ok: false, message: "It can't be reached." } });
-            if (request.op !== "${op}") return postMessage({ id, reply: { ok: true, value: request.op === "hasAccount" && ${known} ? "ada" : null } });
+            if (request.op !== "${op}") return postMessage({ id, reply: { ok: true, value: null } });
             postMessage({ type: "leaving", says: "It couldn't be deleted yet.", stay: true });
             postMessage({ id, reply: { ok: false, message: "It couldn't be deleted yet.", code: "UNDELETED" } });
           };`,
@@ -653,16 +648,14 @@ for (const { op, init, asks, noted, known } of [
     await page.addInitScript(() => void (sessionStorage.getItem("noted") ?? (sessionStorage.setItem("noted", "1"), localStorage.setItem("moose.hadAccount", "1"))));
     await page.goto("/");
     for (const name of asks) {
-      if (name === "Look for my account") await page.getByLabel("Your name here").fill("ada");
       if (name === "Erase it for good") await expect(page.getByText("it is gone for good")).toBeVisible();
-      if (name === "Erase it for good" && known === null) await expect(page.getByText("Whether your server has your account couldn't be checked.")).toBeVisible();
       // There, and empty, before anything is said in it.
       await expect(page.locator("p[role=status]")).toHaveText("");
-      await page.getByRole("button", { name }).click();
+      await page.getByRole(name === ELSEWHERE ? "checkbox" : "button", { name }).click();
       if (name === "Keep it") await expect(page.getByRole("button", { name: "Erase it all the same…" })).toBeFocused();
     }
     await expect(page.locator("p[role=status]")).toHaveText("It couldn't be deleted yet.");
-    await expect(page.getByRole("alert").filter({ hasNotText: "Your server has no account named ada." })).toHaveCount(0);
+    await expect(page.getByRole("alert")).toHaveCount(0);
     if (process.env.E2E_SHOTS) await page.screenshot({ path: `${process.env.E2E_SHOTS}/${op}-${known}-waits.png` });
     expect(await page.evaluate(() => localStorage.getItem("moose.hadAccount"))).toBe(noted);
     await Promise.all([page.waitForEvent("load"), page.workers()[0].evaluate(() => postMessage({ type: "leaving", says: null }))]);
@@ -852,7 +845,7 @@ for (const [where, init, button] of [
   await page.goto("/");
   if ("account" in init) {
     await page.getByRole("button", { name: "Use your account password instead" }).click();
-    await page.getByLabel("Your name here").fill("ada");
+    await page.getByLabel("Sign-in name", { exact: true }).fill("ada");
     await page.getByLabel("Account password").fill("correct horse battery");
     await expect(page.getByRole("button", { name: "Open", exact: true })).toBeDisabled();
     await page.getByLabel("Account code", { exact: true }).fill("0000-0000-0000-0000");
@@ -884,7 +877,7 @@ test("a setup link that no longer works is said at once, without the form", asyn
 });
 
 test("an error in one of the worker's jobs doesn't fail the others", async ({ page }) => {
-  const cora = { id: 1, identity: "cora", hex: "cc", name: "Cora", address: "cora@here.example" };
+  const cora = { id: 1, identity: "cora", hex: "cc", name: "Cora" };
   await open(page, { home: { ...screen.home!, requests: [cora] as never }, atHome: true }, {}, "Your friends");
   await page.workers()[0].evaluate(() => {
     const own = self.onmessage!;
@@ -923,7 +916,7 @@ test("someone whose scanned code didn't match can't be marked as verified", asyn
       detect = async () => [{ rawValue: "another person's" }];
     };
   });
-  const bea = { identity: "bea", hex: "02".repeat(32), address: "bea@here.example", name: "Bea", conversation: null, waiting: false };
+  const bea = { identity: "bea", hex: "02".repeat(32), name: "Bea", conversation: null, waiting: false };
   await open(page, { home: { ...screen.home!, friends: [bea] } }, { contactCheck: { number: "1 2 3", qr: "<svg/>" }, checkContactCode: "differs" });
   await page.workers()[0].evaluate(() => postMessage({ type: "screen", change: { set: { atHome: true } } }));
   await page.getByRole("button", { name: "Verify Bea" }).click();
@@ -989,7 +982,7 @@ const pictured = async (page: Page, name: string) => {
 };
 
 test("a member's card says whether they were verified, and offers it", async ({ page }) => {
-  const [ben, cleo] = ["02", "03"].map((n, i): Member => ({ ...member, id: n.repeat(32), name: ["Ben", "Cleo"][i], nickname: i ? "Bee" : "", address: `m${n}@here.example`, owner: false }));
+  const [ben, cleo] = ["02", "03"].map((n, i): Member => ({ ...member, id: n.repeat(32), name: ["Ben", "Bee"][i], owner: false }));
   const view = screen.view!;
   const members = [member, ben, cleo];
   await open(page, { contacts: { verified: [ben.id] }, view: { ...view, community: { ...view.community!, channels: [{ ...channel(1, "general"), viewers: members.map((m) => m.id) }], members } } });

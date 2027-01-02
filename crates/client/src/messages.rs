@@ -17,6 +17,7 @@ use moose_e2ee::encryption::message_ref;
 use moose_proto::v1 as pb;
 
 use crate::layout::Seen;
+use crate::names::Names;
 use crate::out::Out;
 use crate::session::Session;
 use crate::{Accounts, Event, Id, SENT_KEPT, SentText, keep_early};
@@ -45,6 +46,8 @@ pub(crate) struct Around<'a> {
     pub(crate) session: &'a Session,
     pub(crate) seen: Seen<'a>,
     pub(crate) accounts: &'a Accounts,
+    /// They open automod's rules.
+    pub(crate) names: &'a Names,
 }
 
 /// The messages work that spans several of the engine's states: what this

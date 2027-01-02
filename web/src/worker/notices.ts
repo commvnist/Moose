@@ -9,7 +9,6 @@ import { APP } from "../shared/name";
 import { b64, unb64 } from "../shared/bytes";
 import { serverName } from "../shared/links";
 import { plain } from "../shared/markdown";
-import { shownName } from "../shared/names";
 import { FOR_GOOD, isMuted, levelIn, NO_PLACES, threadPlace, wakePlaces, type PlaceEntry } from "../shared/levels";
 import { type Push, type Screen, type ThreadRef, type WakeLevel } from "../shared/protocol";
 import { changePushNames, type SavedNotify, type KeptMessage } from "../shared/store";
@@ -168,7 +167,7 @@ export class NoticesService {
     const community = view.community;
     const members = new Map((community?.members ?? []).map((x) => [x.id, x]));
     const who = members.get(m.sender) ?? formerOf(k, m.sender);
-    const sender = who ? shownName(formerly(who)) : "Someone";
+    const sender = who ? formerly(who).name : "Someone";
     let heading: string;
     if (conversation) {
       const name = conversationTitle(place) ?? sender;
@@ -183,7 +182,7 @@ export class NoticesService {
       .replace(/<@&(\d+)>/g, (_, id: string) => `@${roles.get(Number(id))?.name ?? "role"}`)
       .replace(/<@([0-9a-f]{64})>/g, (_, id: string) => {
         const x = members.get(id) ?? formerOf(k, id);
-        return `@${x ? shownName(formerly(x)) : "someone"}`;
+        return `@${x ? formerly(x).name : "someone"}`;
       });
     const files = m.attachments.length;
     // Nothing takes a notification back once the system has ended the app, so

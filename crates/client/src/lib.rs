@@ -28,7 +28,6 @@ use layout::{Layout, Seen};
 mod messages;
 mod names;
 mod out;
-pub use names::called::Last;
 use out::Out;
 mod outbox;
 mod presence;

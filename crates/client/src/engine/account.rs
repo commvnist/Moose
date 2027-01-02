@@ -120,6 +120,13 @@ impl Engine {
         ) else {
             return self.fail(None, "The server sent an invalid log head.");
         };
+        // Without the key that a whole link carries nobody reads the name
+        // until this device is told that key and writes it again
+        // ([`Engine::name_closed_again`]).
+        let key = self.names.key_to_join_by(self.replay.community.as_ref());
+        let key = key.unwrap_or_else(moose_core::keys::random_bytes);
+        let name = self.session.own_name().unwrap_or_default();
+        let sealed_name = core_names::seal_own_name(&key, name);
         // The code of an invite with a code key, as the server's head says, is
         // proven, so the log never holds it; any other is shown.
         let steps = self.keys.account.signed();
@@ -133,11 +140,13 @@ impl Engine {
                 ),
                 code_hash: moose_core::community::invite_code_hash(&invite_code).to_vec(),
                 steps,
+                sealed_name,
                 ..Default::default()
             },
             false => pb::Join {
                 invite_code,
                 steps,
+                sealed_name,
                 ..Default::default()
             },
         };
@@ -190,6 +199,8 @@ impl Engine {
             key
         });
         self.offer_names_key(key);
+        let name = self.session.own_name().unwrap_or_default();
+        found.sealed_own_name = core_names::seal_own_name(&key, name);
         let community = found.kind == pb::SpaceKind::Community as i32;
         let mut change = Change::Found(found);
         core_names::seal_change(&mut change, &key, community);
@@ -342,6 +353,15 @@ impl Engine {
         if key.is_empty() || key.len() == 32 {
             self.session.set_profile_key(key);
         }
+    }
+
+    /// Sets what this person is called here: it stands sealed in the entry by
+    /// which they join or found, or is written again where nobody can read it.
+    /// A name that stands is changed by [`Change::SetNickname`]. Of a longer
+    /// one the end is left out.
+    pub fn set_own_name(&mut self, name: &str) {
+        let name = name.chars().take(core_names::MAX_OWN_NAME).collect();
+        self.session.set_own_name(Some(name));
     }
 
     /// The account's `secrets` now, as one of its devices renewed them. Where

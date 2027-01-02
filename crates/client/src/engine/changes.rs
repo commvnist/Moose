@@ -51,7 +51,7 @@ impl Engine {
             change.clone(),
         );
         if let Err(e) = c
-            .check_new(&entry)
+            .check_meant(&entry)
             .and_then(|()| c.apply(&entry).map(|_| ()))
         {
             self.fail(None, change_refused(&e));
@@ -146,7 +146,7 @@ impl Engine {
         };
         let renews = self.renews_names_key(&change);
         let change = if renews {
-            // Another app has named a key, or the nickname is another.
+            // Another app has named a key, or the name is another.
             let anew = self.names.holds_no_key();
             let again = if anew {
                 self.nickname_anew(c)
@@ -178,10 +178,8 @@ impl Engine {
             if let Change::SetNickname(n) = &mut change
                 && n.sealed_nickname == [0]
             {
-                let mine = c.members.get(&self.identity());
-                let plain = mine.map_or("", |m| m.nickname.as_str());
-                n.sealed_nickname =
-                    core_names::seal(&key, core_names::Field::Nickname, plain.as_bytes());
+                let name = self.session.own_name().unwrap_or_default();
+                n.sealed_nickname = core_names::seal_own_name(&key, name);
             }
             (Some(key), Some(step))
         } else {
@@ -189,20 +187,6 @@ impl Engine {
         };
         if let Some(key) = key {
             core_names::seal_change(&mut change, &key, community);
-        }
-        // Apps from before sealed names compare plain nicknames alone, and
-        // refuse one equal to the member's current one as changing
-        // nothing: a sealed nickname's placeholder differs from it.
-        if let Change::SetNickname(n) = &mut change
-            && !n.sealed_nickname.is_empty()
-        {
-            let current = PublicKey::from_bytes(&n.member)
-                .ok()
-                .and_then(|m| c.members.get(&m))
-                .map(|m| m.nickname.as_str());
-            if current == Some(n.nickname.as_str()) {
-                n.nickname = core_names::other_placeholder(&n.nickname).to_owned();
-            }
         }
         let sign = |change: Change, step: Option<pb::NamesKeyStep>| {
             let (next, head) = (c.head_sequence + 1, Some(c.head_hash));

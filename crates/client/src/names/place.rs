@@ -38,6 +38,7 @@ impl Place {
             name: "Friends".into(),
             steps: owner.state.signed(),
             names_key_id: id.to_vec(),
+            sealed_own_name: names::seal_own_name(&first, &owner.name),
             ..Default::default()
         });
         let log = vec![sign_entry(&owner, 0, None, 1_000, found)];
@@ -87,6 +88,7 @@ impl Place {
         let join = pb::Join {
             invite_code: code,
             steps: who.state.signed(),
+            sealed_name: names::seal_own_name(&self.first, &who.name),
             ..Default::default()
         };
         self.write(&who, Change::Join(join));

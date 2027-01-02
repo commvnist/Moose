@@ -239,6 +239,7 @@ async fn a_backdated_join_is_still_new() {
     let (owner, alice) = (Person::at(then), Person::at(then));
     let changes = [
         Change::Found(pb::Found {
+            sealed_own_name: sealed_name(),
             name: "Friends".into(),
             steps: owner.state.signed(),
             ..Default::default()

@@ -13,6 +13,7 @@ import { expect, test, type Browser, type BrowserContext, type Page } from "@pla
 import { PORT } from "../playwright.config";
 import { watchConsole } from "./console";
 import { FIREFOX } from "./engine";
+import { signInName } from "./people";
 
 watchConsole();
 
@@ -210,6 +211,7 @@ async function lives(browser: Browser, seed: number, steps: number) {
       await page.goto(at);
       if (name === "Ada") await page.getByLabel("Community name").fill("Book club");
       await page.getByLabel("What should people call you?").fill(name);
+      await page.getByLabel("Choose a sign-in name").fill(signInName(name));
       await page.getByLabel("Choose a password").fill(PASSWORD);
       await page.getByRole("button", { name: button }).click();
       await expect(box(page)).toBeVisible({ timeout: 60_000 });

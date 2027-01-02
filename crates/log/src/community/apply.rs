@@ -244,10 +244,10 @@ impl Community {
                     }
                     self.verification = level;
                 }
-                if let Some(rules) = c.automod
-                    && self.check_automod(&rules).is_ok()
+                if let Some(rules) = c.sealed_automod
+                    && !self.is_conversation()
                 {
-                    self.automod = rules.rules;
+                    self.sealed_automod = rules;
                 }
                 if let Some(to) = c.offer_to
                     && self.offer_stands(&author, &to, c.offer_order.as_ref(), cx.time)
@@ -755,7 +755,7 @@ impl Community {
                     Member {
                         roles: BTreeSet::new(),
                         nickname: String::new(),
-                        sealed_nickname: Vec::new(),
+                        sealed_nickname: c.sealed_name,
                         joined_at: cx.time,
                         joined_sequence: cx.sequence,
                         timeout_until: 0,
@@ -849,7 +849,7 @@ impl Community {
             PbChange::SetNickname(c) => {
                 let member = key(&c.member)?;
                 self.require_member(&member)?;
-                check_text(&c.nickname, 0, MAX_NICKNAME, "nickname")?;
+                check_text(&c.nickname, 0, MAX_OWN_NAME, "name")?;
                 if member == author {
                     self.require(&author, Permissions::CHANGE_NICKNAME)?;
                 } else {
@@ -857,11 +857,11 @@ impl Community {
                     self.require_above(&author, &member)?;
                 }
                 let target = self.members.get_mut(&member).expect("checked");
-                // The plain value alone decides, as in replays from before
-                // sealed names: a writer gives a sealed nickname the other
+                // One written again under the same seal has the other
                 // placeholder (`names::other_placeholder`).
-                if target.nickname == c.nickname {
-                    return Err(EntryError::Invalid("the nickname changes nothing"));
+                if (&target.nickname, &target.sealed_nickname) == (&c.nickname, &c.sealed_nickname)
+                {
+                    return Err(EntryError::Invalid("the name changes nothing"));
                 }
                 target.nickname = c.nickname;
                 target.sealed_nickname = c.sealed_nickname;

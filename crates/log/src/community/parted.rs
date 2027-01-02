@@ -407,13 +407,11 @@ impl Community {
                 },
             );
         }
-        if self.automod != base.automod && theirs.automod != self.automod {
+        if !self.same_automod(base) && !self.same_automod(theirs) {
             lacks_this(
                 Lacked::Automod,
                 pb::SetCommunity {
-                    automod: Some(pb::AutomodRules {
-                        rules: self.automod.clone(),
-                    }),
+                    sealed_automod: Some(self.sealed_automod.clone()),
                     ..Default::default()
                 },
             );

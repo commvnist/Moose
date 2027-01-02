@@ -56,8 +56,10 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             kind: _,
             names_key_id,
             sealed_name,
+            sealed_own_name,
         }) => {
             at_most(names_key_id, KEY_ID_BYTES, "names key id")?;
+            sealed(sealed_own_name, Field::Nickname)?;
             sealed(sealed_name, Field::CommunityName)
         }
         C::SetCommunity(pb::SetCommunity {
@@ -72,7 +74,9 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             message_timer_seconds: _,
             names_key_id,
             sealed_name,
+            sealed_automod,
         }) => {
+            sealed(given(sealed_automod), Field::Automod)?;
             at_most(given(offer_to), 32, "member's key")?;
             statements(offer_order)?;
             at_most(given(names_key_id), KEY_ID_BYTES, "names key id")?;
@@ -155,7 +159,9 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             steps: _,
             code_proof: _,
             code_hash,
+            sealed_name,
         }) => {
+            sealed(sealed_name, Field::Nickname)?;
             at_most(invite_code, INVITE_CODE_BYTES, "invite code")?;
             at_most(code_hash, 32, "invite code hash")
         }
@@ -222,7 +228,7 @@ fn at_most(value: &[u8], most: usize, what: &'static str) -> Result<(), EntryErr
 }
 
 fn sealed(value: &[u8], field: Field) -> Result<(), EntryError> {
-    let most = field.max_sealed().expect("a name's characters are limited");
+    let most = field.max_sealed().expect("the field is limited");
     at_most(value, most, "sealed name")
 }
 

@@ -309,7 +309,7 @@ test("what can't be shown is tried again by every button that says so, and shows
   };
   const home = {
     ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
-    ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
+    ...{ address: "alex@example.com", hex: "01".repeat(32), name: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
     ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
   };
   const set = (change: object) => page.evaluate((change) => (window as unknown as { fake: { set: (change: object) => void } }).fake.set(change), change);
@@ -488,7 +488,7 @@ test("the texts of somebody who left keep their name, and say that they are gone
   const id = "0e".repeat(32);
   await page.evaluate((id) => {
     const { fake } = window as unknown as { fake: Fake };
-    fake.set({ former: { [id]: { address: "", name: "Ada", nickname: "" } } });
+    fake.set({ former: { [id]: { name: "Ada" } } });
     fake.arrive({ text: "send it to me", sender: id });
   }, id);
   const text = page.locator(".message", { hasText: "send it to me" });
@@ -1156,7 +1156,7 @@ test("on a phone a new sign-in is asked about beside what stands open", async ({
     fake.set({
       home: {
         ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
-        ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null },
+        ...{ address: "alex@example.com", hex: "01".repeat(32), name: "Alex Reyes", notice: null, passwordChanged: null },
         ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
         newSignIns: { ids: [1], at: Math.floor(Date.now() / 1000), device: null },
       },
@@ -1460,7 +1460,7 @@ test("what a member writes who is blocked stays folded, and nobody else's", asyn
   await page.evaluate((key) => {
     const { fake } = window as unknown as { fake: Fake };
     const { view } = fake.screen;
-    const ada = { ...view!.community!.members[0], id: key, name: "Ada", nickname: "", owner: false };
+    const ada = { ...view!.community!.members[0], id: key, name: "Ada", named: true, owner: false };
     fake.set({ view: { ...view!, community: { ...view!.community!, members: [...view!.community!.members, ada as never] } } });
     for (const text of ["unwanted one", "unwanted two"]) fake.arrive({ sender: key, text });
   }, key);
@@ -1859,7 +1859,7 @@ test("a member who can't be shown takes only their own row, which says who they 
       const { fake } = window as unknown as { fake: Fake };
       const { view } = fake.screen;
       const { community } = view!;
-      const members = community!.members.map((m) => (m.name === "Member 13" ? { ...m, alike: bad, address: (bad ? {} : "member13@example.com") as string } : m));
+      const members = community!.members.map((m) => (m.name === "Member 13" ? { ...m, status: bad ? ({ get ownText() { throw new Error("bad"); } } as never) : undefined } : m));
       fake.set({ view: { ...view!, community: { ...community!, members } } });
     }, bad);
   await change(true);
@@ -1884,7 +1884,7 @@ test("a press on a member counts though their name changed just now, and their r
         const { fake } = window as unknown as { fake: Fake };
         const { view } = fake.screen;
         const { community } = view!;
-        const members = community!.members.map((m) => (m.address === "member13@example.com" ? { ...m, name } : m));
+        const members = community!.members.map((m) => (m.id === "d".padStart(64, "0") ? { ...m, name } : m));
         fake.set({ view: { ...view!, community: { ...community!, members } } });
       },
       name,
@@ -1916,7 +1916,7 @@ test("a press on a member counts though their name changed just now, and their r
     const { fake } = window as unknown as { fake: Fake };
     const { view } = fake.screen;
     const { community } = view!;
-    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.filter((m) => m.address !== "member13@example.com") } } });
+    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.filter((m) => m.id !== "d".padStart(64, "0")) } } });
   });
   await comes(pass, async () => (await row.count()) === 0);
   await press();
@@ -1970,10 +1970,10 @@ test("in a large community only what changed is drawn again, and every member st
   const renamed = await drawn((fake) => {
     const { view } = fake.screen;
     const { community } = view!;
-    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m, i) => (i === 0 ? { ...m, nickname: "Al" } : m)) } } });
+    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m, i) => (i === 0 ? { ...m, name: "Al" } : m)) } } });
   });
   // Their messages show the new name too.
-  expect(renamed.filter((k) => !/^\d+$/.test(k))).toEqual(["Alex Reyes"]);
+  expect(renamed.filter((k) => !/^\d+$/.test(k))).toEqual(["Al"]);
 
   // All are on the page, to be found in it, and each has its place there.
   const list = page.getByRole("complementary", { name: "Members" });
@@ -2007,7 +2007,7 @@ test("in a large community only what changed is drawn again, and every member st
     await tell(page, (fake) => {
       const { view } = fake.screen;
       const { community } = view!;
-      const next = [...community!.members].filter((m) => !m.online).sort((a, b) => (a.nickname || a.name).localeCompare(b.nickname || b.name))[0];
+      const next = [...community!.members].filter((m) => !m.online).sort((a, b) => a.name.localeCompare(b.name))[0];
       fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m) => (m === next ? { ...m, online: true } : m)) } } });
     });
     await settled(page);
@@ -2015,8 +2015,8 @@ test("in a large community only what changed is drawn again, and every member st
   }
   // Whoever stands first in their part of the list leaves, time after time;
   // then they themselves come online, and stand elsewhere.
-  const focused = () => page.evaluate(() => document.activeElement?.closest(".member")?.getAttribute("title") ?? null);
-  const address = (await focused())!;
+  const focused = () => page.evaluate(() => document.activeElement?.closest(".member")?.getAttribute("data-member") ?? null);
+  const person = (await focused())!;
   for (let i = 0; i < 40; i++) {
     const left = await tell(page, (fake) => {
       const at = document.activeElement!.closest(".member")!;
@@ -2024,20 +2024,20 @@ test("in a large community only what changed is drawn again, and every member st
       if (first === at) return false;
       const { view } = fake.screen;
       const { community } = view!;
-      fake.set({ view: { ...view!, community: { ...community!, members: community!.members.filter((m) => m.address !== first.getAttribute("title")) } } });
+      fake.set({ view: { ...view!, community: { ...community!, members: community!.members.filter((m) => m.id !== first.getAttribute("data-member")) } } });
       return true;
     });
     if (!left) break;
     await settled(page);
-    expect(await focused()).toBe(address);
+    expect(await focused()).toBe(person);
   }
   await tell(page, (fake) => {
-    const at = document.activeElement!.closest(".member")!.getAttribute("title");
+    const at = document.activeElement!.closest(".member")!.getAttribute("data-member");
     const { view } = fake.screen;
     const { community } = view!;
-    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m) => (m.address === at ? { ...m, online: true } : m)) } } });
+    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m) => (m.id === at ? { ...m, online: true } : m)) } } });
   });
-  await expect(list.getByRole("region", { name: /^Online/ }).locator(`[title="${address}"]`)).toBeFocused();
+  await expect(list.getByRole("region", { name: /^Online/ }).locator(`[data-member="${person}"]`)).toBeFocused();
 });
 
 test("a screen reader reaches each of 5,000 members by name", async ({ page }) => {
@@ -2111,14 +2111,14 @@ test("members far down the list come while it is quiet, and not while somebody t
   // What a row far away says of somebody changes with them.
   const last = page.locator("aside.members .member").last();
   await expect(last.locator(".member-name")).toHaveCount(0);
-  const address = (await last.getAttribute("title"))!;
+  const person = (await last.getAttribute("data-member"))!;
   await tell(page, (fake) => {
-    const { title } = [...document.querySelectorAll<HTMLElement>("aside.members .member")].at(-1)!;
+    const { member } = [...document.querySelectorAll<HTMLElement>("aside.members .member")].at(-1)!.dataset;
     const { view } = fake.screen;
     const { community } = view!;
-    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m) => (m.address === title ? { ...m, owner: true } : m)) } } });
+    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m) => (m.id === member ? { ...m, owner: true } : m)) } } });
   });
-  await expect(page.locator(`aside.members .member[title="${address}"]`)).toHaveText(/, owner$/);
+  await expect(page.locator(`aside.members .member[data-member="${person}"]`)).toHaveText(/, owner$/);
 });
 
 test("one of 5,000 members is found by a search to give them a channel's permissions", async ({ page }) => {
@@ -2362,7 +2362,7 @@ test("on a phone a warning about the account counts as seen once it is in sight,
   await page.waitForFunction(() => "fake" in window);
   const home = {
     ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
-    ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
+    ...{ address: "alex@example.com", hex: "01".repeat(32), name: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
     ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
   };
   const set = (change: object) => page.evaluate((change) => (window as unknown as { fake: { set: (change: object) => void } }).fake.set(change), change);

@@ -591,7 +591,7 @@ fn a_message_gossips_the_newest_entry_that_leaves_it_room() {
     assert_eq!(to_gossip(&log.entries), Some(&small));
     let mut carol = Person::new();
     while carol.state.steps().len() < 100 {
-        carol.rename("Carol");
+        carol.step();
     }
     log.admit(&owner, &carol);
     let [.., invites, joins] = &log.entries[..] else {

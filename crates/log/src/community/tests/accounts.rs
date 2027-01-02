@@ -74,8 +74,8 @@ fn steps_known_already_or_parted_are_refused() {
     assert_eq!(bring(&log, account(&alice, vec![])), known);
 
     let mut other = alice.clone();
-    alice.rename("Alice");
-    alice.rename("Alice B");
+    alice.step();
+    alice.step();
     let step = |error| Err(EntryError::Steps(error));
     // With one missing in between, and under somebody else's name.
     assert_eq!(bring(&log, steps(&alice, 3)), step(StepError::Order));
@@ -113,7 +113,7 @@ fn steps_ahead_are_refused_in_found_join_account_and_card() {
                 false => Person::new(),
             };
             person.at = at;
-            person.rename("Late");
+            person.step();
             person
         };
         let founder = person(false);
@@ -138,7 +138,7 @@ fn steps_ahead_are_refused_in_found_join_account_and_card() {
         judged(tried(&log, owner.signer(), add_bot(&bot, vec![])));
         let mut late = owner.clone();
         late.at = at;
-        late.rename("Late");
+        late.step();
         judged(tried(&log, owner.signer(), steps(&late, 1)));
     }
 }
@@ -501,10 +501,10 @@ fn a_chain_near_its_most_steps_fits_an_entry_or_is_refused_as_too_large() {
     let owner = Person::new();
     let mut log = Log::found(&owner);
     log.by(&owner, invite(b"open", 0, 0));
-    // As many as there can be, most of them changes of the name.
+    // As many as there can be, most of them by a device alone.
     let mut alice = Person::new();
     while alice.state.steps().len() < WAYS_ONLY_FROM {
-        alice.rename("Alice");
+        alice.step();
     }
     while alice.state.steps().len() < MAX_STEPS {
         alice.renew(&[]);
@@ -515,9 +515,7 @@ fn a_chain_near_its_most_steps_fits_an_entry_or_is_refused_as_too_large() {
         body > MAX_ENTRY_BYTES && body <= MAX_STEPS_ENTRY_BYTES,
         "{body}"
     );
-    let more = alice.draft(&alice.device, Some(&alice.password), |draft| {
-        draft.display_name("Al")
-    });
+    let more = alice.draft(&alice.device, Some(&alice.password), |draft| draft);
     let more = tried(&log, alice.signer(), account(&alice, vec![more]));
     assert_eq!(more, Err(EntryError::Steps(StepError::TooLong)));
 
@@ -525,12 +523,9 @@ fn a_chain_near_its_most_steps_fits_an_entry_or_is_refused_as_too_large() {
     // the first of them the rest does.
     let mut bob = Person::new();
     let first = bob.clone();
-    let name = "\u{1f98a}".repeat(64);
     while bob.state.steps().len() < MAX_STEPS {
         let (way, new) = (bob.recovery.signing_key(), RecoveryKey::generate());
-        bob.renew_by(&way, |draft| {
-            draft.recovery(&new.signing_key()).display_name(&name)
-        });
+        bob.renew_by(&way, |draft| draft.recovery(&new.signing_key()));
         bob.recovery = new;
     }
     let all = tried(&log, bob.signer(), join(&bob, b"open"));
@@ -553,7 +548,7 @@ fn a_chain_near_its_most_steps_fits_an_entry_or_is_refused_as_too_large() {
     log.by(&owner, add_bot(&bot, vec![]));
     log.by(&owner, remove_bot(&bot));
     while bot.card().body.len() <= MAX_ENTRY_BYTES {
-        bot.person.rename("Rain");
+        bot.person.step();
     }
     let adds = tried(&log, owner.signer(), add_bot(&bot, vec![]));
     assert_eq!(adds, Err(EntryError::TooLarge));

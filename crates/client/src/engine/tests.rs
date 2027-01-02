@@ -1690,6 +1690,7 @@ fn a_log_that_does_not_go_on_from_this_one_is_not_gone_on_with() {
             everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
+            sealed_own_name: Default::default(),
             name: "Chat".into(),
             steps: e.keys().account.signed(),
             kind: pb::SpaceKind::Group.into(),

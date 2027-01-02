@@ -41,17 +41,17 @@ export class Profiles {
 
   private take(next: Record<string, Profile>) {
     const shown: Record<string, Shown> = {};
-    for (const [address, profile] of Object.entries(next)) {
-      const before = this.shown[address];
+    for (const [id, profile] of Object.entries(next)) {
+      const before = this.shown[id];
       if (before && same(before.profile, profile)) {
-        shown[address] = before;
+        shown[id] = before;
         continue;
       }
       const picture = profile.picture && smallUrl(profile.picture as Uint8Array<ArrayBuffer>);
-      shown[address] = { profile, picture };
+      shown[id] = { profile, picture };
     }
-    for (const [address, before] of Object.entries(this.shown)) {
-      if (before.picture && shown[address]?.picture !== before.picture) URL.revokeObjectURL(before.picture);
+    for (const [id, before] of Object.entries(this.shown)) {
+      if (before.picture && shown[id]?.picture !== before.picture) URL.revokeObjectURL(before.picture);
     }
     this.shown = shown;
     for (const listener of this.listeners) listener();
@@ -67,8 +67,8 @@ export class Profiles {
   snapshot = () => this.shown;
 }
 
-export function useProfile(profiles: Profiles, address: string | undefined): Shown | null {
+export function useProfile(profiles: Profiles, id: string | undefined): Shown | null {
   // Its own alone: a page may show thousands of people, and theirs come one
   // after another.
-  return useSyncExternalStore(profiles.subscribe, () => (address && profiles.snapshot()[address]) || null);
+  return useSyncExternalStore(profiles.subscribe, () => (id && profiles.snapshot()[id]) || null);
 }

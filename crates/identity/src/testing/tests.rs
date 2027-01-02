@@ -19,10 +19,8 @@ fn holds_what_counts(person: &Person) {
 
 #[test]
 fn a_person_begins_with_a_device_and_both_ways() {
-    let ada = Person::named("ada", "Ada", 7);
+    let ada = Person::at(7);
     holds_what_counts(&ada);
-    assert_eq!(ada.state.login_name(), "ada");
-    assert_eq!(ada.state.display_name(), "Ada");
     assert_eq!((ada.state.made_at(), ada.state.devices().len()), (7, 1));
     assert!(!ada.state.is_bot());
     assert_eq!(ada.id(), *ada.state.account());
@@ -60,14 +58,21 @@ fn a_person_signs_by_their_device_or_by_the_one_named() {
 fn a_persons_steps_do_what_they_are_named_for() {
     let mut ada = Person::new();
     let laptop = ada.device.public();
-    let draft = ada.draft(&ada.device, None, |draft| draft.display_name("Ada"));
+    let brief = SigningKey::generate();
+    let draft = ada.draft(&ada.device, None, |draft| {
+        adding(draft, &brief, "brief", &ada.secrets)
+    });
     assert_eq!(ada.state.number(), 0, "one drafted isn't taken");
     assert_eq!(ada.take(draft.clone()), draft);
-    assert_eq!(ada.state.display_name(), "Ada");
+    assert!(ada.state.device(&brief.public()).is_some());
+    ada.remove(&brief.public());
     ada.at = 20;
-    ada.rename("Ada L");
-    assert_eq!(ada.state.display_name(), "Ada L");
-    assert_eq!(ada.state.made_at(), 20);
+    for (number, devices) in [(3, 2), (4, 1)] {
+        ada.step();
+        let state = &ada.state;
+        assert_eq!((state.number(), state.devices().len()), (number, devices));
+        assert_eq!(state.made_at(), 20);
+    }
 
     let (phone, tablet) = (ada.add_device().public(), SigningKey::generate());
     ada.let_in(&tablet);

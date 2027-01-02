@@ -2176,6 +2176,7 @@ impl CommunityService {
     ) -> Result<pb::EntryAccepted, Failure> {
         let (community, applied) =
             Community::found(signed).map_err(|e| Failure::from(refused(&e)))?;
+        Community::check_founding(signed).map_err(|e| Failure::from(refused(&e)))?;
         match self.creator {
             // A conversation is founded by the home account that made its
             // space, as the kind it was made for.

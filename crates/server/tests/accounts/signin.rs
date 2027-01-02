@@ -274,29 +274,29 @@ async fn a_refused_device_is_shown_the_steps_that_leave_it_out() {
     assert_eq!(chain.head(), two.owner.state.head());
     assert!(chain.device(&off[0]).is_none());
     // Anybody reads the same.
-    assert_eq!(chain_of(&two.http, "owner").await.head(), chain.head());
+    assert_eq!(chain_of(&two.http, &two.owner).await.head(), chain.head());
 }
 
 #[tokio::test]
 async fn an_account_s_steps_are_public_for_home_accounts_only() {
     let server = server().await;
     let (http, owner, _) = owner_at(&server).await;
-    // By its name in any letter case.
-    for name in ["owner", "Owner"] {
-        assert_eq!(chain_of(&http, name).await.head(), owner.state.head());
-    }
+    assert_eq!(chain_of(&http, &owner).await.head(), owner.state.head());
     let id = b64(owner.id().to_vec());
     let get = |path: String| http.client.get(http.url(&path)).send();
     let by_id = get(format!("/.well-known/moose/account/{id}"))
         .await
         .unwrap();
     assert_eq!(by_id.status(), 200);
+    assert_eq!(by_id.headers()["moose-signs-in"], "yes");
     let shown = pb::Account::decode(by_id.bytes().await.unwrap()).unwrap();
     assert_eq!(shown, owner.account());
 
     let other = b64(Person::new().id().to_vec());
     for missing in [
-        "/.well-known/moose/id/nobody".into(),
+        // Nobody is found by what they sign in as.
+        "/.well-known/moose/account/owner".into(),
+        "/.well-known/moose/id/owner".into(),
         format!("/.well-known/moose/account/{other}"),
         "/.well-known/moose/account/AAAA".into(),
     ] {

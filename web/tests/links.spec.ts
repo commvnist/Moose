@@ -32,24 +32,24 @@ test.afterAll(() => {
   delete global.location;
 });
 
-test("a friend link holds whom it is for and their whole key, and nothing else is one", () => {
+test("a friend link holds whose account it is and what to call them, and nothing else is one", () => {
   global.location = { protocol: "https:" };
-  const key = "A".repeat(42) + "_";
-  const link = friendLink("chat.example:8443", "ada.b-c", key);
-  expect(link).toBe(`https://chat.example:8443/friend#ada.b-c.${key}`);
-  expect(parseFriendLink(link)).toEqual({ host: "chat.example:8443", name: "ada.b-c", key, door: null });
+  const id = "A".repeat(42) + "_";
+  const link = friendLink("chat.example:8443", id, "Ada & Bo");
+  expect(link).toBe(`https://chat.example:8443/friend#${id}&name=Ada%20%26%20Bo`);
+  expect(parseFriendLink(link)).toEqual({ host: "chat.example:8443", id, name: "Ada & Bo", door: null });
   const door = "0123456789abcdef".repeat(2);
-  expect(parseFriendLink(`https://chat.example/${door}/friend#ada.${key}`)).toEqual({ host: "chat.example", name: "ada", key, door });
-  expect(parseFriendLink(typedUrl(`chat.example/friend#Ada.${key}`))?.name).toBe("ada");
+  expect(parseFriendLink(`https://chat.example/${door}/friend#${id}`)).toEqual({ host: "chat.example", id, name: "", door });
+  expect(parseFriendLink(typedUrl(`chat.example/friend#${id}`))?.id).toBe(id);
   for (const text of [
     "ada@chat.example",
-    `https://chat.example/friend#ada.${key.slice(1)}`,
-    `https://chat.example/friend#ada.${key}A`,
-    `https://chat.example/friend#.${key}`,
-    `https://chat.example/friend#a%2Fb.${key}`,
-    `https://chat.example/invite#ada.${key}`,
-    `https://eve@chat.example/friend#ada.${key}`,
-    `javascript:alert(1)//friend#ada.${key}`,
+    `https://chat.example/friend#${id.slice(1)}`,
+    `https://chat.example/friend#${id}A`,
+    `https://chat.example/friend#ada.${id}`,
+    `https://chat.example/friend`,
+    `https://chat.example/invite#${id}`,
+    `https://eve@chat.example/friend#${id}`,
+    `javascript:alert(1)//friend#${id}`,
   ]) {
     expect(parseFriendLink(typedUrl(text)), text).toBeNull();
   }

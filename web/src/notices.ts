@@ -70,8 +70,6 @@ export const ORDER = [
   "new-sign-in",
   // Where nobody saw it on their first day (RecoveryNotices.tsx).
   "forgets-unseen",
-  // What to type to sign in, which a phone shows before the card.
-  "renamed",
   "lists-from",
   "battery",
   "recovery-key",

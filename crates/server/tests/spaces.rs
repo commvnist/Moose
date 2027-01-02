@@ -385,7 +385,7 @@ async fn a_conversation_members_new_steps_reach_the_conversation() {
     let (_server, _alice, mut a, mut bob, mut b, space) = group_with_bob().await;
     // Events from before are no answer to it.
     a.events.clear();
-    bob.rename("Robert");
+    bob.step();
     b.give_steps(bob.account()).await.unwrap();
     // Bob is no community member: the event comes in the conversation.
     loop {

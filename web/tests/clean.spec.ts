@@ -3,7 +3,6 @@
 import { test, expect } from "@playwright/test";
 import { cleaned, fileName, looks, personName, webLink } from "../src/shared/clean";
 import { parse } from "../src/shared/markdown";
-import { shownName } from "../src/shared/names";
 import type { View } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 
@@ -25,14 +24,13 @@ test("members whose names look the same are marked, and only they", () => {
     const same = looks(personName(a)).some((look) => looks(personName(b)).includes(look));
     expect(same, `${a} and ${b}`).toBe(a !== "Warren");
   }
-  const member = (name: string, nickname = "") => ({ name, nickname });
-  const view = { community: { name: "c", channels: [], categories: [], roles: [], bans: [], members: [member("Ana"), member("Zed", "Аna"), member("Ben")] } };
+  const member = (name: string) => ({ name });
+  const view = { community: { name: "c", channels: [], categories: [], roles: [], bans: [], members: [member("Ana"), member("Аna"), member("Ben")] } };
   const { members } = cleaned(view as unknown as View).community!;
   expect(members.map((m) => !!m.alike)).toEqual([true, true, false]);
-  // Two who gave no name are told apart too; a nickname stands before the name.
-  view.community.members = [member("someone unnamed"), member("someone unnamed"), member("someone unnamed", "Ben"), member("Ben")];
-  expect(cleaned(view as unknown as View).community!.members.map((m) => !!m.alike)).toEqual([true, true, true, true]);
-  expect(view.community.members.map(shownName)).toEqual(["someone unnamed", "someone unnamed", "Ben", "Ben"]);
+  // Two who gave no name are told apart too.
+  view.community.members = [member("someone unnamed"), member("someone unnamed"), member("Ben")];
+  expect(cleaned(view as unknown as View).community!.members.map((m) => !!m.alike)).toEqual([true, true, false]);
 });
 
 test("a link shows the site it opens", () => {

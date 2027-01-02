@@ -7,8 +7,8 @@
 //! function, so they derive the same roles, channels, members and
 //! permissions, and none of them trusts another's account of it.
 //!
-//! Limits: names 1 to 100 characters, topics up to 1,024, nicknames up to
-//! 32, 250 roles, 500 categories and channels together, 10,000 members (2
+//! Limits: names 1 to 100 characters, topics up to 1,024, what a
+//! member is called up to 32, 250 roles, 500 categories and channels together, 10,000 members (2
 //! in a direct conversation, 10 in a group; each refused with
 //! [`EntryError::Limit`]); entries up to 16 KiB, those that bring an
 //! account's steps up to 128 KiB (refused with [`EntryError::TooLarge`]).
@@ -25,7 +25,7 @@
 //!
 //! The log is never pruned, so the entries a client sends repeatedly by
 //! mistake are refused when they would change nothing: revoking a revoked
-//! invite, setting the same timeout, roles or nickname, and an account's steps
+//! invite, setting the same timeout, roles or name, and an account's steps
 //! that are known.
 
 use std::collections::btree_map::Entry;
@@ -36,7 +36,7 @@ use moose_proto::Message;
 use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
 use sha2::{Digest, Sha256};
 
-use crate::names::{self, KeyId};
+use crate::names::{self, KeyId, MAX_OWN_NAME, OTHER_PLACEHOLDER, PLACEHOLDER, SEALED_OWN_NAME};
 use crate::permissions::{self, Evaluation, Overwrite, Permissions};
 use moose_crypto::keys::{KeyError, PublicKey, Purpose, Signer, SigningKey};
 use moose_identity::chain::{AccountState, Offer, StepError, WayKind};
@@ -55,7 +55,6 @@ pub const MAX_ENTRY_BYTES: usize = 16 * 1024;
 pub const MAX_STEPS_ENTRY_BYTES: usize = 128 * 1024;
 const MAX_NAME: usize = 100;
 const MAX_TOPIC: usize = 1024;
-const MAX_NICKNAME: usize = 32;
 const MAX_TAG_NAME: usize = 30;
 const MAX_ROLES: usize = 250;
 const MAX_CHANNELS_AND_CATEGORIES: usize = 500;
@@ -227,8 +226,12 @@ pub struct Gone {
 #[derive(Clone, Debug)]
 pub struct Member {
     pub roles: BTreeSet<Id>,
-    pub nickname: String,
+    /// What they are called here, sealed under a names key, as they gave it
+    /// when they came or an entry gave it since. A bot has none until one
+    /// does: until then its card says.
     pub sealed_nickname: Vec<u8>,
+    /// A placeholder, or none; the name itself where a community is shown.
+    pub nickname: String,
     pub joined_at: u64,
     /// The log sequence of the entry that made this member: its Found or
     /// Join. Unlike `joined_at`, which a joiner may set equal to the entry
@@ -350,8 +353,12 @@ pub struct Community {
     /// is due, Unix seconds.
     pub timed_until: u64,
     pub verification: Verification,
-    /// The automod rules every member's app applies ([`crate::automod`]).
-    pub automod: Vec<pb::AutomodRule>,
+    /// The automod rules every member's app applies ([`crate::automod`]),
+    /// sealed under the names key; empty where none were ever set.
+    pub sealed_automod: Vec<u8>,
+    /// The same, opened: the replay can't, only an app that shows the
+    /// community (`moose_e2ee::names::shown`).
+    pub automod: Option<Vec<pb::AutomodRule>>,
     pub owner: PublicKey,
     /// The member the owner offers the community to: it is theirs once they
     /// sign a `TakeOver`. Gone when either of them goes.
@@ -477,7 +484,7 @@ impl Community {
             Member {
                 roles: BTreeSet::new(),
                 nickname: String::new(),
-                sealed_nickname: Vec::new(),
+                sealed_nickname: found.sealed_own_name,
                 joined_at: entry.created_at,
                 joined_sequence: 0,
                 timeout_until: 0,
@@ -507,7 +514,8 @@ impl Community {
             message_timer: 0,
             timed_until: 0,
             verification: Verification::None,
-            automod: Vec::new(),
+            sealed_automod: Vec::new(),
+            automod: None,
             owner: author,
             offered_to: None,
             offer_changed: 0,
@@ -734,11 +742,18 @@ impl Community {
         *account == self.owner
     }
 
-    /// The automod rule matching a text a member sent in a channel, if
-    /// any; see [`crate::automod::check`]. Members holding Manage
-    /// Messages there are exempt.
-    pub fn automod_match(&self, sender: &PublicKey, channel: Id, text: &str) -> Option<&str> {
-        if self.automod.is_empty()
+    /// The name of the one of `rules`, this community's as opened, that matches
+    /// a text a member sent in a channel, if any; see
+    /// [`crate::automod::check`]. Members holding Manage Messages there are
+    /// exempt.
+    pub fn automod_match<'a>(
+        &self,
+        rules: &'a [pb::AutomodRule],
+        sender: &PublicKey,
+        channel: Id,
+        text: &str,
+    ) -> Option<&'a str> {
+        if rules.is_empty()
             || self
                 .channel_permissions(sender, channel, 0)
                 .contains(Permissions::MANAGE_MESSAGES)
@@ -750,7 +765,14 @@ impl Community {
             .get(sender)
             .map(|m| m.roles.clone())
             .unwrap_or_default();
-        crate::automod::check(&self.automod, channel, &roles, text)
+        crate::automod::check(rules, channel, &roles, text)
+    }
+
+    /// Whether automod's rules are the same here and in `other`, as far as what
+    /// is sealed shows, or what was opened of it.
+    pub fn same_automod(&self, other: &Self) -> bool {
+        self.sealed_automod == other.sealed_automod
+            || (self.automod.is_some() && self.automod == other.automod)
     }
 
     /// Seconds a member must still wait before sending in `channel`, the

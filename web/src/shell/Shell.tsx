@@ -31,7 +31,7 @@ import { useUnreadSound } from "../conversation/arrivals";
 import { Home } from "../home/Home";
 import { ServerRail } from "./ServerRail";
 import { AddServer, JoinDialog } from "./AddServer";
-import { useRenamed, AccountWarning } from "./AccountWarning";
+import { AccountWarning } from "./AccountWarning";
 
 /// Locks a locked device again after its chosen time without input, by
 /// reloading into the unlock screen, and after `AWAY_MINUTES` at most where the
@@ -103,7 +103,6 @@ export function Shell({
   }, [server?.confirmed, taken]);
   useUnreadSound(screen);
   useCallSounds();
-  useRenamed(screen.renamed);
   const conversation = screen.atHome ? (screen.home?.conversation ?? null) : null;
   useChangeLost(client, (screen.atHome ? conversation : screen)?.changesLost?.[0], conversation?.key);
   const inCall = useInCall();

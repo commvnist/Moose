@@ -35,6 +35,8 @@ pub struct Person {
     pub next_password: SigningKey,
     pub next_recovery: RecoveryKey,
     pub secrets: Secrets,
+    /// Devices that come onto the account later.
+    more: [SigningKey; 3],
 }
 
 impl Person {
@@ -78,8 +80,6 @@ impl Person {
             password: way(self.password.public()),
             recovery: way(self.recovery.signing_key().public()),
             secrets: (!bot).then(|| traces(&self.secrets, self.n as u8)),
-            display_name: "Someone".into(),
-            login_name: if bot { "" } else { "someone" }.into(),
             ..Default::default()
         }
     }
@@ -91,6 +91,14 @@ impl Person {
             account: self.id(),
             signer: signer.public().to_vec(),
             ..Default::default()
+        }
+    }
+
+    /// Such a step that only adds a device more: the `n`th of three.
+    pub fn another_step(&self, signer: &SigningKey, n: usize) -> AccountStep {
+        AccountStep {
+            add: vec![adding(&self.more[n].public(), DeviceKind::App)],
+            ..self.next_step(signer)
         }
     }
 
@@ -153,6 +161,7 @@ pub fn people() -> &'static [Person; PEOPLE] {
                 password: SigningKey::from_seed(&seed(4)),
                 next_password: SigningKey::from_seed(&seed(5)),
                 secrets: Secrets::first(seed(6)),
+                more: [7, 8, 9].map(|what| SigningKey::from_seed(&seed(what))),
             }
         })
     })
@@ -178,14 +187,16 @@ pub fn holder(public: &[u8]) -> Option<&'static SigningKey> {
     let holders = HOLDERS.get_or_init(|| {
         let all = people().iter().flat_map(|p| {
             let same = |key: &SigningKey| SigningKey::from_seed(&key.to_seed());
-            [
+            let more = p.more.iter().map(same);
+            let others = [
                 same(&p.account),
                 same(&p.device),
                 same(&p.password),
                 same(&p.next_password),
                 p.recovery.signing_key(),
                 p.next_recovery.signing_key(),
-            ]
+            ];
+            others.into_iter().chain(more)
         });
         all.map(|key| (key.public().to_vec(), key)).collect()
     });

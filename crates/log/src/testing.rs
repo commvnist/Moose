@@ -9,6 +9,7 @@ use moose_proto::v1::{self as pb, Signed, community_entry::Change as PbChange};
 use crate::community::{
     Applied, Community, EntryError, Id, invite_code_hash, open_entry, sign_entry, sign_entry_with,
 };
+use crate::names::SEALED_OWN_NAME;
 
 /// A log under construction and the state it replays to.
 #[derive(Clone)]
@@ -28,6 +29,7 @@ impl Log {
             everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
+            sealed_own_name: sealed_name(),
             name: "Friends".into(),
             steps: owner.state.signed(),
             kind: kind as i32,
@@ -96,8 +98,14 @@ pub fn join(person: &Person, code: &[u8]) -> PbChange {
     PbChange::Join(pb::Join {
         invite_code: code.to_vec(),
         steps: person.state.signed(),
+        sealed_name: sealed_name(),
         ..Default::default()
     })
+}
+
+/// A person's name sealed under a key that nobody has.
+pub fn sealed_name() -> Vec<u8> {
+    vec![7; SEALED_OWN_NAME]
 }
 
 pub fn channel(name: &str, category: Id) -> PbChange {

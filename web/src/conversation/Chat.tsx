@@ -514,7 +514,7 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
                 onClose={close}
                 profile={<MemberProfile member={m} me={screen.view?.me} />}
                 first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
-                between={<BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />}
+                between={<BlockSetting person={{ identity: m.id, name: label(m) }} />}
               />
             ) : null;
           })()}

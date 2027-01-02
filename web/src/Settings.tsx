@@ -4,7 +4,6 @@
 
 import { useState, type ReactNode } from "react";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
-import { CopyIcon } from "./icons/index";
 import { ShortcutsList } from "./Keyboard";
 import { Setting } from "./ui/Setting";
 import { CustomEmojiSettings } from "./MessageParts";
@@ -16,7 +15,6 @@ import { client, profiles } from "./session";
 import { StatusRow } from "./Status";
 import { play, setSoundSettings, useSoundSettings } from "./sounds";
 import { DeleteAccount, SignOut } from "./SignIn";
-import { CopyButton, useCopy } from "./ui/Copy";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Choice, VoiceSettingsSection } from "./VoiceSettings";
 import { YourServer } from "./YourServer";
@@ -38,7 +36,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
       name: "Profile",
       body: ofHome((h) => (
         <>
-          <ProfileSettings client={client} profiles={profiles} address={h.address} displayName={h.displayName} />
+          <ProfileSettings client={client} profiles={profiles} id={h.hex} called={h.name} />
           <StatusRow />
         </>
       )),
@@ -69,17 +67,10 @@ export function OwnSettings({ screen }: { screen: Screen }) {
 
 function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [open, setOpen] = useState<"out" | "delete" | null>(null);
-  const copying = useCopy(home.address, "address");
   const close = () => setOpen(null);
   return (
     <>
-      <Setting
-        name="Your address"
-        about={`Friends add you with ${home.address}. Its server keeps your sign-in and your saved lists.`}
-      >
-        <CopyButton copying={copying} ariaLabel="Copy your address" icon={<CopyIcon size={16} />} />
-      </Setting>
-      {copying.failure}
+      <Setting name="Your sign-in name" about={`You sign in as ${home.address}. Only you and whoever runs the server see it. Friends add you by your friend link, under Friends.`} />
       <h4 className="dialog-section">This device</h4>
       <Setting name="Sign out" about="Deletes what is kept here. Your account stays.">
         <button type="button" aria-label="Sign out of this device…" onClick={() => setOpen("out")}>

@@ -234,28 +234,10 @@ fn hex(key: &PublicKey) -> String {
 
 // -- New accounts -------------------------------------------------------------
 
-/// The user name `typed` is as it stands, in lowercase, or else one suggested
-/// from it.
+/// The login name `typed` is, in lowercase; None where it can't be one.
 #[wasm_bindgen]
-pub fn user_name(typed: &str) -> String {
-    address::parse_name(typed).unwrap_or_else(|_| address::suggest_name(typed))
-}
-
-/// The user names an account whose person typed `typed` may have, as JSON, the
-/// likeliest first: `typed` itself where it is one, else what sign-up makes of
-/// it, and what apps up to 0.10.0 made of it.
-#[wasm_bindgen]
-pub fn names_meant(typed: &str) -> String {
-    let mut names = vec![user_name(typed)];
-    for name in [
-        address::suggest_name(typed),
-        address::suggest_name_before(typed),
-    ] {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    serde_json::json!(names).to_string()
+pub fn login_name(typed: &str) -> Option<String> {
+    address::parse_name(typed.trim()).ok()
 }
 
 fn signing_key(seed: &str) -> Result<SigningKey, JsError> {
@@ -1050,8 +1032,7 @@ impl Session {
     }
 
     /// What each of `ids` (a JSON list of hex identities) that isn't a member now
-    /// is called: `{id: {loginName, name, nickname}}`, all as in [`Session::view`],
-    /// without those that nothing here knows of.
+    /// is called: `{id: name}`, without those that nothing here gives a name.
     pub fn former(&self, ids: &str) -> Result<String, JsError> {
         let ids: Vec<String> =
             serde_json::from_str(ids).map_err(|_| JsError::new("ids are a JSON list"))?;
@@ -1063,22 +1044,9 @@ impl Session {
             else {
                 continue;
             };
-            let Some(last) = self.engine.last_said(&key) else {
-                continue;
-            };
-            let nickname = moose_core::names::open_nickname(
-                self.engine.names_keys(),
-                &last.nickname,
-                &last.sealed_nickname,
-            );
-            people.insert(
-                id,
-                json!({
-                    "loginName": last.login_name,
-                    "name": self.called(&key),
-                    "nickname": nickname,
-                }),
-            );
+            if let Some(name) = self.engine.called(&key) {
+                people.insert(id, json!(name));
+            }
         }
         Ok(Value::Object(people).to_string())
     }
@@ -1790,6 +1758,13 @@ impl Session {
         Ok(())
     }
 
+    /// What this person is called here from now on, where they join or found,
+    /// or where nobody could read the name they have
+    /// ([`Engine::set_own_name`]).
+    pub fn set_own_name(&mut self, name: &str) {
+        self.changing().set_own_name(name);
+    }
+
     /// Joins `channel`'s call: a `callToken` event follows, then `callKeys`
     /// events with the keys to put into the keyring, in that order, and
     /// `callPeople` ones.
@@ -2170,7 +2145,7 @@ impl Session {
     /// canView, canSend, canMentionEveryone, canManageMessages, canConnect, canSpeak, canVideo,
     /// canShareScreen, overwrites, synced, viewers, voice: [{identity, device}],
     /// callStarted: Unix ms the call was seen to begin, or null}],
-    /// categories: [{id, name, position}], members: [{id, name, loginName, nickname, owner,
+    /// categories: [{id, name, position}], members: [{id, name, named, owner,
     /// roles, timeoutUntil, online}], roles,
     /// bans: [{id, name, reason}], `name` null where nothing gives one,
     /// permissions (this member's, across the community)}}`; `community` is
@@ -2280,8 +2255,7 @@ impl Session {
                     json!({
                         "id": hex(id),
                         "name": self.called(id),
-                        "loginName": m.account.login_name(),
-                        "nickname": m.nickname,
+                        "named": self.engine.called(id).is_some(),
                         "owner": c.acts_as_owner(id),
                         "roles": m.roles,
                         "timeoutUntil": m.timeout_until,
@@ -3603,7 +3577,7 @@ mod tests {
     #[test]
     fn who_views_a_channel_is_the_same_where_channels_share_their_overwrites() {
         use moose_core::community::{Bot, Category, ChannelKind, EVERYONE, sign_entry};
-        let owner = account::tests::Somebody::new("olga", "Olga");
+        let owner = account::tests::Somebody::new();
         let found = pb::community_entry::Change::Found(pb::Found {
             name: "Friends".into(),
             steps: owner.steps(),

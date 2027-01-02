@@ -112,6 +112,8 @@ message Found {
   // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   bytes sealed_name = 31;
+  // What the founder is called here, as Join.sealed_name.
+  bytes sealed_own_name = 32;
 }
 
 // A conversation's entry sets only its name (`name`, `names_key_id`,
@@ -126,7 +128,8 @@ message SetCommunity {
   // is made (moose-core `Community::check_new`); replay skips one that
   // breaks them, as releases that predate the field skip it.
   optional VerificationLevel verification_level = 20; // communities only
-  optional AutomodRules automod = 21; // replaces the whole rule set
+  // Only in what an app means to do, before it seals them: no entry holds it.
+  optional AutomodRules automod = 21;
   // The owner alone: offers the community to the member with this identity
   // key, in place of any offer before; empty takes the offer back. Nothing
   // changes hands until that member signs a TakeOver, so releases that
@@ -147,6 +150,9 @@ message SetCommunity {
   // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   optional bytes sealed_name = 31;
+  // An `AutomodRules`, sealed under the names key: it replaces the whole rule
+  // set. Only members read what the rules say, so only apps check them.
+  optional bytes sealed_automod = 32;
 }
 
 // What a member must do before they may send, speak or share video.
@@ -349,6 +355,10 @@ message Join {
   // the joiner's account and the hash of the entry before this one.
   bytes code_proof = 10;
   bytes code_hash = 11; // the invite `code_proof` is for
+  // What the joiner is called here, sealed under the names key that the invite
+  // link or item carried (moose-core `names`), all of one size. A join without
+  // it is refused.
+  bytes sealed_name = 12;
 }
 
 message Leave {}
@@ -387,11 +397,12 @@ message Timeout {
   bytes sealed_reason = 30;
 }
 
+// Gives a member another name here: the one they have, in place of what their
+// Join or Found said.
 message SetNickname {
   bytes member = 1;
-  string nickname = 2; // empty clears it
-  // Sealed under the names key (moose-core `names`); the plain field
-  // then holds a placeholder. Apps show the sealed value when it opens.
+  string nickname = 2; // a placeholder
+  // Sealed as Join.sealed_name. Never empty: a member always has a name.
   bytes sealed_nickname = 30;
 }
 

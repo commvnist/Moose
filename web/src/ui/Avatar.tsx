@@ -8,8 +8,8 @@ import { StatusMark } from "./StatusMark";
 /// How many fills there are: --avatar-0 and up in tokens.css.
 const FILLS = 9;
 
-/// The fill of `key`, the same everywhere a person is shown. It goes by the
-/// address rather than the name, which people change, and two people can
+/// The fill of `key`, the same everywhere a person is shown. It goes by their
+/// account rather than the name, which people change, and two people can
 /// share.
 export function fillOf(key: string): number {
   let hash = 0;
@@ -20,7 +20,7 @@ export function fillOf(key: string): number {
 type Size = "small" | "normal" | "large";
 
 /// A person's picture where their profile has one, else their initial.
-/// `of` is their address, or for a group its key: give it wherever it is
+/// `of` is their account, hex, or for a group its key: give it wherever it is
 /// known, so nobody changes colour from one screen to the next. `picture`
 /// stands in for the profile's, for one being chosen (null for none). `mark`
 /// is their state, where it is shown and known.

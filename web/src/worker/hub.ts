@@ -11,7 +11,7 @@ export interface Hub {
   syncInbox: () => Promise<void>;
   viewOf: (session: Session) => View;
   keepChoice: () => Promise<void>;
-  syncVault: (item: "blocked" | "verified" | "friends") => Promise<boolean>;
+  syncVault: (item: "blocked" | "verified" | "friends" | "called") => Promise<boolean>;
   settleStatuses: () => void;
   wakeAnew: (key: string, s: Space) => unknown;
   api: <T>(path: string, body: unknown) => Promise<T>;
@@ -24,7 +24,7 @@ export interface Hub {
   authed: (token: string, method: string, path: string, body?: unknown) => Promise<Response>;
   /// The same without a sign-in.
   unsigned: (path: string, body: unknown) => Promise<Response>;
-  published: (what: "id" | "account" | "profile", name: string, fresh?: boolean) => Promise<Response>;
+  published: (what: "account" | "profile", id: string) => Promise<Response>;
   syncList: () => Promise<void>;
   /// This device was taken off the account, or its person deleted it: what it
   /// kept goes.

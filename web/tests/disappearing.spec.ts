@@ -57,7 +57,7 @@ async function shows(page: Page, set: Set, kind?: "direct" | "group", more: Part
         atHome: true,
         home: {
           ...{ friends: [], requests: [], asked: [], conversations: [], conversation, devices: [] },
-          ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
+          ...{ address: "alex@example.com", hex: "01".repeat(32), name: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
           ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
         },
       });

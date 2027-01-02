@@ -124,7 +124,7 @@ async fn renew_is_whole_or_nothing() {
     let renewing = begin().await;
     let reply = renewing.send(http, token).await;
     assert_eq!(reply.status, 204, "{reply:?}");
-    let chain = chain_of(http, "owner").await;
+    let chain = chain_of(http, &two.owner).await;
     assert!(chain.device(&phone).is_none());
     assert_eq!(chain.head(), renewing.after.state.head());
     assert_eq!(vault_of(http, token).await.1, VAULT.map(String::from));
@@ -181,7 +181,7 @@ async fn renew_conflict() {
     conflict(stale, &owner.state).await;
     let late = begin(token, &owner, "late").await;
     let mut owner = owner;
-    owner.rename("Another");
+    owner.step();
     let named = send_newest(http, token, &owner, &[]).await;
     assert_eq!(named.status, 204, "{named:?}");
     conflict(late, &owner.state).await;
@@ -294,7 +294,7 @@ async fn a_step_comes_with_what_it_says() {
     let refused = http.post_json_as("/v1/account/steps", token, body).await;
     assert_eq!(refused.status, 400, "{refused:?}");
     let mut other = Person::new();
-    let theirs = other.rename("Theirs");
+    let theirs = other.step();
     let refused = send_step(http, token, other.id(), &theirs, Default::default()).await;
     assert_eq!(refused.status, 400, "{refused:?}");
     assert_eq!(state(&two.server).await, before);
@@ -308,7 +308,7 @@ async fn a_step_comes_with_what_it_says() {
     assert_eq!(state(&two.server).await, after);
     // From the step before, as another device that didn't know of it.
     let mut late = two.at_phone.clone();
-    late.rename("Late");
+    late.step();
     let conflict = send_newest(http, &two.phone, &late, &[]).await;
     assert_eq!(refusal(&conflict), (409, "STALE_HEAD"));
     let shown = B64
@@ -342,10 +342,10 @@ async fn the_recovery_key_signs_in_and_renews_the_account() {
     let (http, owner) = (&two.http, &two.owner);
     let other = RecoveryKey::generate();
     for (name, key) in [("owner", &other), ("nobody", &owner.recovery)] {
-        let refused = recovery_login(http, name, &owner.id(), key).await;
+        let refused = recovery_login(http, name, key).await;
         assert_eq!(refusal(&refused), (401, "NOT_AUTHENTICATED"), "{name}");
     }
-    let shown = recovery_login(http, "owner", &owner.id(), &owner.recovery).await;
+    let shown = recovery_login(http, "owner", &owner.recovery).await;
     assert_eq!(shown.status, 200, "{shown:?}");
     let ticket = shown.token();
 
@@ -392,7 +392,7 @@ async fn a_renewal_sets_a_new_recovery_key_that_the_current_one_approved() {
     let taken = renewing.send(http, token).await;
     assert_eq!(taken.status, 204, "{taken:?}");
     let after = &renewing.after;
-    let key = chain_of(http, "owner")
+    let key = chain_of(http, owner)
         .await
         .way(moose_core::chain::WayKind::Recovery, now());
     assert_eq!(key, Some(new.signing_key().public()));
@@ -402,9 +402,9 @@ async fn a_renewal_sets_a_new_recovery_key_that_the_current_one_approved() {
     let again = Renewing::begin_by(http, token, after, &old, "pw", same).await;
     let refused = again.send(http, token).await;
     assert_eq!(refusal(&refused), (403, "NOT_PERMITTED"));
-    let refused = recovery_login(http, "owner", &owner.id(), &owner.recovery).await;
+    let refused = recovery_login(http, "owner", &owner.recovery).await;
     assert_eq!(refused.status, 401, "{refused:?}");
-    let shown = recovery_login(http, "owner", &owner.id(), &new).await;
+    let shown = recovery_login(http, "owner", &new).await;
     assert_eq!(shown.status, 200, "{shown:?}");
 
     // Devices that were away come with the steps from before: one that stays
@@ -441,7 +441,7 @@ async fn a_recovery_key_that_waits_takes_no_other_s_place() {
     let third = Renewing::bringing(http, token, &first.after, &way, "pw", Some(&third), same);
     let taken = third.await.send(http, token).await;
     assert_eq!(taken.status, 204, "{taken:?}");
-    assert!(chain_of(http, "owner").await.waiting(now()).is_none());
+    assert!(chain_of(http, &two.owner).await.waiting(now()).is_none());
 }
 
 /// Pauses whatever writes the vault of "owner": a renewal stands past the
@@ -491,7 +491,7 @@ async fn what_waits_on_a_renewal_from_a_device_it_takes_off_is_refused() {
     assert_eq!(signed_in.status, 403, "{signed_in:?}");
     assert_eq!(let_in.status, 401, "{let_in:?}");
     assert_eq!(vault_of(http, &two.laptop).await.1, VAULT.map(String::from));
-    assert_eq!(chain_of(http, "owner").await.devices().len(), 1);
+    assert_eq!(chain_of(http, &two.owner).await.devices().len(), 1);
 }
 
 /// A sign-in that took its ceremony as the password changed finds the

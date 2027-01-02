@@ -17,7 +17,7 @@ const LINK = "https://here.example/link#0123456789abcdef.0123456789abcdefghijklm
 
 const home = {
   friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [],
-  address: "ada@here.example", displayName: "Ada", notice: null,
+  address: "ada@here.example", hex: "01".repeat(32), name: "Ada", notice: null,
   passwordChanged: null, newSignIns: null, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false,
 };
 const screen = {
@@ -63,7 +63,7 @@ async function open(page: Page, path: string, account: boolean, phone = true, mo
       body: `self.asked = [];
         const values = { init: { account: ${account} }, lockState: { pin: null, idle: 0, remote: false },
           preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" }, linkTo: { link: "https://here.example/", needsDoor: false },
-          userName: "ada", passwordRegister: "ada", ...${JSON.stringify(more)} };
+          passwordRegister: null, ...${JSON.stringify(more)} };
         onmessage = ({ data }) => {
           if (!("id" in data) || data.request.op === "systemAnswer") return;
           self.asked.push(data.request);
@@ -142,7 +142,7 @@ for (const [agent, files] of [
 test("an invite that doesn't work still lets someone with an account sign in", async ({ page }) => {
   await open(page, "/invite#abc", false, true, { preview: { fails: "This invite has expired.", code: "ENTRY_REFUSED" } });
   await expect(page.getByRole("heading", { name: "Already have an account at" })).toBeVisible();
-  await page.getByLabel("Your name here").fill("ada");
+  await page.getByLabel("Sign-in name", { exact: true }).fill("ada");
   await page.getByLabel("Password", { exact: true }).fill("a long secret of hers");
   // Not without an account code.
   await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeDisabled();
@@ -285,7 +285,7 @@ test("an invite fills in the name it suggests, which can be changed and isn't le
     [encodeURIComponent("Zoë & Co. 🫎"), "Zoë & Co. 🫎"],
     ["Ada%21", "Ada!"],
     ["%E2%80%AEadA%0A", "adA"],
-    ["x".repeat(500), "x".repeat(64)],
+    ["x".repeat(500), "x".repeat(32)],
     ["%E0%A4%A", ""],
     ["", ""],
   ]) {

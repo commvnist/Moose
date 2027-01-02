@@ -442,9 +442,9 @@ impl Onward {
                 Undue::Timer,
             ),
             (
-                c.automod
+                c.sealed_automod
                     .as_ref()
-                    .is_some_and(|to| to.rules != there.automod),
+                    .is_some_and(|to| *to != there.sealed_automod),
                 Undue::Automod,
             ),
         ];
@@ -452,15 +452,6 @@ impl Onward {
         does.chain(to.map(Undue::Offered))
             .map(|what| (what, u64::MAX))
             .collect()
-    }
-
-    fn rules(&self, rules: &[pb::AutomodRule]) -> Vec<pb::AutomodRule> {
-        let mut rules = rules.to_vec();
-        for rule in &mut rules {
-            let ids = { rule.exempt_roles.iter_mut() }.chain(&mut rule.exempt_channels);
-            ids.for_each(|id| *id = self.id(*id));
-        }
-        rules
     }
 
     /// What was done there since and is so there at `now`, but for what `lacks`
@@ -598,7 +589,7 @@ impl Onward {
             }
             Undue::Joining => there.join_policy != here.join_policy,
             Undue::Verification => there.verification != here.verification,
-            Undue::Automod => self.rules(&there.automod) != here.automod,
+            Undue::Automod => !there.same_automod(here),
             Undue::Retention => there.retention_days != here.retention_days,
             Undue::Timer => there.message_timer != here.message_timer,
             Undue::Messages(_) | Undue::Else(_) => true,

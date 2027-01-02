@@ -13,6 +13,8 @@ use crate::ways::vault_id;
 
 /// Somebody and all that they hold.
 pub struct Person {
+    /// What they are called where they come in. Their account doesn't say it.
+    pub name: String,
     /// The device that signs for them.
     pub device: SigningKey,
     /// The password's key.
@@ -23,6 +25,8 @@ pub struct Person {
     pub state: AccountState,
     /// When their next step is made, Unix seconds.
     pub at: u64,
+    /// What [`Person::step`] let in and hasn't signed out yet.
+    passing: Option<SigningKey>,
 }
 
 fn again(key: &SigningKey) -> SigningKey {
@@ -32,6 +36,7 @@ fn again(key: &SigningKey) -> SigningKey {
 impl Clone for Person {
     fn clone(&self) -> Self {
         Self {
+            name: self.name.clone(),
             device: again(&self.device),
             password: again(&self.password),
             recovery: RecoveryKey::parse(&self.recovery.to_display()).expect("its own"),
@@ -39,6 +44,7 @@ impl Clone for Person {
             vault: VaultKey::from_bytes(*self.vault.as_bytes()),
             state: self.state.clone(),
             at: self.at,
+            passing: self.passing.as_ref().map(again),
         }
     }
 }
@@ -69,12 +75,17 @@ impl Person {
         Self::at(1)
     }
 
-    /// Whose account begins at `at`.
-    pub fn at(at: u64) -> Self {
-        Self::named("someone", "Someone", at)
+    /// The same, called `name`.
+    pub fn named(name: &str) -> Self {
+        let name = name.into();
+        Self {
+            name,
+            ..Self::new()
+        }
     }
 
-    pub fn named(login: &str, display: &str, at: u64) -> Self {
+    /// Whose account begins at `at`.
+    pub fn at(at: u64) -> Self {
         let (device, password) = (SigningKey::generate(), SigningKey::generate());
         let (secrets, vault) = (Secrets::generate(), VaultKey::generate());
         let recovery = RecoveryKey::generate();
@@ -83,11 +94,10 @@ impl Person {
                 .password(&password)
                 .recovery(&recovery.signing_key())
                 .secrets(&traces(&secrets, &vault))
-                .login_name(login)
-                .display_name(display)
         });
         let state = AccountState::begin(&first).expect("made as the rules say");
         Self {
+            name: "Someone".into(),
             device,
             password,
             recovery,
@@ -95,6 +105,7 @@ impl Person {
             vault,
             state,
             at,
+            passing: None,
         }
     }
 
@@ -202,10 +213,30 @@ impl Person {
         self.renew(&[*device])
     }
 
-    /// Changes the shown name.
-    pub fn rename(&mut self, name: &str) -> Signed {
-        let step = self.draft(&self.device, None, |draft| draft.display_name(name));
-        self.take(step)
+    /// Any step, for where it only matters that there is one more: a device
+    /// comes, and goes again with the next.
+    pub fn step(&mut self) -> Signed {
+        match self.passing.take() {
+            Some(gone) => {
+                let key = gone.public();
+                let step = self.draft(&gone, None, |draft| draft.remove(&key));
+                self.take(step)
+            }
+            None => {
+                let new = SigningKey::generate();
+                let step = if self.state.is_bot() {
+                    let step = self.draft(&self.device, None, |draft| {
+                        let agrees = consent(draft.account(), &new);
+                        draft.add(&new.public(), agrees, vec![], DeviceKind::Bot)
+                    });
+                    self.take(step)
+                } else {
+                    self.let_in(&new)
+                };
+                self.passing = Some(new);
+                step
+            }
+        }
     }
 }
 

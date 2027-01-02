@@ -3,7 +3,7 @@
 //! change they hold the newest. And two who each name one before hearing of
 //! the other's leave two that don't open each other, so whoever joins later
 //! reads only half of the names. In both cases one of the apps online writes
-//! its member's own nickname again, unchanged, in an entry that names one,
+//! its member's own name again, unchanged, in an entry that names one,
 //! which opens those its app holds.
 //!
 //! Every app draws a wait, and the first to write spares the others.
@@ -180,7 +180,8 @@ impl Names {
     /// name; none where it is needed no more.
     pub(crate) fn nickname_again(&self, around: &Around<'_>, c: &Community) -> Option<Change> {
         let due = c.names_key_due || self.names_keys_parted(around, c);
-        due.then(|| names::nickname_again(c, &self.names_keys, &around.me()))?
+        let name = around.session.own_name();
+        due.then(|| names::nickname_again(c, &self.names_keys, &around.me(), name))?
     }
 
     /// Whether `entry`, made of such a change, does what it is for.

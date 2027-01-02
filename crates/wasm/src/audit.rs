@@ -56,7 +56,8 @@ struct Then {
     /// Allowed and denied, by the channel's or category's entry and who.
     overwrites: HashMap<(u64, Who), (u64, u64)>,
     invites: HashMap<[u8; 32], Vec<u8>>,
-    nicknames: HashMap<Vec<u8>, String>,
+    /// What everybody was called last.
+    called: HashMap<Vec<u8>, String>,
     /// When each entry was made.
     made: HashMap<u64, u64>,
 }
@@ -166,12 +167,20 @@ pub fn read(log: &[Signed], keys: &NamesKeys, query: &Query) -> Value {
         // One written again only for the key it names.
         let again = match &change {
             Change::SetNickname(c) => {
-                let nickname = show(keys, Field::Nickname, &c.nickname, &c.sealed_nickname);
-                let before = then.nicknames.insert(c.member.clone(), nickname.clone());
-                names_key && c.member == entry.author && before.unwrap_or_default() == nickname
+                let name = show(keys, Field::Nickname, &c.nickname, &c.sealed_nickname);
+                let before = then.called.insert(c.member.clone(), name.clone());
+                names_key && c.member == entry.author && before.unwrap_or_default() == name
             }
-            Change::Join(_) => {
-                then.nicknames.remove(&entry.author);
+            Change::Join(pb::Join {
+                sealed_name: sealed,
+                ..
+            })
+            | Change::Found(pb::Found {
+                sealed_own_name: sealed,
+                ..
+            }) => {
+                let name = show(keys, Field::Nickname, "", sealed);
+                then.called.insert(entry.author.clone(), name);
                 false
             }
             _ => false,
@@ -247,7 +256,6 @@ fn account_changed(author: &[u8], account: &pb::Account) -> Vec<Part> {
         (any(|s| !s.remove.is_empty()), "a device taken off"),
         (any(|s| s.password.is_some()), "a new password"),
         (any(|s| s.recovery.is_some()), "a new recovery key"),
-        (any(|s| !s.display_name.is_empty()), "another name"),
     ];
     let changes = changes.iter().filter(|(is, _)| *is).map(|(_, what)| *what);
     let changes = changes.collect::<Vec<_>>().join(", ");
@@ -326,12 +334,14 @@ fn describe(
                 Some(_) => said.push(vec![say("let new members write at once")]),
                 None => {}
             }
-            if let Some(rules) = &c.automod {
-                said.push(if rules.rules.is_empty() {
-                    vec![say("took away all message rules")]
-                } else {
-                    let names: Vec<_> = rules.rules.iter().map(|r| r.name.as_str()).collect();
-                    vec![say("set the message rules to "), Name(names.join(", "))]
+            if let Some(sealed) = &c.sealed_automod {
+                said.push(match moose_core::names::open_automod(keys, sealed) {
+                    None => vec![say("changed the message rules")],
+                    Some(rules) if rules.is_empty() => vec![say("took away all message rules")],
+                    Some(rules) => {
+                        let names: Vec<_> = rules.iter().map(|r| r.name.as_str()).collect();
+                        vec![say("set the message rules to "), Name(names.join(", "))]
+                    }
                 });
             }
             if let Some(to) = c.offer_to.as_ref().filter(|to| !to.is_empty()) {
@@ -725,20 +735,20 @@ fn describe(
             line("people", parts).about(&c.member).because(reason)
         }
         Change::SetNickname(c) => {
-            let nickname = text(Field::Nickname, &c.nickname, &c.sealed_nickname);
+            let name = text(Field::Nickname, &c.nickname, &c.sealed_nickname);
             let own = c.member == author;
-            let mut parts = match (own, nickname.is_empty()) {
-                (true, true) => vec![say("took away their nickname")],
-                (true, false) => vec![say("changed their nickname to ")],
-                (false, true) => vec![say("took away the nickname of "), Member(c.member.clone())],
+            let mut parts = match (own, name.is_empty()) {
+                (true, true) => vec![say("took away their name")],
+                (true, false) => vec![say("changed their name to ")],
+                (false, true) => vec![say("took away the name of "), Member(c.member.clone())],
                 (false, false) => vec![
-                    say("changed the nickname of "),
+                    say("changed the name of "),
                     Member(c.member.clone()),
                     say(" to "),
                 ],
             };
-            if !nickname.is_empty() {
-                parts.push(Name(nickname));
+            if !name.is_empty() {
+                parts.push(Name(name));
             }
             line("people", parts).about(&c.member)
         }
@@ -1043,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nickname_written_again_for_a_names_key_is_told_as_the_key() {
+    fn a_name_written_again_for_a_names_key_is_told_as_the_key() {
         let entry = |member: &[u8], nickname: &str, key: bool| Signed {
             body: CommunityEntry {
                 author: ANA.to_vec(),
@@ -1074,8 +1084,8 @@ mod tests {
         let lines = told["entries"].as_array().unwrap();
         let first = |line: &Value| line["parts"][0].as_str().unwrap().to_owned();
         let said: Vec<String> = lines.iter().map(first).collect();
-        let (key, own) = ("made a new key for names", "changed their nickname to ");
-        let bens = "changed the nickname of ";
+        let (key, own) = ("made a new key for names", "changed their name to ");
+        let bens = "changed the name of ";
         // The newest first.
         assert_eq!(said, [bens, bens, key, own, key]);
         assert_eq!(lines[2]["parts"].as_array().unwrap().len(), 1);

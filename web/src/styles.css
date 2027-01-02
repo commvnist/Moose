@@ -2403,7 +2403,7 @@ button.link.start {
   margin-left: auto;
 }
 
-/* A request's answers go under it where they would cut its address short. */
+/* A request's answers go under it where they would cut its name short. */
 .people .asks {
   flex-wrap: wrap;
 }
@@ -2435,20 +2435,13 @@ button.link.start {
   font-weight: var(--strong);
 }
 
-/* A long name wraps rather than running under the buttons; an address is
-   cut, and whole in its tooltip. */
+/* A long name wraps rather than running under the buttons. */
 .people .who {
   flex: 1;
   display: flex;
   flex-direction: column;
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.people .address {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* Things that appear: dialogs, the ring, prompts and toasts. */
@@ -3093,38 +3086,6 @@ kbd {
   display: block;
   min-height: 1.2em;
   color: var(--danger);
-}
-
-/* The name an account signs in with: a line, until the person changes it. */
-.sign-in-name {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--space-4) var(--space-8);
-}
-
-.sign-in-name:not(.choosing) label {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0 var(--space-4);
-  min-width: 0;
-}
-
-.sign-in-name:not(.choosing) input {
-  width: auto;
-  max-width: 100%;
-  min-height: 0;
-  padding: 0;
-  border: none;
-  background: none;
-  color: inherit;
-  font-weight: var(--strong);
-  field-sizing: content;
-}
-
-.sign-in-name.choosing label {
-  flex: 1;
 }
 
 .password-hint.ok {

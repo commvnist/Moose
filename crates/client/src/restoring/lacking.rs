@@ -495,8 +495,27 @@ impl Restoring {
             }
         }
         let mut lacks = ours.lacked_by(theirs, &parted.base, now);
+        // The same rules, sealed again, are no others.
+        let same_rules = here.same_automod(&there);
+        lacks.retain(|lack| lack.what != Lacked::Automod || !same_rules);
+        // Sealed under a key that the other log doesn't name, nobody there
+        // could open them.
+        let check = ours.sealed_automod.first_chunk();
+        let opens = check.is_some_and(|check| theirs.names_key(check).is_some());
+        if let Some(rules) = here.automod.as_ref().filter(|_| !opens) {
+            let lack = lacks.iter_mut().find(|lack| lack.what == Lacked::Automod);
+            if let Some(lack) = lack {
+                lack.again = Some(Change::SetCommunity(pb::SetCommunity {
+                    automod: Some(pb::AutomodRules {
+                        rules: rules.clone(),
+                    }),
+                    ..Default::default()
+                }));
+            }
+        }
         lacks.sort_by_key(|lack| weight_of(&lack.what));
-        let stands = onward.stands(&lacks, now);
+        let mut stands = onward.stands(&lacks, now);
+        stands.retain(|s| s.what != Undue::Automod || !same_rules);
         let both = Both {
             onward,
             base: &parted.base,
@@ -1189,7 +1208,7 @@ impl Both<'_> {
             (Lacked::Invite(hash), Change::RevokeInvite(i)) => i.code_hash == hash,
             (Lacked::Joining, _) => set(&|s| s.join_policy.is_some()),
             (Lacked::Verification, _) => set(&|s| s.verification_level.is_some()),
-            (Lacked::Automod, _) => set(&|s| s.automod.is_some()),
+            (Lacked::Automod, _) => set(&|s| s.sealed_automod.is_some()),
             (Lacked::Retention, _) => set(&|s| s.retention_days.is_some()),
             (Lacked::Timer, _) => set(&|s| s.message_timer_seconds.is_some()),
             (Lacked::Channel(id), Change::DeleteChannel(d)) => d.channel == *id,
@@ -1362,8 +1381,8 @@ impl Both<'_> {
             ours.verification == theirs.verification,
             Lacked::Verification,
         ) && one(
-            s.automod.is_some(),
-            ours.automod == theirs.automod,
+            s.sealed_automod.is_some(),
+            self.here.same_automod(self.there),
             Lacked::Automod,
         ) && one(
             s.retention_days.is_some(),
@@ -1433,7 +1452,7 @@ mod tests {
     }
 
     fn person(name: &str) -> Person {
-        Person::named(&name.to_lowercase(), name, 1)
+        Person::named(name)
     }
 
     fn people<const N: usize>(names: [&str; N]) -> [Person; N] {
@@ -1720,14 +1739,7 @@ mod tests {
                 "a new role" => (&eve, makes_role("new", Permissions::NONE)),
                 "a new channel" => (&eve, channel("new")),
                 "a role given" => (&by, of(&eve, &[admins, free])),
-                "somebody joined" => (
-                    &bea,
-                    Change::Join(pb::Join {
-                        invite_code: b"open".to_vec(),
-                        steps: bea.state.signed(),
-                        ..Default::default()
-                    }),
-                ),
+                "somebody joined" => (&bea, joins(&r, &bea, b"open")),
                 "somebody unbanned" => (
                     &eve,
                     Change::Unban(pb::Unban {
@@ -1840,7 +1852,7 @@ mod tests {
             None,
         );
         there.write(&by, invites(b"bea"));
-        there.write(&bea, joins(&bea, b"bea"));
+        there.write(&bea, joins(&r, &bea, b"bea"));
         assert!(!there.is_read(&mut r));
         let is = lacks(&r);
         let line = |text: &str| {
@@ -1994,14 +2006,11 @@ mod tests {
                 r.e.take_entry(&entry);
             };
             both(&mut ada, &mut r, &by, invites(b"me"));
-            let join = Change::Join(pb::Join {
-                invite_code: b"me".to_vec(),
-                steps: me.state.signed(),
-                ..Default::default()
-            });
+            let join = joins(&r, &me, b"me");
             both(&mut ada, &mut r, &me, join);
             both(&mut ada, &mut r, &by, invites(b"eve"));
-            both(&mut ada, &mut r, &eve, joins(&eve, b"eve"));
+            let join = joins(&r, &eve, b"eve");
+            both(&mut ada, &mut r, &eve, join);
             r.e.set_member(true);
             r.e.set_signed_in(true);
             let mut there = There::at(&r);
@@ -2129,12 +2138,8 @@ mod tests {
         })
     }
 
-    fn joins(who: &Person, code: &[u8]) -> Change {
-        Change::Join(pb::Join {
-            invite_code: code.to_vec(),
-            steps: who.state.signed(),
-            ..Default::default()
-        })
+    fn joins(r: &Read, who: &Person, code: &[u8]) -> Change {
+        r.join_of(who, code)
     }
 
     /// An invite that was used up is no invite that somebody ended.
@@ -2150,7 +2155,8 @@ mod tests {
         });
         r.write(&by, once, None);
         let mut there = There::at(&r);
-        r.write(&eve, joins(&eve, b"once"), None);
+        let join = joins(&r, &eve, b"once");
+        r.write(&eve, join, None);
         r.write(&by, kick(eve.id()), None);
         there.write(&by, channel("meanwhile"));
         assert!(!there.is_read(&mut r));
@@ -2327,7 +2333,7 @@ mod tests {
                 there.write(&mallory, invites(b"way"));
             }
             let code: &[u8] = if case == "anybody" { b"" } else { b"way" };
-            there.write(&eve, joins(&eve, code));
+            there.write(&eve, joins(&r, &eve, code));
             let (told, asks) = undue(&mut there, &mut r);
             let is = |text: &str| told.iter().any(|(told, _)| told.contains(text));
             assert!(is("got in by a way that was closed"), "{case} {told:?}");
@@ -2360,7 +2366,7 @@ mod tests {
         let place = pb::set_overwrite::Target::Channel(made);
         there.write(&eve, overwrites(place, made + 1, C, B));
         there.write(&eve, invites(b"there"));
-        there.write(&new, joins(&new, b"there"));
+        there.write(&new, joins(&r, &new, b"there"));
         there.write(&eve, edits(made + 1, B));
         assert!(!there.is_read(&mut r));
         let is = lacks(&r);
@@ -2392,11 +2398,7 @@ mod tests {
 
     fn comes_as(r: &mut Read, key: &Person, name: &str) {
         r.write(&r.owner_key(), invites(name.as_bytes()), None);
-        let join = Change::Join(pb::Join {
-            invite_code: name.as_bytes().to_vec(),
-            steps: key.state.signed(),
-            ..Default::default()
-        });
+        let join = joins(r, key, name.as_bytes());
         r.write(key, join, None);
     }
 
@@ -2518,7 +2520,7 @@ mod tests {
                 "somebody is made an administrator",
             ),
             (&dave, channel("dave"), "by somebody else"),
-            (&one, joins(&one, &[3]), "somebody got in"),
+            (&one, joins(&r, &one, &[3]), "somebody got in"),
         ];
         for (who, change, what) in others {
             let shown = lacks(&r).id;
@@ -2533,7 +2535,7 @@ mod tests {
         // More of the same, also by others who came by that way.
         for n in 20..30_u8 {
             let one = Person::new();
-            for (who, change) in [(&mallory, invites(&[n])), (&one, joins(&one, &[n]))] {
+            for (who, change) in [(&mallory, invites(&[n])), (&one, joins(&r, &one, &[n]))] {
                 let entry = there.write(who, change);
                 r.e.parted_goes_on(&entry);
             }

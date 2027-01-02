@@ -6,18 +6,18 @@ import {
   useState,
   type FormEvent,
 } from "react";
-import { flushSync } from "react-dom";
 import { passwordProblem } from "../password";
 import { NewPassword } from "../NewPassword";
 import { WorkerError } from "../client";
 import { client } from "../session";
 import { Centered, Logo } from "../ui/Card";
-import { Notice, orSay, wordsOf } from "../ui/Notice";
+import { Notice, wordsOf } from "../ui/Notice";
 import { AddFirst } from "../HomeScreen";
 import { INVITE_AGAIN_MS, isRefusedInvite, isToWait } from "../shared/refusal";
 import { JoinInApp, OfferApp } from "../InApp";
 import { suggestedName } from "../arrive";
 import { useTypedName } from "../typedName";
+import { NAME_MAX } from "../shared/ownName";
 import { platform } from "../platform";
 import type { Admission } from "../shared/protocol";
 import type { Route } from "./route";
@@ -25,67 +25,6 @@ import { SignedOut } from "./SignedOut";
 import { SignIn } from "./SignInForms";
 
 const { inApp } = platform;
-
-/// The name a new account signs in with, which fills itself in: `wanted`, the
-/// one the person chose, or else `shown`, the one they'd get. A field, so that
-/// a password manager keeps it with the password.
-function SignInName({
-  shown,
-  wanted,
-  onChoose,
-  disabled,
-}: {
-  shown: string;
-  wanted: string | null;
-  onChoose: (name: string | null) => void;
-  disabled: boolean;
-}) {
-  const field = useRef<HTMLInputElement>(null);
-  const choosing = wanted !== null;
-  useEffect(() => {
-    if (choosing) field.current?.select();
-  }, [choosing]);
-  /// What isn't a name as it stands is shown as the one it gives.
-  const settle = () => {
-    if (!wanted?.trim()) return onChoose(null);
-    orSay(client.request<string>({ op: "userName", typed: wanted.trim() }).then(onChoose));
-  };
-  return (
-    <div className={choosing ? "sign-in-name choosing" : "sign-in-name"}>
-      <label>
-        <span>You'll sign in as</span>
-        <input
-          ref={field}
-          name="username"
-          value={wanted ?? shown}
-          size={Math.max(shown.length, 1)}
-          onChange={(e) => onChoose(e.target.value)}
-          onBlur={settle}
-          readOnly={!choosing}
-          tabIndex={choosing ? undefined : -1}
-          maxLength={64}
-          autoComplete="username"
-          autoCapitalize="none"
-          spellCheck={false}
-          disabled={disabled}
-        />
-      </label>
-      {!choosing && !disabled && (
-        <button type="button" className="link" aria-label="Change the name you sign in with" onClick={() => onChoose(shown)}>
-          Change
-        </button>
-      )}
-    </div>
-  );
-}
-
-/// Has the browser offer to keep `name` with `password`, for a name that isn't
-/// the one its form was sent with. Only Chromium can be asked.
-function offerToKeep(name: string, password: string) {
-  const { PasswordCredential } = window as { PasswordCredential?: new (of: { id: string; password: string }) => Credential };
-  if (!PasswordCredential) return;
-  void navigator.credentials.store(new PasswordCredential({ id: name, password })).catch(() => undefined);
-}
 
 /// What a new account here is made for: founding the community, or joining it
 /// by invite.
@@ -102,11 +41,8 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
   const [looking, setLooking] = useState(false);
   // Whether the setup link still works; null until the server said.
   const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
-  const [displayName, setDisplayName] = useTypedName(`join ${"code" in route ? route.code : "token" in route ? route.token : route.page}`, route.page === "invite" ? suggestedName : "");
-  /// The name to sign in with: what the display name gives, the one the
-  /// person chose instead, and the one the account got.
-  const [given, setGiven] = useState("");
-  const [chosen, setChosen] = useState<string | null>(null);
+  const [called, setCalled] = useTypedName(`join ${"code" in route ? route.code : "token" in route ? route.token : route.page}`, route.page === "invite" ? suggestedName : "");
+  const [loginName, setLoginName] = useState("");
   const [communityName, setCommunityName] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -140,38 +76,10 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
     return () => clearTimeout(timer);
   }, [previewError]);
 
-  const name = displayName.trim();
+  const name = called.trim();
+  const signsInAs = loginName.trim();
   const community = communityName.trim();
-  const ready = name.length > 0 && (!founding || community.length > 0);
-  useEffect(() => {
-    if (!name) {
-      setGiven("");
-      return;
-    }
-    let current = true;
-    void client.request<string>({ op: "userName", typed: name }).then(
-      (made) => {
-        if (current) setGiven(made);
-      },
-      // The worker works it out again as the account is made.
-      () => undefined,
-    );
-    return () => {
-      current = false;
-    };
-  }, [name]);
-
-  /// The account is made, under the name `got`.
-  function made(got: string) {
-    if (got !== (chosen ?? given)) offerToKeep(got, password);
-    // In the field before it goes: some password managers read it then.
-    flushSync(() => {
-      setGiven(got);
-      setChosen(null);
-    });
-    onDone();
-  }
-
+  const ready = name.length > 0 && signsInAs.length > 0 && (!founding || community.length > 0);
   /// Whether `error` says that the setup link was used or replaced since
   /// it was checked; the page then says so.
   function linkSpent(error: unknown): boolean {
@@ -184,11 +92,11 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
     event.preventDefault();
     if (!ready || checking.current) return;
     setError(null);
-    const extra = { ...(founding ? { communityName: community } : {}), ...(chosen?.trim() ? { name: chosen.trim() } : {}) };
+    const extra = founding ? { communityName: community } : {};
     // At once, but for the list it is checked against, which may take a while.
     checking.current = true;
     const slow = setTimeout(() => setBusy(true), 300);
-    const problem = await passwordProblem(password, [name, chosen ?? ""]).catch(wordsOf);
+    const problem = await passwordProblem(password, [name, signsInAs]).catch(wordsOf);
     clearTimeout(slow);
     checking.current = false;
     if (problem) {
@@ -198,7 +106,8 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
     }
     setBusy(true);
     try {
-      made(await client.request<string>({ op: "passwordRegister", displayName: name, admission, password, ...extra }));
+      await client.request({ op: "passwordRegister", name, loginName: signsInAs, admission, password, ...extra });
+      onDone();
     } catch (e) {
       if (linkSpent(e)) return;
       setBusy(false);
@@ -257,14 +166,14 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
       {founding ? (
         <>
           <h1>Set up your community</h1>
-          <p className="muted">Name it and say who you are. You can change both later.</p>
+          <p className="muted">Name it and say who you are.</p>
         </>
       ) : signingUp ? (
         <>
           <h1>Create your account</h1>
           <p className="muted">
-            Add friends by their address, and join communities with their invite links. You can change your name
-            later.
+            Add friends by their friend link, and join communities with their invite links. You can change what
+            people call you later.
           </p>
         </>
       ) : (
@@ -296,19 +205,35 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
         <label>
           <span>What should people call you?</span>
           <input
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
+            value={called}
+            onChange={(e) => setCalled(e.target.value)}
             placeholder="Your name"
-            maxLength={64}
+            maxLength={NAME_MAX}
             disabled={busy}
             autoFocus={!founding}
             autoComplete="nickname"
           />
+          <small className="muted">Members and your friends see this name. The server can't read it. You can change it later.</small>
         </label>
-        {(given || chosen !== null) && (
-          <SignInName shown={given} wanted={chosen} onChoose={setChosen} disabled={busy} />
-        )}
-        <NewPassword label="Choose a password" hint="new-password-hint" value={password} onChange={setPassword} names={[name, chosen ?? ""]} disabled={busy}>
+        <label>
+          <span>Choose a sign-in name</span>
+          <input
+            name="username"
+            value={loginName}
+            onChange={(e) => setLoginName(e.target.value.toLowerCase())}
+            placeholder="Letters, digits, dots, dashes"
+            maxLength={NAME_MAX}
+            disabled={busy}
+            autoComplete="username"
+            autoCapitalize="none"
+            spellCheck={false}
+          />
+          <small className="muted">
+            You type it with your password to sign in. Only you and whoever runs the server see it, so it needn't be
+            the name people call you. It can't be changed later.
+          </small>
+        </label>
+        <NewPassword label="Choose a password" hint="new-password-hint" value={password} onChange={setPassword} names={[name, signsInAs]} disabled={busy}>
           <small className="muted">It unlocks your account on other devices; nobody else can see it, not even the server.</small>
         </NewPassword>
         {error && (

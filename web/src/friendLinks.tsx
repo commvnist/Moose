@@ -24,8 +24,8 @@ export function YourFriendLink() {
       </Setting>
       {noStrangers && (
         <p className="fine">
-          You take no friend requests from strangers, so you aren't told when someone adds you by it. Ask for their address and add
-          them too: then you're friends.
+          You take no friend requests from strangers, so you aren't told when someone adds you by it. Ask for theirs and add them
+          too: then you're friends.
         </p>
       )}
       {copying.failure && <input readOnly value={link} aria-label="Your friend link" onFocus={(e) => e.target.select()} />}
@@ -40,13 +40,13 @@ export const openedLink: { text: string | null } = { text: null };
 
 /// For someone who opened a friend link where they aren't signed in: whose it
 /// is, and the way to use it in their own Moose, wherever that is.
-export function FriendLinkHere({ link, address }: { link: string; address: string }) {
+export function FriendLinkHere({ link, name }: { link: string; name: string }) {
   const copying = useCopy(link, "link");
   return (
     <>
-      <h1>Add {address} as a friend</h1>
+      <h1>Add {name || "someone"} as a friend</h1>
       <p className="muted">
-        Copy this link, then paste it in your own {APP} under Friends. It works there whichever server you are on.
+        Copy this link, then paste it in your own {APP} under Friends. It works there if your account is on {location.hostname} too.
       </p>
       <input readOnly value={link} aria-label="Friend link" onFocus={(e) => e.target.select()} />
       <CopyButton copying={copying} label="Copy the link" className="primary" />

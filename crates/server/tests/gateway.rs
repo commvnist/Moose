@@ -649,7 +649,7 @@ async fn only_a_members_new_steps_reach_other_members_once() {
     // Those of someone who isn't a member are taken, and no member is told.
     let mut stranger = Person::new();
     let (mut stranger_client, _) = Client::login(&server, &stranger).await;
-    stranger.rename("Another");
+    stranger.step();
     stranger_client
         .give_steps(stranger.account())
         .await
@@ -667,11 +667,11 @@ async fn only_a_members_new_steps_reach_other_members_once() {
     owner_client.head().await;
     assert_eq!(steps_told(&owner_client), []);
     // New ones are told once, whoever gives them, and alone.
-    alice.rename("Alice");
+    alice.step();
     for _ in 0..2 {
         alice_client.give_steps(alice.account()).await.unwrap();
     }
-    owner.rename("Owner");
+    owner.step();
     for _ in 0..2 {
         alice_client.give_steps(owner.account()).await.unwrap();
     }
@@ -679,9 +679,9 @@ async fn only_a_members_new_steps_reach_other_members_once() {
     let told = [(alice.id().to_vec(), 1), (owner.id().to_vec(), 1)];
     assert_eq!(steps_told(&owner_client), told);
     // Nobody makes a step for another.
-    let forged = alice
-        .on(&owner.device)
-        .draft(&owner.device, None, |draft| draft.display_name("Forged"));
+    let forged = alice.on(&owner.device).draft(&owner.device, None, |draft| {
+        adding(draft, &SigningKey::generate(), "forged", &owner.secrets)
+    });
     let mut given = alice.account();
     given.steps.push(forged);
     alice_client.give_steps(given).await.unwrap_err();
@@ -1425,7 +1425,7 @@ async fn a_join_passed_on_whose_steps_are_dated_ahead_comes_in_by_nobody() {
     let (mut joining, _) = Client::login(&server, &guest).await;
     let mut leaping = guest.clone();
     leaping.at = now() + 3_600;
-    leaping.rename("Ahead");
+    leaping.step();
     let entry = joining.entry(guest.signer(), join(&leaping, b"open")).await;
     let refused = joining.submit(entry.clone()).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::EntryRefused, "{refused:?}");
@@ -1455,7 +1455,7 @@ async fn new_steps_close_only_the_devices_they_take_off() {
         );
     }
     // Steps that take nobody off close nothing.
-    alice.rename("Alice");
+    alice.step();
     client.give_steps(alice.account()).await.unwrap();
     while let Ok(more) = revocations.try_recv() {
         assert_eq!(more.devices, []);

@@ -9,6 +9,7 @@ import { PORT } from "../playwright.config";
 import { MOBILE } from "./engine";
 import type { StrictChoice } from "../src/shared/strict";
 import { accountCode, signInCode } from "./settings";
+import { friendLinkOf, signInName } from "./people";
 
 const PASSWORD = "purple kettle runs north";
 
@@ -20,7 +21,7 @@ class Server {
   private process: ChildProcess | undefined;
   readonly origin: string;
   readonly host: string;
-  private readonly db: string;
+  readonly db: string;
 
   constructor(
     private readonly browser: Browser,
@@ -102,6 +103,7 @@ int clock_gettime(clockid_t id, struct timespec *t) { int r = syscall(SYS_clock_
     await page.goto(`${this.origin}/claim#${/claim#(\S+)/.exec(link)![1]}`);
     await page.getByLabel("Community name").fill(community);
     await page.getByLabel("What should people call you?").fill(name);
+    await page.getByLabel("Choose a sign-in name").fill(signInName(name));
     await page.getByLabel("Choose a password").fill(PASSWORD);
     await page.getByRole("button", { name: "Create community" }).click();
     await expect(box(page)).toBeVisible({ timeout: 60_000 });
@@ -112,15 +114,13 @@ int clock_gettime(clockid_t id, struct timespec *t) { int r = syscall(SYS_clock_
     const page = await this.person(phone);
     await page.goto(invite);
     await page.getByLabel("What should people call you?").fill(name);
+    await page.getByLabel("Choose a sign-in name").fill(signInName(name));
     await page.getByLabel("Choose a password").fill(PASSWORD);
     await page.getByRole("button", { name: `Join ${community}` }).click();
     await expect(box(page)).toBeVisible({ timeout: 60_000 });
     return page;
   }
 }
-
-/// The questions to `server` for who `name` there is.
-const asksFor = (name: string, server: Server) => (url: URL) => url.href.includes(server.host) && url.pathname.endsWith(`/id/${name}`);
 
 const DAY = 24 * 3600 * 1000;
 
@@ -186,7 +186,7 @@ async function withBen(browser: Browser, name: string, port: number, run: (serve
 
 test("two people see one number on each other's card and as friends, and a check of it shows in both places", async ({ browser }) => {
   test.setTimeout(240_000);
-  await withBen(browser, "num", 300, async (server, ada, ben) => {
+  await withBen(browser, "num", 300, async (_, ada, ben) => {
     await says(ada, "hello from Ada");
     await says(ben, "hello from Ben");
     await expect(said(ada, "hello from Ben")).toBeVisible({ timeout: 30_000 });
@@ -211,7 +211,7 @@ test("two people see one number on each other's card and as friends, and a check
     await ben.reload();
 
     await goHome(ada);
-    await ada.getByLabel("Add a friend by their address").fill(`ben@${server.host}`);
+    await ada.getByLabel("Add a friend by their friend link").fill(await friendLinkOf(ben));
     await ada.getByRole("button", { name: "Send request" }).click();
     await goHome(ben);
     await ben.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
@@ -243,7 +243,7 @@ const friendsOf = async (page: Page) => {
 };
 const adds = async (page: Page, who: string) => {
   await friendsOf(page);
-  await page.getByLabel("Add a friend by their address").fill(who);
+  await page.getByLabel("Add a friend by their friend link").fill(who);
   await page.getByRole("button", { name: "Send request" }).click();
 };
 const accepts = async (page: Page, whose: string) => {
@@ -254,7 +254,7 @@ const accepts = async (page: Page, whose: string) => {
 const befriended = (page: Page, whose: string) =>
   expect(page.getByRole("region", { name: "Your friends" }).locator("li", { hasText: whose }).getByRole("button", { name: "Message" })).toBeVisible({ timeout: 60_000 });
 
-test("a server that gives an account of its own for somebody is found out, as they are added and once they are a friend", async ({ browser }) => {
+test("a server that gives an account of its own for somebody is found out as they are added", async ({ browser }) => {
   test.setTimeout(300_000);
   // One that says it is that server, and has an Ada of its own.
   const posing = new Server(browser, "lieposing", PORT + 312, "lie");
@@ -262,28 +262,14 @@ test("a server that gives an account of its own for somebody is found out, as th
     await posing.start();
     await withBen(browser, "lie", 310, async (a, ada, ben) => {
       await posing.founded("Book club", "Ada");
-      const false_ = Buffer.from(await (await fetch(`http://127.0.0.1:${PORT + 312}/.well-known/moose/id/ada`)).arrayBuffer());
-      const lookup = asksFor("ada", a);
-      const lies = () => ben.context().route(lookup, (route) => route.fulfill({ status: 200, contentType: "application/x-protobuf", headers: { "access-control-allow-origin": "*" }, body: false_ }));
+      const db = (server: Server) => execFileSync("psql", [urlOf(server.db), "-tAc", "SELECT encode(identity_key, 'hex') FROM home_accounts WHERE name = 'ada'"]).toString().trim();
+      const posed = Buffer.from(db(posing), "hex").toString("base64url");
+      const false_ = Buffer.from(await (await fetch(`http://127.0.0.1:${PORT + 312}/.well-known/moose/account/${posed}`)).arrayBuffer());
+      const adas = Buffer.from(db(a), "hex").toString("base64url");
+      const lookup = (url: URL) => url.href.includes(a.host) && url.pathname.endsWith(`/account/${adas}`);
+      const lies = () => ben.context().route(lookup, (route) => route.fulfill({ status: 200, contentType: "application/x-protobuf", body: false_ }));
       await says(ada, "hello from Ada");
       await expect(said(ben, "hello from Ada")).toBeVisible({ timeout: 30_000 });
-      const address = `ada@${a.host}`;
-
-      await lies();
-      await adds(ben, address);
-      const asks = ben.getByRole("dialog", { name: "This may be someone else" });
-      await expect(asks).toContainText(`Your server gives another account for ${address} than the one you know as Ada. Someone may be posing as them.`, { timeout: 30_000 });
-      await shot(ben, "24-adding");
-      await asks.getByRole("button", { name: "Cancel" }).click();
-      await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
-
-      // What is agreed to holds for the account warned of, and no other.
-      await adds(ben, address);
-      await expect(asks).toBeVisible({ timeout: 30_000 });
-      await ben.context().unroute(lookup);
-      await asks.getByRole("button", { name: "Add anyway" }).click();
-      await expect(ben.getByText(`${address} belongs to someone else.`)).toBeVisible({ timeout: 30_000 });
-      await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
       await lies();
 
       // Her link has her own account.
@@ -303,9 +289,9 @@ test("a server that gives an account of its own for somebody is found out, as th
       await shot(ada, "24-reach-phone");
       await ada.setViewportSize({ width: 1280, height: 800 });
       await ada.keyboard.press("Escape");
-      expect(link).toMatch(new RegExp(`/friend#ada\\.[\\w-]{43}$`));
+      expect(link).toMatch(new RegExp(`/friend#${adas}&name=Ada$`));
       await adds(ben, link);
-      await expect(ben.getByText(/^This link is for another account than /)).toBeVisible({ timeout: 30_000 });
+      await expect(ben.getByText("Can't reach your server.", { exact: false })).toBeVisible({ timeout: 30_000 });
       await shot(ben, "24-link-refused");
       await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
 
@@ -316,18 +302,10 @@ test("a server that gives an account of its own for somebody is found out, as th
       await accepts(ada, "Ben");
       await befriended(ben, "Ada");
 
-      // It lies again later: the friend stays who they were.
-      await lies();
-      await adds(ben, address);
-      await expect(asks).toContainText(`than the one you know as Ada.`, { timeout: 30_000 });
-      await asks.getByRole("button", { name: "Cancel" }).click();
-      await expect(ben.getByRole("region", { name: "Your friends" }).getByRole("listitem")).toHaveCount(1);
-      await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
-
       // Opened where nobody is signed in, the link says how to use it.
       const guest = await a.person(true);
       await guest.goto(link.replace(/^http:\/\/[^/]+/, a.origin));
-      await expect(guest.getByRole("heading", { name: `Add ${address} as a friend` })).toBeVisible();
+      await expect(guest.getByRole("heading", { name: "Add Ada as a friend" })).toBeVisible();
       await shot(guest, "24-link-opened");
     });
   } finally {
@@ -344,7 +322,7 @@ test("a group goes on while its owner is away for nine days, once each person sa
     const invite = await inviteOf(ada);
     const names = ["Ben", "Cleo", "Dan", "Eve"];
     const people = await Promise.all(names.map((name, i) => server.joined(invite, "Book club", name, i === 0)));
-    for (const name of names) await adds(ada, `${name.toLowerCase()}@${server.host}`);
+    for (const each of people) await adds(ada, await friendLinkOf(each));
     await Promise.all(people.map((p) => accepts(p, "Ada")));
     for (const name of names) await befriended(ada, name);
     const groups: [string, number][] = [["Two", 1], ["Three", 2], ["Five", 4]];
@@ -447,7 +425,7 @@ test("a message says that the server doesn't answer, can be removed, and counts 
     await server.start();
     const ada = await server.founded("Book club", "Ada");
     const ben = await server.joined(await inviteOf(ada), "Book club", "Ben");
-    await adds(ada, `ben@${server.host}`);
+    await adds(ada, await friendLinkOf(ben));
     await accepts(ben, "Ada");
     await befriended(ada, "Ben");
     await ada.getByRole("button", { name: "Start a group" }).click();
@@ -506,7 +484,7 @@ test("nothing is said of an owner away for a day, or of saved lists after a sign
     const code = await accountCode(ada);
     const phone = await a.person(true);
     await phone.goto(a.origin);
-    await phone.getByLabel(/^(User ?name|Address|Your name here)/i).fill("ada");
+    await phone.getByLabel(/^(User ?name|Address|Sign-in name)/i).fill("ada");
     await phone.getByLabel("Password", { exact: true }).fill(PASSWORD);
     await signInCode(phone, code);
     await phone.getByRole("button", { name: "Sign in", exact: true }).click();

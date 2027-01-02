@@ -4,7 +4,6 @@
 // that state.ts holds.
 
 import { serverName } from "../shared/links";
-import { shownName } from "../shared/names";
 import { matches, terms, words } from "../shared/search";
 import { plain } from "../shared/markdown";
 import { conversationChannel } from "../shared/protocol";
@@ -80,7 +79,7 @@ export class SearchService {
           place: entry ? (conversationTitle(where) ?? serverName(where)) : (view?.community?.name ?? serverName(where)),
           channelName: conversation ? null : (shown.find((c) => c.id === h.channel)?.name ?? null),
           name: member
-            ? shownName(member)
+            ? member.name
             : ((conversation && peopleOf(where)[h.sender]?.name) || nameOf(session, h.sender) || "Someone"),
         };
       },

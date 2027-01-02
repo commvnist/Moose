@@ -1552,7 +1552,7 @@ async fn steps_one_device_takes_reach_the_log_and_the_other_devices() {
     let older = alice.account();
     let mut another_way = alice.clone();
     let tablet = alice.add_device().public();
-    another_way.rename("Another");
+    another_way.step();
     let took = [older, alice.account(), another_way.account()]
         .map(|account| laptop.engine.take_account(&account, now_ms()));
     assert!(matches!(took, [Took::Known, Took::Newer(_), Took::Parted]));
@@ -2904,7 +2904,7 @@ async fn a_members_app_giving_back_steps_the_server_refuses_goes_on_sending() {
     alongside(&mut owner_peer, mallory_peer.ready(general)).await;
     bob_peer.run_for(Duration::from_secs(1)).await;
     let c = mallory_peer.engine.community().unwrap().clone();
-    mallory.rename("An hour ago");
+    mallory.step();
     let entry = sign_entry(
         mallory.signer(),
         c.head_sequence + 1,
@@ -9535,6 +9535,7 @@ async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in
     let (mut bobs, _) = Client::login(&server, &bob).await;
     let head = bobs.head().await;
     let proven = Change::Join(pb::Join {
+        sealed_name: sealed_name(),
         code_proof: invite_proof(
             &code,
             &head.root_hash.as_slice().try_into().unwrap(),
@@ -11364,49 +11365,6 @@ async fn a_log_founded_before_sealed_names_gets_a_key_from_its_owner_and_seals_a
 }
 
 #[tokio::test]
-async fn a_sealed_nickname_set_twice_never_repeats_its_plain_placeholder() {
-    let (_server, _owner, mut owner_peer, _general) = set_up().await;
-    let me = owner_peer.engine.identity().to_vec();
-    for _ in 0..3 {
-        let now = owner_peer.clock();
-        assert!(owner_peer.engine.change(
-            Change::SetNickname(pb::SetNickname {
-                member: me.clone(),
-                nickname: "Al".into(),
-                ..Default::default()
-            }),
-            now,
-        ));
-    }
-    let plain = |peer: &Peer| -> Vec<String> {
-        peer.engine
-            .log()
-            .iter()
-            .filter_map(
-                |e| match moose_core::community::open_entry(e).ok()?.0.change {
-                    Some(Change::SetNickname(n)) => Some(n.nickname),
-                    _ => None,
-                },
-            )
-            .collect()
-    };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while plain(&owner_peer).len() < 3 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the nicknames stalled"
-        );
-        owner_peer.run_for(Duration::from_millis(100)).await;
-    }
-    // Apps from before sealed names compare the plain value alone: each
-    // differs from the one before it, so none is refused as no change.
-    let logged = plain(&owner_peer);
-    assert!(logged.windows(2).all(|w| w[0] != w[1]), "{logged:?}");
-    let shown = owner_peer.engine.shown_community().unwrap();
-    assert_eq!(shown.members[&owner_peer.engine.identity()].nickname, "Al");
-}
-
-#[tokio::test]
 async fn a_device_without_the_names_key_writes_no_name_in_the_clear() {
     let (server, _owner, mut owner_peer, _general) = set_up().await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -12740,8 +12698,8 @@ async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message()
     let nickname = |n: usize| {
         Change::SetNickname(pb::SetNickname {
             member: bob.id().to_vec(),
-            nickname: format!("n{n}"),
-            ..Default::default()
+            nickname: moose_core::names::PLACEHOLDER.into(),
+            sealed_nickname: moose_core::names::seal_own_name(&[7; 32], &format!("n{n}")),
         })
     };
     let log = &server.app.community;
