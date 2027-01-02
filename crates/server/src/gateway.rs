@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, oneshot};
 use crate::App;
 use crate::account::steps::{self, LoginError, Session};
 use crate::community::{CommunityService, Failure, prefix, site};
+use crate::delivery::Reader;
 use crate::error::{ApiError, ServerError};
 use crate::hearing::Hearing;
 use crate::limits::{Bucket, Limiter, Place, Places};
@@ -313,8 +314,6 @@ impl SocketPlaces {
 const MAX_OPEN_SPACES: usize = 1_000;
 /// Large replies at once: 16 of up to 16 MiB each.
 const LARGE_REPLIES: usize = 16;
-/// Large replies kept for welcomes of channels shown now.
-const OPEN_REPLIES: usize = 4;
 /// Commits a process assembles from parts at once.
 const ASSEMBLING: usize = 4;
 
@@ -324,9 +323,6 @@ pub struct Replies {
     /// Replies that may each approach the 16 MiB frame limit (commits,
     /// welcomes) being built or sent at once, server-wide.
     large_replies: Arc<tokio::sync::Semaphore>,
-    /// Kept for welcomes of channels the app shows now (`GetWelcome.open`),
-    /// beside `large_replies`.
-    open_replies: Arc<tokio::sync::Semaphore>,
     /// Places for assembling a commit sent in parts: each holds up to
     /// `delivery::MAX_COMMIT_BYTES`, so parts never make a process buffer
     /// more than 128 MiB.
@@ -341,7 +337,6 @@ impl Default for Replies {
     fn default() -> Self {
         Self {
             large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
-            open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
             assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
             assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
             large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -648,20 +643,10 @@ impl LargeReply {
         })
     }
 
-    /// Waits for a server-wide permit. A welcome for a channel the app
-    /// shows now (`open`) may also take one of the few kept for those, so
-    /// it isn't queued behind every other device's welcomes.
-    async fn acquire(mut self, open: bool) -> Result<Self, &'static str> {
+    /// Waits for a server-wide permit, in the order they were asked for.
+    async fn acquire(mut self) -> Result<Self, &'static str> {
         let large = self.app.replies.large_replies.clone();
-        let permit = if open {
-            let reserved = self.app.replies.open_replies.clone();
-            tokio::select! {
-                p = large.acquire_owned() => p,
-                p = reserved.acquire_owned() => p,
-            }
-        } else {
-            large.acquire_owned().await
-        };
+        let permit = large.acquire_owned().await;
         self._permit = Some(permit.map_err(|_| "server stopping")?);
         Ok(self)
     }
@@ -1223,9 +1208,8 @@ async fn run(
                     Some(Request::GetCommits(_) | Request::GetWelcome(_))
                         if community.is_member(&session.identity).await =>
                     {
-                        let open = matches!(&request.request, Some(Request::GetWelcome(w)) if w.open);
                         match LargeReply::reserve(&app, session.identity) {
-                            Some(slot) => Some(events.during(slot.acquire(open)).await?),
+                            Some(slot) => Some(events.during(slot.acquire()).await?),
                             None => {
                                 let busy = ApiError::new(
                                     ErrorCode::RateLimited,
@@ -1810,9 +1794,15 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::GetHistory(h) => match app.delivery.history(community, session, &h).await {
-            Ok(messages) => to.reply(id, Reply::Messages(messages)),
-            Err(f) => to.failure(id, f),
+        Request::GetHistory(h) => match Reader::in_conversation(community, session, &h) {
+            Err(e) => to.error(id, &e, "history on a connection"),
+            Ok(reader) => {
+                let read = app.delivery.history(community, &reader, &h, now_seconds());
+                match read.await {
+                    Ok(messages) => to.reply(id, Reply::Messages(messages)),
+                    Err(f) => to.failure(id, f),
+                }
+            }
         },
         Request::ClaimKeyringRequest(k) => {
             match app

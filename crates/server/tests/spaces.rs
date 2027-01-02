@@ -896,7 +896,13 @@ async fn the_members_of_a_group_open_its_files_with_one_pass() {
     let seconds = pass_of(&mut a, None).await.unwrap();
     assert_eq!(read(&server, &file, Some(&seconds), 0).await.0, 401);
     a.space = 0;
-    let own = own_pass(&mut a).await.unwrap();
+    let create = Change::CreateChannel(pb::CreateChannel {
+        name: "general".into(),
+        ..Default::default()
+    });
+    let entry = a.entry(alice.signer(), create).await;
+    let channel = a.submit(entry).await.unwrap().sequence;
+    let own = own_pass(&mut a, channel).await.unwrap();
     assert_eq!(read(&server, &file, Some(&own), 0).await.0, 401);
     assert_eq!(read(&server, &communitys, Some(&own), 0).await.0, 200);
 }

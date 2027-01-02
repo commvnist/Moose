@@ -96,13 +96,15 @@ fn payment(answer: &pb::SendTokens, tokens: &[Token]) -> pb::TokenPayment {
                 output: t.output.clone(),
             })
             .collect(),
+        channel: 0,
+        older: false,
     }
 }
 
 /// Posts `message` to `/v1/sealed` with no session.
 async fn sealed(server: &TestServer, message: pb::SendMessage) -> Result<Reply, pb::Error> {
     let frame = pb::ClientFrame {
-        request_id: 5,
+        request_id: 0,
         space: 0,
         request: Some(Request::SendMessage(message)),
     };

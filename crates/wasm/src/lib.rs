@@ -1698,12 +1698,12 @@ impl Session {
         ) as f64)
     }
 
-    /// What files of this community or conversation are asked for with, in the
+    /// What files of `channel` are asked for with, in the
     /// header `moose-pass`; undefined while it is on its way, empty where the
     /// server gives this member no more for now, "left" where this person is no
     /// member any more, and "clock" where this device's clock is too far off.
-    pub fn read_pass(&mut self, now_ms: f64) -> Option<String> {
-        match self.engine.read_pass(now_ms as u64) {
+    pub fn read_pass(&mut self, channel: f64, now_ms: f64) -> Option<String> {
+        match self.engine.read_pass(channel as Id, now_ms as u64) {
             ReadPass::Ready(pass) => Some(b64(&pass)),
             ReadPass::Coming => None,
             ReadPass::None => Some(String::new()),
@@ -2020,6 +2020,14 @@ impl Session {
         self.engine.sealed_not_served(id as u64, now_ms as u64);
     }
 
+    /// The answer's body to the sealed request `id`.
+    pub fn receive_sealed(&mut self, id: f64, answer: &[u8], now_ms: f64) -> Result<(), JsError> {
+        self.steady(now_ms);
+        self.engine
+            .receive_sealed(id as u64, answer, now_ms as u64)
+            .map_err(err)
+    }
+
     /// The sealed request `id` couldn't be posted: it goes again later.
     pub fn sealed_unposted(&mut self, id: f64, now_ms: f64) {
         self.engine.sealed_unposted(id as u64, now_ms as u64);
@@ -2029,7 +2037,7 @@ impl Session {
     /// `{frames, sealed, events, keep, queued, logMoved, viewMoved}`,
     /// `frames` an array of `Uint8Array` to send in order, `sealed` an array of `{id, frame}` to
     /// POST to the server's `/v1/sealed` (the answer's body goes to
-    /// [`Session::receive`]; a failed post to [`Session::sealed_unposted`]),
+    /// [`Session::receive_sealed`]; a failed post to [`Session::sealed_unposted`]),
     /// `events` a JSON string (see [`event_json`]), `keep` what to save and
     /// whether before sending (the engine's [`Keep`]), `queued` the texts
     /// to save with it, `logMoved` whether an entry joined the log, and `viewMoved` whether
