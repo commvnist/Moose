@@ -902,7 +902,8 @@ fn new_settings(machine: &Machine, domain: &str, address: &str, asked: &Asked) -
         media_gb(machine)?.to_string(),
         memory_mb(machine)?.to_string(),
     );
-    let (database, calls, door) = (
+    let (database, marks, calls, door) = (
+        machine.new_secret(32)?,
         machine.new_secret(32)?,
         machine.new_secret(32)?,
         machine.new_secret(16)?,
@@ -914,6 +915,7 @@ fn new_settings(machine: &Machine, domain: &str, address: &str, asked: &Asked) -
         (settings::MEDIA_MAX, Some(&media)),
         (settings::MEMORY, Some(&memory)),
         (settings::PASSWORD, Some(&database)),
+        (settings::MARKS_KEY, Some(&marks)),
         (settings::CALLS_SECRET, Some(&calls)),
         (settings::DOOR, Some(&door)),
     ];
@@ -935,7 +937,7 @@ fn moved(machine: &Machine, env: &str, address: &str, asked: &Asked) -> Done<Sec
         all.push((settings::DOMAIN, Some(domain)));
     }
     given_over(&mut all, asked);
-    Ok(settings::with(env, &all))
+    settings::with_marks_key(machine, &settings::with(env, &all))
 }
 
 /// What was typed counts more.

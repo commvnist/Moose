@@ -42,6 +42,8 @@ pub const DATABASE_VOLUME: &str = "MOOSE_DATABASE_VOLUME";
 /// The one it has without.
 pub const FIRST_VOLUME: &str = "moose_postgres";
 pub const PASSWORD: &str = "POSTGRES_PASSWORD";
+/// The key of the marks in the database, which goes wherever that goes.
+pub const MARKS_KEY: &str = "MOOSE_MARKS_KEY";
 pub const CALLS_SECRET: &str = "LIVEKIT_API_SECRET";
 pub const COMPOSE_FILE: &str = "COMPOSE_FILE";
 /// The sums of files a container reads as it starts. compose.yaml has each in a
@@ -96,7 +98,14 @@ const KNOWN: [Known; 19] = [
 ];
 
 /// Those that the program sets, or that are there from the install on.
-const OTHERS: [&str; 5] = [DOMAIN, PRIVATE, DOOR, DOOR_BEFORE, DATABASE_VOLUME];
+const OTHERS: [&str; 6] = [
+    DOMAIN,
+    PRIVATE,
+    DOOR,
+    DOOR_BEFORE,
+    DATABASE_VOLUME,
+    MARKS_KEY,
+];
 
 /// Without these nothing starts.
 const NEEDED: [&str; 5] = [DOMAIN, PASSWORD, CALLS_SECRET, DOOR, PUBLIC_IP];
@@ -221,6 +230,15 @@ pub fn with(text: &str, changes: &[(&str, Option<&str>)]) -> Secret {
     out
 }
 
+/// The same text with a key for the marks in the database, where it has none yet.
+pub fn with_marks_key(machine: &Machine, text: &str) -> Done<Secret> {
+    if !get(&settings_in(text), MARKS_KEY).is_empty() {
+        return Ok(Secret::new(text.to_string()));
+    }
+    let key = machine.new_secret(32)?;
+    Ok(with(text, &[(MARKS_KEY, Some(&key))]))
+}
+
 /// The copy a set has: what its owner wrote, and what the program adds. Of a
 /// name that is there twice the last counts.
 pub fn for_set(owner: &str, image: &str, caddyfile: &str, livekit: &str) -> Secret {
@@ -302,6 +320,11 @@ pub fn check(owner: &str, ran: Option<&Settings>, files: &[String]) -> Done<Vec<
         if changed(PASSWORD) {
             return refuse(format!(
                 "{PASSWORD} in .env isn't the one the database was made with, so nothing could open it. Put back what it was"
+            ));
+        }
+        if !get(ran, MARKS_KEY).is_empty() && changed(MARKS_KEY) {
+            return refuse(format!(
+                "{MARKS_KEY} in .env isn't the one that belongs to the database, and the server doesn't start with another. Put back what it was"
             ));
         }
         if changed(DATABASE_VOLUME) {
@@ -474,7 +497,15 @@ pub fn list(settings: &Settings) -> String {
 
 /// `text` without the values that are secret, for what other programs say.
 pub fn hide(text: &str, settings: &Settings) -> String {
-    [PASSWORD, CALLS_SECRET, DOOR, DOOR_BEFORE, NOTICE_URL]
+    let secret = [
+        PASSWORD,
+        CALLS_SECRET,
+        MARKS_KEY,
+        DOOR,
+        DOOR_BEFORE,
+        NOTICE_URL,
+    ];
+    secret
         .iter()
         .map(|name| get(settings, name))
         .filter(|value| !value.is_empty())
@@ -490,7 +521,7 @@ mod tests {
     fn env(more: &str) -> String {
         format!(
             "MOOSE_DOMAIN=chat.example.org\nPOSTGRES_PASSWORD=pw\nLIVEKIT_API_SECRET=ls\nMOOSE_PUBLIC_IP=203.0.113.5\n\
-             MOOSE_DOOR={DOOR_IS}\n{more}"
+             MOOSE_MARKS_KEY=mk\nMOOSE_DOOR={DOOR_IS}\n{more}"
         )
     }
 
@@ -549,9 +580,11 @@ mod tests {
             ),
             ("MOOSE_DOMAIN=other.example.org", "can't change"),
             ("POSTGRES_PASSWORD=SECRET", "Put back"),
+            ("MOOSE_MARKS_KEY=SECRET", "Put back"),
+            ("MOOSE_MARKS_KEY=", "Put back"),
             ("MOOSE_PUBLIC_IP=", "missing"),
-            ("export A=SECRET", "Line 6"),
-            ("SECRET", "Line 6"),
+            ("export A=SECRET", "Line 7"),
+            ("SECRET", "Line 7"),
         ] {
             let fault = check(&env(more), Some(&ran), &[]).unwrap_err();
             assert!(fault.what.contains(said), "{more}: {fault}");
@@ -578,6 +611,7 @@ mod tests {
             ("PRIVATE", "moose private"),
             ("MOOSE_DOMAIN", "no setting"),
             ("POSTGRES_PASSWORD", "no setting"),
+            ("MOOSE_MARKS_KEY", "no setting"),
             ("MOOSE_IMAGE", "no setting"),
             ("MOOSE_BACKUP_TIME", "MOOSE_BACKUP_EVERY"),
         ] {

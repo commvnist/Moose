@@ -1,4 +1,5 @@
-//! One server for a database: the lock `moosed` takes as it starts to serve.
+//! One server for a database: the lock `moosed` takes as it starts to serve, and
+//! the key that the database was made with.
 
 mod common;
 
@@ -78,4 +79,24 @@ async fn a_lost_connection_takes_the_lock_again_or_ends_the_server() {
         .await
         .expect("the server notices that another serves")
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_database_is_served_only_with_the_key_it_was_made_with() {
+    let server = TestServer::start().await;
+    let (pool, config) = (server.pool.clone(), server.app.config.clone());
+    drop(server.restart().await);
+    let other = moose_server::config::Config {
+        marks_key: moose_server::marks::MarksKey::parse(&"cd".repeat(32)).unwrap(),
+        ..config
+    };
+    let refused = moose_server::start_with_pool(other, pool)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        refused.starts_with("MOOSE_MARKS_KEY isn't the key"),
+        "{refused}"
+    );
 }

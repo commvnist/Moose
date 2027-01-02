@@ -7,6 +7,8 @@ use moose_identity::address::Host;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::marks::MarksKey;
+
 /// The most files a release may be allowed.
 pub(crate) const MOST_RELEASE_FILES: u32 = 1000;
 /// The longest endpoint taken for a push or a notice.
@@ -76,6 +78,9 @@ pub struct Config {
     /// The domain clients address this server by, e.g. `chat.example.org`.
     pub domain: Host,
     pub database_url: String,
+    /// The key that the marks in this database are made with
+    /// (`MOOSE_MARKS_KEY`, marks.rs).
+    pub marks_key: MarksKey,
     pub listen: SocketAddr,
     /// When true, the client address is the last `X-Forwarded-For` entry,
     /// as the reverse proxy in front of the server appends it.
@@ -220,6 +225,17 @@ impl Config {
             "MOOSE_DATABASE_URL",
             "a postgres:// connection URL",
         ))?;
+        let marks_key = lookup("MOOSE_MARKS_KEY")
+            .filter(|key| !key.is_empty())
+            .ok_or(ConfigError::Missing(
+                "MOOSE_MARKS_KEY",
+                "the key that this server's database was made with, which each backup has in its \
+                 settings, or for a new database to 64 random characters of 0-9 and a-f",
+            ))?;
+        let marks_key = MarksKey::parse(&marks_key).ok_or_else(|| {
+            let why = "it is not 64 characters of 0-9 and a-f";
+            ConfigError::Invalid("MOOSE_MARKS_KEY", why.into())
+        })?;
         let listen = lookup("MOOSE_LISTEN")
             .unwrap_or_else(|| "0.0.0.0:8080".into())
             .parse()
@@ -315,6 +331,7 @@ impl Config {
             web_dir,
             domain,
             database_url,
+            marks_key,
             listen,
             behind_proxy,
             idle_timeout: std::time::Duration::from_secs(120),
@@ -489,6 +506,7 @@ mod tests {
                 .iter()
                 .find(|(k, _)| *k == name)
                 .map(|(_, v)| v.to_string())
+                .or_else(|| (name == "MOOSE_MARKS_KEY").then(|| "ab".repeat(32)))
         }
     }
 
@@ -723,5 +741,17 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.to_string().starts_with("MOOSE_BEHIND_PROXY is invalid"));
+        let with_key = |key| {
+            Config::from_lookup(lookup(&[
+                ("MOOSE_DOMAIN", "a.example"),
+                ("MOOSE_DATABASE_URL", "postgres://x"),
+                ("MOOSE_MARKS_KEY", key),
+            ]))
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(with_key("").starts_with("MOOSE_MARKS_KEY is not set"));
+        let short = with_key("abcdef");
+        assert!(short.starts_with("MOOSE_MARKS_KEY is invalid") && !short.contains("abcdef"));
     }
 }

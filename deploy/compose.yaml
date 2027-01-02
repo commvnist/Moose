@@ -69,6 +69,8 @@ services:
     environment:
       MOOSE_DOMAIN: ${MOOSE_DOMAIN:?moose-host sets it}
       MOOSE_DATABASE_URL: postgres://moose:${POSTGRES_PASSWORD}@postgres:5432/moose
+      # Belongs to the database, which the server doesn't open with another.
+      MOOSE_MARKS_KEY: ${MOOSE_MARKS_KEY:?moose-host sets it}
       MOOSE_BEHIND_PROXY: "true"
       # Where clients reach LiveKit, and the key the server signs call
       # tokens with.
