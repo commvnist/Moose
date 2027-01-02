@@ -14,7 +14,7 @@ in seconds, *can this be merged?* in minutes and without gaps.
 
 | Changed | Also run |
 |---|---|
-| `deploy/`, `scripts/install-test*` | `scripts/check.sh install` |
+| `deploy/`, `crates/host`, `scripts/install-test.sh` | `scripts/check.sh install` |
 | `android/`, or what the app's shell asks of the page | `scripts/check.sh android` |
 | `desktop/`, or what its window asks of the page | `scripts/check.sh desktop` |
 | what reads other people's data (`crates/proto`, `crates/crypto`, `crates/identity`, `crates/log`, `crates/mls-wire`, `crates/e2ee`, `crates/host/src/release`) | `scripts/check.sh fuzz` |

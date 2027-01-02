@@ -19,7 +19,8 @@ release of that tag and made by `scripts/release.sh`:
 | `SHA256SUMS.sig` | `SHA256SUMS` signed with the release key |
 | `RELEASES` | all releases before this one ([below](#the-list-of-all-releases)) |
 | `moose-image-linux-amd64.tar.gz` | the server image, for `docker load`: what a server downloads |
-| `install.sh`, `compose.yaml`, `Caddyfile`, `livekit.yaml`, `after-restore.sql` | what installs a server and runs it, from `deploy/` |
+| `install.sh`, `compose.yaml`, `Caddyfile`, `livekit.yaml` | what installs a server and runs it, from `deploy/` |
+| `moose-host-linux-amd64` | the program that `install.sh` starts: it installs, updates and looks after a server |
 | `moose-age.tar.gz` | [age](https://age-encryption.org) 1.4.0, which encrypts backups and opens them, as it is in the image ([below](#the-copy-of-age)) |
 | `moosed-linux-amd64` | the server alone, as it is in the image |
 | `moose-bot-linux-amd64` | the program that runs a [bot](bots.md), for Linux on x86-64 |
@@ -342,7 +343,7 @@ fills up. The Android app goes by that rule (`Room.java`, and
    and makes the signed tag.
 3. Try it on a machine without a server, as a new owner would, with a name
    that points at that machine: copy the folder there and run
-   `sudo MOOSE_RELEASE=<folder> sh <folder>/install.sh <name>`. Open the link
+   `sudo MOOSE_SOURCE=<folder> sh <folder>/install.sh <name>`. Open the link
    it prints and send a message. Don't publish a release that wasn't
    installed once.
 4. Open what people will get. Install `moose-android.apk` on a phone, over
@@ -403,11 +404,12 @@ what it should be:
   between. First ask people you know who run a server, or the maintainers by a
   way that isn't the repository, whether the key was replaced and why: whoever
   changed the release may have changed this file too. **If the old key leaked,
-  take nothing it signed,** and replace the script by hand
+  take nothing it signed,** and replace `moose-host` by hand
   ([below](#replacing-the-release-key-maintainers)). If it was replaced in
   good order, update first to the release that brought the new key, which the
   old one signed, with its version in place of 0.17.2:
-  `sudo MOOSE_RELEASE=https://github.com/commvnist/Moose/releases/download/v0.17.2 moose update`.
+  `sudo moose set MOOSE_SOURCE=https://github.com/commvnist/Moose/releases/download/v0.17.2`,
+  then `sudo moose update`.
   If it is refused too, don't go around it with an install script or a key
   from the same page.
 - **The release hides another.** Its list of all releases doesn't go on from
@@ -467,12 +469,12 @@ checks both and makes the tag. Publish both signatures. To check a file by
 hand, check each signature, and that the two name different keys.
 
 A release from before has one signature. `moose-host` still goes back to one that it
-knows from the list of all releases. `install.sh` refuses it where a `rollback`
-or a restore has to fetch it anew; a restore works with `--releases`.
+knows from the list of all releases. `install.sh` takes
+none that is older than itself.
 
 ## Replacing the release key (maintainers)
 
-Servers trust the keys named in the install script they have, so a new key
+Servers trust the keys in the `moose-host` they have, so a new key
 has to reach them under the old one:
 
 1. Add the new key's line beside the old one, in `deploy/release-signers` and
@@ -489,16 +491,15 @@ has to reach them under the old one:
 take, and **if someone else may have it,** a release it signs proves nothing.
 In both cases, put only the new key in both files, release, and announce
 through every channel you have, not only the repository, that each owner has
-to replace the script by hand: download the new `install.sh`, check it
+to replace `moose-host` by hand: download the new `moose-host-linux-amd64`, check it
 against the new key's fingerprint from that announcement
 ([how](self-hosting.md#checking-what-you-run)), and run
-`sudo sh install.sh update`. An exposed key can be used against servers until
+`sudo install -m 0700 moose-host-linux-amd64 /opt/moose/bin/moose-host`, then
+`sudo moose update`. An exposed key can be used against servers until
 their owners have done that. A server that a rollback holds at its version
-stays on it, and still gets the new script. To see which keys a server
-trusts: `grep '^releases@moose' /opt/moose/install.sh`.
+stays on it until `sudo moose update --newest`.
 
 **What the old key signed** is refused once a server no longer trusts it. That
 matters where a `rollback`, or a restore on a new machine, needs the image of
 such a release and it's no longer there: it stops, with the message about the
-key, though nobody changed anything. The server runs on as it was, and a
-restore works with `--releases`, which takes the newest release.
+key, though nobody changed anything. The server runs on as it was.

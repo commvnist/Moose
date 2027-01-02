@@ -948,7 +948,7 @@ async fn only_a_database_that_went_back_has_the_steps_of_its_groups_moved_on() {
     moose_server::db::after_restore(&pool).await.unwrap();
     assert_eq!(steps().await, as_they_were);
 
-    // As `moose restore` and `moose restored yes` do. Several server
+    // As `moose restore` does. Several server
     // processes then start together.
     let before = minutes();
     sqlx::raw_sql(concat!(

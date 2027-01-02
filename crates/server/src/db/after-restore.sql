@@ -23,7 +23,7 @@ DECLARE
     noted CONSTANT BOOLEAN := to_regclass('spaces') IS NOT NULL AND EXISTS (
         SELECT FROM pg_attribute WHERE attrelid = to_regclass('messages') AND attname = 'deleted_hash' AND NOT attisdropped);
     -- Whether the database is known to lack what was written after the
-    -- backup: `moose restore` and `moose restored yes` say so. A server
+    -- backup: `moose restore` says so. A server
     -- that only finds its database in a new place can't know: moving it to
     -- another machine looks the same. A mark not yet acted on still holds.
     went_back CONSTANT BOOLEAN := coalesce(current_setting('moose.went_back', true), '') = 'yes'

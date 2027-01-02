@@ -21,7 +21,7 @@ made. Designs are in `docs/design`, decisions in `docs/adr`.
 | `crates/wasm` | The engine for the web app |
 | `crates/server` | `moosed`; migrations in `crates/server/migrations` |
 | `crates/bot`, `sdk/bot` | The bot program and its JavaScript wrapper |
-| `crates/host` | `moose-host`, the program for whoever runs a server; not in use yet: `deploy/install.sh` still does its work. It uses none of the other crates |
+| `crates/host` | `moose-host`, the program for whoever runs a server, which they type as `moose`: installs, updates, backs up, restores. `deploy/install.sh` only fetches it. It uses none of the other crates |
 | `web` | The web app: the page, and `src/worker.ts`, which holds the keys and runs the engine |
 | `desktop`, `android` | The Electron and Android apps around the web app |
 | `deploy`, `scripts` | Install and update, checks and release scripts |

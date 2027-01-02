@@ -448,9 +448,8 @@ INSERT INTO server_settings (name, value)
 ///
 /// Then runs [`MOVE_STEPS`], which puts every device out of every group
 /// until it is started again, so only where the owner said that the database
-/// went back in time (`moose restore`, `moose restored yes`). A database
-/// noticed here may as well have been moved to another machine with nothing
-/// lost; `moose doctor` asks about it.
+/// went back in time (`moose restore`). A database noticed here may as well
+/// have been moved to another machine with nothing lost.
 pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
     // Held until the connection goes back, so that of several processes
     // starting together only the first does it.
@@ -527,7 +526,7 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// Whether this database was put back to an earlier state within the last
-/// week, as the owner said (`moose restore`, `moose restored yes`).
+/// week, as the owner said (`moose restore`).
 pub async fn went_back_lately(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT coalesce(to_timestamp(({WENT_BACK})) > now() - interval '7 days', false)"
