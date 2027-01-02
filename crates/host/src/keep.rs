@@ -128,7 +128,7 @@ pub fn clear(
         }
     }
     // What is copied elsewhere just now stays until that is done.
-    let reading = copies::reading(machine)?;
+    let reading = copies::reading(machine)?.and(all.restoring);
     let weeks = weeks(settings) as usize;
     let of = |whole: &[Backup]| {
         let all: Vec<One> = whole

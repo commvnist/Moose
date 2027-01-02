@@ -1,0 +1,672 @@
+//! Putting a backup back: `restore`, and what `import` and `rollback
+//! --with-data` share with it.
+//!
+//! All of it is made ready beside the server while that runs: the backup's
+//! database under another name, and members' files that aren't here any more,
+//! which no one sees until a database names them. Only then is its owner asked.
+//! The server stops, what there is now is backed up, and the one way of
+//! [`switch`] brings the other database in, or goes back. So whatever is cut
+//! off, the old server is there as it was. It goes only once the restored one
+//! is well, and from then on that last backup is the way back.
+//!
+//! What is left over is cleared by [`tidy`], here or in the run each minute:
+//! [`State::restoring`](crate::state::State) says that there may be something.
+//!
+//! Files that members deleted since the backup stay deleted. The server says
+//! which those are (`moosed after-restore`).
+
+use crate::{
+    backup::{self, Backup, DATABASE, Depth, Listed, VOLUME},
+    change::{self, Told},
+    fault::{Done, Fault, Kind},
+    key::{self, Opener},
+    log,
+    machine::{Access, Form, Machine, Secret, settings_in},
+    output::{Exit, Stands, Talk, Trouble},
+    pipe::{Nowhere, Tally},
+    run,
+    sets::{self, Files, New},
+    settings::{self, Settings},
+    state::{self, SetNumber, State, Store, Swap, Version, Wanted, What, locks::Lock},
+    switch::{self, Plan},
+    time::Moment,
+    update,
+    words::{Source, Which},
+};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
+
+/// What the backup's database is called until it takes the server's name.
+pub const BESIDE: &str = "moose_restore";
+/// A file of a member's on its way into the volume. The server and backups pass
+/// over such a name.
+const HALF: &str = ".restore.part";
+/// Stays free.
+const SPARE: u64 = 1 << 30;
+/// So many files are asked about at a time.
+const BATCH: usize = 5_000;
+/// What the server says of a restored database: a line for each file deleted.
+const MOST_SAID: usize = 64 << 20;
+
+// ---- Finding one and opening it ----
+
+/// A backup that was opened with its key.
+pub struct Given {
+    pub backup: Backup,
+    pub opener: Opener,
+    /// The owner's `.env` of then, without the lines that the program adds.
+    pub env: Secret,
+    /// What was true of the server then.
+    pub facts: State,
+}
+
+/// Where the backup is that was asked for. The latest is the newest that is
+/// whole.
+pub fn find(machine: &Machine, which: &Which) -> Done<PathBuf> {
+    let places = &machine.places;
+    let none = || {
+        Fault::new(
+            Kind::Gone,
+            format!("There is no backup in {}", places.backups().display()),
+        )
+    };
+    match which {
+        Which::Folder(folder) => Ok(folder.clone()),
+        Which::Named(name) => {
+            let names = backup::names(machine)?;
+            if names.contains(name) {
+                return Ok(places.backup(name));
+            }
+            let last = names.last().ok_or_else(none)?;
+            Err(Fault::new(
+                Kind::Gone,
+                format!(
+                    "There is no backup {name} in {}. The newest is {last}",
+                    places.backups().display()
+                ),
+            ))
+        }
+        Which::Latest => {
+            let whole = match key::read(machine) {
+                Ok(keeper) => backup::all(machine, &keeper)?.whole.pop(),
+                // Whoever has the key can open one all the same.
+                Err(fault) if matches!(fault.kind, Kind::Gone | Kind::Damaged) => None,
+                Err(fault) => return Err(fault),
+            };
+            match whole {
+                Some(backup) => Ok(backup.folder),
+                None => {
+                    let names = backup::names(machine)?;
+                    Ok(places.backup(names.last().ok_or_else(none)?))
+                }
+            }
+        }
+    }
+}
+
+/// Opens the backup in a folder: its seal, its sums and its settings are right
+/// after this. The key comes from `key_file`, or is asked for.
+pub fn open(
+    machine: &Machine,
+    talk: &Talk,
+    folder: &Path,
+    key_file: Option<&Source>,
+) -> Done<Given> {
+    let asked = RefCell::new(None);
+    let look = backup::look_at(machine, folder, &|id| {
+        *asked.borrow_mut() = Some(id.to_string());
+        None
+    })?;
+    let why = look.err().unwrap_or_default();
+    let id = asked.take().ok_or_else(|| {
+        Fault::damaged(format!("{} isn't a whole backup: {why}", folder.display()))
+    })?;
+    let opener = match key_file {
+        Some(from) => Some(key::given(machine, from)?)
+            .filter(|opener| opener.id == id)
+            .ok_or_else(|| {
+                Fault::new(
+                    Kind::Refused,
+                    format!("That isn't the key of this backup, which has the id {id}"),
+                )
+            })?,
+        None => key::ask(
+            machine,
+            talk,
+            "The key that opens this backup:",
+            &format!("That isn't the key with the id {id}."),
+            &|opener| opener.id == id,
+        )?,
+    };
+    open_with(machine, folder, opener)
+}
+
+pub fn open_with(machine: &Machine, folder: &Path, opener: Opener) -> Done<Given> {
+    let wrong =
+        |why: String| Fault::damaged(format!("{} isn't a whole backup: {why}", folder.display()));
+    let backup = backup::look_at(machine, folder, &|id| opener.seal_of(id))?.map_err(wrong)?;
+    backup::of_backup(backup::check(machine, &backup))?.map_err(wrong)?;
+    let (env, facts) = backup::settings(machine, &backup, &opener)?;
+    Ok(Given {
+        backup,
+        opener,
+        env: Secret::new(settings::owners(&env).to_string()),
+        facts,
+    })
+}
+
+// ---- The command ----
+
+pub fn command(machine: &Machine, which: &Which, key_file: Option<&Source>) -> Exit {
+    let talk = Talk::new(machine);
+    change::exit(&talk, restore(machine, &talk, which, key_file))
+}
+
+fn restore(machine: &Machine, talk: &Talk, which: &Which, key_file: Option<&Source>) -> Told {
+    let damaged = match state::read(machine) {
+        Err(fault) if fault.is(Kind::Damaged) => true,
+        read => read.map(|_| false)?,
+    };
+    // Nobody waits for the lock while somebody looks for a key.
+    let given = open(machine, talk, &find(machine, which)?, key_file)?;
+    let lock = change::lock(machine, talk, "a restore")?;
+    if damaged {
+        remember(machine, &lock, &given)?;
+    }
+    let mut store = change::known(machine, talk, &lock)?;
+    put_back(machine, talk, &lock, &mut store, &given, None)
+}
+
+/// Where both places of the state are damaged, the backup says what it was. Of
+/// the set that runs, the link `current` does.
+fn remember(machine: &Machine, lock: &Lock, given: &Given) -> Done {
+    if !matches!(state::read(machine), Err(fault) if fault.is(Kind::Damaged)) {
+        return Ok(());
+    }
+    let link = machine.files.read_link(&machine.places.current())?;
+    let set = link
+        .file_name()
+        .and_then(|name| name.to_str()?.parse().ok());
+    let set = SetNumber(set.ok_or_else(|| Fault::damaged("current names no set"))?);
+    same_domain(&settings_in(&sets::env(machine, set)?), given)?;
+    let version = sets::version(machine, set)?;
+    let mut state = given.facts.facts();
+    if let Some(before) = state.before
+        && (before == set || machine.files.look(&machine.places.set(before))?.is_none())
+    {
+        state.before = None;
+    }
+    state.wanted = Wanted::Running;
+    (state.current, state.good) = (Some(set), Some(set));
+    state.newest_ran = state.newest_ran.max(Some(version));
+    state.highest = state.highest.max(set.0);
+    log::note(machine, "The state was made anew from a backup");
+    Store::make(machine, lock, state).map(drop)
+}
+
+// ---- The one way to put one back ----
+
+/// Another version than the one that runs, for the backup to run with.
+pub struct Target {
+    pub files: Files,
+    pub image: String,
+    pub version: Version,
+    pub back_to: Option<Version>,
+}
+
+/// Puts a backup in the place of what is here. Without a `target` the server
+/// stays the version it is. Needs a set that is current and its database, which
+/// may hold nothing yet; the settings stay those that are here.
+pub fn put_back<'m>(
+    machine: &'m Machine,
+    talk: &Talk,
+    lock: &Lock,
+    store: &mut Store<'m>,
+    given: &Given,
+    target: Option<Target>,
+) -> Told {
+    let mut stopped = false;
+    let made = prepare(machine, talk, store, given, target, &mut stopped);
+    let made = made.and_then(|made| machine.stop.check().map(|()| made));
+    let (plan, kept) = match made {
+        Ok(made) => made,
+        Err(fault) => return Err(undo(machine, store, stopped, fault)),
+    };
+    talk.say("Starting the server with the backup");
+    let told = change::told(switch::change(machine, lock, store, &plan));
+    clear(machine, store);
+    told?;
+    talk.say(&format!(
+        "Your server is back to {}. People's apps give changes to communities and groups back by themselves.",
+        given.backup.manifest.made.words()
+    ));
+    if let Some(kept) = kept {
+        talk.say(&format!("To take this back: sudo moose restore {kept}"));
+    }
+    if let Some(held) = &store.state().held {
+        talk.say(&format!(
+            "It stays on this version, and not on {}, until: sudo moose update --newest",
+            held.from
+        ));
+    }
+    change::say_https(machine, talk, store.state());
+    Ok(())
+}
+
+/// Before anything changed: starts the server again if it was stopped for this.
+pub fn undo(machine: &Machine, store: &mut Store, stopped: bool, fault: Fault) -> Trouble {
+    let _hold = machine.stop.hold();
+    let started = if stopped {
+        change::start_current(machine, store.state())
+    } else {
+        Ok(())
+    };
+    clear(machine, store);
+    if let Err(why) = sets::clear(machine, store.state()) {
+        log::note(machine, &why.what);
+    }
+    match started {
+        Ok(()) if fault.is(Kind::Stopped) => Trouble::as_before("It was broken off"),
+        Ok(()) => fault.into(),
+        Err(why) => {
+            log::note(machine, &why.what);
+            Trouble::new(
+                format!(
+                    "{}. The server as it was doesn't start yet: {}",
+                    fault.what, why.what
+                ),
+                Stands::HalfDone,
+            )
+            .to_do("To see why: sudo moose doctor")
+        }
+    }
+}
+
+fn clear(machine: &Machine, store: &mut Store) {
+    let _hold = machine.stop.hold();
+    if let Err(fault) = tidy(machine, store) {
+        log::note(machine, &fault.what);
+    }
+}
+
+/// All until the change itself. Gives the name of the backup of what was here.
+fn prepare(
+    machine: &Machine,
+    talk: &Talk,
+    store: &mut Store,
+    given: &Given,
+    target: Option<Target>,
+    stopped: &mut bool,
+) -> Done<(Plan, Option<String>)> {
+    let (ran, env) = change::ready(machine, store.state())?;
+    let set = store.state().current.expect("its settings were read");
+    same_domain(&ran, given)?;
+    let made = made(machine, given)?;
+    let (target, runs) = match target {
+        Some(target) => {
+            let version = target.version;
+            (target, version)
+        }
+        None => {
+            let version = sets::version(machine, set)?;
+            let same = Target {
+                files: Files::of_set(machine, set)?,
+                image: sets::image(machine, set)?,
+                version,
+                back_to: sets::back_to(machine, set)?,
+            };
+            (same, version)
+        }
+    };
+    let of = given.backup.manifest.version;
+    if of > runs {
+        return Err(Fault::new(
+            Kind::Refused,
+            format!(
+                "The backup is of Moose {of}, and {runs} can't read it. First: sudo moose update"
+            ),
+        ));
+    }
+    sets::ensure_images(machine, store.state(), set)?;
+    run::up_database(machine, &sets::project(machine, &machine.places.current())?)?;
+    has_room(machine, given)?;
+    let new = New {
+        files: &target.files,
+        env: &env,
+        env_before: &env,
+        image: &target.image,
+        version: target.version,
+        back_to: target.back_to,
+    };
+    let to = update::set_of(machine, talk, store.state(), &new, &ran)?;
+
+    talk.say("Loading the backup beside what the server has now, which goes on running");
+    store.write(|s| s.restoring = Some(given.backup.name.clone()))?;
+    machine.databases.remove(BESIDE)?;
+    machine.databases.create(BESIDE)?;
+    let load = machine.databases.load(BESIDE)?;
+    backup::database(machine, &given.backup, &given.opener, load)?;
+    let lost = make_ready(machine, to, made)?;
+    let files = add_files(machine, given, &lost.files)?;
+
+    say_what_goes(talk, given, &lost, &files);
+    change::agree(machine, "Put the backup back?")?;
+    machine.stop.check()?;
+
+    let answered = run::https(machine, &ran)? != run::Https::No;
+    let kept = if is_empty(machine)? {
+        None
+    } else {
+        talk.say("Stopping the server, and backing up what there is now");
+        *stopped = true;
+        run::stop(machine, false)?;
+        let kept = backup::take(machine, store, Depth::Through)
+            .map_err(|fault| fault.during("What there is now has to be backed up first"))?;
+        Some(kept.name)
+    };
+    // Once more, as people went on writing until the server stopped.
+    let deleted = make_ready(machine, to, made)?.files;
+    drop_deleted(machine, &deleted)?;
+    let plan = Plan {
+        what: What::Restore,
+        to,
+        databases: Some(Swap {
+            beside: BESIDE.into(),
+            before: switch::copied().before,
+        }),
+        env: Some((env.clone(), env)),
+        answered,
+    };
+    Ok((plan, kept))
+}
+
+/// A server's addresses are in all that people signed, so its backup is of no
+/// use to another.
+fn same_domain(ran: &Settings, given: &Given) -> Done {
+    let theirs = settings_in(&given.env);
+    let (here, there) = (
+        settings::get(ran, settings::DOMAIN),
+        settings::get(&theirs, settings::DOMAIN),
+    );
+    if here == there {
+        return Ok(());
+    }
+    Err(Fault::new(
+        Kind::Refused,
+        format!("The backup is of the server {there}, and this one is {here}"),
+    ))
+}
+
+/// When the backup was made, if that is to be believed. How far the server's
+/// numbers go on depends on it, and on the clock here.
+fn made(machine: &Machine, given: &Given) -> Done<Option<Moment>> {
+    let (made, now) = (given.backup.manifest.made, machine.clock.now());
+    if now.since(made) >= 0 {
+        return Ok(Some(made));
+    }
+    change::agree(
+        machine,
+        &format!(
+            "This machine's clock says {}, and the backup is from {}, which is still to come. With a wrong clock here people could miss messages later: then put it right first. Is it right?",
+            now.words(),
+            made.words()
+        ),
+    )?;
+    Ok(None)
+}
+
+/// A dump is packed: loaded it is a few times its size.
+fn has_room(machine: &Machine, given: &Given) -> Done {
+    let databases = machine.databases.list()?;
+    let now = databases.iter().find(|database| database.name == DATABASE);
+    let needs = (given.backup.manifest.database.bytes)
+        .saturating_mul(5)
+        .max(now.map_or(0, |database| database.bytes));
+    let free = machine.files.room(&machine.docker.about()?.folder)?.free;
+    if free >= needs.saturating_add(SPARE) {
+        return Ok(());
+    }
+    Err(Fault::new(
+        Kind::Full,
+        format!(
+            "The disk is nearly full: loading the backup takes about {} MB and has to leave 1 GB free, and {} MB are",
+            needs.div_ceil(1_000_000),
+            free / 1_000_000
+        ),
+    ))
+}
+
+/// Whether no server ran on this database yet.
+fn is_empty(machine: &Machine) -> Done<bool> {
+    let sql = "SELECT to_regclass('server_settings') IS NULL;";
+    Ok(machine.databases.ask(DATABASE, sql)?.trim() == "t")
+}
+
+// ---- What the server knows of it ----
+
+/// What is here now and not in the backup.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Lost {
+    messages: u64,
+    accounts: u64,
+    changes: u64,
+    devices: u64,
+    /// Files that members deleted since.
+    files: HashSet<String>,
+}
+
+/// Other lines than these are of the server's log.
+fn lost(said: &str) -> Option<Lost> {
+    let number = |name: &str| {
+        said.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+    };
+    let files = said.lines().filter_map(|line| line.strip_prefix("file "));
+    Some(Lost {
+        messages: number("messages")?,
+        accounts: number("accounts")?,
+        changes: number("changes")?,
+        devices: number("devices")?,
+        files: files.map(str::to_string).collect(),
+    })
+}
+
+/// Has the server that will run ready the database beside. Can be done again.
+fn make_ready(machine: &Machine, set: SetNumber, made: Option<Moment>) -> Done<Lost> {
+    let project = sets::project(machine, &machine.places.set(set))?;
+    let made = made.map(|made| made.0.to_string());
+    let args: Vec<&str> = ["after-restore", BESIDE]
+        .into_iter()
+        .chain(made.as_deref())
+        .collect();
+    let said = machine
+        .docker
+        .run_service(&project, run::SERVER, &args, MOST_SAID)
+        .map_err(|fault| fault.during("The backup's database couldn't be made ready"))?;
+    lost(&said).ok_or_else(|| Fault::damaged("The server's answer isn't what it should be"))
+}
+
+fn say_what_goes(talk: &Talk, given: &Given, lost: &Lost, files: &Added) {
+    let made = given.backup.manifest.made.words();
+    talk.say(&format!(
+        "\nWhat goes from the server, as it is newer than the backup of {made}:\n\
+         \x20 messages: {}\n  accounts: {}\n  changes to communities and groups: {}\n\
+         What people received stays on their devices.",
+        lost.messages, lost.accounts, lost.changes
+    ));
+    if lost.accounts > 0 {
+        talk.say(
+            "Tell the people of those accounts first not to clear the app's data: it will be all there is of them.",
+        );
+    }
+    if lost.devices > 0 {
+        talk.say(&format!(
+            "Devices that can't be opened any more, as their PIN or remote wipe was set since: {}",
+            lost.devices
+        ));
+    }
+    if files.deleted > 0 {
+        talk.say(&format!(
+            "Files that members deleted since, which stay deleted: {}",
+            files.deleted
+        ));
+    }
+    if files.missing > 0 {
+        talk.say(&format!(
+            "Files that aren't with the backup any more, or are damaged: {}",
+            files.missing
+        ));
+    }
+    talk.say("");
+}
+
+// ---- Members' files ----
+
+/// What became of the files that the backup names and that aren't here.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Added {
+    added: usize,
+    deleted: usize,
+    missing: usize,
+}
+
+fn volume(machine: &Machine) -> Done<PathBuf> {
+    let folder = machine.docker.volume(VOLUME)?;
+    folder.ok_or_else(|| Fault::new(Kind::Gone, "Members' files have no place on this machine"))
+}
+
+/// Puts those back that are missing here. None that is here is touched.
+fn add_files(machine: &Machine, given: &Given, deleted: &HashSet<String>) -> Done<Added> {
+    let volume = volume(machine)?;
+    let there: HashSet<String> = machine.files.list(&volume)?.into_iter().collect();
+    let pool = given.backup.pool();
+    let is_pool = machine
+        .files
+        .look(&pool)?
+        .is_some_and(|look| look.form == Form::Folder);
+    let mut all = Added::default();
+    for file in backup::files(machine, &given.backup.folder)? {
+        machine.stop.check()?;
+        if there.contains(&file.name) {
+            continue;
+        }
+        if deleted.contains(&file.name) {
+            all.deleted += 1;
+        } else if is_pool && add(machine, &pool, &volume, &file)? {
+            all.added += 1;
+        } else {
+            all.missing += 1;
+        }
+    }
+    if all.added > 0 {
+        machine.files.flush(&volume)?;
+    }
+    Ok(all)
+}
+
+/// False if the pool has none that is as the backup says.
+fn add(machine: &Machine, pool: &Path, volume: &Path, file: &Listed) -> Done<bool> {
+    let (from, to) = (pool.join(&file.name), volume.join(&file.name));
+    let look = machine.files.look(&from)?;
+    let Some(look) = look.filter(|look| look.form == Form::File && look.bytes == file.sum.bytes)
+    else {
+        return Ok(false);
+    };
+    let tally = Tally::default();
+    let read = machine
+        .files
+        .pour(&from, &mut tally.over(&mut Nowhere))
+        .map(drop);
+    if backup::of_backup(read)?.is_err() || tally.sum() != file.sum {
+        return Ok(false);
+    }
+    // The server's own, which takes no room, unless it is from elsewhere.
+    if look.user == run::SERVER_USER {
+        match machine.files.same_file(&from, &to) {
+            Ok(()) => return Ok(true),
+            Err(fault) if fault.is(Kind::Failed) => {}
+            Err(fault) => return Err(fault),
+        }
+    }
+    if machine.files.room(volume)?.free < file.sum.bytes.saturating_add(SPARE) {
+        return Err(Fault::new(
+            Kind::Full,
+            "The disk is nearly full: members' files have to leave 1 GB free",
+        ));
+    }
+    let half = volume.join(HALF);
+    machine.files.remove(&half)?;
+    let access = Access::SECRET.owned_by(run::SERVER_USER, run::SERVER_USER);
+    let tally = Tally::default();
+    let mut out = tally.before(machine.files.create(&half, access)?);
+    backup::ended(machine.files.pour(&from, &mut out), out)?;
+    if tally.sum() != file.sum {
+        return Ok(false);
+    }
+    machine.files.rename(&half, &to)?;
+    Ok(true)
+}
+
+/// Files that members deleted and that the server hadn't removed yet: the
+/// database of the backup takes them for whole.
+fn drop_deleted(machine: &Machine, deleted: &HashSet<String>) -> Done {
+    let volume = volume(machine)?;
+    for name in machine.files.list(&volume)? {
+        if deleted.contains(&name) {
+            machine.files.remove(&volume.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes members' files that the server's database doesn't name: those of a
+/// restore that wasn't done, or from after the backup once it was. The server
+/// names a file in its database before it writes it, and they are listed before
+/// it is asked, so what comes meanwhile is none of them.
+fn drop_unnamed(machine: &Machine) -> Done {
+    let volume = volume(machine)?;
+    let is_id = |name: &String| {
+        name.len().is_multiple_of(2) && name.bytes().all(|b| b"0123456789abcdef".contains(&b))
+    };
+    let names: Vec<String> = machine.files.list(&volume)?;
+    let names: Vec<String> = names.into_iter().filter(is_id).collect();
+    for batch in names.chunks(BATCH) {
+        let sql = format!(
+            "SELECT one FROM unnest('{{{}}}'::text[]) AS f (one) WHERE NOT EXISTS (SELECT FROM blobs WHERE id = decode(one, 'hex'));",
+            batch.join(",")
+        );
+        for name in machine.databases.ask(DATABASE, &sql)?.lines() {
+            if batch.iter().any(|one| one == name) {
+                machine.files.remove(&volume.join(name))?;
+            }
+        }
+    }
+    machine.files.remove(&volume.join(HALF))?;
+    machine.files.flush(&volume)
+}
+
+// ---- Clearing up ----
+
+/// Clears away what a restore or an import left, done or not. While a change is
+/// open, or the database doesn't run, it waits for the next time.
+pub fn tidy(machine: &Machine, store: &mut Store) -> Done {
+    if store.state().restoring.is_none()
+        || store.state().change.is_some()
+        || !machine.databases.answers()?
+    {
+        return Ok(());
+    }
+    machine.databases.remove(BESIDE)?;
+    if !is_empty(machine)? {
+        drop_unnamed(machine)?;
+    }
+    let import = machine.places.import();
+    if machine.files.look(&import)?.is_some() {
+        machine.files.remove_all(&import)?;
+        machine.files.flush(&machine.places.home)?;
+    }
+    store.write(|s| s.restoring = None)
+}

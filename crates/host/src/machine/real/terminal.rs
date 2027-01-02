@@ -148,6 +148,9 @@ impl Terminal for RealTerminal {
             }
         }
     }
+    fn is_screen(&self) -> bool {
+        io::IsTerminal::is_terminal(&io::stdout())
+    }
     fn output(&self) -> Box<dyn Out> {
         Box::new(Stdout)
     }

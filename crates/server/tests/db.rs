@@ -7,6 +7,7 @@ mod common;
 
 use common::*;
 use moose_server::db::line::Database;
+use sqlx::PgPool;
 
 #[tokio::test]
 async fn a_database_holding_a_newer_release_s_migration_still_starts_this_one() {
@@ -1037,4 +1038,221 @@ async fn a_restored_server_ends_the_tokens_of_before() {
         assert!(number().await >= before + past, "{made_hours_ago} hours");
     }
     assert!(number().await > before);
+}
+
+/// Members with a sign-in and a file each, as both the backup and the server
+/// have them.
+async fn server_with(pool: &PgPool, names: &[&str]) {
+    for name in names {
+        let key = bytes_of(name);
+        sqlx::query(
+            "INSERT INTO identities (identity_key, document, version, recovery_key, address)
+             VALUES ($1, '', 1, '', $2)",
+        )
+        .bind(&key)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+        for (sql, value) in [
+            (
+                "INSERT INTO home_accounts (identity_key, name) VALUES ($1, $2)",
+                &key,
+            ),
+            (
+                "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
+                &key,
+            ),
+        ] {
+            sqlx::query(sql)
+                .bind(value)
+                .bind(name)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO vault_versions (name, version) VALUES ($1, 5)")
+            .bind(name)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash, complete, created_at)
+             VALUES ($1, 0, 1, '', 9, '', 0, $2, true, 0)",
+        )
+        .bind(&key[..16])
+        .bind(&key)
+        .execute(pool)
+        .await
+        .unwrap();
+        message(pool).await;
+    }
+    sqlx::query(
+        "INSERT INTO server_key (id, seed) VALUES (1, $1)
+         ON CONFLICT (id) DO UPDATE SET seed = excluded.seed",
+    )
+    .bind(bytes_of("seed"))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// 32 bytes that stand for a name.
+fn bytes_of(name: &str) -> Vec<u8> {
+    name.bytes().cycle().take(32).collect()
+}
+
+async fn message(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time)
+         VALUES (nextval('messages_id_seq'), 0, 1, '', 0, '', 0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn number(pool: &PgPool, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+/// `moosed after-restore`, as an operator's restore asks for it twice: what
+/// ended or was deleted since the backup doesn't come back, and numbers go on
+/// past what the server in use gave.
+#[tokio::test]
+async fn a_backup_beside_the_server_takes_its_place_without_what_ended_since() {
+    use sqlx::ConnectOptions as _;
+    let (live, beside) = (fresh_database().await, fresh_database().await);
+    server_with(&beside, &["ann", "ben"]).await;
+    server_with(&live, &["ann", "ben", "cleo"]).await;
+    for _ in 0..3 {
+        message(&live).await;
+    }
+    sqlx::raw_sql(
+        "INSERT INTO password_requests (name, instead_of, device_key, record, wrapped, due_at)
+             VALUES ('ann', '', '', '', '', now());
+         UPDATE tokens_ended SET number = 10",
+    )
+    .execute(&beside)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "DELETE FROM account_sessions WHERE name = 'ben';
+         UPDATE blobs SET removed = true WHERE id = (SELECT substr(identity_key, 1, 16) FROM home_accounts WHERE name = 'ben');
+         UPDATE tokens_ended SET number = 9000",
+    )
+    .execute(&live)
+    .await
+    .unwrap();
+
+    let url = live.connect_options().to_url_lossy().to_string();
+    let other = beside.connect_options();
+    let other = other.get_database().unwrap();
+    let now = number(&live, "SELECT extract(epoch FROM now())::bigint").await;
+    let ready = async |made| {
+        moose_server::db::restored::ready(&url, other, made)
+            .await
+            .unwrap()
+    };
+    let lost = ready(Some(now - 60)).await;
+    assert_eq!((lost.messages, lost.accounts), (4, 1));
+    let bens: String = bytes_of("ben")[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(lost.files, [bens]);
+    message(&live).await;
+    assert_eq!(ready(Some(now - 60)).await.messages, 5);
+
+    const SESSIONS: &str = "SELECT count(*) FROM account_sessions";
+    const LAST: &str = "SELECT last_value FROM messages_id_seq";
+    assert_eq!(number(&beside, SESSIONS).await, 1);
+    assert_eq!(
+        number(&beside, "SELECT count(*) FROM password_requests").await,
+        0
+    );
+    assert!(number(&beside, "SELECT min(version) FROM vault_versions").await > 1 << 32);
+    assert!(number(&beside, "SELECT number FROM tokens_ended").await > 9000);
+    assert!(number(&beside, LAST).await > number(&live, LAST).await + (1 << 26));
+    // The one in use is only read.
+    assert_eq!(number(&live, SESSIONS).await, 2);
+    assert_eq!(
+        number(&live, "SELECT max(version) FROM vault_versions").await,
+        5
+    );
+
+    // Taken back: what the restored one lacks was left behind, and not ended.
+    let url = beside.connect_options().to_url_lossy().to_string();
+    let first = live.connect_options();
+    let back =
+        moose_server::db::restored::ready(&url, first.get_database().unwrap(), Some(now - 30))
+            .await
+            .unwrap();
+    assert!(back.files.is_empty());
+    assert_eq!(number(&live, SESSIONS).await, 2);
+    // And never the one in use itself.
+    assert!(
+        moose_server::db::restored::ready(&url, other, None)
+            .await
+            .is_err()
+    );
+}
+
+/// Onto a machine whose database is new, nothing is known to have ended.
+#[tokio::test]
+async fn a_backup_for_an_empty_server_keeps_its_sign_ins() {
+    use sqlx::ConnectOptions as _;
+    let (empty, beside) = (empty_database().await, fresh_database().await);
+    server_with(&beside, &["ann"]).await;
+    let options = beside.connect_options();
+    let name = options.get_database().unwrap();
+    for url in [
+        empty,
+        options
+            .to_url_lossy()
+            .to_string()
+            .replace(name, "no_such_database"),
+    ] {
+        let lost = moose_server::db::restored::ready(&url, name, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(lost, moose_server::db::restored::Lost::default());
+    }
+    assert_eq!(
+        number(&beside, "SELECT count(*) FROM account_sessions").await,
+        1
+    );
+}
+
+/// An update copies the database, and the copy's server isn't to take it for
+/// one that somebody put in place by hand.
+#[tokio::test]
+async fn a_copy_for_an_update_is_no_restored_database() {
+    let pool = fresh_database().await;
+    moose_server::db::after_restore(&pool).await.unwrap();
+    // As the copy finds it: with the number of the one it was copied from.
+    sqlx::query(
+        "UPDATE server_settings SET value = convert_to(
+             (SELECT system_identifier FROM pg_control_system()) || '/'
+             || (SELECT oid FROM pg_database WHERE datname = 'template1') || '/'
+             || 'server_settings'::regclass::oid, 'UTF8')
+         WHERE name = 'database_seen'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let sql = include_str!("../../host/src/copied.sql");
+    assert!(sql.contains("was.datname = 'moose'"));
+    let sql = sql.replace("was.datname = 'moose'", "was.datname = 'template1'");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&pool)
+        .await
+        .unwrap();
+    message(&pool).await;
+    let last = number(&pool, "SELECT last_value FROM messages_id_seq").await;
+    moose_server::db::after_restore(&pool).await.unwrap();
+    assert_eq!(
+        number(&pool, "SELECT last_value FROM messages_id_seq").await,
+        last
+    );
 }

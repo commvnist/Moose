@@ -103,6 +103,27 @@ fn migrate(container: &Container, databases: &mut std::collections::BTreeMap<Str
     databases.insert("moose".into(), data.into_bytes());
 }
 
+/// What the program itself asks the database, which names members' files.
+fn postgres(
+    args: &[&str],
+    sql: &[u8],
+    databases: &mut std::collections::BTreeMap<String, Vec<u8>>,
+) -> Option<crate::fault::Done<String>> {
+    let ["sql", name] = args else { return None };
+    let sql = String::from_utf8_lossy(sql);
+    let data = String::from_utf8_lossy(&databases[*name]).into_owned();
+    if sql.contains("database_seen") {
+        return Some(Ok(String::new()));
+    }
+    if sql.contains("to_regclass('server_settings') IS NULL") {
+        return Some(Ok(if data.is_empty() { "t\n" } else { "f\n" }.into()));
+    }
+    let (_, asked) = sql.split_once("unnest('{")?;
+    let (asked, _) = asked.split_once("}'")?;
+    let unnamed = asked.split(',').filter(|one| !data.contains(one));
+    Some(Ok(unnamed.map(|one| format!("{one}\n")).collect()))
+}
+
 /// Caddy answers behind a door it knows, for a server that runs and is well.
 fn web(w: &World, url: &str) -> Option<Page> {
     let path = url.strip_prefix("https://chat.example.org/")?;
@@ -147,6 +168,7 @@ static SERVER: LazyLock<MadeUp> = LazyLock::new(|| {
                 (given.last() == Some(&args)).then(|| Ok(said.to_string()))
             }));
         }
+        w.docker.works.push(Arc::new(postgres));
         w.docker.starts = Arc::new(migrate);
         w.web = Arc::new(web);
         for (id, name) in [
@@ -188,6 +210,7 @@ static SERVER: LazyLock<MadeUp> = LazyLock::new(|| {
                 env_before: &env,
                 image: &image_name(OLD),
                 version: OLD,
+                back_to: None,
             };
             let one = sets::make(machine, &state, &new).unwrap();
             machine
@@ -299,6 +322,11 @@ fn leftovers(w: &World) -> Vec<String> {
 
 /// What holds after every change, whatever it was.
 fn is_whole(w: &World) -> Result<State, String> {
+    whole_with(w, MESSAGES)
+}
+
+/// The same with what is to be in the database.
+fn whole_with(w: &World, messages: &str) -> Result<State, String> {
     let (places, state) = (Places::default(), known(w));
     let set = state.current.ok_or("no set is current")?;
     if w.disk.real(&places.current()) != places.set(set) || state.good != Some(set) {
@@ -323,7 +351,7 @@ fn is_whole(w: &World) -> Result<State, String> {
     }
     let data = String::from_utf8_lossy(&w.docker.databases["moose"]).into_owned();
     let version = text("version");
-    if data != format!("{}|{MESSAGES}", version.trim()) {
+    if data != format!("{}|{messages}", version.trim()) {
         return Err(format!(
             "the database of {} isn't that of {version}",
             data.split('|').next().unwrap_or_default()
@@ -387,6 +415,9 @@ fn says(case: &Case, new: bool) -> Result<(), String> {
         _ => Err("it ended wrongly by itself".into()),
     }
 }
+
+#[path = "restore_tests.rs"]
+mod restore_tests;
 
 const BOTS: &str = "MOOSE_BOTS=true\n";
 

@@ -28,7 +28,7 @@ const SOON: Duration = Duration::from_secs(60);
 /// What the owner can ask for in the app.
 pub const BUTTONS: [&str; 2] = ["backup", "update"];
 /// The user the server runs as, in its image.
-const SERVER_USER: u32 = 10_001;
+pub const SERVER_USER: u32 = 10_001;
 
 /// The parts that have to run.
 pub fn needed(settings: &Settings) -> Vec<&'static str> {

@@ -1,0 +1,578 @@
+//! Going back to a backup or a version, and going on elsewhere, broken at every
+//! step in every way: the old server is there as it was until the other one is
+//! well, and never are two open, or none that can be opened again.
+
+use super::*;
+use crate::{
+    backup::{DATABASE, tests::names_in},
+    export,
+    machine::made_up::opened,
+    restore, rollback,
+    words::{self, Which},
+};
+use std::{collections::BTreeMap, path::PathBuf};
+
+/// What was there when the backup was made, and since. `aa11` is in both;
+/// members deleted `bb22` since; `cc33` was lost; `ee55` came after.
+const THEN: &str = "what ben wrote first, with aa11 bb22 cc33";
+const NOW: &str = "what ann wrote since, with aa11 ee55";
+/// A database is readied once it is loaded, and again with the server stopped.
+const READY: &str = " ready ready";
+
+fn key_file() -> PathBuf {
+    "/root/key".into()
+}
+
+fn volume(name: &str) -> PathBuf {
+    volume_folder(VOLUME).join(name)
+}
+
+fn in_volume(w: &World) -> Vec<String> {
+    w.disk.list(&volume_folder(VOLUME)).unwrap()
+}
+
+/// As `moosed after-restore` answers, among lines of its log.
+fn after_restore(
+    args: &[&str],
+    _: &[u8],
+    databases: &mut BTreeMap<String, Vec<u8>>,
+) -> Option<crate::fault::Done<String>> {
+    let ["after-restore", beside, made] = args else {
+        return None;
+    };
+    assert!(made.parse::<i64>().is_ok());
+    databases.get_mut(*beside)?.extend_from_slice(b" ready");
+    Some(Ok(
+        "a line of its log\nmessages 3\naccounts 1\nchanges 2\ndevices 0\nfile bb22\n".into(),
+    ))
+}
+
+fn holds_text(w: &mut World, version: Version, text: &str) {
+    let data = format!("{version}|{text}");
+    w.docker
+        .databases
+        .insert(DATABASE.into(), data.into_bytes());
+}
+
+/// A server with a backup of THEN, that went on to NOW.
+static WITH_BACKUP: LazyLock<MadeUp> = LazyLock::new(|| {
+    let world = server(|w| {
+        w.secrets.extend([THEN, NOW].map(String::from));
+        w.docker.works.push(Arc::new(after_restore));
+        w.disk.set_with(&key_file(), KEY.as_bytes(), Access::SECRET);
+        for name in ["bb22", "cc33"] {
+            w.disk
+                .set(&volume(name), format!("sealed {name}").as_bytes());
+        }
+        holds_text(w, OLD, THEN);
+    });
+    assert_eq!(world.run(backup::command).ended(), Exit::Done);
+    world.with(|w| {
+        for name in ["bb22", "cc33"] {
+            w.disk.remove(&volume(name), false).unwrap();
+        }
+        w.disk.set(&volume("ee55"), b"sealed ee55");
+        holds_text(w, OLD, NOW);
+        w.pass(Duration::from_secs(3_600));
+        w.disk.keep_all();
+    });
+    world
+});
+
+fn with_backup(make: impl FnOnce(&mut World)) -> MadeUp {
+    let world = WITH_BACKUP.another();
+    world.with(|w| {
+        w.terminal.types.push_back("yes".into());
+        make(w);
+    });
+    world
+}
+
+fn from_file() -> Option<words::Source> {
+    Some(words::Source::File(key_file()))
+}
+
+fn restore_it(machine: &Machine) -> Exit {
+    restore::command(machine, &Which::Latest, from_file().as_ref())
+}
+
+fn left(w: &World) -> Vec<String> {
+    let mut left = leftovers(w);
+    if known(w).restoring.is_some() {
+        left.push("what a restore left".into());
+    }
+    left
+}
+
+fn walk(
+    what: &str,
+    server: &dyn Fn() -> MadeUp,
+    command: &dyn Fn(&Machine) -> Exit,
+    holds: &dyn Fn(&World, &Case) -> Result<(), String>,
+    go: &dyn Fn(&Walk) -> Walked,
+) -> Walked {
+    let walk = Walk {
+        name: what,
+        world: server,
+        command,
+        tick: &tick::tick,
+        open: &|w| known(w).change.is_some(),
+        left: &left,
+        holds,
+    };
+    go(&walk).all_held()
+}
+
+/// The server as it was, or the backup's, and nothing in between.
+fn restore_holds(w: &World, case: &Case, ill: bool) -> Result<(), String> {
+    let back = w.docker.databases[DATABASE].starts_with(format!("{OLD}|{THEN}").as_bytes());
+    let (text, files) = if back {
+        (format!("{THEN}{READY}"), ["aa11", "cc33"])
+    } else {
+        (NOW.to_string(), ["aa11", "ee55"])
+    };
+    whole_with(w, &text)?;
+    if in_volume(w) != files {
+        return Err(format!("members' files are {:?}", in_volume(w)));
+    }
+    for name in files {
+        if w.disk.get(&volume(name)) != Some(format!("sealed {name}").into_bytes()) {
+            return Err(format!("{name} isn't whole"));
+        }
+    }
+    if owner(w) != env() {
+        return Err(".env changed".into());
+    }
+    if back && (ill || names_in(w).len() < 2) || names_in(w).is_empty() {
+        return Err("there is no way back, or it never gets well".into());
+    }
+    if w.disk.look(&Places::default().import()).is_some() {
+        return Err("what was unpacked is still there".into());
+    }
+    says(case, back)
+}
+
+#[test]
+fn a_restore_holds_wherever_it_breaks() {
+    let walked = walk(
+        "restore",
+        &|| with_backup(|_| ()),
+        &restore_it,
+        &|w, case| restore_holds(w, case, false),
+        &|walk| walk.walk(),
+    );
+    assert!(walked.steps > 150, "{walked:?}");
+}
+
+#[test]
+fn a_restored_server_that_never_gets_well_goes_back() {
+    let world = with_backup(|_| ());
+    world.with(|w| {
+        w.web = Arc::new(|w, url| {
+            let back = w.docker.databases.get(DATABASE);
+            let back = back.is_some_and(|data| data.ends_with(READY.as_bytes()));
+            web(w, url).filter(|_| !back)
+        });
+    });
+    walk(
+        "restore, ill",
+        &|| world.another(),
+        &restore_it,
+        &|w, case| restore_holds(w, case, true),
+        &|walk| walk.walk_in(&[Way::StopAfter, Way::Fail]),
+    );
+}
+
+#[test]
+fn a_restore_bears_being_broken_twice() {
+    walk(
+        "restore, broken twice",
+        &|| with_backup(|_| ()),
+        &restore_it,
+        &|w, case| restore_holds(w, case, false),
+        &|walk| walk.walk_twice(Way::StopAfter, Way::CutPower),
+    );
+}
+
+fn refused(world: &MadeUp, command: &dyn Fn(&Machine) -> Exit, said: &str) {
+    assert_eq!(
+        world.run(|machine| command(machine)).ended(),
+        Exit::NotDone,
+        "{said}: {:?}",
+        world.with(|w| w.terminal.said.clone())
+    );
+    world.with(|w| {
+        assert!(
+            w.terminal.said.iter().any(|line| line.contains(said)),
+            "{said}: {:?}",
+            w.terminal.said
+        );
+        let case = Case {
+            broken: None,
+            exit: Some(Exit::NotDone),
+        };
+        restore_holds(w, &case, true).unwrap();
+        assert_eq!(left(w), [""; 0], "{said}");
+    });
+}
+
+#[test]
+fn what_is_no_whole_backup_of_this_server_is_never_restored() {
+    let broken = |file: &str, by: fn(&mut Vec<u8>)| {
+        with_backup(|w| {
+            let path = Places::default().backup(&names_in(w)[0]).join(file);
+            let mut data = w.disk.get(&path).unwrap();
+            by(&mut data);
+            w.disk.set(&path, &data);
+        })
+    };
+    let flip = |data: &mut Vec<u8>| {
+        let at = data.len() / 2;
+        data[at] ^= 1;
+    };
+    let half = |data: &mut Vec<u8>| data.truncate(data.len() / 2);
+    for file in ["database.age", "settings.age", "files.list"] {
+        refused(&broken(file, flip), &restore_it, "isn't a whole backup");
+        refused(&broken(file, half), &restore_it, "isn't a whole backup");
+    }
+    refused(
+        &broken("manifest", flip),
+        &restore_it,
+        "isn't a whole backup",
+    );
+    let other = with_backup(|w| {
+        let other = KEY.replace("OWNER", "OTHER");
+        w.disk
+            .set_with(&key_file(), other.as_bytes(), Access::SECRET);
+    });
+    refused(&other, &restore_it, "isn't the key of this backup");
+    // Three times at the terminal.
+    let typed = with_backup(|w| w.terminal.types = ["a", "b", "c"].map(String::from).into());
+    let ask = |machine: &Machine| restore::command(machine, &Which::Latest, None);
+    refused(&typed, &ask, "That wasn't the key");
+    let no = with_backup(|w| w.terminal.types = ["no".to_string()].into());
+    refused(&no, &restore_it, "Not done");
+    let elsewhere = with_backup(|w| {
+        // A set's .env has more lines than its owner's.
+        let places = Places::default();
+        let set = places.set(known(w).current.unwrap()).join(".env");
+        for path in [places.env(), set] {
+            let text = w.disk.text(&path).unwrap();
+            let text = text.replace("chat.example.org", "other.example.org");
+            w.disk.set_with(&path, text.as_bytes(), Access::SECRET);
+        }
+    });
+    assert_eq!(elsewhere.run(restore_it).ended(), Exit::NotDone);
+    elsewhere.with(|w| {
+        assert!(
+            w.terminal
+                .said
+                .iter()
+                .any(|line| line.contains("is of the server chat.example.org"))
+        );
+    });
+}
+
+#[test]
+fn a_restore_can_be_taken_back_and_an_empty_server_takes_one() {
+    let world = with_backup(|w| w.terminal.types.push_back("yes".into()));
+    assert_eq!(world.run(restore_it).ended(), Exit::Done);
+    let last = world.with(|w| known(w).backup.last.unwrap());
+    world.with(|w| w.pass(Duration::from_secs(600)));
+    let back = |machine: &Machine| {
+        restore::command(machine, &Which::Named(last.clone()), from_file().as_ref())
+    };
+    assert_eq!(world.run(|machine| back(machine)).ended(), Exit::Done);
+    world.with(|w| {
+        whole_with(w, &format!("{NOW}{READY}")).unwrap();
+        assert_eq!(in_volume(w), ["aa11", "ee55"]);
+    });
+
+    let empty = with_backup(|w| {
+        w.docker.databases.insert(DATABASE.into(), Vec::new());
+    });
+    assert_eq!(empty.run(restore_it).ended(), Exit::Done);
+    empty.with(|w| {
+        whole_with(w, &format!("{THEN}{READY}")).unwrap();
+        assert_eq!(names_in(w).len(), 1);
+    });
+}
+
+// ---- rollback ----
+
+/// The newest server starts on what a newer one made of the database, as a
+/// version that `back-to` allows does.
+fn bears_newer(container: &Container, databases: &mut BTreeMap<String, Vec<u8>>) {
+    if let Some(version) = container.part.image.strip_prefix("moose-release:")
+        && let Some(data) = databases.get_mut(DATABASE)
+    {
+        let text = String::from_utf8_lossy(data).into_owned();
+        let (_, rest) = text.split_once('|').unwrap();
+        *data = format!("{version}|{rest}").into_bytes();
+    }
+}
+
+/// A server that was updated from 1.0.0 to 1.1.0, and then written to.
+fn updated(back_to: Option<&str>) -> MadeUp {
+    let world = server(|w| {
+        w.secrets.insert(NOW.into());
+        w.docker.works.push(Arc::new(after_restore));
+        if let Some(line) = back_to {
+            release(NEW).saying(line).publish_newest(w);
+        }
+    });
+    assert_eq!(world.run(update_it).ended(), Exit::Done);
+    world.with(|w| {
+        holds_text(w, NEW, NOW);
+        w.disk.set(&volume("ee55"), b"sealed ee55");
+        w.pass(Duration::from_secs(3_600));
+        w.disk.keep_all();
+    });
+    world
+}
+
+fn rollback_holds(w: &World, case: &Case, text: &str) -> Result<(), String> {
+    let old = !w.docker.of_service(run::SERVER).is_some_and(is_new);
+    let state = whole_with(w, if old { text } else { NOW })?;
+    if owner(w) != env() || state.newest_ran != Some(NEW) {
+        return Err(format!("the state doesn't fit: {state:?}"));
+    }
+    if state.held.is_some_and(|held| held.from == NEW) != old {
+        return Err("a night may undo it, or it is held for nothing".into());
+    }
+    if old && state.before.is_none() {
+        return Err("the version it came from is gone".into());
+    }
+    says(case, old)
+}
+
+#[test]
+fn a_rollback_holds_wherever_it_breaks_and_no_night_undoes_it() {
+    let world = updated(Some("back-to 1.0.0"));
+    world.with(|w| w.docker.starts = Arc::new(bears_newer));
+    let back = |machine: &Machine| rollback::command(machine, None);
+    walk(
+        "rollback",
+        &|| world.another(),
+        &back,
+        &|w, case| rollback_holds(w, case, NOW),
+        &|walk| walk.walk(),
+    );
+    let world = world.another();
+    assert_eq!(world.run(back).ended(), Exit::Done);
+    world.with(|w| w.pass(Duration::from_secs(86_400)));
+    world.run(night).ended();
+    world.with(|w| {
+        let case = Case {
+            broken: None,
+            exit: Some(Exit::Done),
+        };
+        rollback_holds(w, &case, NOW).unwrap();
+    });
+}
+
+#[test]
+fn a_rollback_to_what_cannot_read_the_database_goes_with_its_backup_alone() {
+    let world = updated(Some("back-to 1.1.0"));
+    let refused = world.another();
+    assert_eq!(
+        refused
+            .run(|machine| rollback::command(machine, None))
+            .ended(),
+        Exit::NotDone
+    );
+    refused.with(|w| {
+        whole_with(w, NOW).unwrap();
+        assert!(
+            w.terminal
+                .said
+                .iter()
+                .any(|line| line.contains("rollback --with-data"))
+        );
+    });
+    walk(
+        "rollback --with-data",
+        &|| {
+            let world = world.another();
+            world.with(|w| w.terminal.types = [KEY, "yes"].map(String::from).into());
+            world
+        },
+        &|machine| rollback::command(machine, Some(&Which::Latest)),
+        &|w, case| rollback_holds(w, case, &format!("{MESSAGES}{READY}")),
+        &|walk| walk.walk(),
+    );
+}
+
+// ---- export and import ----
+
+fn target() -> PathBuf {
+    "/root/moose.age".into()
+}
+
+fn opens(data: &[u8]) -> bool {
+    opened(KEY, data).is_ok()
+}
+
+/// Either this server is open and nobody has a stream that opens, or it is
+/// closed and can be opened again.
+fn export_holds(w: &World, case: &Case, to_file: bool) -> Result<(), String> {
+    let state = whole_with(w, NOW)?;
+    let file = w.disk.get(&target());
+    let data = if to_file {
+        file.clone().unwrap_or_default()
+    } else {
+        w.terminal.out.clone()
+    };
+    let moved = state.wanted == Wanted::Moved;
+    if !moved && (state.wanted != Wanted::Running || opens(&data)) {
+        return Err("it is open, and so may be the other one".into());
+    }
+    if case.exit == Some(Exit::Done) && !(moved && opens(&data)) {
+        return Err("it said done, and nothing came of it".into());
+    }
+    let half = w
+        .disk
+        .get(&target().with_file_name("moose.age.half-export"));
+    if case.exit == Some(Exit::NotDone) && half.is_some() && !moved {
+        return Err("half a file is left".into());
+    }
+    if in_volume(w) != ["aa11", "ee55"] {
+        return Err(format!("members' files are {:?}", in_volume(w)));
+    }
+    Ok(())
+}
+
+fn export_it(machine: &Machine, to_file: bool) -> Exit {
+    let to = if to_file {
+        words::Source::File(target())
+    } else {
+        words::Source::Dash
+    };
+    export::command(machine, &to, false)
+}
+
+#[test]
+fn an_export_never_leaves_two_open_wherever_it_breaks() {
+    for to_file in [false, true] {
+        walk(
+            "export",
+            &|| with_backup(|_| ()),
+            &|machine| export_it(machine, to_file),
+            &|w, case| export_holds(w, case, to_file),
+            &|walk| walk.walk(),
+        );
+    }
+}
+
+#[test]
+fn a_closed_server_stays_so_until_its_owner_says_that_it_never_moved() {
+    let world = with_backup(|w| w.terminal.types.push_back("yes".into()));
+    assert_eq!(
+        world.run(|machine| export_it(machine, false)).ended(),
+        Exit::Done
+    );
+    for _ in 0..3 {
+        world.with(|w| w.pass(Duration::from_secs(3_600)));
+        world.run(tick::tick).ended();
+    }
+    let start = |though| move |machine: &Machine| change::start(machine, though);
+    assert_eq!(world.run(start(false)).ended(), Exit::NotDone);
+    assert_eq!(world.run(restore_it).ended(), Exit::NotDone);
+    world.with(|w| assert_eq!(whole_with(w, NOW).unwrap().wanted, Wanted::Moved));
+    assert_eq!(world.run(start(true)).ended(), Exit::Done);
+    world.with(|w| assert_eq!(whole_with(w, NOW).unwrap().wanted, Wanted::Running));
+
+    // A copy to try out closes nothing, and asks nothing.
+    let world = with_backup(|w| w.terminal.types.clear());
+    let copy = |machine: &Machine| export::command(machine, &words::Source::Dash, true);
+    assert_eq!(world.run(copy).ended(), Exit::Done);
+    world.with(|w| {
+        assert_eq!(whole_with(w, NOW).unwrap().wanted, Wanted::Running);
+        assert!(opens(&w.terminal.out));
+    });
+}
+
+/// What the other server sent, and what is here before it.
+const HERE: &str = "nothing much, with dd44";
+
+static EXPORTED: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let world = with_backup(|_| ());
+    world.run(|machine| export_it(machine, false)).ended();
+    world.with(|w| w.terminal.out.clone())
+});
+
+fn other_machine(stream: &[u8]) -> MadeUp {
+    server(|w| {
+        w.secrets.extend([NOW, HERE].map(String::from));
+        w.docker.works.push(Arc::new(after_restore));
+        w.disk.set_with(&key_file(), KEY.as_bytes(), Access::SECRET);
+        w.disk.remove(&volume("aa11"), false).unwrap();
+        w.disk.set(&volume("dd44"), b"sealed dd44");
+        holds_text(w, OLD, HERE);
+        w.terminal.types.push_back("yes".into());
+        w.terminal.stdin = stream.to_vec();
+        w.disk.keep_all();
+    })
+}
+
+fn import_it(machine: &Machine) -> Exit {
+    export::import(machine, &words::Source::Dash, from_file().as_ref())
+}
+
+fn import_holds(w: &World, case: &Case) -> Result<(), String> {
+    let new = !w.docker.databases[DATABASE].ends_with(HERE.as_bytes());
+    let (text, files) = if new {
+        (format!("{NOW}{READY}"), vec!["aa11", "ee55"])
+    } else {
+        (HERE.to_string(), vec!["dd44"])
+    };
+    whole_with(w, &text)?;
+    if in_volume(w) != files || w.disk.look(&Places::default().import()).is_some() {
+        return Err(format!("members' files are {:?}", in_volume(w)));
+    }
+    says(case, new)
+}
+
+#[test]
+fn an_import_holds_wherever_it_breaks() {
+    walk(
+        "import",
+        &|| other_machine(&EXPORTED),
+        &import_it,
+        &import_holds,
+        &|walk| walk.walk(),
+    );
+}
+
+#[test]
+fn a_stream_that_is_cut_or_changed_or_for_another_key_is_no_import() {
+    let no = |world: MadeUp, said: &str| {
+        assert_eq!(world.run(import_it).ended(), Exit::NotDone, "{said}");
+        world.with(|w| {
+            let case = Case {
+                broken: None,
+                exit: Some(Exit::NotDone),
+            };
+            import_holds(w, &case).unwrap();
+            assert_eq!(left(w), [""; 0]);
+            for said in [said, "start --not-moved"] {
+                assert!(
+                    w.terminal.said.iter().any(|line| line.contains(said)),
+                    "{said}: {:?}",
+                    w.terminal.said
+                );
+            }
+        });
+    };
+    let whole = &EXPORTED;
+    for length in [0, 1, whole.len() / 2, whole.len() - 1] {
+        no(other_machine(&whole[..length]), "isn't a whole export");
+    }
+    let world = other_machine(whole);
+    world.with(|w| {
+        let other = KEY.replace("OWNER", "OTHER");
+        w.disk
+            .set_with(&key_file(), other.as_bytes(), Access::SECRET);
+    });
+    no(world, "isn't the key");
+}

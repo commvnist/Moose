@@ -10,7 +10,7 @@ use crate::{
     log,
     machine::{Access, Machine, beside},
     output::Exit,
-    release, run, sets,
+    release, restore, run, sets,
     settings::Settings,
     state::{Store, Tries, Wanted, What, locks},
     switch,
@@ -155,7 +155,8 @@ fn clear(machine: &Machine, lock: &locks::Lock, store: &mut Store) -> Done {
     run::bound_asked(machine)?;
     release::clear(machine, lock)?;
     let sets = sets::clear(machine, store.state());
-    backup::tidy(machine, store).and(sets)
+    let restored = restore::tidy(machine, store);
+    backup::tidy(machine, store).and(restored).and(sets)
 }
 
 fn start_work(machine: &Machine, store: &mut Store, settings: &Settings) -> Done {
