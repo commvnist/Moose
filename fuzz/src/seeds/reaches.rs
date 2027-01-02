@@ -249,6 +249,32 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "message_open",
+        "poll",
+        &[
+            "Text",
+            "checked",
+            "opened",
+            "opened live",
+            "opened older",
+            "shown",
+            "verified",
+        ],
+    ),
+    (
+        "message_open",
+        "vote",
+        &[
+            "PollVote",
+            "checked",
+            "opened",
+            "opened live",
+            "opened older",
+            "shown",
+            "verified",
+        ],
+    ),
+    (
+        "message_open",
         "pins",
         &["Pins", "opened", "opened live", "opened older", "verified"],
     ),
