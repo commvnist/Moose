@@ -1,5 +1,7 @@
 //! One entry: how it is signed and read, and what goes with it.
 
+use moose_identity::proof::day_of;
+
 use super::*;
 
 pub fn entry_hash(signed: &Signed) -> Hash {
@@ -82,8 +84,8 @@ pub fn message_number(message_id: &[u8]) -> Option<i64> {
 }
 
 /// Decodes an entry and verifies the signature of the device it names, and the
-/// second one where it names who approves it, without
-/// judging it against any state: that both keys are the author's, as the entry
+/// second one where it names who approves it, without judging it against any
+/// state: that both keys are the author's, as the entry
 /// says, only a community tells ([`Community::apply`],
 /// [`Community::lists_device`]).
 pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryError> {
@@ -110,9 +112,12 @@ pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryE
 /// How long the body of an entry may be that makes `change`.
 pub fn most_bytes(change: Option<&PbChange>) -> usize {
     match change {
-        Some(PbChange::Found(_) | PbChange::Join(_) | PbChange::Account(_)) => {
-            MAX_STEPS_ENTRY_BYTES
-        }
+        Some(
+            PbChange::Found(_)
+            | PbChange::Join(_)
+            | PbChange::Account(_)
+            | PbChange::MaskDevices(_),
+        ) => MAX_STEPS_ENTRY_BYTES,
         _ => MAX_ENTRY_BYTES,
     }
 }
@@ -156,8 +161,8 @@ pub fn sign_entry_with(
 }
 
 /// As [`sign_entry_with`], approved by `way`, the author's password or recovery
-/// key, where there is one, for the community whose founding entry has the hash
-/// beside it.
+/// key, or where members go by masks the root of theirs, if there is one, for the
+/// community whose founding entry has the hash beside it.
 pub fn sign_approved(
     author: Signer<'_>,
     way: Option<(&SigningKey, &Hash)>,
@@ -178,10 +183,34 @@ pub fn sign_approved(
         change: Some(change),
         names_key,
     };
+    approve(author, way.map(|(way, _)| way), &entry)
+}
+
+/// The entry that founds a conversation of masks, approved by the founder's
+/// root and dated to the day of `created_at`. It has no hash to name yet, and is
+/// the only one that lacks it.
+pub fn sign_founding(
+    author: Signer<'_>,
+    root: &SigningKey,
+    created_at: u64,
+    found: pb::Found,
+) -> Signed {
+    let entry = CommunityEntry {
+        author: author.account.to_vec(),
+        device: author.device.public().to_vec(),
+        created_at: day_of(created_at),
+        approver: root.public().to_vec(),
+        change: Some(PbChange::Found(found)),
+        ..Default::default()
+    };
+    approve(author, Some(root), &entry)
+}
+
+fn approve(author: Signer<'_>, way: Option<&SigningKey>, entry: &CommunityEntry) -> Signed {
     let body = entry.encode_to_vec();
     let signed = author.device.sign(Purpose::CommunityEntry, body);
     match way {
-        Some((way, _)) => { way.sign_second(Purpose::CommunityEntry, signed) }
+        Some(way) => { way.sign_second(Purpose::CommunityEntry, signed) }
             .expect("an entry may have a second signature"),
         None => signed,
     }

@@ -920,6 +920,7 @@ fn describe(
             ],
         ),
         Change::Account(c) => line("devices", account_changed(author, &c)).about(&c.account),
+        Change::MaskDevices(_) => line("devices", vec![say("changed their devices")]),
         // No log takes one.
         Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => {
             line("community", vec![say("changed the community's server")])

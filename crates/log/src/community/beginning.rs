@@ -251,8 +251,9 @@ impl Community {
     /// a password or recovery key that they replaced, by what this log knows.
     fn was_owners(&self, theirs: &Self, begun: &Begun, parted: u64, since: &[Signed]) -> bool {
         let who = &begun.by;
-        let there = theirs.members.get(who).map(|there| &*there.account);
-        let approved = { begun.approver.as_ref() }
+        let there = theirs.members.get(who).map(|there| &there.account);
+        // Where members go by masks no such thing is asked of anybody.
+        let approved = self.masks.is_some() || { begun.approver.as_ref() }
             .is_some_and(|way| self.takes_way(who, way, begun.at, there));
         if !approved || !self.takes_device(who, &begun.device, there) {
             return false;
