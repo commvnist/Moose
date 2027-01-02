@@ -517,7 +517,7 @@ Boundaries: client ↔ home server; client ↔ another server; client ↔ LiveKi
 | Log replay and 3,000-leaf commit time | benchmarks in the core | native and WASM |
 | Accessibility | axe checks in Playwright | browser |
 
-Left untested in version 1: Android and desktop (later releases); behaviour of hostile servers beyond the listed cases (review, then an external audit before a public release).
+Left untested in version 1: Android and desktop (later releases); behaviour of hostile servers beyond the listed cases (reading the code; nobody from outside has reviewed it).
 
 ## Rollout and way back
 
