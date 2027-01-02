@@ -61,7 +61,7 @@ pub use messages::moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
 use requests::unanswered::Asked;
 pub use restoring::giving::Restored;
-pub use restoring::lacking::{Again, MissingChange, WentOn};
+pub use restoring::lacking::{Again, Decides, MissingChange, WentOn};
 
 use moose_core::community::{
     Community, Effect as LogEffect, EntryError, Id, entry_hash, sign_entry, sign_entry_with,
@@ -1008,6 +1008,11 @@ enum Pending {
     OwnKeys,
     /// The server's log, back to where it parts from this one ([`split`]).
     Split,
+    /// A change by which the owner starts over ([`starting`]), and what
+    /// members hand in of what the log lacks.
+    StartOver,
+    GiveLost,
+    GetLost,
     Attestations,
     Attest(Signed),
     Presence,

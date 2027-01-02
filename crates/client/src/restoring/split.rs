@@ -1,8 +1,8 @@
 //! A server whose log parted from this one: it went back to an older state and
 //! on from there without changes this device holds. Following it could undo a
 //! removal, and a server can go back whenever it likes: so this device reads
-//! its log back to where the two part, and the person is told what is missing
-//! and decides ([`Engine::went_on`], lacking.rs).
+//! its log back to where the two part, and goes over to it only as
+//! `starting` says ([`Engine::went_on`]).
 //!
 //! [`Engine::went_on`]: crate::Engine::went_on
 

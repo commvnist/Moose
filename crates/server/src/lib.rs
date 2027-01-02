@@ -702,6 +702,11 @@ pub async fn serve(
                 )
                 .await;
                 if sure {
+                    step(
+                        "forgetting what members handed in of a lost log",
+                        community::lost::forget_old(&expiring.pool),
+                    )
+                    .await;
                     step("expiring network prefixes", expiring.community.expire()).await;
                     step(
                         "expiring account sessions",

@@ -60,6 +60,7 @@ impl Engine {
         let mut state = pb::ClientState {
             identity_seed: self.keys.identity.to_seed().to_vec(),
             secrets: self.keys.secrets.to_bytes().to_vec(),
+            starting_over: self.restoring.starting.as_ref().map(|s| s.saved()),
             device_seed: self.keys.device.to_seed().to_vec(),
             document: Some(self.keys.document.clone()),
             certificate: Some(self.keys.certificate.clone()),
@@ -224,6 +225,8 @@ impl Engine {
         engine
             .messages
             .set_numbers_lost(std::mem::take(&mut state.numbers_lost));
+        engine.restoring.starting =
+            { state.starting_over.take() }.and_then(crate::restoring::starting::Starting::of);
         engine.out.requests.clear_pending_requests();
         engine
             .messages

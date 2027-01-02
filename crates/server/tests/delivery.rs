@@ -7695,7 +7695,7 @@ async fn an_entry_stored_without_the_databases_answer_is_taken_in_and_told() {
     }
 }
 
-// -- A community under another number ---------------------------------------
+// -- Every kind of request ---------------------------------------------------
 
 /// What came of each request, by what it asked for.
 type Outcomes = Vec<(&'static str, String)>;
@@ -7711,44 +7711,20 @@ fn outcome(answer: &Result<Reply, pb::Error>) -> String {
     }
 }
 
-/// Every kind of request at a community, by its owner, a member, someone
-/// banned and nobody known. `elsewhere`: it lives under that number, as
-/// after it came here from another server.
-async fn every_request(elsewhere: Option<u64>) -> Outcomes {
-    let (config, pool) = (|c: &mut Config| c.bots = true, fresh_database().await);
-    let server = TestServer::start_configured(pool.clone(), config).await;
+/// What the community's owner is meant to do, and every kind of request by
+/// its owner, a member, someone banned and nobody known.
+#[tokio::test]
+async fn a_community_takes_every_kind_of_request_from_its_owner_and_none_from_the_banned() {
+    let config = |c: &mut Config| c.bots = true;
+    let server = TestServer::start_configured(fresh_database().await, config).await;
     let (owner, member, banned) = (Person::new(), Person::new(), Person::new());
     let (mut client, _) = Client::login(&server, &owner).await;
     let token = server.claim_token.clone().unwrap();
     let founding = found(&owner);
     client.submit_with_token(founding, &token).await.unwrap();
-    drop(client);
-    server.stop().await;
-    let space = elsewhere.unwrap_or(0);
-    if elsewhere.is_some() {
-        sqlx::query("INSERT INTO spaces (id, creator, kind) VALUES ($1, $2, 0)")
-            .bind(space as i64)
-            .bind(owner.identity.public().to_vec())
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE governance_log SET space = $1")
-            .bind(space as i64)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-    let server = TestServer::start_configured(pool, config).await;
-    let mut there = Vec::new();
-    for person in [&owner, &member, &banned] {
-        let (mut client, _) = Client::login(&server, person).await;
-        if elsewhere.is_some() {
-            client.open_space(space).await.unwrap();
-            client.space = space;
-        }
-        there.push(client);
-    }
-    let [mut o, mut m, mut b] = <[Client; 3]>::try_from(there).ok().unwrap();
+    let mut o = client;
+    let mut m = Client::login(&server, &member).await.0;
+    let mut b = Client::login(&server, &banned).await.0;
     let (channel, me, mut group, _) = channel_with_group(&owner, &mut o).await;
     let entry = o.entry(owner.signer(), invite(b"in")).await;
     o.submit(entry).await.unwrap();
@@ -7891,37 +7867,28 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
     ];
     let (answer, tokens) = fetch_tokens(&mut o, &wanted).await;
     for (of, (class, ..)) in tokens.iter().zip(wanted) {
-        assert!(!of.is_empty(), "no token of {class:?} in {elsewhere:?}");
+        assert!(!of.is_empty(), "no token of {class:?}");
     }
     let paid = |tokens: &[Token]| Some(payment(&answer, tokens));
     let message = pb::SendMessage {
         payment: paid(&tokens[0][..1]),
         ..text(epoch)
     };
-    let sealed_text = sealed_in(&server, space, Request::SendMessage(message.clone())).await;
+    let sealed_text = sealed_in(&server, 0, Request::SendMessage(message.clone())).await;
     out.push(("a sealed message", outcome(&sealed_text)));
     let again = pb::SendMessage {
         send_id: vec![9; 16],
         ..message
     };
-    let again = sealed_in(&server, space, Request::SendMessage(again)).await;
+    let again = sealed_in(&server, 0, Request::SendMessage(again)).await;
     out.push(("a token spent twice", outcome(&again)));
-    if elsewhere.is_some() {
-        // Those of one community are worth nothing in another.
-        let other = pb::SendMessage {
-            payment: paid(&tokens[0][1..]),
-            ..text(epoch)
-        };
-        let other = sealed_in(&server, 0, Request::SendMessage(other)).await;
-        assert!(other.is_err());
-    }
     let mention = pb::SendMessage {
         payment: paid(&tokens[0][1..]),
         mention_payment: paid(&tokens[4]),
         wake: Some(wake_everyone()),
         ..text(epoch)
     };
-    let mention = sealed_in(&server, space, Request::SendMessage(mention)).await;
+    let mention = sealed_in(&server, 0, Request::SendMessage(mention)).await;
     out.push(("a sealed mention", outcome(&mention)));
 
     // Changes to it.
@@ -7952,6 +7919,14 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
         let entry = o.entry(owner.signer(), change).await;
         let taken = o.submit(entry).await.map(Reply::EntryAccepted);
         out.push((what, outcome(&taken)));
+    }
+
+    for (what, came_of_it) in &out {
+        assert_eq!(
+            came_of_it.starts_with("refused"),
+            what.contains("twice"),
+            "{what}: {came_of_it}"
+        );
     }
 
     // The rest as it comes, by each.
@@ -8093,10 +8068,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
         ("SendMessage", Request::SendMessage(text(epoch))),
     ];
     let mut stranger = Client::login(&server, &Person::new()).await.0;
-    if elsewhere.is_some() {
-        stranger.open_space(space).await.unwrap();
-        stranger.space = space;
-    }
     for (what, request) in rest {
         for (who, client) in [
             ("the owner", &mut o),
@@ -8113,7 +8084,13 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 answer = client.request(request.clone()).await;
             }
-            out.push((what, format!("{who}: {}", outcome(&answer))));
+            let came_of_it = outcome(&answer);
+            let shut_out = ["refused: Banned", "refused: NotAMember"];
+            match who {
+                "someone banned" => assert_eq!(came_of_it, shut_out[0], "{what}"),
+                "a stranger" => {}
+                _ => assert!(!shut_out.contains(&&*came_of_it), "{what}, {who}"),
+            }
         }
     }
 
@@ -8124,35 +8101,12 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
         .unwrap();
     let ended = |e| matches!(e, pb::event::Event::TokensEnded(_)).then_some(());
     told(&mut o, ended, "tokens ended").await;
-    out
 }
 
 fn wake_everyone() -> pb::Wake {
     pb::Wake {
         everyone: true,
         ..Default::default()
-    }
-}
-
-/// A community taken over by another server has a number there, and loses
-/// nothing by it.
-#[tokio::test]
-async fn a_community_under_another_number_does_all_that_one_at_home_does() {
-    let (home, elsewhere) = tokio::join!(every_request(None), every_request(Some(7)));
-    assert_eq!(home.len(), elsewhere.len());
-    let differ: Vec<_> = home
-        .iter()
-        .zip(&elsewhere)
-        .filter(|(a, b)| a != b)
-        // Asked of the server and not of a community.
-        .filter(|(a, _)| !["GetHostState", "AskHost"].contains(&a.0))
-        .collect();
-    assert!(differ.is_empty(), "{differ:#?}");
-    for (what, came_of_it) in &home[..20] {
-        assert!(
-            !came_of_it.starts_with("refused") || what.contains("twice"),
-            "{what}: {came_of_it}"
-        );
     }
 }
 

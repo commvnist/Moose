@@ -86,6 +86,12 @@ impl Engine {
             Some(E::AccountActivity(a)) => {
                 self.out.tell(Event::AccountActivity { active: a.active });
             }
+            Some(E::LostGiven(_)) => {
+                self.lost_was_given();
+                if !self.fetching_entries() {
+                    self.look_at_lost();
+                }
+            }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::TokensEnded(t)) => self.tokens_ended(t.number),
             Some(E::IdentityUpdated(document)) => {

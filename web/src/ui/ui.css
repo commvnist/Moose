@@ -95,6 +95,19 @@
   padding-inline-start: var(--space-16);
 }
 
+/* A tick box stands where the others have their dot. */
+.went-on li:has(> label) {
+  margin-inline-start: calc(-1 * var(--space-16));
+  list-style: none;
+}
+
+.went-on li > label {
+  display: flex;
+  gap: var(--space-8);
+  align-items: baseline;
+  font-weight: var(--regular);
+}
+
 /* Over the composer, as wide as it. */
 .conversation > .notice,
 .friends-body > .notice {

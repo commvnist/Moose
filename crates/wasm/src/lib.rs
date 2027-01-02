@@ -2709,11 +2709,13 @@ impl Session {
         Ok(b64(&code))
     }
 
-    /// The person goes on with the state of a server that went back to an
-    /// older one, as the view's `wentOn` says by `id`. False where there is
-    /// nothing to decide, or it says something else by now.
-    pub fn go_on(&mut self, id: &str) -> bool {
-        self.changing().go_on(id)
+    /// The person starts over from the state of a server that went back to an
+    /// older one, as the view's `wentOn` says by `id`, and wants done again what
+    /// its lines `done` say. False where that isn't theirs to say, or it says
+    /// something else by now.
+    #[allow(clippy::needless_pass_by_value)] // what the page hands over
+    pub fn start_over(&mut self, id: &str, done: Vec<String>) -> bool {
+        self.changing().start_over(id, &done)
     }
 
     /// What `identity` (hex) is called, also once they left, as JSON `{name,
@@ -3245,15 +3247,7 @@ impl Session {
             "removed": self.engine.is_removed(),
             // The server went back to an older state (see
             // [`moose_client::WentOn`]).
-            "wentOn": self.engine.went_on().map(|w| json!({
-                "id": w.id,
-                "missing": w.missing.iter().map(missing_json).collect::<Vec<_>>(),
-                "others": w.others,
-                "also": w.also,
-                "othersDone": w.others_done,
-                "looking": w.looking,
-                "readable": w.readable,
-            })),
+            "wentOn": self.engine.went_on().map(|w| went_on_json(&w)),
             "joinLost": self.engine.restored() == Restored::JoinLost,
             "keysLost": self.engine.restored() == Restored::KeysLost,
             "keysReplaced": self.engine.restored() == Restored::Replaced,
@@ -3788,17 +3782,47 @@ fn host_state_json(s: &pb::HostState) -> Value {
     state
 }
 
-/// What a server that went back lacks, and who does it again.
-fn missing_json(m: &moose_client::MissingChange) -> Value {
-    use moose_client::Again;
-    let (again, who) = match &m.again {
-        Again::Here => ("here", vec![]),
-        Again::Theirs(who) => ("theirs", vec![who.clone()]),
-        Again::You => ("you", vec![]),
-        Again::Ask(who) => ("ask", who.clone()),
-        Again::Nobody => ("nobody", vec![]),
+/// What a server that went back lacks, and who decides about it.
+fn went_on_json(w: &moose_client::WentOn) -> Value {
+    use moose_client::{Again, Decides};
+    let (decides, owner) = match &w.decides {
+        Decides::You => ("you", None),
+        Decides::Owner(name) => ("owner", Some(name)),
+        Decides::Nobody => ("nobody", None),
     };
-    json!({"text": m.text, "at": m.at, "isIn": m.is_in, "undue": m.undue, "again": again, "who": who})
+    let missing = w.missing.iter().map(|m| {
+        let (again, who) = match &m.again {
+            Again::Here => ("here", None),
+            Again::Theirs(who) => ("theirs", Some(who)),
+            Again::You => ("you", None),
+            Again::Itself => ("itself", None),
+            Again::Nobody => ("nobody", None),
+        };
+        json!({
+            "id": m.id,
+            "text": m.text,
+            "at": m.at,
+            "isIn": m.is_in,
+            "undue": m.undue,
+            "byRight": m.by_right,
+            "again": again,
+            "who": who,
+        })
+    });
+    json!({
+        "id": w.id,
+        "decides": decides,
+        "owner": owner,
+        "missing": missing.collect::<Vec<_>>(),
+        "others": w.others,
+        "also": w.also,
+        "looking": w.looking,
+        "readable": w.readable,
+        "starting": w.starting,
+        "given": w.given,
+        "knewLess": w.knew_less,
+        "notTheOwner": w.not_the_owner,
+    })
 }
 
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:

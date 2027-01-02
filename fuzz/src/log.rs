@@ -193,6 +193,7 @@ pub fn bot_card(commands: Vec<pb::BotCommand>) -> Signed {
         name: "Helper".into(),
         command_key: vec![9; 32],
         commands,
+        device: people()[BOT].device.public().to_vec(),
     })
 }
 
@@ -511,7 +512,11 @@ fn opens_nothing_unseen(before: &Community, after: &Community, signed: &Signed, 
         return;
     };
     // The owner's order lets a new owner in.
-    if before.is_conversation() || matches!(entry.change, Some(Change::TakeOver(_))) {
+    let hands_over = matches!(
+        entry.change,
+        Some(Change::TakeOver(_) | Change::NewBeginning(_))
+    );
+    if before.is_conversation() || hands_over {
         return;
     }
     let author = PublicKey::from_bytes(&entry.author).expect("signed");

@@ -1,6 +1,5 @@
 //! Tests of the engine as a whole, and what other modules' tests share.
 
-use crate::restoring::lacking::Chosen;
 use crate::signing::{first_certificate, sign_entry};
 use crate::*;
 
@@ -1843,7 +1842,7 @@ fn a_log_that_does_not_go_on_from_this_one_is_not_gone_on_with() {
     state.space = 3;
     e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
     e.take();
-    assert!(!e.go_on_with(vec![other], Chosen::default()));
+    assert!(!e.go_on_with(vec![other], Vec::new()));
     // Nor with one that starts past its end.
     let past = sign_entry(
         me,
@@ -1852,7 +1851,7 @@ fn a_log_that_does_not_go_on_from_this_one_is_not_gone_on_with() {
         at + 3,
         Change::CreateChannel(Default::default()),
     );
-    assert!(!e.go_on_with(vec![past], Chosen::default()));
+    assert!(!e.go_on_with(vec![past], Vec::new()));
     assert!(!e.take().1.iter().any(|ev| matches!(ev, Event::Superseded)));
     assert_eq!((e.server_name(), e.space()), ("chat.example", 3));
     assert_eq!(e.log(), vec![found, accepted]);

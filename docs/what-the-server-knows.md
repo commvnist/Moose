@@ -114,6 +114,7 @@ name of the server's own community. Other names, topics and reasons are sealed.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `governance_log` | `space`, `sequence`, `hash`, `entry`, `appended_at` | The log: every change, as described above, and when it was stored. | With the space. An entry is never deleted alone. |
+| `lost_entries` | `space`, `hash`, `sequence`, `entry`, `giver`, `given_at` | After the server was put back to an older backup: changes of the log that it lost and that members' apps handed in, with who handed each in and when. | 30 days, or with the space or the account that handed it in. |
 | `attestations` | `space`, `signer`, `head_sequence`, `created_at`, `attestation` | How far into the log each member's app last said it was, when, and on which device. | A newer one takes its place, the member leaves or changes their keys, or with the space. |
 | `member_statuses` | `space`, `member`, `joined`, `hidden`, `sealed`, `tag` | Whether a member appears offline, and the status they set, sealed. | It is changed, the member leaves, or with the space. |
 | `member_presence` | `space`, `identity_key`, `prefix`, `last_seen` | Only where `MOOSE_NETWORK_BANS` is on: from which network each member last signed in or joined, as an IPv4 address or the first half of an IPv6 one, and when. Else the table is empty. | The network for 30 days. The member's key and the time stay after that, also when they have left, until their account here or the space is deleted. All of it goes when the setting is turned off and the server starts. |
