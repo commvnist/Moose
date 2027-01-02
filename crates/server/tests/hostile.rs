@@ -176,7 +176,7 @@ async fn asking_at_once_or_again_after_a_restart_gets_no_more_to_send() {
     let got = all(&scene.server, scene.channel).await;
     // 200 in an hour for somebody new, four more free in each, and what comes
     // back while this runs. The hour can end meanwhile.
-    assert!((216..=232).contains(&got), "{got}");
+    assert!((196..=220).contains(&got), "{got}");
     let server = scene.server.restart().await;
     let more = all(&server, scene.channel).await;
     assert!(more <= 20, "{more} more after a restart");

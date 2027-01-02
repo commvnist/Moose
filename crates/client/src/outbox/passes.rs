@@ -642,6 +642,8 @@ mod tests {
 
     /// Lets time pass until `at`, or until the pass is asked for.
     fn until(r: &mut Read, at: u64) -> bool {
+        // What is waited for is chosen from now on.
+        r.e.tick(r.e.now_ms());
         while r.e.now_ms() < at {
             r.e.tick(at.min(r.e.now_ms() + 20_000));
             if asked(r) > 0 {

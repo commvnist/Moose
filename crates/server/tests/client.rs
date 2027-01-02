@@ -3722,21 +3722,18 @@ async fn left_for_a_week() -> (TestServer, Person, Peer, Peer, Peer, u64) {
     (server, owner, owner_peer, ann_peer, bob_peer, general)
 }
 
+/// Whether `e` says that something failed, other than that this device's clock
+/// is off, as the tests that set it on by days make it.
+fn failed(e: &Event) -> bool {
+    let clock = |message: &str| message.starts_with("Your device's clock is more than");
+    matches!(e, Event::Failed { channel, message, .. } if channel.is_some() || !clock(message))
+}
+
 /// Runs both a second: `body` doesn't come.
 async fn waits(owner_peer: &mut Peer, peer: &mut Peer, body: &str) {
     alongside(owner_peer, peer.run_for(Duration::from_secs(1))).await;
     let sent = |e: &Event| matches!(e, Event::Message(m) if m.text == body);
-    // Of the channel: that the clock is off is told too.
-    let gone = |e: &Event| {
-        matches!(
-            e,
-            Event::Failed {
-                channel: Some(_),
-                ..
-            }
-        )
-    };
-    let wrong = peer.events.iter().find(|e| sent(e) || gone(e));
+    let wrong = peer.events.iter().find(|e| sent(e) || failed(e));
     assert_eq!(wrong, None, "{body}");
 }
 
@@ -4102,13 +4099,7 @@ async fn a_text_sent_before_the_stored_attestations_load_waits_for_them() {
         .engine
         .send_text(general, "back again", bob_peer.clock());
     alongside(&mut bob_peer, owner_peer.text(general, "back again")).await;
-    assert!(!bob_peer.events.iter().any(|e| matches!(
-        e,
-        Event::Failed {
-            channel: Some(_),
-            ..
-        }
-    )));
+    assert_eq!(bob_peer.events.iter().find(|e| failed(e)), None);
 }
 
 #[tokio::test]
