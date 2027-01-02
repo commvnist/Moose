@@ -146,7 +146,7 @@ export function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
       {open && (open.gone || outOf(open)) && (
         <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
       )}
-      {open && !open.gone && <WentOn key={`went on ${open.key}`} where={open.key} view={open.view} />}
+      {open && !open.gone && <WentOn key={`went on ${open.key}`} where={open.key} view={open.view} group={open.kind === "group"} />}
       {open?.blocked && <BlockedBanner key={open.key} conversation={open.key} person={{ identity: open.blocked, name: open.name }} />}
     </>
   );

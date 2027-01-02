@@ -270,7 +270,10 @@ impl Engine {
             | Pending::GiveBack
             | Pending::LostJoin
             | Pending::OwnKeysHead
-            | Pending::OwnKeys => self.restoring_answered(pending, reply),
+            | Pending::OwnKeys
+            | Pending::StartOver
+            | Pending::GiveLost
+            | Pending::GetLost => self.restoring_answered(pending, reply),
             Pending::TokensOverdue(..)
             | Pending::Send { .. }
             | Pending::Tokens
@@ -350,7 +353,10 @@ impl Engine {
             | Pending::GiveBack
             | Pending::LostJoin
             | Pending::OwnKeysHead
-            | Pending::OwnKeys => self.restoring_refused(pending, e),
+            | Pending::OwnKeys
+            | Pending::StartOver
+            | Pending::GiveLost
+            | Pending::GetLost => self.restoring_refused(pending, e),
             Pending::TokensOverdue(..)
             | Pending::Upload { .. }
             | Pending::RemoveUpload

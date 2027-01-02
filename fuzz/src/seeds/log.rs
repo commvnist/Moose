@@ -424,6 +424,18 @@ pub fn entries() -> Seeds {
         ],
     ));
     out.push((
+        "starting over",
+        COMMUNITY,
+        vec![owner(Change::NewBeginning(pb::NewBeginning {
+            replaces_sequence: 2,
+            replaces_hash: vec![7; 32],
+            parted_sequence: 1,
+            known_after: 1,
+            known: vec![7; 32],
+            owner_since: None,
+        }))],
+    ));
+    out.push((
         "messages",
         COMMUNITY,
         vec![(

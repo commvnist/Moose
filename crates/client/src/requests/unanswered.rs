@@ -289,6 +289,7 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         | Change::ReplicaSet(_)
         | Change::LostBranch(_)
         | Change::TakeOver(_)
+        | Change::NewBeginning(_)
         | Change::AddBot(_) => return None,
     })
 }

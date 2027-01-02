@@ -307,9 +307,9 @@ class Engine {
     return false;
   }
   /// What a server that went back lacks, as the view names it, until the
-  /// person goes on.
+  /// person starts over.
   wentOn: { id?: string } | null = null;
-  go_on(id: string) {
+  start_over(id: string, _done: string[]) {
     if (!this.wentOn || this.wentOn.id !== id) return false;
     this.wentOn = null;
     this.events.push({ type: "changed" });

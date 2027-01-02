@@ -86,7 +86,7 @@ pub struct Seat {
     /// What the app last said of its server having been put back.
     pub restored: Restored,
     /// What it held as that was last looked at (follow.rs), and what its
-    /// person was shown as they went on with another log.
+    /// person was shown as they started over from another log.
     pub knew: Option<super::follow::Knew>,
     pub agreed: Vec<String>,
     /// How many messages had been written when this session joined.

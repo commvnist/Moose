@@ -628,30 +628,25 @@ it.
    The app of someone who was away since the backup can't tell that others know more. If only
    such apps connect within that time, and something is changed then, what
    the others know can't come back by itself. Their apps then say that the
-   server was put back to an older state and what is missing there ("Ada
-   removed Cara"), and send nothing until they press **Go on with the server's
-   state**; everything on the device can be read meanwhile. They also
-   name what was done there since by somebody who may not by what they know,
-   such as an administrator who was removed after the backup and used that
-   place again ("Mallory, whom Ada removed, made Eve an administrator"). What
-   matters most stands first: who owns the community, whose keys count, who is
-   in, and who may do what. Many of one kind by one person are one line, which
-   names some of them and counts the rest. Of channels and other smaller
-   things, 20 lines are shown and the rest is counted. Changed names, looks
-   and nicknames aren't listed. The app of whoever may do so then removes, bans or takes away again
-   what it lists as missing, and undoes those things done since that gave
-   somebody a place, a right or a way in.
-   What it can't do by itself, such as deleting a channel, bringing back
-   somebody who was removed there, or taking the community back from another
-   owner, it names. Whoever goes on doing there what they may not doesn't
-   have you asked again for more of the same: it is undone where the app can,
-   and you are told of it afterwards. Apps
-   that come later name only what is still so then. They follow without
-   asking where nothing is, or only names, looks and others' invites are
-   missing. Taking
-   the restore back instead makes all of it unnecessary.
+   server was put back to an older state, and send nothing. Everything on the
+   device can be read meanwhile. The community's owner decides for everybody
+   how it goes on: their app lists what is missing there ("Ada removed Cara"),
+   also what only other members' apps know of, and what was done there since,
+   such as by an administrator who was removed after the backup and used that
+   place again ("Mallory, whom Ada removed, made Eve an administrator"). Who was
+   removed or banned stands first. Many of one kind by one person are one line.
+   What is ticked, the app does again or undoes. Once the owner has pressed
+   **Start over from here** and that is done, everybody's app follows by itself.
+   What the app can't do, such as deleting a channel or bringing back somebody
+   who was removed there, it names, and the owner does it by hand. In a
+   conversation of two either one decides, and in a group whoever owns it.
+   Apps follow without asking anybody where nothing is missing, or only names,
+   looks and new invites are.
+   If you own the community, open your app soon: until then those members can't
+   write. If whoever owns it isn't a member any more in the backup, nobody can
+   decide. Taking the restore back makes all of it unnecessary.
 2. Look at who is a member. People and devices removed after the backup are
-   back until an app that saw it has connected and its user has gone on. Until
+   back until the owner has started over. Until
    then, whoever was removed can read what others write there, and nobody who
    didn't see the removal is told. Remove again whoever is still there.
 

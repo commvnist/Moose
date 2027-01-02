@@ -14,6 +14,15 @@ impl Engine {
             (Pending::LostJoin, Reply::Entries(e)) => self.join_found(e),
             (Pending::OwnKeysHead, Reply::Head(head)) => self.give_own_keys(&head),
             (Pending::OwnKeys, Reply::EntryAccepted(_)) => self.look_for_join(),
+            (Pending::StartOver, Reply::EntryAccepted(_)) => {
+                self.with_restoring(|restoring, host| restoring.start_accepted(host));
+            }
+            (Pending::GiveLost, Reply::Ok(_)) => {
+                self.with_restoring(|restoring, host| restoring.lost_taken(host));
+            }
+            (Pending::GetLost, Reply::Entries(e)) => {
+                self.with_restoring(|restoring, host| restoring.lost_came(host, Some(e)));
+            }
             _ => return Err(ClientError::Malformed),
         }
         Ok(())
@@ -33,6 +42,14 @@ impl Engine {
             Pending::GiveBack => self.give_back_refused(code),
             Pending::LostJoin => self.join_still_lost(),
             Pending::OwnKeysHead | Pending::OwnKeys => self.look_for_join(),
+            Pending::StartOver => {
+                self.with_restoring(|restoring, host| restoring.start_refused(host, code));
+            }
+            // The server keeps no more of this member's.
+            Pending::GiveLost => {}
+            Pending::GetLost => {
+                self.with_restoring(|restoring, host| restoring.lost_came(host, None));
+            }
             _ => return Err(ClientError::Malformed),
         }
         Ok(())

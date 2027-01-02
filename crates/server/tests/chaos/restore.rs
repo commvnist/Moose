@@ -19,8 +19,8 @@
 
 use std::collections::BTreeSet;
 
-use moose_client::Restored;
 use moose_client::rich::Kind as Shown;
+use moose_client::{Again, Decides, Restored};
 use moose_core::community::JoinPolicy;
 use moose_core::keys::PublicKey;
 use moose_core::permissions::Permissions;
@@ -39,23 +39,21 @@ pub struct Backup {
 }
 
 /// What somebody lost since the backup.
-pub const FOUL: [&str; 10] = [
+pub const FOUL: [&str; 9] = [
     "removed",
     "demoted",
     "banned",
     "an invite",
     "anybody may join",
     "nothing",
-    "the offer of the community",
     "a recovery key",
     "removed, and writes without end",
     "their keys",
 ];
 const NOTHING: usize = 5;
-const OFFER: usize = 6;
-const RECOVERY: usize = 7;
-const FLOOD: usize = 8;
-const KEYS: usize = 9;
+const RECOVERY: usize = 6;
+const FLOOD: usize = 7;
+const KEYS: usize = 8;
 
 /// Somebody who uses a right at a server put back that they lost since.
 pub struct Foul {
@@ -131,10 +129,6 @@ impl World {
                 ..Default::default()
             }),
             4 => policy(pb::JoinPolicy::Open),
-            OFFER => {
-                let recovery = &self.people[self.devices[owner].person].recovery;
-                Change::SetCommunity(c.offer(recovery, &mallorys)?)
-            }
             // Whoever is back first manages the community, and knows nothing.
             RECOVERY => of(eve, vec![made[0]]),
             _ => of(mallorys, vec![made[0]]),
@@ -159,10 +153,6 @@ impl World {
             }),
             3 => Change::RevokeInvite(pb::RevokeInvite {
                 code_hash: moose_core::community::invite_code_hash(LOST_CODE).to_vec(),
-            }),
-            OFFER => Change::SetCommunity(pb::SetCommunity {
-                offer_to: Some(Vec::new()),
-                ..Default::default()
             }),
             RECOVERY => {
                 let new = moose_core::identity::RecoveryKey::generate();
@@ -211,8 +201,8 @@ impl World {
         };
         self.all_may = kind == NOTHING;
         self.put_back(true, 3_000, 0, true, Some(&foul)).await;
-        // Everybody is back, reads what the server lacks and has, and goes on;
-        // what was done wrongly is undone.
+        // Everybody is back, and the owner reads what the server lacks and has,
+        // and starts over; what was done wrongly is undone.
         for (d, _) in &there {
             self.come_back(*d);
         }
@@ -220,7 +210,7 @@ impl World {
         self.floods = (kind == FLOOD).then_some(mallory);
         self.shown.clear();
         for _ in 0..4 {
-            self.go_on_with(&[0], true).await;
+            self.start_over(&[0], true).await;
             self.run(120_000).await;
         }
         self.floods = None;
@@ -311,17 +301,6 @@ impl World {
                 self.change(foul.mallory, 0, change);
                 self.run(10_000).await;
             }
-        }
-        if foul.kind == OFFER {
-            let from = self.key_of(foul.owner).to_vec();
-            self.change(foul.mallory, 0, Change::TakeOver(pb::TakeOver { from }));
-            self.run(20_000).await;
-            let c = self.host.community(self.places[0].space).await;
-            if c.is_none_or(|c| c.owner != self.key_of(foul.mallory)) {
-                self.wrong
-                    .push("a story of a lost right came to nothing: nobody took over".into());
-            }
-            return;
         }
         if foul.kind == RECOVERY {
             let new = self.recovery_new.take().unwrap();
@@ -651,7 +630,7 @@ impl World {
             }
             if round == 30 {
                 self.invite_the_unseen(&here);
-                self.go_on_with(&here, false).await;
+                self.start_over(&here, false).await;
             }
         }
         self.wrong.extend(short);
@@ -669,10 +648,10 @@ impl World {
             .any(|s| s.restored != Restored::Over && !s.engine.is_removed())
     }
 
-    /// Whoever is asked whether to go on with a server's older state does,
-    /// or, unless `all` do, every other one leaves it for later. What they
-    /// are shown has to name everybody who was removed and is in again.
-    pub async fn go_on_with(&mut self, places: &[usize], all: bool) {
+    /// Whoever owns a place whose server went on from an older state starts over
+    /// from there, or, unless `all` do, every other one leaves it for later. What
+    /// they are shown has to name everybody who was removed and is in again.
+    pub async fn start_over(&mut self, places: &[usize], all: bool) {
         for d in 0..self.devices.len() {
             for s in 0..self.devices[d].seats.len() {
                 let seat = &self.devices[d].seats[s];
@@ -685,7 +664,7 @@ impl World {
                 };
                 let name = self.devices[d].name.clone();
                 if !lacks.readable {
-                    self.tell(format!("{name} can't go on yet: {lacks:?}"));
+                    self.tell(format!("{name} can't read {place} yet: {lacks:?}"));
                     continue;
                 }
                 let space = self.places[place].space;
@@ -702,6 +681,18 @@ impl World {
                     .filter(known)
                     .copied()
                     .collect();
+                let waiting = seat.engine.queued().iter().map(|u| u.reference).collect();
+                let out: BTreeSet<usize> = (0..self.people.len())
+                    .filter(|&p| back.contains(&self.people[p].identity.public()))
+                    .collect();
+                self.not_for.push((place, waiting, out));
+                if lacks.decides == Decides::Nobody && place > 0 {
+                    self.tell(format!("nobody can say how {place} goes on"));
+                    self.places[place].gone = true;
+                }
+                if lacks.decides != Decides::You || lacks.starting {
+                    continue;
+                }
                 let is_in = lacks.missing.iter().filter(|m| m.is_in);
                 let is_in: usize = is_in.map(|m| m.count).sum();
                 if back.len() > is_in {
@@ -710,17 +701,12 @@ impl World {
                         back.len()
                     ));
                 }
-                let waiting = seat.engine.queued().iter().map(|u| u.reference).collect();
-                let out: BTreeSet<usize> = (0..self.people.len())
-                    .filter(|&p| back.contains(&self.people[p].identity.public()))
-                    .collect();
-                self.not_for.push((place, waiting, out));
                 if !all && d % 2 == 1 {
                     self.tell(format!("{name} leaves for later: {lacks:?}"));
                     continue;
                 }
-                self.tell(format!("{name} goes on without {lacks:?}"));
-                if self.all_may && lacks.missing.iter().any(|m| m.undue) {
+                self.tell(format!("{name} starts over without {lacks:?}"));
+                if self.all_may && lacks.missing.iter().any(|m| m.undue && !m.by_right) {
                     (self.wrong).push(format!("{name} is asked about what everybody may"));
                 }
                 (self.shown).extend(lacks.missing.iter().map(|m| m.text.clone()));
@@ -741,7 +727,13 @@ impl World {
                     self.tell(format!("while {name} reads it, more is done there: {more}"));
                 }
                 let seat = &mut self.devices[d].seats[s];
-                if seat.engine.go_on(&lacks.id) {
+                let ticked = { lacks.missing.iter() }
+                    .filter(|m| m.again == Again::Here && !m.by_right)
+                    .map(|m| m.id.clone());
+                if seat
+                    .engine
+                    .start_over(&lacks.id, &ticked.collect::<Vec<_>>())
+                {
                     seat.agreed = lacks.missing.into_iter().map(|m| m.text).collect();
                     seat.agreed.extend(lacks.also);
                     // Nothing of it was named one by one.

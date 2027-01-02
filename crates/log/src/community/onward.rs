@@ -1,34 +1,30 @@
-//! What a server that was put back to an older state took since, judged by
-//! what this record holds.
+//! What was done at a server that was put back to an older state since then, by
+//! whom, and whether they may by what this record holds.
 //!
-//! Its entries from where the two part on are replayed on this record as it
-//! stands, in their order, each by the rules for an entry that comes in now
-//! ([`Onward::take`]). One that counts here changes this record as it changed
-//! that one. One that doesn't, as its author is out here or lacks the right,
-//! or it rests on an offer, an invite or a recovery key that counts no more,
-//! changes nothing here, and neither does what others built on it. What such
-//! entries did and is still so there at the end is what the person has to
-//! know of ([`Onward::stands`]): it is nobody's by right.
+//! How things stand there is compared with this record as it is
+//! ([`Onward::stands`]). Who made the difference is known from the server's
+//! entries, which are read one after another ([`Onward::take`]), each by what it
+//! changed there, not by what it says in full: whoever sets somebody's roles
+//! anew says nothing of a role that was taken here and that they were still
+//! shown.
 //!
-//! Entries are compared by what each changed there, not by what it says in
-//! full: whoever sets somebody's roles anew says nothing of a role that was
-//! taken here and that they were still shown.
+//! Somebody did it by right who is in this record by the same key and may here
+//! all that they may there, or who came in there by a way that is open here or
+//! that such a person opened, and has no more than everybody. Anything else
+//! counts as undue, also where a longer look would find a right to it: then
+//! the owner is asked, and nothing is followed in silence.
 //!
-//! Roles, channels and categories are named by the number of the
-//! entry that made them, and both records gave out the same numbers since:
-//! those of the server's are moved on past this record's.
-//!
-//! Whatever anybody has there and not here, though no entry was refused, is
-//! named as well, but for what this record took away itself: nothing is
-//! followed in silence because a case was forgotten.
+//! Roles, channels and categories are named by the number of the entry that made
+//! them, and both records gave out the same numbers since: those of the
+//! server's are moved on past this record's, where nothing has them.
 
 use super::parted::{Lack, Lacked};
 use super::places::Place;
 use super::*;
 
-/// Something that is so in the server's record and that nobody entitled to it,
-/// by this one, made so. By the server's keys and numbers.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Something that was done in the server's record since and is so there, and not
+/// in this one. By the server's keys and numbers.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Undue {
     /// Somebody is a member there and not here.
     Member(PublicKey),
@@ -66,7 +62,7 @@ pub enum Undue {
     Timer,
     /// Messages that this member deleted.
     Messages(PublicKey),
-    /// Whatever else this member did that doesn't count here.
+    /// Whatever else this member did there without a right to, by this record.
     Else(PublicKey),
 }
 
@@ -80,6 +76,8 @@ pub struct By {
     /// The permissions it changed, or how many messages it deleted, or other
     /// things it did.
     pub bits: u64,
+    /// They may, by this record.
+    pub by_right: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,8 +86,14 @@ pub struct Stands {
     pub by: Option<By>,
 }
 
-/// The server's record from where it parts from this one on, and this one with
-/// what counts of it.
+impl Stands {
+    /// Whoever did it may: it is told, and nobody has to decide about it.
+    pub fn by_right(&self) -> bool {
+        self.by.is_some_and(|by| by.by_right)
+    }
+}
+
+/// The server's record from where it parts from this one on, beside this one.
 #[derive(Clone, Debug)]
 pub struct Onward {
     /// The last entry both hold.
@@ -103,48 +107,10 @@ pub struct Onward {
     /// The offers of the community that this record held since the two part,
     /// each by its signature: one that is made again there is no new one.
     orders: BTreeSet<Vec<u8>>,
-    undue: BTreeMap<Undue, By>,
-}
-
-/// What an entry there tries here.
-enum Tries {
-    /// Nothing: it is so here, or of no weight.
-    Nothing,
-    /// What it is about isn't here.
-    Refused,
-    Change(Box<PbChange>),
-}
-
-struct Step {
-    tries: Tries,
-    /// What it does there, with the permissions it changes. Where it is
-    /// refused here and this names nothing, it is told of all the same.
-    does: Vec<(Undue, u64)>,
-    /// What of that isn't here to be done, whatever becomes of the rest.
-    lost: Vec<(Undue, u64)>,
-}
-
-impl Step {
-    fn nothing() -> Self {
-        Self::of(Tries::Nothing, [])
-    }
-
-    fn of(tries: Tries, does: impl IntoIterator<Item = Undue>) -> Self {
-        Self {
-            tries,
-            does: does.into_iter().map(|what| (what, u64::MAX)).collect(),
-            lost: Vec::new(),
-        }
-    }
-
-    fn change(change: PbChange, does: impl IntoIterator<Item = Undue>) -> Self {
-        Self::of(Tries::Change(Box::new(change)), does)
-    }
-}
-
-/// `now` with what a step from `was` to `is` gave and took.
-fn stepped(now: Permissions, was: Permissions, is: Permissions) -> Permissions {
-    now.union(is.minus(was)).minus(was.minus(is))
+    /// Who came in there by right, and the invites made there by right.
+    came: BTreeSet<PublicKey>,
+    opened: BTreeSet<Hash>,
+    did: BTreeMap<Undue, By>,
 }
 
 fn of(all: Option<&BTreeMap<Subject, Overwrite>>, subject: &Subject) -> Overwrite {
@@ -176,18 +142,15 @@ impl Onward {
             base: base.clone(),
             there: base,
             here: ours,
-            undue: BTreeMap::new(),
+            came: BTreeSet::new(),
+            opened: BTreeSet::new(),
+            did: BTreeMap::new(),
         }
     }
 
     /// The server's record.
     pub fn there(&self) -> &Community {
         &self.there
-    }
-
-    /// This record with what counts of the server's.
-    pub fn here(&self) -> &Community {
-        &self.here
     }
 
     /// The number here of what the server gave `id`.
@@ -203,11 +166,6 @@ impl Onward {
         self.here.key_here(key, &self.there).unwrap_or(*key)
     }
 
-    fn whose(&self, bytes: &[u8]) -> Option<(PublicKey, Vec<u8>)> {
-        let there = key(bytes).ok()?;
-        Some((there, self.key(&there).to_vec()))
-    }
-
     fn subject(&self, subject: &Subject) -> Subject {
         match subject {
             Subject::Role(id) => Subject::Role(self.id(*id)),
@@ -215,49 +173,54 @@ impl Onward {
         }
     }
 
+    fn place(&self, place: Place) -> Place {
+        match place {
+            Place::Channel(id) => Place::Channel(self.id(id)),
+            Place::Category(id) => Place::Category(self.id(id)),
+        }
+    }
+
     /// The server's next entry. Err where it doesn't follow there.
     pub fn take(&mut self, signed: &Signed) -> Result<(), EntryError> {
         let (entry, author) = open_entry(signed)?;
         let change = entry.change.ok_or(EntryError::Malformed)?;
-        let order = match &change {
-            PbChange::SetCommunity(c) => c.offer_to.clone().map(|to| (to, c.offer_order.clone())),
-            _ => None,
-        };
-        let step = self.step(&author, entry.sequence, change);
-        // Whether they may all here that they may there: what they gave then
-        // counts for nothing only as what it is for isn't here.
-        let entitled = self.is_as_there(&author, entry.created_at);
-        let previous = self.there.head_hash;
-        let applied = self.there.apply(signed)?;
-        // A time-out here isn't got round by an entry dated before it.
-        let cx = Context {
-            author,
-            sequence: self.id(entry.sequence),
-            time: entry.created_at.max(self.here.head_time),
-        };
-        let disputes = matches!(applied.effect, Effect::IdentityDisputed(_));
-        let counts = match step.tries {
-            Tries::Nothing => true,
-            Tries::Refused => entitled,
-            Tries::Change(change) => self.counts(&cx, *change, previous, disputes),
-        };
-        let mut undue = match entitled {
-            true => Vec::new(),
-            false => step.lost,
-        };
-        if !counts && step.does.is_empty() {
-            undue.push((Undue::Else(author), u64::MAX));
-        } else if !counts {
-            undue.extend(step.does);
+        let by_right = self.by_right(&author, &change, entry.created_at);
+        let does = self.does(&author, entry.sequence, &change);
+        self.there.apply(signed)?;
+        if by_right {
+            match &change {
+                PbChange::Join(_) => {
+                    self.came.insert(author);
+                }
+                PbChange::AddBot(_) => {
+                    let added = does.iter().filter_map(|(what, _)| match what {
+                        Undue::Member(bot) => Some(*bot),
+                        _ => None,
+                    });
+                    self.came.extend(added);
+                }
+                PbChange::CreateInvite(c) => {
+                    let hash = Hash::try_from(c.code_hash.as_slice());
+                    self.opened.extend(hash);
+                }
+                PbChange::RotateIdentity(_) => {
+                    let moved = does.iter().filter_map(|(what, _)| match what {
+                        Undue::Keys(new) => Some(*new),
+                        _ => None,
+                    });
+                    self.came.extend(moved);
+                }
+                _ => {}
+            }
         }
-        if let Some((to, order)) = order
-            && self.there.offer_changed == entry.sequence
-            && let Some(to) = self.offered(&cx, &to, order)
-        {
-            undue.push((Undue::Offered(to), u64::MAX));
-        }
-        for (what, bits) in undue {
-            let before = self.undue.get(&what).map_or(0, |by| by.bits);
+        for (what, bits) in does {
+            let before = self.did.get(&what).copied();
+            // What both did is told by whoever may not.
+            if by_right && before.is_some_and(|before| !before.by_right) {
+                continue;
+            }
+            let before = before.filter(|before| before.by_right == by_right);
+            let before = before.map_or(0, |by| by.bits);
             let by = By {
                 author,
                 at: entry.created_at,
@@ -265,319 +228,269 @@ impl Onward {
                     Undue::Messages(_) | Undue::Else(_) => before + 1,
                     _ => before | bits,
                 },
+                by_right,
             };
-            self.undue.insert(what, by);
+            self.did.insert(what, by);
         }
         Ok(())
     }
 
-    /// Whether `author` is in here by the same key and may all that they may
-    /// there, at `at`.
-    pub fn is_as_there(&self, author: &PublicKey, at: u64) -> bool {
-        let may = |c: &Community| c.base_permissions(author);
-        self.here.is_member(author)
-            && self.here.members[author].timeout_until <= at
-            && may(&self.there).minus(may(&self.here)).is_empty()
-            && (self.here.acts_as_owner(author) || !self.there.acts_as_owner(author))
-    }
-
-    /// An offer that stands there, or one taken back. To whom, where it
-    /// doesn't count here. The order names the owner and the offer before it
-    /// as they are there, which this record may have moved on from.
-    fn offered(&mut self, cx: &Context, to: &[u8], order: Option<Signed>) -> Option<PublicKey> {
-        let (here, there) = (&self.here, &self.there);
-        let owner = here.acts_as_owner(&cx.author);
-        let Ok(to) = key(to) else {
-            if owner {
-                (self.here.offered_to, self.here.offer_changed) = (None, cx.sequence);
-            }
-            return None;
-        };
-        let recovery = |c: &Community| {
-            let owner = c.members.get(&c.owner);
-            owner.map(|owner| owner.identity.recovery())
-        };
-        let mine = self.key(&to);
-        let counts = owner
-            && here.may_own(&mine, cx.time)
-            && recovery(here) == recovery(there)
-            && order.is_some_and(|order| !self.orders.contains(&order.signature));
-        if !counts {
-            return Some(to);
-        }
-        (self.here.offered_to, self.here.offer_changed) = (Some(mine), cx.sequence);
-        None
-    }
-
-    /// Whether `change` counts here, and if so makes it.
-    fn counts(&mut self, cx: &Context, change: PbChange, previous: Hash, disputed: bool) -> bool {
-        // What an invite's proof is made for.
-        self.here.head_hash = previous;
-        self.here.head_sequence = cx.sequence - 1;
-        self.here.head_time = cx.time;
-        let here = &self.here;
-        // What a replay passes over without a word.
-        let skipped = match &change {
-            PbChange::SetCommunity(c) => {
-                let community = c.join_policy.is_some()
-                    || c.retention_days.is_some()
-                    || c.verification_level.is_some()
-                    || c.automod.is_some();
-                here.is_conversation() && community
-                    || (c.message_timer_seconds).is_some_and(|s| !here.sets_timer(&cx.author, s))
-                    || (c.automod.as_ref()).is_some_and(|rules| here.check_automod(rules).is_err())
-            }
-            PbChange::Timeout(c) if c.approve => {
-                let member = key(&c.member).ok();
-                !member.is_some_and(|m| here.approval_holds(&m, c.until, cx.time))
-            }
-            _ => false,
-        };
-        if skipped
-            || !disputed && here.would_dispute(&change)
-            || here
-                .check_timeout(&cx.author, cx.time, Some(&change))
-                .is_err()
-            || here
-                .check_standing(&cx.author, &cx.author, Some(&change))
-                .is_err()
-        {
-            return false;
-        }
-        self.here.change(cx, change).is_ok()
-    }
-
-    /// What `change` does there, next after how things stand there now, and
-    /// what of that is to be done here.
-    fn step(&self, author: &PublicKey, sequence: Id, change: PbChange) -> Step {
+    /// Whether `author` may all here that they may there, at `at`.
+    fn is_entitled(&self, author: &PublicKey, at: u64) -> bool {
         let (there, here) = (&self.there, &self.here);
+        let may = there.base_permissions(author);
+        let mine = match here.members.get(author) {
+            Some(member) if member.timeout_until > at => return false,
+            Some(_) => here.base_permissions(author),
+            None if !self.came.contains(author) => return false,
+            // By a key of after the two part, or somebody new.
+            None => match here.key_here(author, there) {
+                Some(mine) if here.members[&mine].timeout_until > at => return false,
+                Some(mine) => here.base_permissions(&mine),
+                None => here.roles[&EVERYONE].permissions,
+            },
+        };
+        may.minus(mine).is_empty()
+            && (!there.acts_as_owner(author) || here.acts_as_owner(&self.key(author)))
+    }
+
+    /// Whether `author` may make `change`, next there, by this record.
+    fn by_right(&self, author: &PublicKey, change: &PbChange, at: u64) -> bool {
+        let (there, here) = (&self.there, &self.here);
+        let recovery = |c: &Community, who: &PublicKey| {
+            let member = c.members.get(who)?;
+            Some(member.identity.recovery())
+        };
+        // Signed by a recovery key: that of whoever has `key`, as it is here.
+        let same_recovery = |key: Option<PublicKey>| {
+            let who = key.and_then(|key| there.member_with_key(&key).ok());
+            who.is_some_and(|who| match here.key_here(&who, there) {
+                Some(mine) => recovery(here, &mine) == recovery(there, &who),
+                None => self.came.contains(&who),
+            })
+        };
         match change {
-            // Of no weight: names, and what a key is bound to.
+            PbChange::Join(c) => {
+                let keys = here.keys_of(author, there);
+                let Ok(named) = invite_named(c) else {
+                    return false;
+                };
+                let open = named.map_or(here.join_policy == JoinPolicy::Open, |hash| {
+                    self.opened.contains(&hash) || { here.invites.get(&hash) }
+                        .is_some_and(|i| is_open(i, at) && !here.maker_out(i))
+                });
+                // Somebody known here has the recovery key they have here.
+                let document = c.identity_document.as_ref().map(identity::verify_document);
+                let document = document.and_then(Result::ok).map(|d| d.recovery);
+                let same = here
+                    .key_here(author, there)
+                    .is_none_or(|mine| document == Some(here.members[&mine].identity.recovery()));
+                open && same && !keys.iter().any(|key| here.bans.contains_key(key))
+            }
+            PbChange::RotateIdentity(c) => same_recovery(key_replaced(c)),
+            PbChange::ChangeRecovery(c) => {
+                let named = c.statement.as_ref();
+                let named = named.and_then(|s| pb::RecoveryChange::decode(s.body.as_slice()).ok());
+                same_recovery(named.and_then(|n| key(&n.identity_key).ok()))
+            }
+            PbChange::UpdateIdentity(c) => {
+                let document = c.document.as_ref().map(identity::verify_document);
+                same_recovery(document.and_then(Result::ok).map(|d| d.identity_key))
+            }
+            PbChange::SetCommunity(c) if c.offer_to.as_ref().is_some_and(|to| !to.is_empty()) => {
+                let order = c.offer_order.as_ref();
+                self.is_entitled(author, at)
+                    && here.acts_as_owner(&self.key(author))
+                    && order.is_some_and(|order| !self.orders.contains(&order.signature))
+                    && same_recovery(Some(*author))
+            }
+            // Anybody may, but by a key they replaced here it isn't they.
+            PbChange::Leave(_) => here.is_member(author) || self.came.contains(author),
+            // Who owns it was known here to be somebody else.
+            PbChange::TakeOver(_) | PbChange::NewBeginning(_) => false,
+            _ => self.is_entitled(author, at),
+        }
+    }
+
+    /// What `change` does there, next after how things stand there now, with the
+    /// permissions it changes.
+    fn does(&self, author: &PublicKey, sequence: Id, change: &PbChange) -> Vec<(Undue, u64)> {
+        use pb::set_overwrite::{Subject as Whose, Target};
+        let there = &self.there;
+        let who = |bytes: &[u8]| key(bytes).ok();
+        let all = |does: Vec<Option<Undue>>| -> Vec<(Undue, u64)> {
+            { does.into_iter().flatten() }
+                .map(|what| (what, u64::MAX))
+                .collect()
+        };
+        match change {
+            // Of no weight: names, and what a key is bound to. Who owns it is
+            // seen by itself.
             PbChange::Found(_)
             | PbChange::BindIdentity(_)
             | PbChange::SetNickname(_)
             | PbChange::EditCategory(_)
+            | PbChange::NewBeginning(_)
             // No log takes these.
             | PbChange::HubMove(_)
             | PbChange::ReplicaSet(_)
-            | PbChange::LostBranch(_) => Step::nothing(),
-            PbChange::Join(c) if here.members.contains_key(author) => {
-                // They are in here already.
-                let document = c.identity_document;
-                Step::change(
-                    PbChange::UpdateIdentity(pb::UpdateIdentity { document }),
-                    [Undue::Recovery(*author)],
-                )
+            | PbChange::LostBranch(_)
+            // Only in older logs.
+            | PbChange::CreateWebhook(_)
+            | PbChange::RotateWebhook(_)
+            | PbChange::DeleteWebhook(_) => Vec::new(),
+            PbChange::CreateCategory(_) | PbChange::RevokeInvite(_) => {
+                all(vec![Some(Undue::Else(*author))])
             }
-            change @ PbChange::Join(_) => {
-                Step::change(change, [Undue::Member(*author), Undue::Keys(*author)])
-            }
+            PbChange::Join(_) => all(vec![
+                Some(Undue::Member(*author)),
+                Some(Undue::Keys(*author)),
+                Some(Undue::Recovery(*author)),
+            ]),
             PbChange::UpdateIdentity(c) => {
                 let document = c.document.as_ref().map(identity::verify_document);
-                let Some(Ok(document)) = document else {
-                    return Step::nothing();
-                };
-                let who = document.identity_key;
-                Step::change(PbChange::UpdateIdentity(c), [Undue::Recovery(who)])
+                let document = document.and_then(Result::ok);
+                all(vec![document.map(|d| Undue::Recovery(d.identity_key))])
             }
             PbChange::ChangeRecovery(c) => {
                 let named = c.statement.as_ref();
                 let named = named.and_then(|s| pb::RecoveryChange::decode(s.body.as_slice()).ok());
-                let who =
-                    named.and_then(|n| there.member_with_key(&key(&n.identity_key).ok()?).ok());
-                Step::change(
-                    PbChange::ChangeRecovery(c),
-                    who.into_iter().map(Undue::Recovery),
-                )
+                let member = named.and_then(|n| there.member_with_key(&who(&n.identity_key)?).ok());
+                all(vec![member.map(Undue::Recovery)])
             }
             PbChange::RotateIdentity(c) => {
                 let named = c.statement.as_ref();
                 let named =
                     named.and_then(|s| pb::RotationStatement::decode(s.body.as_slice()).ok());
-                let keys = named.and_then(|n| {
-                    Some((
-                        there
-                            .member_with_key(&key(&n.old_identity_key).ok()?)
-                            .ok()?,
-                        key(&n.new_identity_key).ok()?,
-                    ))
-                });
-                let does = keys
-                    .map(|(old, new)| [Undue::Keys(new), Undue::Recovery(new), Undue::Gone(old)]);
-                Step::change(PbChange::RotateIdentity(c), does.into_iter().flatten())
+                let new = named.as_ref().and_then(|n| who(&n.new_identity_key));
+                let old = named.and_then(|n| there.member_with_key(&who(&n.old_identity_key)?).ok());
+                all(vec![
+                    new.map(Undue::Keys),
+                    new.map(Undue::Recovery),
+                    old.map(Undue::Gone),
+                ])
             }
             // By a key they replaced here, it is somebody else who leaves.
-            PbChange::Leave(c) => Step::change(PbChange::Leave(c), [Undue::Gone(*author)]),
-            PbChange::Kick(mut c) => {
-                let Some((who, mine)) = self.whose(&c.member) else {
-                    return Step::nothing();
-                };
-                c.member = mine;
-                Step::change(PbChange::Kick(c), [Undue::Gone(who)])
+            PbChange::Leave(_) => all(vec![Some(Undue::Gone(*author))]),
+            PbChange::Kick(c) => all(vec![who(&c.member).map(Undue::Gone)]),
+            PbChange::RemoveBot(c) => all(vec![who(&c.bot).map(Undue::Gone)]),
+            PbChange::Ban(c) => {
+                let member = who(&c.member);
+                all(vec![member.map(Undue::Gone), member.map(Undue::Banned)])
             }
-            PbChange::RemoveBot(c) => {
-                let Some((who, bot)) = self.whose(&c.bot) else {
-                    return Step::nothing();
-                };
-                Step::change(
-                    PbChange::RemoveBot(pb::RemoveBot { bot }),
-                    [Undue::Gone(who)],
-                )
+            PbChange::Unban(c) => all(vec![who(&c.member).map(Undue::Unbanned)]),
+            PbChange::Timeout(c) => {
+                let member = who(&c.member);
+                let approved = member.filter(|_| c.approve).map(Undue::Approved);
+                all(vec![member.map(Undue::TimedOut), approved])
             }
-            PbChange::Ban(mut c) => {
-                let Some((who, mine)) = self.whose(&c.member) else {
-                    return Step::nothing();
-                };
-                c.member = mine;
-                Step::change(PbChange::Ban(c), [Undue::Gone(who), Undue::Banned(who)])
-            }
-            PbChange::Unban(mut c) => {
-                let Ok(who) = key(&c.member) else {
-                    return Step::nothing();
-                };
-                let keys = here.keys_of(&who, there);
-                let banned = keys.into_iter().find(|key| here.bans.contains_key(key));
-                let Some(banned) = banned else {
-                    return Step::nothing();
-                };
-                c.member = banned.to_vec();
-                Step::change(PbChange::Unban(c), [Undue::Unbanned(who)])
-            }
-            PbChange::Timeout(mut c) => {
-                let Some((who, mine)) = self.whose(&c.member) else {
-                    return Step::nothing();
-                };
-                c.member = mine;
-                let approves = c.approve.then_some(Undue::Approved(who));
-                Step::change(
-                    PbChange::Timeout(c),
-                    [Undue::TimedOut(who)].into_iter().chain(approves),
-                )
-            }
-            PbChange::TakeOver(c) => {
-                let from = self.whose(&c.from).map_or(c.from, |(_, mine)| mine);
-                Step::change(PbChange::TakeOver(pb::TakeOver { from }), [Undue::Owner])
-            }
+            PbChange::TakeOver(_) => all(vec![Some(Undue::Owner)]),
             PbChange::SetCommunity(c) => self.sets(c),
-            PbChange::AddBot(_) | PbChange::EditBot(_) => self.grants(change),
-            // A webhook entry of an older log: nothing to carry.
-            PbChange::CreateWebhook(_)
-            | PbChange::RotateWebhook(_)
-            | PbChange::DeleteWebhook(_) => Step::nothing(),
-            change @ PbChange::CreateCategory(_) => Step::change(change, []),
-            PbChange::DeleteCategory(c) => {
-                let category = self.id(c.category);
-                Step::change(
-                    PbChange::DeleteCategory(pb::DeleteCategory { category }),
-                    [Undue::CategoryDeleted(c.category)],
-                )
+            PbChange::AddBot(c) => {
+                let bot = c.card.as_ref().and_then(|card| open_card(card).ok());
+                let bot = bot.map(|card| card.identity.current_key());
+                all(vec![bot.map(Undue::Member), bot.map(Undue::Grants)])
             }
-            PbChange::CreateChannel(mut c) => {
-                c.category = self.id(c.category);
-                Step::change(PbChange::CreateChannel(c), [Undue::ChannelMade(sequence)])
+            PbChange::EditBot(c) => all(vec![who(&c.bot).map(Undue::Grants)]),
+            PbChange::DeleteCategory(c) => all(vec![Some(Undue::CategoryDeleted(c.category))]),
+            PbChange::CreateChannel(_) => all(vec![Some(Undue::ChannelMade(sequence))]),
+            PbChange::EditChannel(c) => {
+                let placed = there.channels.get(&c.channel).is_some_and(|was| {
+                    c.category.is_some_and(|to| to != was.category.unwrap_or(0))
+                        || c.synced_with_category.is_some_and(|to| to != was.synced)
+                        || c.slowmode_seconds.is_some_and(|to| to != was.slowmode_seconds)
+                });
+                all(vec![placed.then_some(Undue::Placed(c.channel))])
             }
-            PbChange::EditChannel(c) => self.places(&c),
-            PbChange::DeleteChannel(c) => {
-                let channel = self.id(c.channel);
-                Step::change(
-                    PbChange::DeleteChannel(pb::DeleteChannel { channel }),
-                    [Undue::ChannelDeleted(c.channel)],
-                )
-            }
-            change @ PbChange::CreateRole(_) => Step::change(change, [Undue::RoleMade(sequence)]),
-            PbChange::EditRole(c) => {
-                let (Some(to), Some(was)) = (c.permissions, there.roles.get(&c.role)) else {
-                    return Step::nothing();
+            PbChange::DeleteChannel(c) => all(vec![Some(Undue::ChannelDeleted(c.channel))]),
+            PbChange::CreateRole(_) => all(vec![Some(Undue::RoleMade(sequence))]),
+            PbChange::EditRole(c) => match (c.permissions, there.roles.get(&c.role)) {
+                (Some(to), Some(was)) => vec![(
+                    Undue::May(c.role),
+                    was.permissions.0 ^ Permissions::from_bits(to).0,
+                )],
+                _ => Vec::new(),
+            },
+            PbChange::DeleteRole(c) => all(vec![Some(Undue::RoleDeleted(c.role))]),
+            PbChange::MoveRole(_) => all(vec![Some(Undue::RoleOrder)]),
+            PbChange::SetMemberRoles(c) => {
+                let Some(who) = who(&c.member) else {
+                    return Vec::new();
                 };
-                let (was, to) = (was.permissions, Permissions::from_bits(to));
-                let role = self.id(c.role);
-                let does = vec![(Undue::May(c.role), was.0 ^ to.0)];
-                let tries = match here.roles.get(&role).map(|role| role.permissions) {
-                    None => Tries::Refused,
-                    Some(now) if stepped(now, was, to) == now => Tries::Nothing,
-                    Some(now) => Tries::Change(Box::new(PbChange::EditRole(pb::EditRole {
-                        role,
-                        permissions: Some(stepped(now, was, to).0),
-                        ..Default::default()
-                    }))),
+                let Some(was) = there.members.get(&who).map(|m| &m.roles) else {
+                    return Vec::new();
                 };
-                Step {
-                    tries,
-                    does,
-                    lost: Vec::new(),
-                }
+                let to: BTreeSet<Id> = c.roles.iter().copied().collect();
+                let given = to.difference(was).map(|id| Undue::Role(who, *id));
+                let taken = was.difference(&to).map(|id| Undue::RoleTaken(who, *id));
+                given.chain(taken).map(|what| (what, u64::MAX)).collect()
             }
-            PbChange::DeleteRole(c) => {
-                let role = self.id(c.role);
-                match here.roles.contains_key(&role) {
-                    true => Step::change(
-                        PbChange::DeleteRole(pb::DeleteRole { role }),
-                        [Undue::RoleDeleted(c.role)],
-                    ),
-                    false => Step::nothing(),
-                }
+            PbChange::SetOverwrite(c) => {
+                let place = match c.target {
+                    Some(Target::Channel(id)) => Place::Channel(id),
+                    Some(Target::Category(id)) => Place::Category(id),
+                    None => return Vec::new(),
+                };
+                let subject = match &c.subject {
+                    Some(Whose::Role(id)) => Some(Subject::Role(*id)),
+                    Some(Whose::Member(bytes)) => who(bytes).map(Subject::Member),
+                    None => None,
+                };
+                let Some(subject) = subject else {
+                    return Vec::new();
+                };
+                let was = of(there.in_force_at(place), &subject);
+                let bits = was.allow.0 ^ Permissions::from_bits(c.allow).0;
+                let denied = was.deny.0 ^ Permissions::from_bits(c.deny).0;
+                vec![(in_place(place, subject), bits | denied)]
             }
-            PbChange::MoveRole(c) => self.moves_role(&c),
-            PbChange::SetMemberRoles(c) => self.sets_roles(&c),
-            PbChange::SetOverwrite(c) => self.overwrites(&c),
             PbChange::CreateInvite(c) => {
                 let hash = Hash::try_from(c.code_hash.as_slice()).ok();
-                Step::change(
-                    PbChange::CreateInvite(c),
-                    hash.into_iter().map(Undue::Invite),
-                )
+                all(vec![hash.map(Undue::Invite)])
             }
-            // One that doesn't work here is as good as ended.
-            PbChange::RevokeInvite(c) => {
-                let hash = Hash::try_from(c.code_hash.as_slice()).ok();
-                let invite = hash.and_then(|hash| here.invites.get(&hash));
-                match invite.is_some_and(|invite| !invite.revoked) {
-                    true => Step::change(PbChange::RevokeInvite(c), []),
-                    false => Step::nothing(),
-                }
-            }
-            PbChange::DeleteMessage(mut c) => {
-                c.channel = self.id(c.channel);
-                match here.channels.contains_key(&c.channel) {
-                    true => Step::change(PbChange::DeleteMessage(c), [Undue::Messages(*author)]),
-                    false => Step::nothing(),
-                }
+            // Of what isn't here any more either none matters.
+            PbChange::DeleteMessage(c) => {
+                let here = self.here.channels.contains_key(&self.id(c.channel));
+                all(vec![here.then_some(Undue::Messages(*author))])
             }
         }
     }
 
-    fn sets(&self, c: pb::SetCommunity) -> Step {
+    fn sets(&self, c: &pb::SetCommunity) -> Vec<(Undue, u64)> {
         let there = &self.there;
         let policy = match there.join_policy {
             JoinPolicy::InviteOnly => pb::JoinPolicy::InviteOnly,
             JoinPolicy::Open => pb::JoinPolicy::Open,
         } as i32;
         let level = level_there(there.verification);
-        let set = pb::SetCommunity {
-            join_policy: c.join_policy.filter(|to| *to != policy),
-            verification_level: c.verification_level.filter(|to| *to != level),
-            retention_days: c.retention_days.filter(|to| *to != there.retention_days),
-            message_timer_seconds: { c.message_timer_seconds }
-                .filter(|to| *to != there.message_timer),
-            automod: { c.automod }
-                .filter(|to| to.rules != there.automod)
-                .map(|to| pb::AutomodRules {
-                    rules: self.rules(&to.rules),
-                }),
-            ..Default::default()
-        };
+        let timer = there.message_timer;
+        let to = c.offer_to.as_deref().and_then(|to| key(to).ok());
         let does = [
-            (set.join_policy.is_some(), Undue::Joining),
-            (set.verification_level.is_some(), Undue::Verification),
-            (set.retention_days.is_some(), Undue::Retention),
-            (set.message_timer_seconds.is_some(), Undue::Timer),
-            (set.automod.is_some(), Undue::Automod),
+            (c.join_policy.is_some_and(|to| to != policy), Undue::Joining),
+            (
+                c.verification_level.is_some_and(|to| to != level),
+                Undue::Verification,
+            ),
+            (
+                c.retention_days
+                    .is_some_and(|to| to != there.retention_days),
+                Undue::Retention,
+            ),
+            (
+                c.message_timer_seconds.is_some_and(|to| to != timer),
+                Undue::Timer,
+            ),
+            (
+                c.automod
+                    .as_ref()
+                    .is_some_and(|to| to.rules != there.automod),
+                Undue::Automod,
+            ),
         ];
         let does = does.into_iter().filter_map(|(is, what)| is.then_some(what));
-        match set == pb::SetCommunity::default() {
-            true => Step::nothing(),
-            false => Step::change(PbChange::SetCommunity(set), does),
-        }
+        does.chain(to.map(Undue::Offered))
+            .map(|what| (what, u64::MAX))
+            .collect()
     }
 
     fn rules(&self, rules: &[pb::AutomodRule]) -> Vec<pb::AutomodRule> {
@@ -589,226 +502,19 @@ impl Onward {
         rules
     }
 
-    fn grants(&self, change: PbChange) -> Step {
-        let (bot, to, card, adds) = match change {
-            PbChange::AddBot(c) => {
-                let bot = c.card.as_ref().and_then(|card| open_card(card).ok());
-                let Some(bot) = bot.map(|card| card.identity.current_key()) else {
-                    return Step::nothing();
-                };
-                (bot, c.grants, c.card, true)
-            }
-            PbChange::EditBot(c) => {
-                let Ok(bot) = key(&c.bot) else {
-                    return Step::nothing();
-                };
-                (bot, c.grants, c.card, false)
-            }
-            _ => return Step::nothing(),
-        };
-        let Some(now) = self.here.bot(&bot) else {
-            // Whoever has one that is out here has it named by that.
-            let grants = to.into_iter().map(|g| pb::ChannelGrant {
-                channel: self.id(g.channel),
-                ..g
-            });
-            return match adds {
-                true => Step::change(
-                    PbChange::AddBot(pb::AddBot {
-                        card,
-                        grants: grants.collect(),
-                    }),
-                    [Undue::Member(bot)],
-                ),
-                false => Step::nothing(),
-            };
-        };
-        let was = self.there.bot(&bot).map(|bot| bot.grants.clone());
-        let was = was.unwrap_or_default();
-        let to: BTreeMap<Id, Permissions> = { to.iter() }
-            .map(|g| (g.channel, Permissions::from_bits(g.permissions)))
-            .collect();
-        let mut grants = now.grants.clone();
-        for id in was.keys().chain(to.keys()) {
-            let one = |all: &BTreeMap<Id, Permissions>| all.get(id).copied().unwrap_or_default();
-            let mine = grants.entry(self.id(*id)).or_default();
-            *mine = stepped(*mine, one(&was), one(&to));
-        }
-        grants.retain(|_, may| !may.is_empty());
-        if grants == now.grants {
-            return Step::nothing();
-        }
-        let grants = grants.into_iter().map(|(channel, may)| pb::ChannelGrant {
-            channel,
-            permissions: may.0,
-        });
-        Step::change(
-            PbChange::EditBot(pb::EditBot {
-                bot: bot.to_vec(),
-                grants: grants.collect(),
-                card: None,
-            }),
-            [Undue::Grants(bot)],
-        )
-    }
-
-    fn places(&self, c: &pb::EditChannel) -> Step {
-        let Some(was) = self.there.channels.get(&c.channel) else {
-            return Step::nothing();
-        };
-        let edit = pb::EditChannel {
-            channel: self.id(c.channel),
-            category: { c.category }
-                .filter(|to| *to != was.category.unwrap_or(0))
-                .map(|to| self.id(to)),
-            synced_with_category: c.synced_with_category.filter(|to| *to != was.synced),
-            slowmode_seconds: { c.slowmode_seconds }.filter(|to| *to != was.slowmode_seconds),
-            ..Default::default()
-        };
-        let looks = edit.category.is_none()
-            && edit.synced_with_category.is_none()
-            && edit.slowmode_seconds.is_none();
-        match looks {
-            true => Step::nothing(),
-            false => Step::change(PbChange::EditChannel(edit), [Undue::Placed(c.channel)]),
-        }
-    }
-
-    /// A role goes above the one it is above there, or the next below that
-    /// one which is here.
-    fn moves_role(&self, c: &pb::MoveRole) -> Step {
-        let (role, does) = (self.id(c.role), [Undue::RoleOrder]);
-        if !self.here.roles.contains_key(&role) {
-            return Step::nothing();
-        }
-        let others = |c: &Community, id: Id| -> Vec<Id> {
-            c.role_order.iter().copied().filter(|r| *r != id).collect()
-        };
-        let there = others(&self.there, c.role);
-        let mine = others(&self.here, role);
-        let to = usize::try_from(c.position).unwrap_or(usize::MAX);
-        let below = there.iter().take(to).rev().map(|id| self.id(*id));
-        let below = { below }.find_map(|id| mine.iter().position(|r| *r == id));
-        let to = below.map_or(1, |at| at + 1);
-        if self.here.role_order.get(to) == Some(&role) {
-            return Step::nothing();
-        }
-        let position = u32::try_from(to).unwrap_or(u32::MAX);
-        Step::change(PbChange::MoveRole(pb::MoveRole { role, position }), does)
-    }
-
-    fn sets_roles(&self, c: &pb::SetMemberRoles) -> Step {
-        let Some((who, mine)) = self.whose(&c.member) else {
-            return Step::nothing();
-        };
-        let was = self.there.members.get(&who).map(|m| &m.roles);
-        let now = self.here.members.get(&self.key(&who)).map(|m| &m.roles);
-        let (Some(was), Some(now)) = (was, now) else {
-            // Whoever isn't in here is named by that.
-            return Step::nothing();
-        };
-        let to: BTreeSet<Id> = c.roles.iter().copied().collect();
-        let is_here = |id: &Id| self.here.roles.contains_key(&self.id(*id));
-        let (given, lost): (Vec<Id>, Vec<Id>) = to.difference(was).partition(|id| is_here(id));
-        let taken: BTreeSet<Id> = was.difference(&to).map(|id| self.id(*id)).collect();
-        let mut roles = now.clone();
-        roles.retain(|id| !taken.contains(id));
-        roles.extend(given.iter().map(|id| self.id(*id)));
-        let does = { given.iter().map(|id| Undue::Role(who, *id)) }
-            .chain(was.difference(&to).map(|id| Undue::RoleTaken(who, *id)));
-        let mut step = match roles == *now {
-            true => Step::nothing(),
-            false => Step::change(
-                PbChange::SetMemberRoles(pb::SetMemberRoles {
-                    member: mine,
-                    roles: roles.into_iter().collect(),
-                }),
-                does,
-            ),
-        };
-        let lost = lost.into_iter().map(|id| (Undue::Role(who, id), u64::MAX));
-        step.lost.extend(lost);
-        step
-    }
-
-    fn overwrites(&self, c: &pb::SetOverwrite) -> Step {
-        use pb::set_overwrite::{Subject as Whose, Target};
-        let place = match c.target {
-            Some(Target::Channel(id)) => Place::Channel(id),
-            Some(Target::Category(id)) => Place::Category(id),
-            None => return Step::nothing(),
-        };
-        let subject = match &c.subject {
-            Some(Whose::Role(id)) => Subject::Role(*id),
-            Some(Whose::Member(who)) => match key(who) {
-                Ok(who) => Subject::Member(who),
-                Err(_) => return Step::nothing(),
-            },
-            None => return Step::nothing(),
-        };
-        let (mine, at) = (self.subject(&subject), self.place(place));
-        let was = of(self.there.in_force_at(place), &subject);
-        let to = Overwrite {
-            allow: Permissions::from_bits(c.allow),
-            deny: Permissions::from_bits(c.deny),
-        };
-        let does = vec![(
-            in_place(place, subject),
-            (was.allow.0 ^ to.allow.0) | (was.deny.0 ^ to.deny.0),
-        )];
-        let lost = Vec::new();
-        let is_here = self.here.in_force_at(at).is_some()
-            && match &mine {
-                Subject::Role(id) => self.here.roles.contains_key(id),
-                Subject::Member(who) => self.here.is_member(who),
-            };
-        if !is_here {
-            let tries = Tries::Refused;
-            return Step { tries, does, lost };
-        }
-        let now = of(self.here.in_force_at(at), &mine);
-        // What it sets anew decides where the two contradict each other.
-        let (allowed, denied) = (to.allow.minus(was.allow), to.deny.minus(was.deny));
-        let is = Overwrite {
-            allow: stepped(now.allow, was.allow, to.allow).minus(denied),
-            deny: stepped(now.deny, was.deny, to.deny).minus(allowed),
-        };
-        let tries = match is == now {
-            true => Tries::Nothing,
-            false => Tries::Change(Box::new(PbChange::SetOverwrite(pb::SetOverwrite {
-                target: Some(match at {
-                    Place::Channel(id) => Target::Channel(id),
-                    Place::Category(id) => Target::Category(id),
-                }),
-                subject: Some(match mine {
-                    Subject::Role(id) => Whose::Role(id),
-                    Subject::Member(who) => Whose::Member(who.to_vec()),
-                }),
-                allow: is.allow.0,
-                deny: is.deny.0,
-            }))),
-        };
-        Step { tries, does, lost }
-    }
-
-    fn place(&self, place: Place) -> Place {
-        match place {
-            Place::Channel(id) => Place::Channel(self.id(id)),
-            Place::Category(id) => Place::Category(self.id(id)),
-        }
-    }
-
-    /// What is so there at `now` and doesn't count here, but for what `lacks`
+    /// What was done there since and is so there at `now`, but for what `lacks`
     /// names.
     pub fn stands(&self, lacks: &[Lack], now: u64) -> Vec<Stands> {
         let mut all = Vec::new();
-        for (what, by) in &self.undue {
+        for (what, by) in &self.did {
             // A ban says it.
             let said = matches!(what, Undue::Gone(who) if {
                 let ban = Undue::Banned(*who);
-                self.undue.contains_key(&ban) && self.is_so(&ban, u64::MAX, now)
+                self.did.contains_key(&ban) && self.is_so(&ban, u64::MAX, now)
             });
-            if !said && self.is_so(what, by.bits, now) && !named(what, lacks) {
+            let light = matches!(what, Undue::Messages(_) | Undue::Else(_));
+            let passed = by.by_right && (light || self.is_in_new(what));
+            if !said && !passed && self.is_so(what, by.bits, now) && !named(what, lacks) {
                 all.push(Stands {
                     what: what.clone(),
                     by: Some(*by),
@@ -817,29 +523,39 @@ impl Onward {
         }
         let known: BTreeSet<Undue> = all.iter().map(|s: &Stands| s.what.clone()).collect();
         for what in self.more_there(now) {
-            if !known.contains(&what) && !named(&what, lacks) && !taken(&what, lacks, &self.there) {
+            // By right, and passed over above.
+            let passed = self.did.get(&what).is_some_and(|by| by.by_right);
+            if !passed
+                && !known.contains(&what)
+                && !named(&what, lacks)
+                && !taken(&what, lacks, &self.there)
+            {
                 all.push(Stands { what, by: None });
             }
         }
         all
     }
 
+    /// Whether it is about the rights of a role or in a channel that was made
+    /// there since, which is named itself.
+    fn is_in_new(&self, what: &Undue) -> bool {
+        match what {
+            Undue::May(id) | Undue::Placed(id) => *id > self.after,
+            Undue::InChannel(id, _) | Undue::InCategory(id, _) => *id > self.after,
+            _ => false,
+        }
+    }
+
     fn overwrites_differ(&self, place: Place, subject: &Subject) -> Option<(Overwrite, Overwrite)> {
         let mine = self.subject(subject);
-        let known = match (subject, &mine) {
-            (Subject::Role(id), Subject::Role(at)) => {
-                self.there.roles.contains_key(id) && self.here.roles.contains_key(at)
-            }
-            (Subject::Member(who), Subject::Member(at)) => {
-                self.there.is_member(who) && self.here.is_member(at)
-            }
-            _ => false,
+        let is_there = match subject {
+            Subject::Role(id) => self.there.roles.contains_key(id),
+            Subject::Member(who) => self.there.is_member(who),
         };
-        let (there, here) = (
-            self.there.in_force_at(place)?,
-            self.here.in_force_at(self.place(place))?,
-        );
-        known.then(|| (of(Some(there), subject), of(Some(here), &mine)))
+        let there = self.there.in_force_at(place)?;
+        // What is only there gives nobody anything here.
+        let here = self.here.in_force_at(self.place(place));
+        is_there.then(|| (of(Some(there), subject), of(here, &mine)))
     }
 
     fn is_so(&self, what: &Undue, bits: u64, now: u64) -> bool {
@@ -884,8 +600,12 @@ impl Onward {
             Undue::Offered(to) => {
                 there.offered_to == Some(*to) && here.offered_to != Some(self.key(to))
             }
-            Undue::Role(who, id) => both(who)
-                .is_some_and(|(a, b)| a.roles.contains(id) && !b.roles.contains(&self.id(*id))),
+            Undue::Role(who, id) => {
+                let mine = both(who).map(|(_, b)| &b.roles);
+                let theirs = there.members.get(who).map(|a| &a.roles);
+                theirs.is_some_and(|roles| roles.contains(id))
+                    && !mine.is_some_and(|roles| roles.contains(&self.id(*id)))
+            }
             Undue::RoleTaken(who, id) => {
                 there.roles.contains_key(id)
                     && both(who).is_some_and(|(a, b)| {
@@ -940,41 +660,44 @@ impl Onward {
             Undue::Automod => self.rules(&there.automod) != here.automod,
             Undue::Retention => there.retention_days != here.retention_days,
             Undue::Timer => there.message_timer != here.message_timer,
-            // Those that aren't here any more either don't matter.
             Undue::Messages(_) | Undue::Else(_) => true,
         }
     }
 
     /// What a bot may do there and not here.
     fn grants_more(&self, bot: &PublicKey) -> BTreeMap<Id, Permissions> {
-        let (Some(there), Some(here)) = (self.there.bot(bot), self.here.bot(bot)) else {
+        let Some(there) = self.there.bot(bot) else {
             return BTreeMap::new();
         };
+        let here = self.here.bot(bot);
         let more = there.grants.iter().map(|(id, may)| {
-            let mine = here.grants.get(&self.id(*id)).copied();
+            let mine = here.and_then(|here| here.grants.get(&self.id(*id)).copied());
             (*id, may.minus(mine.unwrap_or_default()))
         });
         more.filter(|(_, may)| !may.is_empty()).collect()
     }
 
     /// Whoever and whatever has more there than here, whether or not an entry
-    /// was refused.
+    /// says so: nothing is followed in silence because a case was forgotten.
     fn more_there(&self, now: u64) -> Vec<Undue> {
         let (there, here) = (&self.there, &self.here);
+        // What a role deleted here still gives there is told with that.
+        let deleted = |id: &Id| *id <= self.after && !here.roles.contains_key(id);
         let mut all = Vec::new();
         for (who, member) in &there.members {
             let Some(mine) = here.key_here(who, there) else {
                 all.push(Undue::Member(*who));
+                all.extend(member.roles.iter().map(|id| Undue::Role(*who, *id)));
                 continue;
             };
             all.extend([Undue::Keys(*who), Undue::Recovery(*who)]);
             let mine = &here.members[&mine];
             let more = member.roles.iter().copied();
-            let more = more.filter(|id| !mine.roles.contains(&self.id(*id)));
+            let more = more.filter(|id| !deleted(id) && !mine.roles.contains(&self.id(*id)));
             all.extend(more.map(|id| Undue::Role(*who, id)));
             all.push(Undue::Grants(*who));
         }
-        for (id, role) in &there.roles {
+        for (id, role) in there.roles.iter().filter(|(id, _)| !deleted(id)) {
             let mine = here.roles.get(&self.id(*id));
             let more = role
                 .permissions
@@ -999,16 +722,13 @@ impl Onward {
         for place in places {
             let mine = here.in_force_at(self.place(place));
             let (Some(theirs), Some(mine)) = (there.in_force_at(place), mine) else {
+                // One made there: that is named itself.
                 continue;
             };
             // Somebody a rule is about only here is looked up by their key
             // there.
             let back = |subject: &Subject| match subject {
-                Subject::Role(id) if *id > self.after => {
-                    let from = self.after + self.shift;
-                    (*id > from).then(|| Subject::Role(id - self.shift))
-                }
-                Subject::Role(id) => Some(Subject::Role(*id)),
+                Subject::Role(id) => (*id <= self.after).then_some(Subject::Role(*id)),
                 Subject::Member(who) => there.key_here(who, here).map(Subject::Member),
             };
             let subjects: BTreeSet<Subject> = { theirs.keys().copied() }
@@ -1239,7 +959,13 @@ fn taken(what: &Undue, lacks: &[Lack], there: &Community) -> bool {
     match what {
         Undue::Owner => is(Lacked::Owner),
         Undue::Role(who, id) => {
-            of(who, |what| matches!(what, Lacked::Roles(_))) || is(Lacked::RoleDeleted(*id))
+            let out = |what: &Lacked| {
+                matches!(
+                    what,
+                    Lacked::Banned(_) | Lacked::Removed(_) | Lacked::Left(_) | Lacked::Roles(_)
+                )
+            };
+            of(who, out) || is(Lacked::RoleDeleted(*id))
         }
         Undue::May(id) => is(Lacked::Role(*id)),
         Undue::RoleMade(id) => is(Lacked::RoleDeleted(*id)),
@@ -1259,34 +985,5 @@ fn taken(what: &Undue, lacks: &[Lack], there: &Community) -> bool {
         Undue::Invite(hash) => is(Lacked::Invite(*hash)),
         Undue::ChannelMade(id) => is(Lacked::Channel(*id)),
         _ => false,
-    }
-}
-
-impl Community {
-    /// Whether `change`, signed by a recovery key that was replaced here,
-    /// would only show that two people hold it.
-    fn would_dispute(&self, change: &PbChange) -> bool {
-        let of = |bytes: &[u8]| {
-            let subject = self.member_with_key(&key(bytes).ok()?).ok()?;
-            Some(self.members[&subject].identity.clone())
-        };
-        let disputes = match change {
-            PbChange::RotateIdentity(c) => (|| {
-                let statement = c.statement.as_ref()?;
-                let named = pb::RotationStatement::decode(statement.body.as_slice()).ok()?;
-                let mut known = of(&named.old_identity_key)?;
-                let document = identity::verify_document(c.new_document.as_ref()?).ok()?;
-                known.follow_recovery_changes(&document);
-                known.offer_rotation(statement).ok()
-            })(),
-            PbChange::ChangeRecovery(c) => (|| {
-                let statement = c.statement.as_ref()?;
-                let named = pb::RecoveryChange::decode(statement.body.as_slice()).ok()?;
-                let mut known = of(&named.identity_key)?;
-                known.offer_recovery_change(statement).ok()
-            })(),
-            _ => None,
-        };
-        disputes == Some(identity::Change::Disputed)
     }
 }

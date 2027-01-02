@@ -149,7 +149,7 @@ impl World {
         let places: Vec<usize> = (0..self.places.len()).collect();
         for _ in 0..10 {
             self.run(60_000).await;
-            self.go_on_with(&places, true).await;
+            self.start_over(&places, true).await;
             // Who was let back in just now is minutes from trying again.
             let waits = self.devices.iter().any(|d| {
                 d.seats

@@ -3,8 +3,9 @@
 //! Its database was put back from a backup older than what this device holds.
 //! Where it only lacks what it once took, this device gives that back
 //! (`giving`). Where it went on without it, its log parted from this one:
-//! this device reads it back to there (`split`), and the person is told what
-//! is missing and decides (`lacking`).
+//! this device reads it back to there (`split`) and finds what is missing
+//! (`lacking`). The owner says once for all that it counts all the same, and
+//! each device goes over to it then (`starting`).
 //!
 //! That state is private here. The engine reaches it through its own methods,
 //! and what is done here reads and changes engine state through
@@ -31,6 +32,7 @@ pub(crate) mod host;
 pub(crate) mod lacking;
 mod replies;
 pub(crate) mod split;
+pub(crate) mod starting;
 pub(crate) mod words;
 
 /// How this engine's log and groups compare with the server's.
@@ -54,10 +56,12 @@ pub(crate) struct Restoring {
     pub(crate) split_at: Option<u64>,
     /// It was, and can't be followed.
     pub(crate) unreadable: bool,
-    /// The server's log where it went on without this one's last changes,
-    /// and without which of them the person goes on with it.
+    /// The log that went on without changes that this device knows, or that
+    /// others do.
     pub(crate) parted: Option<lacking::Parted>,
-    pub(crate) agreed: Option<lacking::Agreed>,
+    /// The person starts over from there.
+    pub(crate) starting: Option<starting::Starting>,
+    lost_known: starting::Lost,
     /// The slots whose group the server lost, until a group holds this
     /// device there again.
     lost: BTreeSet<Id>,
@@ -73,6 +77,7 @@ impl Restoring {
         self.split_looked = false;
         self.split_at = None;
         self.unreadable = false;
+        self.starting_disconnected();
     }
 }
 
@@ -229,23 +234,32 @@ impl Engine {
 }
 
 impl Engine {
-    /// What the server lacks where it went back to an older state and on
-    /// from there, while the person hasn't said whether to go on with it.
-    /// Until then this device shows what it has, and sends nothing.
+    /// What the log lacks where the server went back to an older state and on
+    /// from there, until whoever owns it says that it counts all the same.
+    /// Until then a device that knows more shows what it has, and sends
+    /// nothing.
     pub fn went_on(&self) -> Option<WentOn> {
         self.restoring.went_on()
     }
 
-    /// The person goes on with the server's state as [`Engine::went_on`] says
-    /// it as `id`: asked again should it lack more by the time it is
-    /// followed. This device does again what they may. False where nothing
-    /// is to be decided, or not yet, or it says something else by now.
-    pub fn go_on(&mut self, id: &str) -> bool {
-        let done = self.with_restoring(|restoring, host| restoring.go_on(host, id));
-        if done {
+    /// The person starts the community over from the server's state, which
+    /// [`Engine::went_on`] said as `id`. This device does again what the lines
+    /// `done` say. False where that isn't theirs to say, or something else is
+    /// missing by now.
+    pub fn start_over(&mut self, id: &str, done: &[String]) -> bool {
+        let starts = self.with_restoring(|restoring, host| restoring.start_over(host, id, done));
+        if starts {
             self.pump();
         }
-        done
+        starts
+    }
+
+    pub(crate) fn lost_was_given(&mut self) {
+        self.restoring.lost_was_given();
+    }
+
+    pub(crate) fn look_at_lost(&mut self) {
+        self.with_restoring(|restoring, host| restoring.look_at_lost(host));
     }
 
     pub(crate) fn parted_goes_on(&mut self, entry: &Signed) {

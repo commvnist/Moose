@@ -90,6 +90,7 @@ const OWNERS = {
   link_messages: "account",
   link_relays: "account",
   listed_devices: "directory",
+  lost_entries: "community",
   media_usage: "media",
   member_presence: "community",
   member_statuses: "presence",
@@ -169,6 +170,10 @@ const SHARED = {
       community: "join and removal drop stale key packages",
       db: "startup drops old call packages",
     },
+  },
+  lost_entries: {
+    owner: "community",
+    others: { account: "operator deletion clears what the account handed in" },
   },
   member_presence: {
     owner: "community",

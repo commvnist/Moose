@@ -54,7 +54,7 @@ pub enum Restored {
     Replaced,
     /// The server has taken other changes than this log holds. Nothing is
     /// given back or started here, as following the server could undo a
-    /// removal: the person decides ([`Engine::went_on`]).
+    /// removal: the owner decides ([`Engine::went_on`]).
     Differs,
 }
 
@@ -81,9 +81,6 @@ impl Restoring {
         self.differs = false;
         self.parted = None;
         self.compare_logs(host, head);
-        if !self.differs {
-            self.agreed = None;
-        }
     }
 
     pub(super) fn compare_logs(&mut self, host: &mut RestoringHost<'_>, head: Option<&pb::Head>) {
@@ -145,7 +142,7 @@ impl Restoring {
         self.join_looks = 0;
         self.differs = false;
         (self.split, self.split_at) = (None, None);
-        (self.parted, self.agreed) = (None, None);
+        (self.parted, self.starting) = (None, None);
     }
 
     /// Looks whether the server knows this member's join by now.
@@ -278,7 +275,8 @@ impl Restoring {
         let giving = self.giving.as_ref().and_then(|g| g.at);
         let split = self.split.as_ref().and_then(|s| s.tell_at);
         let waits = giving.into_iter().chain(self.join_at);
-        waits.chain(split).chain(self.split_at).min()
+        let waits = waits.chain(split).chain(self.split_at);
+        waits.chain(self.starting_wakeup()).min()
     }
 
     pub(crate) fn restoring_tick(&mut self, host: &mut RestoringHost<'_>) {
@@ -302,6 +300,7 @@ impl Restoring {
             split.tell_at = None;
             self.tell_restored(host);
         }
+        self.starting_tick(host);
         let due = |g: &Giving| g.at.is_some_and(|at| now >= at);
         if self.giving.as_ref().is_some_and(due) {
             self.give_back_next(host);
@@ -590,7 +589,6 @@ mod tests {
     use crate::Engine;
     use crate::OutAt;
     use crate::engine::tests::{T0, engine};
-    use crate::restoring::lacking::Chosen;
 
     #[test]
     fn a_restore_is_over_once_nothing_is_left_to_wait_for() {
@@ -644,7 +642,7 @@ mod tests {
         let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
         assert_eq!(kept.slots()[&r.channel].out_at(), Some(out));
         let entry = r.signed(&by, crate::names::names_keys::channel("theirs"), None);
-        assert!(r.e.go_on_with(vec![entry], Chosen::default()));
+        assert!(r.e.go_on_with(vec![entry], Vec::new()));
         assert!(r.e.slots().values().all(|s| s.out_at().is_none()));
     }
 

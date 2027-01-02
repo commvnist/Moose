@@ -17,7 +17,7 @@ use super::*;
 /// One thing taken away or decided here, since the two part, that isn't so in
 /// the other record. By it a thing is known again as that record goes on:
 /// people by the key they had where the two part, or else here.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Lacked {
     /// Somebody who is out here is in there.
     Banned(PublicKey),
@@ -98,13 +98,6 @@ impl Community {
     pub fn knew_person(&self, key: &PublicKey, other: &Self) -> bool {
         let mut keys = self.keys_of(key, other).into_iter();
         keys.any(|key| self.been_members.contains(&key) || self.bans.contains_key(&key))
-    }
-
-    /// The first of the keys by which this record ever knew them.
-    pub fn first_known_as(&self, key: &PublicKey, other: &Self) -> Option<PublicKey> {
-        let keys = self.keys_of(key, other).into_iter();
-        keys.filter(|key| self.been_members.contains(key) || self.bans.contains_key(key))
-            .min()
     }
 
     fn people_lacked_by(&self, theirs: &Self, base: &Self, now: u64, lacks: &mut Vec<Lack>) {

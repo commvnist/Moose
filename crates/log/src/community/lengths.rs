@@ -17,6 +17,8 @@ const KEY_ID_BYTES: usize = 16;
 const INVITE_CODE_BYTES: usize = 64;
 /// A signed statement of fixed fields: keys, hashes, times and a domain.
 const STATEMENT_BYTES: usize = 1024;
+/// An entry that offers the community to somebody, with the order for it.
+const OFFER_BYTES: usize = 2048;
 
 /// Checks that a new entry, whose signed body is `body_bytes` long, holds
 /// no field longer than its purpose needs. Judged only where a server
@@ -200,6 +202,17 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
         | C::CreateWebhook(_)
         | C::RotateWebhook(_)
         | C::DeleteWebhook(_) => Ok(()),
+        C::NewBeginning(pb::NewBeginning {
+            replaces_sequence: _,
+            replaces_hash: _,
+            parted_sequence: _,
+            known_after: _,
+            known: _,
+            owner_since,
+        }) => {
+            let shown = owner_since.iter().flat_map(|s| [&s.offer, &s.taken]);
+            { shown.flatten() }.try_for_each(|s| at_most(&s.body, OFFER_BYTES, "entry"))
+        }
     }
 }
 

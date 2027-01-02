@@ -128,6 +128,22 @@ message ClientState {
   repeated LastSent last_sent = 341;
   // The account's secrets (`moose_identity::secrets`).
   bytes secrets = 342;
+  // This person starts the community over after the server was put back to an
+  // older state, until that is done.
+  StartingOver starting_over = 343;
+}
+
+message StartingOver {
+  // The last entry of the log that what was lost also holds, and the hash of
+  // the next one there.
+  uint64 after = 1;
+  bytes first = 2;
+  // The last entry of what was lost, as the person was shown it.
+  bytes tip = 3;
+  // What they chose not to do again, and what to undo besides what is undone
+  // anyway: each by a mark of its own.
+  repeated fixed64 leave = 4;
+  repeated fixed64 undo = 5;
 }
 
 message LastSent {
