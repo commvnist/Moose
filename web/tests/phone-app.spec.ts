@@ -293,7 +293,7 @@ test("an invite fills in the name it suggests, which can be changed and isn't le
     await open(page, `/invite#abc&name=${written}`, false);
     await expect(nameField(page)).toHaveValue(name);
     expect(new URL(page.url()).hash).toBe("#abc");
-    expect(await asked(page, "preview")).toEqual([{ op: "preview", inviteCode: "abc" }]);
+    await expect.poll(() => asked(page, "preview")).toEqual([{ op: "preview", inviteCode: "abc" }]);
     await nameField(page).fill("Somebody else");
     await expect(nameField(page)).toHaveValue("Somebody else");
     await page.close();

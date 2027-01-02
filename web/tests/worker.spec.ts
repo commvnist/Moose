@@ -7146,6 +7146,7 @@ test("an invite made before the server was found private has its door", async ({
   const link = await app.worker.evaluate(async (door) => {
     const { conn, serve, way } = (globalThis as any).inside;
     await way.offer(door);
+    await way.enter();
     const { session, screen } = conn;
     session.create_invite = () => "code";
     screen.view = { ...screen.view, community: { ...screen.view?.community, root: "root" } };
