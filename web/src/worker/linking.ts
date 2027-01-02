@@ -32,7 +32,7 @@ import {
   seal_to_device,
   secrets_number,
 } from "../wasm/moose_wasm.js";
-import { addStep, atHome, deviceLabel, heard, homeName, infoOf, isListed, lookAtHome, NOT_REACHED, ownInfo, keysOf, type Made } from "./account";
+import { addStep, atHome, deviceLabel, heard, homeName, IN_BROWSER, infoOf, isListed, lookAtHome, NOT_REACHED, ownInfo, keysOf, type Made } from "./account";
 import { limitOf } from "./friends";
 import { hub } from "./hub";
 import { dropPending, enterHere, keepPending, pendingDevice, pendingFor, pendingHere, signInNew, type Offer } from "./signIn";
@@ -238,7 +238,7 @@ export async function linkUse(address: string, inviteCode?: string) {
   if (!offer || addressIn(offer).address !== address) throw new Problem("Start linking again.", offer ? ENDED : undefined);
   let account = await stepsIn(offer);
   if (!isListed(infoOf(account), device.deviceKey)) {
-    await letMeIn(offer, { device: device.deviceKey, consent: consent(device.deviceSeed, offer.account), label: deviceLabel(), browser: true }).catch(async (error: unknown) => {
+    await letMeIn(offer, { device: device.deviceKey, consent: consent(device.deviceSeed, offer.account), label: deviceLabel(), browser: IN_BROWSER }).catch(async (error: unknown) => {
       if (error instanceof Problem && error.code === ENDED) await dropPending();
       throw error;
     });

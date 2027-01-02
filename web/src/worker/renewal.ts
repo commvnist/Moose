@@ -32,7 +32,7 @@ import {
   vault_key,
   way_public,
 } from "../wasm/moose_wasm.js";
-import { heard, homeName, infoOf, isLastRenewal, isListed, keysOf, lastRenewalIn, lookAtHome, NOT_REACHED, ownDevice, ownInfo, put, signed, type Made } from "./account";
+import { heard, homeName, IN_BROWSER, infoOf, isLastRenewal, isListed, keysOf, lastRenewalIn, lookAtHome, NOT_REACHED, ownDevice, ownInfo, put, signed, type Made } from "./account";
 import { account, refusal } from "./friends";
 import { hub } from "./hub";
 import { notTheKey } from "./newKey";
@@ -447,7 +447,7 @@ export async function renewArriving(p: {
       return send({
         ...{ token: p.token, account, deviceSeed: p.deviceSeed, secrets, pastKeys, vault, vaultKey, listing, texts: {}, password: p.password, approve: p.approve },
         remove: p.remove.filter((device) => isListed(of, device)),
-        ...(isListed(of, own) ? {} : { comesIn: { label: p.label, browser: true, startedFrom: listing.index?.n ?? 0 } }),
+        ...(isListed(of, own) ? {} : { comesIn: { label: p.label, browser: IN_BROWSER, startedFrom: listing.index?.n ?? 0 } }),
       });
     },
     (account) => !sees(infoOf(account)),

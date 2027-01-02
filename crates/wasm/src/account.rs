@@ -122,6 +122,7 @@ impl Added {
 fn taken(state: &AccountState, step: Signed) -> Result<Value, JsError> {
     let next = state.apply(&step).map_err(|e| match e {
         StepError::UnknownWay => JsError::new("That isn't the account's password or recovery key."),
+        StepError::TooManyDevices => JsError::new("Your account has as many devices as it can hold. Remove one first on a device that is signed in, or sign in with your recovery key."),
         other => err(other),
     })?;
     let alone = next.to_proto(next.number() as usize);
@@ -416,6 +417,8 @@ fn devices_json(state: &AccountState, secrets: Option<&Secrets>) -> Vec<Value> {
 /// - `byPassword`: the same of the newest recovery key where the password alone
 ///   brought it, also once it counts.
 /// - `owesRenewal`: a device that knows the secrets signed out.
+/// - `browserAt`: when a browser last came onto the account or used one of its
+///   ways, null where an app renewed it since.
 /// - `vaultId`, `kept`: of the vault key that is right and what the server keeps
 ///   beside it ([`vault_id`], [`kept`]), null for a bot.
 /// - `ahead`: its steps are dated ahead of `now_ms`, and it must not be taken.
@@ -454,6 +457,7 @@ pub fn read_account(
         "waiting": state.waiting(now).map(brought),
         "byPassword": state.recovery_by_password().map(brought),
         "owesRenewal": state.owes_renewal(),
+        "browserAt": state.browser_at(),
         "vaultId": traces.map(|s| b64(&s.vault_id)),
         "kept": traces.map(|s| b64(&s.kept)),
         "ahead": state.ahead_of(now),

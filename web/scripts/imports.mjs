@@ -525,7 +525,8 @@ const PINS = {
   "vitePackaged": {
     "offline.ts": 3,
     "shared/disk.ts": 1,
-    "shared/ways.ts": 1
+    "shared/ways.ts": 1,
+    "worker/account.ts": 1
   },
   "bridgeImports": {
     "App.tsx -> appServers.ts": 1,
