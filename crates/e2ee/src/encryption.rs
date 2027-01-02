@@ -2567,14 +2567,18 @@ impl Group {
     /// a restart and passed on), and a held key is confirmed by such a
     /// message signed by someone other than who vouched for it
     /// ([`HeldKey::vouched_by`]) whose signed body commits to that key
-    /// ([`key_commitment`]).
+    /// ([`key_commitment`]). Only one that `known` says is by a device of the
+    /// account it names shows anything of a key.
     pub fn open_history(
         &mut self,
         envelope: &[u8],
         stored_epoch: u64,
+        known: impl FnOnce(&Opened) -> bool,
     ) -> Result<Opened, EncryptionError> {
         let (opened, used, committed) = self.open_with(envelope)?;
-        if let Some(carried) = self.channels.get_mut(&opened.channel) {
+        if known(&opened)
+            && let Some(carried) = self.channels.get_mut(&opened.channel)
+        {
             self.took_offered |= carried.opened_with(
                 opened.epoch,
                 used,
@@ -2590,13 +2594,14 @@ impl Group {
     /// `from` told ([`pb::KeysTold`]), if the envelope is marked as that key's.
     /// It is held from then on as an offered one would be
     /// ([`Group::open_history`]), or, where those that vouch for it have no
-    /// room, not at all. Whose message it is only its own signature says.
+    /// room, not at all. Nor is it where `known` says that the message isn't by
+    /// a device of the account it names.
     pub fn open_told(
         &mut self,
         envelope: &[u8],
         stored_epoch: u64,
-        key: &[u8; 32],
-        from: PublicKey,
+        (key, from): (&[u8; 32], PublicKey),
+        known: impl FnOnce(&Opened) -> bool,
     ) -> Result<Opened, EncryptionError> {
         let id = envelope_hash(envelope);
         let (envelope, channel) = envelope_read(envelope)?;
@@ -2605,6 +2610,9 @@ impl Group {
         }
         let (plaintext, _) = opened_by(&envelope, key).ok_or(EncryptionError::BadMessage)?;
         let opened = self.checked(id, &envelope, channel, &plaintext)?;
+        if !known(&opened) {
+            return Ok(opened);
+        }
         let carried = self
             .channels
             .get_mut(&channel)

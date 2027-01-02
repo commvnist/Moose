@@ -1200,7 +1200,11 @@ fn a_wrong_keyring_from_one_member_does_not_keep_out_the_right_one_nor_spread() 
     // The owner's honest answer still counts, and the old text opens.
     assert!(n.owner_answers(&secret, &request) >= 1);
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     // Proven by the text it opened, the owner's key is the one held and
@@ -1211,7 +1215,11 @@ fn a_wrong_keyring_from_one_member_does_not_keep_out_the_right_one_nor_spread() 
     );
     assert_eq!(n.dave_asks_bob(20), Some(old_epoch));
     assert_eq!(
-        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.dave_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
 }
@@ -1232,7 +1240,11 @@ fn however_many_keys_one_member_makes_up_the_right_one_is_tried_and_held() {
             assert!(n.owner_answers(&secret, &request) >= 1);
         }
         assert_eq!(
-            body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+            body(
+                &n.bob_group
+                    .open_history(&n.before, old_epoch, |_| true)
+                    .unwrap()
+            ),
             "before bob"
         );
         assert_eq!(
@@ -1255,7 +1267,11 @@ fn another_members_text_sealed_again_under_a_wrong_key_confirms_nothing_and_does
     let (secret, ask, _) = n.bob_asks();
     n.carol_answers(&secret, &ask, wrong);
     // The owner's signature commits to the owner's key, not Carol's.
-    assert!(n.bob_group.open_history(&resealed, old_epoch).is_err());
+    assert!(
+        n.bob_group
+            .open_history(&resealed, old_epoch, |_| true)
+            .is_err()
+    );
     assert!(!n.bob_group.holds_confirmed_key(channel, old_epoch));
     assert!(held_keys(&n.bob_group, old_epoch).is_empty());
 }
@@ -1275,9 +1291,14 @@ fn a_told_key_opens_what_is_marked_with_it_and_says_nothing_of_who_wrote_that() 
     let right = confirmed(n.owner_group.epoch_keys())[&old];
     let carol = n.carol.identity();
     let bob = &mut n.bob_group;
-    assert!(bob.open_told(&n.before, old, &wrong, carol).is_err());
+    assert!(
+        bob.open_told(&n.before, old, (&wrong, carol), |_| true)
+            .is_err()
+    );
     assert!(held_keys(bob, old).is_empty());
-    let opened = bob.open_told(&n.before, old, &right, carol).unwrap();
+    let opened = bob
+        .open_told(&n.before, old, (&right, carol), |_| true)
+        .unwrap();
     assert_eq!(
         (body(&opened), opened.identity),
         ("before bob", n.owner.identity())
@@ -1286,13 +1307,15 @@ fn a_told_key_opens_what_is_marked_with_it_and_says_nothing_of_who_wrote_that() 
     assert_eq!(bob.own_keys(channel, old), [right]);
     // One she made up opens what she sealed with it, as hers.
     let made_up = marked(&sealed_with(&n.carol, channel, old, wrong, "apart"), wrong);
-    assert!(bob.open_history(&made_up, old).is_err());
-    let opened = bob.open_told(&made_up, old, &wrong, carol).unwrap();
+    assert!(bob.open_history(&made_up, old, |_| true).is_err());
+    let opened = bob
+        .open_told(&made_up, old, (&wrong, carol), |_| true)
+        .unwrap();
     assert_eq!((body(&opened), opened.identity), ("apart", carol));
     assert_eq!(bob.own_keys(channel, old), [right]);
     assert!(bob.holds_key(channel, old, &wrong));
     assert_eq!(
-        body(&bob.open_history(&n.before, old).unwrap()),
+        body(&bob.open_history(&n.before, old, |_| true).unwrap()),
         "before bob"
     );
 }
@@ -1308,7 +1331,7 @@ fn a_text_marked_with_another_key_than_it_is_sealed_with_opens_nowhere() {
     let bob = &mut n.bob_group;
     for key in [one, other] {
         assert!(
-            bob.open_told(&marked(&text, other), old, &key, carol)
+            bob.open_told(&marked(&text, other), old, (&key, carol), |_| true)
                 .is_err()
         );
     }
@@ -1316,15 +1339,21 @@ fn a_text_marked_with_another_key_than_it_is_sealed_with_opens_nowhere() {
     let plaintext = pb::Envelope::decode(text.as_slice()).unwrap();
     let plaintext = opened_by(&plaintext, &one).unwrap().0;
     let again = marked(&enveloped(&plaintext, channel, old, other), other);
-    assert!(bob.open_told(&again, old, &other, carol).is_err());
+    assert!(
+        bob.open_told(&again, old, (&other, carol), |_| true)
+            .is_err()
+    );
     // What says nothing of its key, as before marks were made, is told none.
-    assert!(bob.open_told(&text, old, &one, carol).is_err());
+    assert!(bob.open_told(&text, old, (&one, carol), |_| true).is_err());
     assert!(held_keys(bob, old).is_empty());
     // Whoever holds the key by other ways is no less strict.
     bob.adopt_channel_keys(channel, vec![HeldKey::confirmed(old, one)]);
-    assert!(bob.open_history(&marked(&text, other), old).is_err());
-    assert!(bob.open_history(&text, old).is_ok());
-    assert!(bob.open_history(&marked(&text, one), old).is_ok());
+    assert!(
+        bob.open_history(&marked(&text, other), old, |_| true)
+            .is_err()
+    );
+    assert!(bob.open_history(&text, old, |_| true).is_ok());
+    assert!(bob.open_history(&marked(&text, one), old, |_| true).is_ok());
 }
 
 #[test]
@@ -1348,7 +1377,9 @@ fn a_told_key_takes_the_place_of_none_that_opened_a_text() {
     let keys = held.iter().map(|k| HeldKey::confirmed(old, *k));
     bob.adopt_channel_keys(channel, keys.collect());
     let right = confirmed(n.owner_group.epoch_keys())[&old];
-    let opened = bob.open_told(&n.before, old, &right, carol).unwrap();
+    let opened = bob
+        .open_told(&n.before, old, (&right, carol), |_| true)
+        .unwrap();
     assert_eq!(body(&opened), "before bob");
     assert_eq!(held_keys(bob, old), held);
 }
@@ -1382,17 +1413,48 @@ fn a_text_from_a_version_without_key_commitments_opens_but_confirms_no_key() {
     let (secret, ask, _) = n.bob_asks();
     n.carol_answers(&secret, &ask, right);
     assert_eq!(
-        body(&n.bob_group.open_history(&legacy, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&legacy, old_epoch, |_| true)
+                .unwrap()
+        ),
         "from 0.4.0"
     );
     assert_eq!(held_keys(&n.bob_group, old_epoch), vec![right]);
     assert!(!n.bob_group.holds_confirmed_key(channel, old_epoch));
     // A text whose body commits to the key confirms it.
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     assert!(n.bob_group.holds_confirmed_key(channel, old_epoch));
+}
+
+/// Whoever names an account it isn't of, or was taken off, shows nothing by
+/// what it signed. The text itself opens, for the caller to drop.
+#[test]
+fn a_text_by_a_device_its_account_does_not_list_confirms_no_key() {
+    let (mut n, _) = Newcomers::new(|_, _| Vec::new());
+    let (old, channel) = (n.old_epoch, n.bob_group.name());
+    let right = confirmed(n.owner_group.epoch_keys())[&old];
+    let (secret, ask, _) = n.bob_asks();
+    n.carol_answers(&secret, &ask, right);
+    let carol = n.carol.identity();
+    let bob = &mut n.bob_group;
+    let opened = bob.open_history(&n.before, old, |_| false).unwrap();
+    assert_eq!(body(&opened), "before bob");
+    assert!(held_keys(bob, old).is_empty());
+    let told = bob.open_told(&n.before, old, (&right, carol), |_| false);
+    assert_eq!(body(&told.unwrap()), "before bob");
+    assert!(held_keys(bob, old).is_empty());
+    bob.open_history(&n.before, old, |o| o.identity == n.owner.identity())
+        .unwrap();
+    assert_eq!(held_keys(bob, old), vec![right]);
+    assert!(bob.holds_confirmed_key(channel, old));
 }
 
 #[test]
@@ -1408,11 +1470,15 @@ fn a_text_sent_later_under_a_wrong_key_for_an_old_epoch_makes_that_key_held_nowh
     let channel = n.bob_group.name();
     let planted = sealed_under(&n.carol, channel, old_epoch, wrong, "planted");
     assert_eq!(
-        body(&n.bob_group.open_history(&planted, now).unwrap()),
+        body(&n.bob_group.open_history(&planted, now, |_| true).unwrap()),
         "planted"
     );
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     assert_eq!(
@@ -1422,7 +1488,11 @@ fn a_text_sent_later_under_a_wrong_key_for_an_old_epoch_makes_that_key_held_nowh
     // What Bob passes on opens the old text, and holds no key of Carol's.
     n.dave_asks_bob(10);
     assert_eq!(
-        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.dave_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     assert!(!held_keys(&n.dave_group, old_epoch).contains(&wrong));
@@ -1447,11 +1517,19 @@ fn a_wrong_key_planted_in_its_epoch_stands_beside_the_right_one_until_that_is_co
     // Carol's key, which she alone vouches for; so does the owner's text
     // with the owner's key.
     assert_eq!(
-        body(&n.bob_group.open_history(&planted, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&planted, old_epoch, |_| true)
+                .unwrap()
+        ),
         "planted"
     );
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     assert!(
@@ -1461,14 +1539,22 @@ fn a_wrong_key_planted_in_its_epoch_stands_beside_the_right_one_until_that_is_co
     // Bob passes on both, so Dave opens the owner's text.
     n.dave_asks_bob(10);
     assert_eq!(
-        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.dave_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
 
     // Carol's honest text of the time opens with the owner's key, which
     // she did not vouch for: it is confirmed, and only it is passed on.
     assert_eq!(
-        body(&n.bob_group.open_history(&carol_then, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&carol_then, old_epoch, |_| true)
+                .unwrap()
+        ),
         "carol then"
     );
     assert!(
@@ -6041,14 +6127,22 @@ fn keys_one_member_planted_hold_one_place_and_never_keep_the_right_key_unheld() 
     n.owner_answers(&secret, &request);
     // Bob reads newest first: Carol's four planted texts, then the rest.
     for p in &sealed[..4] {
-        n.bob_group.open_history(p, old_epoch).unwrap();
+        n.bob_group.open_history(p, old_epoch, |_| true).unwrap();
     }
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     assert_eq!(
-        body(&n.bob_group.open_history(&carol_then, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&carol_then, old_epoch, |_| true)
+                .unwrap()
+        ),
         "carol then"
     );
     let right = confirmed(n.owner_group.epoch_keys())[&old_epoch];
@@ -6066,7 +6160,11 @@ fn keys_one_member_planted_hold_one_place_and_never_keep_the_right_key_unheld() 
     assert_eq!(n.keys_bob_serves(old_epoch), vec![right]);
     n.dave_asks_bob(10);
     assert_eq!(
-        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.dave_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
 }
@@ -6118,8 +6216,12 @@ fn a_channel_moving_between_groups_keeps_each_key_as_vouched_for() {
     let (secret, ask, request) = n.bob_asks();
     n.carol_answers(&secret, &ask, wrong);
     n.owner_answers(&secret, &request);
-    n.bob_group.open_history(&sealed[0], old_epoch).unwrap();
-    n.bob_group.open_history(&n.before, old_epoch).unwrap();
+    n.bob_group
+        .open_history(&sealed[0], old_epoch, |_| true)
+        .unwrap();
+    n.bob_group
+        .open_history(&n.before, old_epoch, |_| true)
+        .unwrap();
     let channel = n.bob_group.name();
     assert!(!n.bob_group.holds_confirmed_key(channel, old_epoch));
     // The channel moves: the group that carries it next takes its keys.
@@ -6135,7 +6237,11 @@ fn a_channel_moving_between_groups_keeps_each_key_as_vouched_for() {
     both.sort();
     assert_eq!(served, both);
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
 }
@@ -6147,7 +6253,7 @@ fn a_request_asked_again_after_keys_fail_is_answered_by_another_reader_only() {
     let (secret, ask, _) = n.bob_asks();
     n.carol_answers(&secret, &ask, [7; 32]);
     assert!(matches!(
-        n.bob_group.open_history(&n.before, old_epoch),
+        n.bob_group.open_history(&n.before, old_epoch, |_| true),
         Err(EncryptionError::BadMessage)
     ));
     let failed = n.bob_group.vouchers(n.bob_group.name(), old_epoch);
