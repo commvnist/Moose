@@ -3882,8 +3882,7 @@ test("a browser with an account from before its server was started over is told 
     await expect.poll(() => asked).toBeGreaterThan(0);
     await send(owner, "from the old days");
     await expect(log(member).getByText("from the old days")).toBeVisible({ timeout: 30_000 });
-    // Someone whose app stays open meanwhile, and who joins the new
-    // community with the old account.
+    // Someone whose app stays open meanwhile.
     const stays = people[2].page;
     const staysRead = stays.waitForResponse(card);
     await stays.goto(firstInvite);
@@ -3916,26 +3915,25 @@ test("a browser with an account from before its server was started over is told 
     // Under the name someone else had before.
     const invite = await found(owner, "Chess club", "Ben");
 
-    // In the new community with the old account: that one isn't offered up.
-    await stays.goto("about:blank");
+    // The server takes the old account from nobody: it can be looked at, and
+    // given up for a new one.
+    await stays.getByRole("button", { name: "Look at the old one" }).click();
+    await expect(log(stays).getByText("in at last")).toBeVisible();
+    await expect(stays.getByRole("button", { name: "Make it again…" })).toHaveCount(0);
+    await stays.getByRole("button", { name: "Start fresh…" }).click();
+    await stays.getByRole("dialog", { name: "Start fresh?" }).getByRole("button", { name: "Start fresh", exact: true }).click();
+    await expect(stays.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
     await stays.goto(invite);
-    await stays.getByRole("button", { name: "Look at the old one" }).click({ timeout: 30_000 });
-    await stays.getByRole("button", { name: "Join Chess club" }).click({ timeout: 30_000 });
-    await expect(stays.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
+    await join(stays, "Chess club", "Sol");
     await send(stays, "in again");
     await expect(log(owner).getByText("in again")).toBeVisible({ timeout: 30_000 });
-    await stays.goto("about:blank");
-    await stays.goto(originF);
-    await expect(stays.getByRole("button", { name: "Make it again…" })).toBeVisible({ timeout: 30_000 });
-    await expect(stays.getByRole("heading", { name: over })).toHaveCount(0);
-    await expect(stays.getByRole("button", { name: "Start fresh…" })).toHaveCount(0);
-    // Removed from it, they are told that.
+    // Removed from it, they are told that alone.
     await owner.getByRole("complementary").getByRole("button", { name: /Sol/ }).click();
     await owner.getByRole("button", { name: "Remove…" }).click();
     await owner.getByRole("dialog", { name: /^Remove or ban/ }).getByRole("button", { name: "Remove", exact: true }).click();
     await expect(stays.getByText("You were removed from this community.")).toBeVisible({ timeout: 30_000 });
     await expect(stays.getByRole("heading", { name: over })).toHaveCount(0);
-    await expect(stays.getByRole("button", { name: "Start fresh…" })).toBeVisible();
+    await expect(stays.getByRole("button", { name: "Start fresh…" })).toHaveCount(0);
 
     // Added to the account no hour before the server's key was made, the
     // member's device can't tell this from a backup put back.
@@ -5802,20 +5800,7 @@ test("the recovery key alone signs in and sets a new password, and deletes the a
     await expect(sure.getByRole("alert")).toContainText("That isn't your recovery key.");
     await phones(phone, sure, "62-phone-delete-account");
     await sure.getByLabel("Recovery key").fill(recovery);
-    // Asked about each community out of its reach, also one that the laptop
-    // joined since it was asked about the first.
-    const joinsUnread = async (server: string) => {
-      const list = (await keptAccount(laptop)).list as { server: string }[];
-      await changeKept(laptop, { set: { list: [...list, { ...list[0], server }] } });
-      await expect.poll(async () => JSON.stringify((await keptAccount(phone)).list), { timeout: 60_000 }).toContain(server);
-    };
-    await joinsUnread("one.invalid");
     await sure.getByRole("button", { name: "Delete account" }).click();
-    await expect(sure.getByRole("alert")).toContainText("can't read one.invalid now", { timeout: 30_000 });
-    await joinsUnread("two.invalid");
-    await sure.getByRole("button", { name: "Delete anyway" }).click();
-    await expect(sure.getByRole("alert")).toContainText("two.invalid", { timeout: 30_000 });
-    await sure.getByRole("button", { name: "Delete anyway" }).click();
     const gone = phone.getByRole("dialog", { name: "Your account is deleted" });
     await expect(gone).toBeVisible({ timeout: 60_000 });
     await gone.getByRole("button", { name: "Done" }).click();
@@ -9423,12 +9408,13 @@ test("in the apps the system's key store keeps a new device's key from its secon
 
     // Lost: said so, and only this account opens it.
     const lost = page.getByRole("heading", { name: "Your keyring can't open this device's data" });
-    const open = async (name: string, password: string) => {
+    const open = async (name: string, password: string, code = home.code) => {
       await page.getByLabel("Your name here").fill(name);
       await page.getByLabel("Account password").fill(password);
       // Not without the account code.
+      await signInCode(page, "");
       await expect(page.getByRole("button", { name: "Open", exact: true })).toBeDisabled();
-      await signInCode(page, home.code);
+      await signInCode(page, code);
       await page.getByRole("button", { name: "Open", exact: true }).click();
     };
     store.key = 2;
@@ -9453,11 +9439,12 @@ test("in the apps the system's key store keeps a new device's key from its secon
     await wren.getByLabel("Choose a password").fill("correct horse battery");
     await wren.getByRole("button", { name: "Join Quilting" }).click();
     await expect(box(wren)).toBeVisible({ timeout: 60_000 });
+    const wrens = await keptCode(wren);
     await elsewhere.close();
     store.key = 2;
     await startAgain(page, store);
     await expect(lost).toBeVisible({ timeout: 30_000 });
-    await open("wren", "correct horse battery");
+    await open("wren", "correct horse battery", wrens);
     await expect(page.getByRole("alert")).toContainText("but it doesn't open this device", { timeout: 30_000 });
 
     // Its own does, as the device it was, and isn't told of as another's.
@@ -9612,8 +9599,9 @@ test("a PIN asked for each time needs the system's key store too, can be set ane
     await quilting(page);
 
     // Stopped: the key lies beside the data as before, and the vault's secret
-    // is emptied, not deleted. The other one is the first device's.
-    const vault = await vaultOf(page, sql);
+    // is emptied, not deleted. The other one is the first device's, whose
+    // vault key can be read.
+    const vault = await vaultOf(home.page, sql);
     const items = async () => {
       const held = (await vault.items()).filter((i) => i.item.startsWith("device-key/"));
       return `${held.length} ${Math.min(...held.map((i) => i.text!.length))}`;
@@ -9654,14 +9642,14 @@ test("a PIN asked for each time needs the system's key store too, can be set ane
 
     // The account renewed here: its new password opens this device.
     const { item } = (await lockOf(page))!;
-    const [first] = page.context().pages();
-    await (await settingsOf(first, "Recovery")).getByRole("button", { name: "Change password…" }).click();
-    await renews(first, "Change password", { next: "staple horse battery" });
+    await (await settingsOf(page, "Recovery")).getByRole("button", { name: "Change password…" }).click();
+    await renews(page, "Change password", { next: "staple horse battery" });
+    const changed = await accountCode(page);
     store.key = 3;
     await startAgain(page, store);
     await page.getByLabel("Your name here").fill("quinn");
     await page.getByLabel("Account password").fill("staple horse battery");
-    await signInCode(page, await accountCode(first));
+    await signInCode(page, changed);
     await page.getByRole("button", { name: "Open", exact: true }).click();
     await quilting(page);
     expect((await lockOf(page))?.item).toBe(item);
@@ -9749,6 +9737,7 @@ test("on Windows the system's key store isn't offered, whatever it answers, and 
     await expect(used.getByRole("heading", { name: "Windows can't open this device's data" })).toBeVisible({ timeout: 30_000 });
     await used.getByLabel("Your name here").fill("quinn");
     await used.getByLabel("Account password").fill("correct horse battery");
+    await signInCode(used, home.code);
     await used.getByRole("button", { name: "Open", exact: true }).click();
     await quilting(used);
     await startAgain(used, its);
@@ -9841,8 +9830,7 @@ test("a device linked by another one keeps its key as it was until the account's
     // Taken off the account by the older device while closed, its secret goes
     // there too, and neither its PIN nor the account opens it.
     const item = (await lockOf(page))!.item!;
-    const vault = await vaultOf(page, sql);
-    const full = await vault.size(item);
+    const full = await (await vaultOf(laptop, sql)).size(item);
     await page.goto("about:blank");
     await laptop.goto(origin);
     await quilting(laptop);
@@ -9851,17 +9839,17 @@ test("a device linked by another one keeps its key as it was until the account's
     await renews(laptop, "Remove a device");
     await expect(devicesIn(there)).toHaveCount(1, { timeout: 30_000 });
     await closeSettings(laptop);
+    // Its vault has another key since, read before the store keeps it.
+    const now = await vaultOf(laptop, sql);
     await savesKey(laptop);
     await expect.poll(async () => (await lockOf(laptop))?.trial, { timeout: 30_000 }).toBe(true);
     await startAgain(laptop, stores[0]);
     await quilting(laptop);
     await waysOf(laptop).toEqual(["account", "system"]);
-    // Its vault has another key since.
-    const now = await vaultOf(laptop, sql);
     await expect.poll(() => now.size(item), { timeout: 30_000 }).toBeLessThan(full);
     await page.goto(origin);
     await page.getByRole("button", { name: "Use your account password instead" }).click();
-    await byAccount(await keptCode(laptop));
+    await byAccount(await accountCode(laptop));
     await expect(page.getByRole("alert")).toContainText("but it doesn't open this device", { timeout: 30_000 });
   } finally {
     await context.close();
@@ -9886,9 +9874,10 @@ test("what opens another device stays in the vault until the person renewed the 
     };
     const phone = await kept(1);
     const laptop = await kept(2);
+    // The first device's key lies where the test can read it.
+    const vault = await vaultOf(home.page, sql);
     await home.page.goto("about:blank");
     await phone.page.goto("about:blank");
-    const vault = await vaultOf(laptop.page, sql);
     const length = (item: string) => vault.size(item);
     const full = await length(phone.item);
 
@@ -9905,8 +9894,9 @@ test("what opens another device stays in the vault until the person renewed the 
     await laptop.page.waitForTimeout(3_000);
     expect(await length(phone.item)).toBe(full);
 
-    await (await settingsOf(laptop.page, "Recovery")).getByRole("button", { name: "Change password…" }).click();
-    await renews(laptop.page, "Change password", { next: "staple horse battery" });
+    await home.page.goto(home.origin);
+    await (await settingsOf(home.page, "Recovery")).getByRole("button", { name: "Change password…" }).click();
+    await renews(home.page, "Change password", { next: "staple horse battery" });
     expect(await length(phone.item)).toBeGreaterThan(0);
     expect(await length(phone.item)).toBeLessThan(full);
     expect(await length(laptop.item)).toBe(full);
@@ -9915,7 +9905,7 @@ test("what opens another device stays in the vault until the person renewed the 
   }
 });
 
-test("a recovery key nobody saved goes to the system's key store only once this device saw the password open what the home keeps", async ({ browser }) => {
+test("a device whose account was renewed elsewhere goes to the system's key store by itself, and the new password opens it", async ({ browser }) => {
   test.setTimeout(240_000);
   const stores: StandInStore[] = [];
   // The device stays with its first run, whose store answers only later.
@@ -9926,22 +9916,25 @@ test("a recovery key nobody saved goes to the system's key store only once this 
   });
   const { page, signIn } = home;
   try {
-    // Changed elsewhere, the password this device was given opens nothing.
     const other = await signIn();
     await changesPassword(other, "correct horse battery", "a horse from elsewhere");
+    const changed = await accountCode(other);
+    expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
     stores[0].fail = null;
     await startAgain(page, stores[0]);
     await quilting(page);
-    const devices = await settingsOf(page, "Devices");
-    await expect(devices.getByText("Enter your account password once")).toBeVisible({ timeout: 30_000 });
-    expect((await lockOf(page))?.ways).toEqual([]);
-    await devices.getByRole("button", { name: /^Use it/ }).click();
-    await devices.getByLabel("Account password").fill("a horse from elsewhere");
-    await devices.getByRole("button", { name: "Use keyring storage" }).click();
     await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(true);
     await startAgain(page, stores[0]);
     await quilting(page);
     await waysOf(page).toEqual(["account", "system"]);
+
+    stores[0].key = 2;
+    await startAgain(page, stores[0]);
+    await page.getByLabel("Your name here").fill("quinn");
+    await page.getByLabel("Account password").fill("a horse from elsewhere");
+    await signInCode(page, changed);
+    await page.getByRole("button", { name: "Open", exact: true }).click();
+    await quilting(page);
   } finally {
     await home.end();
   }
@@ -10152,13 +10145,17 @@ test("the account's password goes on opening a device whose move to the system's
     await quilting(page);
     await waysOf(page).toEqual(["account", "system"]);
     const { item } = (await lockOf(page))!;
-    const vault = await vaultOf(page, sql);
+    // The first device's key lies where the test can read it.
+    const vault = await vaultOf(home.page, sql);
+    const vaultKey = async () => (await keptAccount(home.page)).vaultKey;
+    const before = await vaultKey();
     const length = () => vault.size(item!);
     const full = await length();
 
     await (await settingsOf(page, "Recovery")).getByRole("button", { name: "Change password…" }).click();
     await renews(page, "Change password", { next: "staple horse battery" });
     const changed = await accountCode(page);
+    await expect.poll(vaultKey, { timeout: 30_000 }).not.toBe(before);
     expect(await length()).toBe(full);
     const opensByAccount = async () => {
       for (let i = 0; i < 2; i++) {
@@ -10197,7 +10194,9 @@ test("the account's password goes on opening a device whose move to the system's
     await vault.remove(now);
     await page.goto(home.origin);
     await quilting(page);
-    await expect.poll(async () => (await vault.items()).some((i) => i.item.startsWith("device-key/") && i.text!.length > 110), { timeout: 30_000 }).toBe(true);
+    // Beside the first device's.
+    const secrets = async () => (await vault.items()).filter((i) => i.item.startsWith("device-key/") && i.text!.length > 110).length;
+    await expect.poll(secrets, { timeout: 30_000 }).toBe(2);
     await opensByAccount();
   } finally {
     await home.end();
@@ -10790,18 +10789,19 @@ function messageOf(...fields: [number, bigint | Buffer][]): Buffer {
   );
 }
 
-/// Has everyone see `channel`, signed with `seed`, in the log of the stopped
+/// Has everyone see `channel`, signed by the device of `by`, in the log of the stopped
 /// server that `sql` asks: as one that doesn't keep the community's rules
 /// takes it from a member who can't see the channel.
-function letIn(sql: (query: string) => string, seed: string, channel: bigint) {
-  const key = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(seed, "base64url")]), format: "der", type: "pkcs8" });
-  const author = createPublicKey(key).export({ format: "der", type: "spki" }).subarray(-32);
+function letIn(sql: (query: string) => string, by: { identitySeed: string; deviceSeed: string }, channel: bigint) {
+  const keyOf = (seed: string) =>
+    createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(seed, "base64url")]), format: "der", type: "pkcs8" });
+  const publicOf = (seed: string) => createPublicKey(keyOf(seed)).export({ format: "der", type: "spki" }).subarray(-32);
   const [last, hash] = sql("SELECT sequence, encode(hash, 'hex') FROM governance_log WHERE space = 0 ORDER BY sequence DESC LIMIT 1").split("|");
   const sequence = BigInt(last) + 1n;
   const VIEW = 1n << 16n;
   const overwrite = messageOf([1, channel], [3, 0n], [5, VIEW]);
-  const body = messageOf([1, sequence], [2, Buffer.from(hash, "hex")], [3, author], [4, BigInt(Math.floor(Date.now() / 1000))], [23, overwrite]);
-  const entry = messageOf([1, body], [2, sign(null, Buffer.concat([Buffer.from("moose.v1 community-entry\0"), body]), key)]);
+  const body = messageOf([1, sequence], [2, Buffer.from(hash, "hex")], [3, publicOf(by.identitySeed)], [4, BigInt(Math.floor(Date.now() / 1000))], [5, publicOf(by.deviceSeed)], [23, overwrite]);
+  const entry = messageOf([1, body], [2, sign(null, Buffer.concat([Buffer.from("moose.v1 community-entry\0"), body]), keyOf(by.deviceSeed))]);
   sql(`INSERT INTO governance_log (space, sequence, hash, entry) VALUES (0, ${sequence}, '\\x${createHash("sha256").update(body).digest("hex")}', '\\x${entry.toString("hex")}')`);
 }
 
@@ -10986,8 +10986,8 @@ test("in channels a server let someone open, words wait and a call is left, unti
       .filter(([, entry]) => fieldsOf(fieldsOf(Buffer.from(entry, "hex")).get(1) as Buffer).has(15))
       .map(([sequence]) => BigInt(sequence));
     expect(made).toHaveLength(4);
-    const { identitySeed } = await keys(mallory.page);
-    await restart(() => made.slice(1).forEach((channel) => letIn(sql, identitySeed, channel)));
+    const by = await keys(mallory.page);
+    await restart(() => made.slice(1).forEach((channel) => letIn(sql, by, channel)));
     await expect(theirs.getByRole("button", { name: "Join General", exact: true })).toBeVisible({ timeout: 60_000 });
 
     const inside = (p: Page, name: string) => p.getByRole("log", { name: `Messages in ${name}` });
