@@ -144,7 +144,8 @@ or before isn't carried over by it: install anew.
 
 - **Older messages open at once on a new device and for a new member,** though
   nobody else is online: the keys to them wait on the server, each sealed under
-  the next, and no other member's app is asked. This has a price: who has one
+  the next, and no other member's app is asked. Only a device that signs in
+  while none that could let it in is online still waits for one. This has a price: who has one
   present key of a channel and a copy of the server's database can open the
   channel's whole past. A member without Read Message History could do it
   together with whoever runs the server, and nobody would notice
