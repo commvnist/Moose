@@ -456,9 +456,9 @@ async fn a_device_signs_nothing_more_once_its_account_took_it_off() {
         let relay = vouch(by, &root, next + 1, &entry_hash(&late));
         assert_eq!(submitted(&late, by, Some(relay)).await, refused);
     }
-    // Its vouch lets in no change of another's.
-    let stranger = Person::new();
-    let other = client.entry(owner.signer(), invite(b"other")).await;
+    // Its vouch lets in nobody who would join.
+    let (stranger, erin) = (Person::new(), Person::new());
+    let other = client.entry(erin.signer(), join(&erin, b"phone")).await;
     let relay = vouch(&phone, &root, next + 1, &entry_hash(&other));
     let by_stranger = submitted(&other, &stranger, Some(relay)).await;
     assert_eq!(by_stranger, refused);
