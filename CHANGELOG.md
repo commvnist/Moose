@@ -104,6 +104,9 @@ do nothing any more, and the update removes the Valkey container.
 - **Your devices are listed each time you choose a new password or recovery key
   or sign in with the recovery key.** Tick what isn't yours, and it is off your
   account with that one step.
+- **What you do is signed by the device you do it on.** Changes to a community,
+  friend requests and invites count only from a device that is on your account
+  at that moment, for the server and for everybody's app alike.
 - Your account code changes with each of these, also where the password stays.
   The app shows the new one; the one you wrote down before is void.
 - A new recovery key is shown, and you say that you saved it, before the old one
