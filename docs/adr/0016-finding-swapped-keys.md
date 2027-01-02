@@ -6,7 +6,7 @@ decision-makers: project owner
 
 # Finding swapped keys without comparing numbers
 
-> **Accounts are chains of steps since 0.19.0.** An account has an id that never changes, so there is no statement of a new key to read and no doubt between two keys of one person. An app goes on only by steps that follow on what it knows of an account, and says so once where what it hears doesn't go together with that. A friend link holds the account's id, and a safety number compares two of them. What follows on key changes is how it was.
+> **Accounts are chains of steps since 0.19.0.** An account has an id that never changes ([record 0030](0030-an-account-is-a-chain-of-steps.md)), so there is no statement of a new key to read and no doubt between two keys of one person. An app goes on only by steps that follow on what it knows of an account, and says so once where what it hears doesn't go together with that. A friend link holds the account's id, and a safety number compares two of them. What follows on key changes is how it was.
 
 > **Parts removed since 0.19.0.** The statement is read at the person's home only where the device deals with that server anyway, no longer through one's own home. What follows on these is how it was.
 

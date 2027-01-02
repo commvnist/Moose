@@ -17,6 +17,9 @@
 //! steps to say ([`moose_identity::chain`]). `Found`, `Join` and a bot's card
 //! bring the whole chain, `Account` what was added since.
 //!
+//! In a conversation a member may instead be a mask, which says nothing of the
+//! account behind it ([`masks`]). Then every member there is one.
+//!
 //! A log is a community or a conversation ([`pb::SpaceKind`], set by its
 //! founding entry). A conversation caps its members, and its owner may
 //! leave: ownership passes to the remaining member who joined first. A
@@ -79,9 +82,11 @@ pub enum EntryError {
     BadSignature,
     #[error("the device that signed this is not, or no longer, one of its account's")]
     UnlistedDevice,
-    #[error("the second signature is not by the author's password or recovery key")]
+    #[error(
+        "the second signature is not by the author's password or recovery key, or their mask's root"
+    )]
     NotAWay,
-    #[error("this takes the author's password or recovery key as well")]
+    #[error("this takes the author's password or recovery key as well, or their mask's root")]
     NeedsSecond,
     #[error("the entry is not the next one: expected sequence {expected}")]
     WrongSequence { expected: u64 },
@@ -223,7 +228,7 @@ pub struct Gone {
     pub timeout_until: u64,
     /// Their account as it was known then: what its devices sent stays
     /// theirs, and a device taken off it doesn't bring them back.
-    pub account: Arc<AccountState>,
+    pub account: Behind,
     /// The sequence of the entry by which others removed them; 0 where they
     /// left.
     pub removed_at: u64,
@@ -244,8 +249,8 @@ pub struct Member {
     /// before, it orders members by when they joined.
     pub joined_sequence: u64,
     pub timeout_until: u64,
-    /// The newest of their account that this log holds.
-    pub account: Arc<AccountState>,
+    /// The newest of their account that this log holds, or their mask.
+    pub account: Behind,
     /// Approved under [`Verification::Approval`]: by a moderator, or by
     /// being a member when the level was raised to it.
     pub approved: bool,
@@ -262,6 +267,7 @@ pub struct Invite {
     pub revoked: bool,
     /// Somebody removed or banned its maker since: it lets nobody in any
     /// more, also once they are unbanned or back ([`Community::maker_out`]).
+    /// Where members go by masks, also where the maker left or got another root.
     pub maker_removed: bool,
     /// The sequence of the entry that created it.
     pub created: u64,
@@ -419,6 +425,8 @@ pub struct Community {
     /// The new beginnings after the server was put back to an older state
     /// ([`beginning`]).
     begun: Arc<Vec<Begun>>,
+    /// Set where the members go by masks.
+    masks: Option<Arc<Masks>>,
 }
 
 /// Whether an entry of this kind may narrow what someone may send or read
@@ -466,8 +474,8 @@ impl Community {
 
     /// Starts a community from its founding entry.
     pub fn found(signed: &Signed) -> Result<(Self, Applied), EntryError> {
-        let (entry, author) = open_entry(signed)?;
-        let Some(PbChange::Found(found)) = entry.change else {
+        let (mut entry, author) = open_entry(signed)?;
+        let Some(PbChange::Found(found)) = entry.change.take() else {
             return Err(EntryError::NotFounding);
         };
         if entry.sequence != 0 || !entry.previous_hash.is_empty() {
@@ -475,15 +483,23 @@ impl Community {
         }
         check_text(&found.name, 1, MAX_NAME, "name")?;
         let kind = pb::SpaceKind::try_from(found.kind).map_err(|_| EntryError::Malformed)?;
-        let account = brought(&author, None, &found.steps, entry.created_at)?;
+        let (account, masks) = if found.root.is_empty() && found.devices.is_empty() {
+            let account = brought(&author, None, &found.steps, entry.created_at)?;
+            (Behind::Account(account), None)
+        } else {
+            let (mask, masks) = Self::founding_mask(&author, &found, entry.created_at)?;
+            (mask, Some(Arc::new(masks)))
+        };
         if account.is_bot() {
             return Err(EntryError::Invalid("a bot founds no community"));
         }
-        if account.device(&key(&entry.device)?).is_none() {
+        if !account.lists(&key(&entry.device)?) {
             return Err(EntryError::UnlistedDevice);
         }
-        if !entry.approver.is_empty() {
-            return Err(EntryError::NotAWay);
+        match &masks {
+            Some(_) => approved_by(&entry, Some(&author), None)?,
+            None if !entry.approver.is_empty() => return Err(EntryError::NotAWay),
+            None => {}
         }
         let hash = entry_hash(signed);
         let mut roles = BTreeMap::new();
@@ -561,6 +577,7 @@ impl Community {
             gone: Tracked::holding(BTreeMap::new()),
             rights: 0,
             begun: Arc::default(),
+            masks,
         };
         community.relist(&author, None);
         let applied = Applied {
@@ -616,6 +633,9 @@ impl Community {
         if entry.created_at < self.head_time {
             return Err(EntryError::TimeWentBackwards);
         }
+        if self.masks.is_some() {
+            Self::check_day(entry.created_at)?;
+        }
         let brings = self.check_signer(&entry, &author)?;
         let change = entry.change.ok_or(EntryError::Malformed)?;
         let context = Context {
@@ -629,7 +649,8 @@ impl Community {
             },
             brings,
         };
-        let unapproved = context.approver.is_none() && !foreseen;
+        // Nobody has power over an account where members go by masks.
+        let unapproved = context.approver.is_none() && !foreseen && self.masks.is_none();
         let before = match &change {
             PbChange::Account(c) => self.members.get(&key(&c.account)?),
             _ => None,
@@ -652,8 +673,8 @@ impl Community {
             }
         };
         if let Some(before) = before
-            && let Some(member) = self.members.get(before.account())
-            && !(before.devices().keys()).all(|device| member.account.device(device).is_some())
+            && let Some(member) = self.members.get(before.id())
+            && !before.devices().all(|device| member.account.lists(device))
         {
             self.rights = entry.sequence;
             self.names_key_due = true;
@@ -866,10 +887,11 @@ struct Context {
     device: PublicKey,
     sequence: u64,
     time: u64,
-    /// The author's password or recovery key, where one signed as well.
+    /// The author's password or recovery key, or their mask's root, where one
+    /// signed as well.
     approver: Option<PublicKey>,
-    /// The account that the entry brings ([`Community::brings`]).
-    brings: Option<Arc<AccountState>>,
+    /// The account or mask that the entry brings ([`Community::brings`]).
+    brings: Option<Behind>,
 }
 
 /// The account of `author` that `steps`, a whole chain, begin or bring up to
@@ -908,6 +930,7 @@ pub mod hashed;
 mod hidden;
 mod later_fields;
 mod lengths;
+pub mod masks;
 mod members;
 mod onward;
 mod parted;
@@ -920,7 +943,10 @@ use apply::{check_text, level_of};
 pub use beginning::{Begun, Word};
 pub use benchmark::*;
 pub use entry::*;
+use fresh::{ONLY_NAMES, only_names};
 pub use lengths::check_lengths;
+pub use masks::{Behind, Mask, MaskKey, mask_consent};
+use masks::{Masks, approved_by};
 pub use onward::{By, Onward, Stands, Undue};
 pub use parted::{Lack, Lacked};
 pub use shadow::{Joined, LetIn, OpenedBy, Shadow, moves_sight};

@@ -277,7 +277,7 @@ fn valid_invite<'a>(c: &'a Community, code_hash: &[u8], now: u64) -> Result<&'a 
         .invites
         .get(&hash)
         .ok_or_else(|| refused(&EntryError::NotFound("invite")))?;
-    let expired = invite.expires_at != 0 && now > invite.expires_at;
+    let expired = c.is_late(invite, now);
     let used_up = invite.max_uses != 0 && invite.uses >= invite.max_uses;
     if invite.revoked || used_up || c.maker_out(invite) {
         return Err(ApiError::new(
@@ -1303,7 +1303,7 @@ impl CommunityService {
                 c.channel_permissions(id, channel, now)
                     .contains(moose_log::permissions::Permissions::MANAGE_MESSAGES)
             })
-            .map(|(id, m)| (*id, m.account.devices().keys().copied().collect()))
+            .map(|(id, m)| (*id, m.account.devices().copied().collect()))
             .collect()
     }
 
@@ -1403,9 +1403,8 @@ impl CommunityService {
         let device = PublicKey::from_bytes(device).ok()?;
         let guard = self.state.read().await;
         let members = &guard.as_ref()?.members;
-        let holds = |m: &community::Member| {
-            m.account.device(&device).is_some() || m.account.was_device(&device)
-        };
+        let holds =
+            |m: &community::Member| m.account.lists(&device) || m.account.was_device(&device);
         let holder = members.iter().find(|(_, m)| holds(m));
         holder.map(|(id, _)| *id)
     }
@@ -1424,9 +1423,7 @@ impl CommunityService {
         let Some(c) = guard.as_ref() else {
             return false;
         };
-        c.members
-            .values()
-            .any(|m| m.account.device(device).is_some())
+        c.members.values().any(|m| m.account.lists(device))
     }
 
     /// The channels that exist now, with the log head they were read at.
@@ -1450,7 +1447,7 @@ impl CommunityService {
             .map(|c| {
                 c.members
                     .values()
-                    .flat_map(|m| m.account.devices().keys())
+                    .flat_map(|m| m.account.devices())
                     .map(|device| device.to_vec())
                     .collect()
             })

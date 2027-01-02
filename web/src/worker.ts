@@ -230,6 +230,7 @@ import {
   addressOf,
   atHome as atAccountsHome,
   deviceLabel,
+  IN_BROWSER,
   devices,
   enter,
   heard,
@@ -6666,6 +6667,7 @@ function homeScreen(): HomeScreen | null {
     passwordChanged: accountChange(saved, "password"),
     newSignIns: accountChange(saved, "sign-in"),
     renewalDue: renewalDue(),
+    browserAt: ownInfo(saved).browserAt ?? undefined,
     newKey: newKey(saved) ?? undefined,
     newCode: saved.newCode === true,
     listsChangedAt,
@@ -8488,7 +8490,7 @@ function newAccount(
   vaultKey: string,
 ) {
   const host = location.host;
-  const given = { label: deviceLabel(), browser: true, vaultKey, exportKey, upload, wrapped };
+  const given = { label: deviceLabel(), browser: IN_BROWSER, vaultKey, exportKey, upload, wrapped };
   const made = JSON.parse(new_account(JSON.stringify(given), Date.now())) as Keys & { id: string; recovery: string; wraps: Wraps };
   const addedAt = Date.now();
   // An open sign-up joins no community, so its list starts empty.

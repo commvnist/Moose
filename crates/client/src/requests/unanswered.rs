@@ -272,7 +272,7 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::RevokeInvite(i) => vec![Invite(i.code_hash.clone())],
         Change::Join(_) | Change::Leave(_) => vec![member(author)],
         // Their devices, which nobody else's change is about.
-        Change::Account(_) => vec![],
+        Change::Account(_) | Change::MaskDevices(_) => vec![],
         Change::Kick(k) => vec![member(&k.member)],
         Change::Ban(b) => vec![member(&b.member)],
         Change::Unban(u) => vec![member(&u.member)],

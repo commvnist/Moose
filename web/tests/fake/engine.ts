@@ -451,9 +451,9 @@ export default async () => {
 /// else that they are this account's, with this device alone.
 const accountOf = (account: string) => ({
   ...{ id: "me", hex: "me", number: 0, head: "", madeAt: 1, bot: false },
-  devices: [{ device: "device", label: "", addedAt: 1, letInBy: null, gone: null }],
+  devices: [{ device: "device", label: "", kind: "browser", addedAt: 1, letInBy: null, gone: null }],
   ways: { password: "public of an export key", recovery: "public of my key" },
-  ...{ waiting: null, byPassword: null, owesRenewal: false, vaultId: "id of a vault key", kept: "", ahead: false },
+  ...{ waiting: null, byPassword: null, owesRenewal: false, browserAt: null, vaultId: "id of a vault key", kept: "", ahead: false },
   ...(globalThis as { accounts?: Record<string, object> }).accounts?.[account],
 });
 /// Counts itself (`accountsRead`), where the worker's code can reach.

@@ -1168,8 +1168,7 @@ impl Both<'_> {
         let (Some(here), Some(there)) = (of(self.ours), of(self.theirs)) else {
             return false;
         };
-        let mut there = there.devices().keys();
-        there.any(|device| here.device(device).is_none())
+        there.devices().any(|device| !here.lists(device))
     }
 
     /// Whether the account `who` there is neither the one here nor what that
@@ -1284,8 +1283,9 @@ impl Both<'_> {
             | Change::Kick(_)
             | Change::Ban(_)
             | Change::RemoveBot(_)
-            // What an account gained is handed in again by its own app.
+            // What an account or mask gained is handed in again by its own app.
             | Change::Account(_)
+            | Change::MaskDevices(_)
             // By the ways in.
             | Change::RevokeInvite(_)
             // Only in older logs, and taking nothing.

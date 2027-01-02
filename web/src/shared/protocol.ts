@@ -1681,8 +1681,10 @@ export interface HomeScreen {
   conversation: ConversationScreen | null;
   /// The account's devices, oldest first: when each came, in seconds, and the
   /// one that let it in, null where it came by the password or the recovery
-  /// key. `newKeyDue`: it brought a new recovery key that waits until then.
-  devices: { device: string; label: string; addedAt: number; letInBy: string | null; current: boolean; newKeyDue?: number }[];
+  /// key. `letInByLeft`: what that one was called, where it left since.
+  /// `browser`: it is one, by its own word. `newKeyDue`: it brought a new
+  /// recovery key that waits until then.
+  devices: { device: string; label: string; addedAt: number; letInBy: string | null; letInByLeft?: string; browser?: true; current: boolean; newKeyDue?: number }[];
   /// This account: its id, hex, what its person signs in with, followed by its
   /// home (nobody else is told), and what they are called.
   hex: string;
@@ -1696,6 +1698,9 @@ export interface HomeScreen {
   /// A device left the account by itself since its last renewal: it is to be
   /// renewed.
   renewalDue: boolean;
+  /// When a browser last came onto the account or used its password or its
+  /// recovery key, in seconds, unless an app renewed the account since.
+  browserAt?: number;
   /// A new recovery key that the password alone brought, while the account's
   /// devices tell of it.
   newKey?: NewKey;

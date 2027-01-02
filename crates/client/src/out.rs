@@ -20,10 +20,9 @@ pub(crate) struct Clock {
 }
 
 impl Clock {
-    /// When the next change to `c` is dated. Whoever made the last one may
-    /// have a clock some minutes ahead, and none may be dated before it.
+    /// When the next change to `c` is dated ([`Community::dated`]).
     pub(crate) fn next_time(self, c: &Community) -> u64 {
-        self.now.max(c.head_time)
+        c.dated(self.now)
     }
 
     /// The clock as last given, Unix ms.

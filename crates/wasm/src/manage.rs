@@ -192,7 +192,7 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// `{kind: "addBot", card, channels: [{channel, permissions}]}`, `{kind:
 /// "editBot", member, channels}`, `{kind: "removeBot", member}`.
 /// `createChannel` and `editChannel` take `slowmode`, seconds. Members are
-/// hex identity keys; permissions are numbers; a card is its code and a
+/// account ids in hex; permissions are numbers; a card is its code and a
 /// token base64url.
 pub fn change_of(action: &Value) -> Result<Change, JsError> {
     let kind = text(action, "kind")?;
@@ -494,7 +494,7 @@ pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
                 "removed"
             } else if i.max_uses != 0 && i.uses >= i.max_uses {
                 "used"
-            } else if i.expires_at != 0 && now > i.expires_at {
+            } else if c.is_late(i, now) {
                 "expired"
             } else {
                 "open"
@@ -597,6 +597,7 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::SetNickname(c) => ("changed the name of", Some(c.member.clone())),
                 Change::DeleteMessage(_) => ("deleted a message", None),
                 Change::Account(c) => ("changed the account of", Some(c.account.clone())),
+                Change::MaskDevices(_) => ("changed their devices", None),
                 // No log takes one.
                 Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => {
                     ("changed the community's server", None)

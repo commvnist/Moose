@@ -15,7 +15,7 @@ import { socialDefaults, type ListEntry, type Saved } from "../shared/store";
 import { indexOf, lacksAll, listingOf, olderIn, type Listing, type VaultSeen } from "../shared/vault";
 import { ShutOut, fetch } from "../shared/ways";
 import { come_in_step, login_name, new_device, public_key_of, seal_to_device, secrets_number, unwrap_for_password, unwrap_for_recovery, way_order, way_public } from "../wasm/moose_wasm.js";
-import { atHome, deviceLabel, enter, heard, infoOf, isListed, keysOf, lastRenewalIn, lookAtHome, NOT_REACHED, offered, ownDevice, ownInfo, put, shownDevices, type Entered, type Made } from "./account";
+import { atHome, deviceLabel, enter, heard, IN_BROWSER, infoOf, isListed, keysOf, lastRenewalIn, lookAtHome, NOT_REACHED, offered, ownDevice, ownInfo, put, shownDevices, type Entered, type Made } from "./account";
 import { begun, limitOf } from "./friends";
 import { hub } from "./hub";
 import { NO_MATCH, ticketByPassword, type Ticket } from "./password";
@@ -374,7 +374,7 @@ async function putIn(p: Arrival, anyway: boolean): Promise<{ account: string; va
       ({ account, vaultKey } = await renewArriving({ token: at.ticket, read: p.read, deviceSeed: device.deviceSeed, label, approve: p.approve, password: p.password, remove: [], seen: null, anyway }));
       newCode = true;
     } else {
-      const details = JSON.stringify({ label, browser: true, startedFrom: listing.index?.n ?? 0 });
+      const details = JSON.stringify({ label, browser: IN_BROWSER, startedFrom: listing.index?.n ?? 0 });
       account = await comeIn(at.ticket, device, account, secrets, p.approve, details, { [device.deviceKey]: seal_to_device(vaultKey, secrets_number(secrets), device.deviceSeed, device.deviceKey) });
     }
   } else await hands.ready();
