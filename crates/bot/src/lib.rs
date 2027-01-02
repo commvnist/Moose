@@ -1490,7 +1490,6 @@ mod tests {
             device: sender,
             sent_at: 0,
             server_time: 0,
-            first_sent_at: 0,
             disappears_after: 0,
             kind: rich::Kind::Text,
             text: "hello".into(),

@@ -4,11 +4,8 @@
 import { changes } from "./expiry";
 import { stateOf, type PostStated } from "./postState";
 import type { ChatMessage, CustomEmoji, LinkPreview } from "./protocol";
-import { numberOf } from "./sorted";
 import { isEmoji } from "./status";
 import { replyCounts, type Replies } from "./threads";
-
-export { numberOf };
 
 /// One reaction under a message: the emoji and who chose it.
 export interface Reacted {
@@ -125,7 +122,7 @@ export function editsMessage(
   // A poll can't be edited: its votes are for the options as sent.
   return (
     !target.poll &&
-    edit.edit?.target === numberOf(target) &&
+    edit.edit?.target === target.id &&
     target.ref !== undefined &&
     edit.targetRef === target.ref &&
     edit.sender === target.sender &&
@@ -244,9 +241,10 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
   const reactions = new Map<number, ChatMessage[]>();
   const votes = new Map<number, ChatMessage[]>();
   const states = new Map<number, ChatMessage[]>();
-  const beside = list.filter((m) => !Number.isInteger(m.id));
-  const named = (id: number, ref: string | undefined) =>
-    [byId.get(id), ...beside.filter((m) => numberOf(m) === id)].find((m) => m && changes(m) === undefined && names(ref, m));
+  const named = (id: number, ref: string | undefined) => {
+    const m = byId.get(id);
+    return m && names(ref, m) ? m : undefined;
+  };
   for (const m of list) {
     if (m.edit) {
       const target = named(m.edit.target, m.targetRef);
@@ -271,9 +269,9 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
     ...{ me, online, blocked },
     message: named,
     edit: (of) => edits.get(of.id),
-    reactions: (of) => reactions.get(numberOf(of)) ?? [],
-    votes: (of) => votes.get(numberOf(of)) ?? [],
-    states: (of) => states.get(numberOf(of)) ?? [],
+    reactions: (of) => reactions.get(of.id) ?? [],
+    votes: (of) => votes.get(of.id) ?? [],
+    states: (of) => states.get(of.id) ?? [],
     hasReplies: (id) => (counts ??= replyCounts(list)).has(id),
   };
   return [...byId.values()].flatMap((m) => shownOf(m, around) ?? []);

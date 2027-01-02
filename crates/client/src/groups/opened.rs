@@ -72,7 +72,7 @@ pub(crate) struct Openings {
     /// the rules, or the next one; 0: none yet.
     pub(crate) judges_from: u64,
     /// The first sequence this device ever judged from, which never moves:
-    /// another side of the log is judged from there.
+    /// a log that goes on otherwise is judged from there.
     pub(crate) judged_first: u64,
     /// What was accepted counts for the log up to here (exclusive), whoever
     /// was let in by then.
@@ -220,10 +220,10 @@ impl Openings {
     }
 }
 
-/// Has `state`, whose log goes on from the entry `base` on another side,
-/// judge that side from as far back as this device ever judged: what was
-/// opened before the split may have been closed on the side given up.
-pub(crate) fn on_another_side(state: &mut pb::ClientState, base: u64) {
+/// Has `state`, whose log goes on otherwise from the entry `base`, judge that
+/// from as far back as this device ever judged: what was opened before may
+/// have been closed in what is lost.
+pub(crate) fn goes_on_otherwise(state: &mut pb::ClientState, base: u64) {
     if state.judged_first != 0 {
         state.judges_from = state.judged_first;
     }
@@ -495,7 +495,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn what_was_opened_before_a_split_waits_on_the_other_side() {
+    fn what_was_opened_before_waits_where_the_log_goes_on_otherwise() {
         let (mut r, by, mallory) = private();
         let channel = r.channel;
         r.write(&mallory, sight(channel, member(&mallory), true), None);
@@ -505,7 +505,7 @@ pub(crate) mod tests {
         // The side that closed it again is given up.
         let mut state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
         state.log.truncate(base as usize + 1);
-        on_another_side(&mut state, base);
+        goes_on_otherwise(&mut state, base);
         let other = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
         assert_eq!(other.opening(channel).unwrap().by, mallory.public());
     }

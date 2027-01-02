@@ -64,7 +64,6 @@ pub(crate) fn goes_again(
         | Pending::Headlines { .. }
         | Pending::Sets { .. }
         | Pending::History { .. }
-        | Pending::Numbers { .. }
         | Pending::PinLists { .. }
         | Pending::Deletions { .. }
         | Pending::Presence

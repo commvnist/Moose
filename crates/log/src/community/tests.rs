@@ -1197,6 +1197,35 @@ fn a_key_rotated_away_from_cannot_join_again() {
     assert!(log.state.retired.contains(&alice.id()));
 }
 
+/// No key somebody banned ever had here brings them back: the one they are
+/// banned by is banned, and those before it are given up for good, also once
+/// the ban is lifted.
+#[test]
+fn a_ban_keeps_out_every_key_somebody_had() {
+    let (owner, alice) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let mut later = alice.clone();
+    later.key = SigningKey::generate();
+    let statement = sign_rotation(&alice.recovery, alice.id(), later.id(), log.time);
+    log.by(&later, rotate(statement, later.document()));
+    log.by(&owner, ban(&later));
+    log.by(&owner, invite(b"open", 0, 0));
+    let back = |log: &mut Log, who: &Person| log.try_by(who, join(who, b"open")).map(|_| ());
+    let given_up = Err(EntryError::Invalid("this key was rotated away from"));
+    assert_eq!(back(&mut log, &later), Err(EntryError::Invalid("banned")));
+    assert_eq!(back(&mut log, &alice), given_up);
+    // Nor does changing to a third key.
+    let third = SigningKey::generate();
+    let statement = sign_rotation(&alice.recovery, later.id(), third.public(), log.time);
+    let change = rotate(statement, alice.document_by(&third, 1));
+    assert!(log.try_key(&third, change).is_err());
+    let member = later.id().to_vec();
+    log.by(&owner, PbChange::Unban(pb::Unban { member }));
+    assert_eq!(back(&mut log, &alice), given_up);
+    assert_eq!(back(&mut log, &later), Ok(()));
+}
+
 #[test]
 fn a_disputed_owner_keeps_the_owners_place_but_none_of_its_powers() {
     let owner = Person::new();

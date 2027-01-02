@@ -257,6 +257,7 @@ fn opened(who: &Person, kind: pb::content::Kind) -> Opened {
         sealed_profile: vec![],
         token_key: None,
         tokens_ended: None,
+        secret: 0,
         disappears_after: 0,
     }
 }

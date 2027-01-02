@@ -3,11 +3,9 @@ use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, Signed};
 
 use super::{Seeds, input};
-use crate::log::{COMMUNITY, GROUP, ids, start};
+use crate::log::{COMMUNITY, ids, start};
 use crate::people::{people, unsigned};
-use crate::raw::{
-    ATTESTATION, ENTRY, LATER_FIELD, LOST, PASSED_ON, SIGNED, VOUCH, attestation, tag,
-};
+use crate::raw::{ATTESTATION, ENTRY, LATER_FIELD, PASSED_ON, SIGNED, VOUCH, attestation, tag};
 
 fn entry(who: usize, which: u8, change: Change) -> Vec<u8> {
     pb::CommunityEntry {
@@ -51,10 +49,6 @@ pub fn log() -> Seeds {
     let head = |which| attestation(which, start(which).time);
     let signed: Signed = unsigned(&pb::Attestation::default());
     let passed = |n: usize| (tag(PASSED_ON, 0), made(["one", "two", "three"][n]));
-    let lost = pb::Entries {
-        entries: start(GROUP).entries[1..3].to_vec(),
-        head: None,
-    };
     let settings = || {
         Change::SetCommunity(pb::SetCommunity {
             name: Some("Moose".into()),
@@ -117,16 +111,6 @@ pub fn log() -> Seeds {
                     (tag(ENTRY, 0), made("one")),
                     passed(1),
                     (tag(ATTESTATION, 0), head(COMMUNITY)),
-                ],
-            ),
-        ),
-        (
-            "left side",
-            input(
-                &[GROUP],
-                &[
-                    (tag(LOST, 0), lost.encode_to_vec()),
-                    (tag(ENTRY, 0), entry(0, GROUP, named("more"))),
                 ],
             ),
         ),

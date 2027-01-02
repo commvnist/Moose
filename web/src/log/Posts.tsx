@@ -103,7 +103,7 @@ export function Posts({
   nameOf,
   isBlocked,
   reveal,
-  undone,
+  lost,
   ready,
   empty,
   onOpen,
@@ -136,7 +136,7 @@ export function Posts({
   isBlocked: (m: ChatMessage) => boolean;
   /// May see what a rule hides.
   reveal: boolean;
-  undone: (m: ChatMessage) => boolean;
+  lost: (m: ChatMessage) => boolean;
   /// The channel's messages can be read by now; what it says without any.
   ready: boolean;
   empty: ReactNode;
@@ -469,7 +469,7 @@ export function Posts({
           blocked={isBlocked(m)}
           reveal={reveal}
           offered={offered}
-          undone={!shown.gone && !m.deleting && undone(m)}
+          lost={!shown.gone && !m.deleting && lost(m)}
           onOpen={open}
         />
       </Row>
@@ -596,7 +596,7 @@ const Post = memo(function Post({
   sender,
   blocked,
   reveal,
-  undone,
+  lost,
   onOpen,
 }: {
   shown: Shown;
@@ -610,8 +610,8 @@ const Post = memo(function Post({
   reveal: boolean;
   /// The forum's tags.
   offered: ForumTag[] | undefined;
-  /// A moderator had deleted it, and it is there again.
-  undone: boolean;
+  /// The server lost it, as it was put back to an older backup.
+  lost: boolean;
   onOpen: (id: number) => void;
 }) {
   return (
@@ -648,7 +648,7 @@ const Post = memo(function Post({
         {state?.solved && <span className="post-mark">Solved</span>}
         <TagChips ids={tags} of={offered} />
       </small>
-      {undone && <small className="undone">Its deletion was lost</small>}
+      {lost && <small className="muted">No longer on the server</small>}
     </button>
   );
 });

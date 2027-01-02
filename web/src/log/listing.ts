@@ -4,7 +4,7 @@
 
 import { Folding } from "../folding";
 import type { ChatMessage, Span } from "../shared/protocol";
-import { numberOf, type Shown } from "../shared/rich";
+import { type Shown } from "../shared/rich";
 import { Made, patched } from "../shared/sorted";
 import { apart, known } from "../shared/threads";
 import { Rows } from "./rows";
@@ -36,7 +36,7 @@ export class Listing<E extends { shown: Shown }> {
     const from = span?.from ?? -Infinity;
     const gap = span?.gap;
     const here = (m: ChatMessage) => {
-      if (root) return !!root.hash && m.thread?.id === numberOf(root) && m.thread.hash === root.hash && !m.deleted;
+      if (root) return !!root.hash && m.thread?.id === root.id && m.thread.hash === root.hash && !m.deleted;
       return !threaded || (!m.thread && !byItself.has(m.id));
     };
     return this.messages.take(shown, [root?.id, root?.hash, threaded, this.fetched, from, gap?.after, gap?.before, this.order()], (part) =>

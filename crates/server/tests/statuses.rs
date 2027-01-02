@@ -342,7 +342,7 @@ async fn nobody_is_told_of_someone_who_may_appear_offline_until_that_is_known() 
     until_gone(&server, &alice).await;
 }
 
-/// As after a failover or from a backup: the server lost who hides, and the
+/// As from a backup: the server lost who hides, and the
 /// app says it, or closes before it could.
 #[tokio::test]
 async fn an_app_that_says_its_person_appears_offline_is_believed_where_nothing_is_stored() {

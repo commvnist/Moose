@@ -82,10 +82,6 @@ export function takenOver(now: KeptMessage | ChatMessage, old: KeptMessage | Cha
   };
 }
 
-/// Where what came to `place` after the failover `era` is kept until the
-/// numbers there are settled.
-export const sideOf = ({ where, root }: Place, era: number): Place => ({ where, root: `${root}#${era}` });
-
 /// What the kept history is still to write: a message to keep, the id of
 /// one to drop, with what names it where `answers` says so, or that of one
 /// to leave only the place of (`History.empty`).
@@ -979,91 +975,6 @@ export class History {
       await this.index.added(batch.map(({ row, message }) => ({ k: row.k, message, replaced: replaced.has(JSON.stringify(row.k)) })));
       await this.index.removed([...gone, ...dropped]);
     };
-  }
-
-  /// Settles the numbers of `channel` at `place` after failovers. The copy
-  /// went up to message `to`: what was kept above it goes, as the server gave
-  /// those numbers anew, and what came since (at `sides`, the last failover's
-  /// last) takes its place, in one write. Null for `to`: that isn't known, and
-  /// nothing goes: what is here under a number given anew stays just after it.
-  /// What is here twice, by its ref, is kept once. Safe to repeat.
-  settle(place: Place, channel: number, to: number | null, sides: Place[], era: number): Promise<void> {
-    return this.run("settle the messages after a failover", async () => {
-      await this.follow();
-      const within = ({ where, root }: Place) => IDBKeyRange.bound([where, root, channel], [where, root, channel, []]);
-      const beside: Key[] = [];
-      const read = async (at: Place) => {
-        const messages: KeptMessage[] = [];
-        await this.eachRow(within(at), (k, m) => {
-          beside.push(k);
-          if (m) messages.push(m);
-        });
-        return messages;
-      };
-      const older: { at: Place; m: KeptMessage }[] = [];
-      for (const at of sides.slice(0, -1)) older.push(...(await read(at)).map((m) => ({ at, m })));
-      const last = sides.at(-1);
-      const fresh = new Map((last ? await read(last) : []).map((m) => [m.id, m]));
-      if (beside.length === 0 && to === null) return;
-      const refs = new Map([...fresh.values()].filter((m) => m.ref).map((m) => [m.ref!, m.id]));
-      const gone: Key[] = [];
-      // The same message, by the number it had here: its pictures go along.
-      const had = new Map<string, Key>();
-      const puts: (Keeping & { from?: Key })[] = [];
-      const side = (at: Place, id: number): Key => [at.where, at.root, channel, id];
-      const here = new Set<number>();
-      const hereByRef = new Set<string>();
-      const nextTo = (id: number) => {
-        let at = id + 0.5;
-        while (here.has(at)) at = (at + id + 1) / 2;
-        return at;
-      };
-      const moves: { k: Key; m: KeptMessage }[] = [];
-      await this.eachRow(within(place), (k, m) => {
-        const id = k[3];
-        const again = m?.ref ? refs.get(m.ref) : undefined;
-        const stands = to === null || id <= to || m?.era === era || again === id;
-        if (!stands || (again !== undefined && again !== id)) {
-          if (again !== undefined && again !== id) had.set(m!.ref!, k);
-          return void gone.push(k);
-        }
-        // Above `to` only by the new server's word: a second time it must
-        // still count.
-        if (to !== null && id > to && m && m.era !== era) puts.push({ place, keep: { ...m, era } });
-        if (again === id) fresh.delete(id);
-        else if (to === null && m && m.era !== era && fresh.has(id)) return void moves.push({ k, m });
-        here.add(id);
-        if (m?.ref) hereByRef.add(m.ref);
-      });
-      for (const { k, m } of moves) {
-        const id = nextTo(k[3]);
-        puts.push({ place, keep: { ...m, id }, from: k });
-        gone.push(k);
-        here.add(id);
-        if (m.ref) hereByRef.add(m.ref);
-      }
-      for (const m of fresh.values()) {
-        // By the server's word: what is here under its number is another.
-        if (to === null && here.has(m.id)) continue;
-        puts.push({ place, keep: { ...m, era }, from: (m.ref && had.get(m.ref)) || side(last!, m.id) });
-        here.add(m.id);
-        if (m.ref) hereByRef.add(m.ref);
-      }
-      // Nothing above what the last copy held, nor from a server whose
-      // failover didn't count: they are read again.
-      for (const { at, m } of older) {
-        if (m.ref && hereByRef.has(m.ref)) continue;
-        if (to !== null && (to === Number.MAX_SAFE_INTEGER || m.id > to || here.has(m.id))) continue;
-        const id = here.has(m.id) ? nextTo(m.id) : m.id;
-        puts.push({ place, keep: { ...m, id }, from: side(at, m.id) });
-        here.add(id);
-        if (m.ref) hereByRef.add(m.ref);
-      }
-      if (gone.length + puts.length > 0) await (await this.keepNow(puts, gone))();
-      if (beside.length === 0) return;
-      for (const at of sides) await this.remove(within(at));
-      await this.index.removed(beside);
-    });
   }
 
   /// Keeps once what `channel` holds twice from message `from` on, as it was

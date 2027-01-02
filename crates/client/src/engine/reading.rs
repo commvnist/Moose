@@ -3,7 +3,7 @@
 
 use super::arriving::told_unopened;
 use crate::messages::deletions::{self, Answered, Waited};
-use crate::messages::pages::{self, ReadBack};
+use crate::messages::pages::{self};
 use crate::messages::polls;
 use crate::*;
 
@@ -204,13 +204,11 @@ impl Engine {
         if waited == Waited::ForThem && edit {
             self.send_waiting(channel);
         }
-        self.settle_taken_over();
     }
 
     /// Asks for `channel`'s newest page, and further back while what came
     /// shows less than a page ([`Engine::read_back`]).
     pub(crate) fn ask_newest(&mut self, channel: Id) {
-        self.read_what_was_there(channel);
         pages::ask_back(&mut self.out, channel, 0, HISTORY_PAGE, Back::default());
     }
 
@@ -231,13 +229,8 @@ impl Engine {
         }
         let page = pages::back_page(&mut self.out, channel, &messages, control_apart, back);
         let shown = self.take_history(channel, messages).shown;
-        match self
-            .messages
-            .back_page_read(channel, page, shown, &mut self.out)
-        {
-            ReadBack::Further => {}
-            ReadBack::Newest { whole } => self.newest_was_read(channel, false, whole),
-        }
+        self.messages
+            .back_page_read(channel, page, shown, &mut self.out);
     }
 
     /// Opens a page of `channel`'s history (any thread, pin lists or ids
@@ -251,14 +244,12 @@ impl Engine {
 
     fn take_history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> PageRead {
         let newest = messages.iter().map(|m| m.id).max();
-        let written = messages.iter().map(written_at).max();
         let read = self.read_page(channel, messages);
-        self.messages.page_taken(channel, newest, written);
+        self.messages.page_taken(channel, newest);
         read
     }
 
     pub(crate) fn read_page(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> PageRead {
-        let stay = self.stay_since().unwrap_or(0);
         let slot = self.slot_of(channel);
         let Some((group, mut notes)) = self.groups.reading(slot, channel) else {
             return PageRead {
@@ -299,17 +290,9 @@ impl Engine {
         let mut heads = Vec::new();
         let mut carried_keys = Vec::new();
         let mut profiles = Vec::new();
-        let mut seen_before = Vec::new();
         for m in messages {
             if ch.seen(m.id) {
                 shown += usize::from(!m.control && !m.deletion);
-                // It may have been seen while this device's text still waited.
-                if ch.unread(m.id)
-                    && let Ok(o) = group.open_history(&m.envelope, m.epoch)
-                    && o.channel == channel
-                {
-                    seen_before.push((m, o));
-                }
                 continue;
             }
             if let Ok(hash) = <[u8; 32]>::try_from(m.deleted_hash.as_slice()) {
@@ -326,8 +309,6 @@ impl Engine {
                 continue;
             }
             if !apart::is_of_some_key(&m) {
-                self.divergence
-                    .read_unsettled(&m, None, &own, &self.replay.log);
                 if !m.control {
                     unopened = true;
                     shown += 1;
@@ -338,8 +319,6 @@ impl Engine {
                 continue;
             }
             if m.control {
-                self.divergence
-                    .read_unsettled(&m, None, &own, &self.replay.log);
                 // A request made while no reader was online waits here
                 // for one to come.
                 if let Ok(o) = group.open(&m.envelope)
@@ -352,7 +331,7 @@ impl Engine {
                             // Copies others store count against whoever
                             // made it.
                             if clock.saturating_sub(m.server_time) <= KEYRING_REQUEST_FRESH
-                                && ch.first_opening(o.body_id, FirstOpening::of(&o, m.id, stay))
+                                && ch.first_opening(o.body_id, FirstOpening::of(&o, m.id))
                             {
                                 requests.push((m.id, o));
                             }
@@ -413,8 +392,6 @@ impl Engine {
                 }
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
-                    self.divergence
-                        .read_unsettled(&m, None, &own, &self.replay.log);
                     if group
                         .keys_unbroken_since(channel)
                         .is_none_or(|oldest| epoch < oldest)
@@ -429,8 +406,6 @@ impl Engine {
                     continue;
                 }
                 Err(EncryptionError::BadMessage) => {
-                    self.divergence
-                        .read_unsettled(&m, None, &own, &self.replay.log);
                     if now_epoch.is_some_and(|now| m.epoch < now)
                         && may_lack_key(group, channel, &m)
                     {
@@ -451,8 +426,6 @@ impl Engine {
                     continue;
                 }
                 Err(_) => {
-                    self.divergence
-                        .read_unsettled(&m, None, &own, &self.replay.log);
                     unopened = true;
                     shown += 1;
                     if counts {
@@ -463,9 +436,7 @@ impl Engine {
             };
             ch.see(m.id);
             notes.missing_opened(m.id, self.out.clock.now_ms);
-            self.divergence
-                .read_unsettled(&m, Some(&o), &own, &self.replay.log);
-            let opening = FirstOpening::of(&o, m.id, stay);
+            let opening = FirstOpening::of(&o, m.id);
             if !ch.first_opening(o.body_id, opening) {
                 continue;
             }
@@ -483,9 +454,6 @@ impl Engine {
             // A reload would have to ask for these keys again, and nobody
             // may be there, or allowed, to give them.
             self.keep(Keep::Now);
-        }
-        for (m, o) in seen_before {
-            self.is_what_was_there(&m, &o);
         }
         pages.sort_by_key(|(m, _)| m.id);
         let mut pins_counted = false;
@@ -554,8 +522,6 @@ impl Engine {
             self.pins_seen(m.channel, m.id, o.identity, list);
             return None;
         }
-        self.own_change_heard(m, o);
-        self.deleted_one_came(m, o);
         let shown = rich::shown(&o.content)?;
         if let (rich::Kind::Deletion { target }, Some(of)) = (&shown.kind, shown.target_ref) {
             self.heard_deletion(m.channel, m.id, (*target, of), &o.identity);
@@ -611,10 +577,6 @@ impl Engine {
                 }),
             };
             message.command.clone_from(&t.command);
-            // Never later than what it is sealed with.
-            if t.first_sent_at < o.sent_at {
-                message.first_sent_at = t.first_sent_at;
-            }
         }
         // Only a library's messages say anything of one, each in its place.
         let library = self.is_library(m.channel);
@@ -642,8 +604,8 @@ impl Engine {
     }
 
     /// This member deleted the message with ref `reference`, here or on
-    /// another device: no try of it still queued here goes out, nor again
-    /// after a split that dropped it. One already on its way goes; every
+    /// another device: no try of it still queued here goes out. One already on
+    /// its way goes; every
     /// app that saw the deletion knows it by its ref. Nor does an edit of
     /// it: answers whether the server may keep one ([`Engine::drop_edits`]).
     pub(crate) fn forget_sent(&mut self, channel: Id, reference: &[u8; 16]) -> bool {

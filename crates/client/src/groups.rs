@@ -544,10 +544,6 @@ impl ChannelGroups {
         self.out_ms = out_ms;
     }
 
-    pub(crate) fn forget_missing(&mut self) {
-        self.missing = Default::default();
-    }
-
     pub(crate) fn stays_rows_read(&mut self, rows: &[pb::StoredMessage], more: bool) {
         self.stays.rows_read(rows, more);
     }

@@ -5,13 +5,14 @@ package moose.v1;
 import "moose/v1/community.proto";
 import "moose/v1/identity.proto";
 import "moose/v1/encryption.proto";
+import "moose/v1/gateway.proto";
 
 // A client engine's state, kept by the app between sessions (encrypted at
 // rest by the app, since it holds the device's secrets) so that a reload
 // keeps this device's place in every channel group. Never sent anywhere.
 message ClientState {
-  reserved 15, 69;
-  reserved "measurements";
+  reserved 15, 69, 330, 332 to 334;
+  reserved "measurements", "unsettled", "sent_before", "times_read_anew", "stay_since";
   bytes identity_seed = 1;
   bytes device_seed = 2;
   Signed document = 3;
@@ -42,8 +43,8 @@ message ClientState {
   // working out readers there (0: none kept; the server is asked).
   uint64 names_at = 13;
   repeated GroupNames names = 14;
-  // This device's texts each hub took lately (the newest 200), so a split
-  // that a failover settles against that hub sends them again.
+  // This device's texts the server took lately (the newest 200), by their
+  // numbers.
   repeated SentText sent = 16;
   // Names keys offered to this engine (moose-core `names`), 32 bytes each.
   repeated bytes names_keys = 30;
@@ -95,8 +96,8 @@ message ClientState {
   repeated UnansweredChange unanswered = 72;
   // Since when this device has held no key of the names here, Unix ms.
   uint64 names_lacked_since_ms = 73;
-  // The first `judges_from` this device ever had: another side of the log is
-  // judged from there.
+  // The first `judges_from` this device ever had: the log of a server that was
+  // put back to an older state is judged from there.
   uint64 judged_first = 74;
   // Where this device's own entries landed while changes waited (their
   // sequences).
@@ -112,20 +113,13 @@ message ClientState {
   // version that doesn't know them begins to note anew.
   repeated GroupNoted groups_noted = 322;
   repeated ChannelStay channel_stays = 323;
-  // What is still to be settled after other servers took this conversation
-  // over from their copies. A version that doesn't know it goes by `sent`.
-  Unsettled unsettled = 330;
   // The deletions of members' own messages heard lately (the newest 200),
-  // which a copy that takes over may lack.
+  // which a server put back to an older backup may lack.
   repeated DeletedByAuthor deleted_lately = 331;
-  // This device's texts too old for `sent`, by their numbers alone.
-  repeated SentBefore sent_before = 332;
-  // A number that goes up each time all messages were to be read anew after
-  // a failover; the first is a time in Unix seconds.
-  uint64 times_read_anew = 333;
-  // Which stay at its hub this device is in (Stay.since). Unset where 0.17.2
-  // saved the state.
-  optional uint64 stay_since = 334;
+  // Messages moderators deleted in a part of the log that the server lost.
+  repeated GoneMessage gone = 335;
+  // As the server said last (Ready).
+  repeated NumbersLost numbers_lost = 336;
   // What else is known of the member keys that `member_profiles` name, of those
   // for which there is more than that.
   repeated BehindKey behind_keys = 340;
@@ -162,118 +156,24 @@ message BehindKey {
   repeated bytes lost = 7;
 }
 
-// After a failover: what the server that took over holds of what was there
-// before is read from its messages, channel by channel.
-message Unsettled {
-  repeated HubLeft left = 1; // oldest first
-  repeated SettlingChannel channels = 2;
-  // The entries this log lost to the latest failover, until the log shows
-  // that what they took away was carried over; and those lost to one before
-  // it.
-  repeated Signed lost = 3;
-  repeated Signed lost_before = 4;
-  // Messages deleted before, which the server may still have.
-  repeated GoneMessage gone = 5;
-  // Moderators' deletions, until it is known whether the message is there.
-  repeated GoneMessage to_delete = 6;
-  // Texts sent again, by the number they had.
-  repeated SentAgain sent_again = 7;
-  // How far the copies of failovers settled went.
-  repeated FailoverEnd ended = 8;
-  // Entries another member carried over, of which this one may make again
-  // what no log takes over by itself.
-  repeated Signed lost_carried = 9;
-  // Lost changes the person was told of, by the first 8 bytes of the hash.
-  repeated bytes told = 11;
-  // Ways in that others closed just before a failover and that stand open
-  // since: shown until closed again, or until the person lets them be.
-  repeated Signed left_open = 12;
-  // Messages that others deleted then and that are still there: the same.
-  repeated GoneMessage still_there = 13;
-  // Others' lost changes that this member had no right to make again: told of
-  // once they have it.
-  repeated Signed for_rights = 14;
-}
-
-// The conversation's stay at a hub. It may come back to one, even as the
-// same space, after another gave the numbers to other messages, so the entry
-// that began the stay says which is meant.
-message Stay {
-  string hub = 1;
-  uint64 space = 2;
-  // The log sequence of that HubMove; 0, and nothing else here, where the
-  // conversation was founded.
-  uint64 since = 3;
-}
-
-message HubLeft {
-  Stay stay = 1;
-  // The failover that ended it, by its log sequence, and when it was signed.
-  uint64 from = 2;
-  uint64 signed_at = 3;
-  // The newest message shown to have been copied from there.
-  uint64 copied = 4;
-  // The texts queued when it was left, by send id: they name messages by
-  // that hub's numbers.
-  repeated bytes waiting = 5;
-  // The stay is on the side of a split of the log that lost; the split is
-  // what ended it. `void_copied` is what that side had copied, if known.
-  bool void = 6;
-  optional uint64 void_copied = 7;
-}
-
-message SettlingChannel {
-  uint64 channel = 1;
-  // The app was told how far the copy went here, and hasn't said yet that it
-  // kept what follows from it. Unset: still to be read.
-  bool told = 2;
-  uint64 copied = 3;
-  // The newest number known here as the hub before was left.
-  uint64 newest = 4;
-}
-
 message GoneMessage {
+  reserved 6 to 8;
   uint64 channel = 1;
-  // Deleted by a moderator: its number at `stay`; 0: by its sender.
   uint64 id = 2;
-  // Its ref: of one a moderator deleted only where this device knows it.
-  bytes message_ref = 3;
-  // Who deleted it.
+  bytes message_ref = 3; // empty where this device doesn't know it
+  // Who deleted it; empty for this device's own, deleted on its way.
   bytes by = 4;
-  // The moderator's deletion is to be made again.
+  // This member's own deletion, to be made again.
   bool again = 5;
-  Stay stay = 6;
-  // This device's own log held the deletion, or its person made it.
-  bool held = 7;
-  // No other member hears of it from the log.
-  bool untold = 8;
 }
 
 message DeletedByAuthor {
+  reserved 2;
   uint64 channel = 1;
-  Stay stay = 2;
-  uint64 at = 3; // the deletion's own number there
+  uint64 at = 3; // the deletion's own number
   bytes message_ref = 4;
   bytes by = 5;
-  uint64 message_id = 6; // the deleted message's number there; 0: not known
-}
-
-message SentBefore {
-  uint64 channel = 1;
-  Stay stay = 2;
-  repeated uint64 ids = 3;
-}
-
-message SentAgain {
-  uint64 channel = 1;
-  uint64 id = 2; // the number it had at `stay`
-  bytes send_id = 3;
-  Stay stay = 4;
-}
-
-message FailoverEnd {
-  uint64 from = 1; // its log sequence
-  uint64 copied = 2; // the newest message shown to have been copied
+  uint64 message_id = 6; // the deleted message's number; 0: not known
 }
 
 message GroupLeft {
@@ -294,6 +194,7 @@ message AwayAnswer {
 }
 
 message UnansweredChange {
+  reserved 7;
   Signed entry = 1;          // as sent; unset: still queued
   CommunityEntry change = 2; // its `change` alone, the names in it plain
   bool refused = 3;          // another entry had its place
@@ -301,8 +202,6 @@ message UnansweredChange {
   uint64 made_at = 4;
   uint64 made_on = 5;
   bytes made_on_hash = 6;
-  // The ref of the message that is to be deleted, if known.
-  bytes message_ref = 7;
 }
 
 message StatusSeen {
@@ -346,13 +245,11 @@ message HeardDeletions {
 // A message opened: the SHA-256 of its signed body, which only its sender
 // can make again, and the stored message it was first opened as.
 message OpenedBody {
+  reserved 5, 6;
   uint64 channel = 1;
   bytes body_id = 2;
   uint64 message_id = 3;
-  // Its ref, and the first and the last stay it was opened in (Stay.since).
   bytes message_ref = 4;
-  uint64 since = 5;
-  uint64 last = 6;
 }
 
 // Where this device stood in a channel, whose groups may be nobody else's.
@@ -408,25 +305,10 @@ message GroupBroke {
 }
 
 message SentText {
-  string hub = 1;     // the hub's domain
-  uint64 space = 2;   // the conversation's id there
-  uint64 id = 3;      // the message's id there
+  reserved 1, 2, 5 to 9;
+  uint64 id = 3;
   uint64 channel = 4;
-  QueuedText text = 5;
-  // When this device heard that the hub took it, by its own clock, Unix
-  // seconds.
-  uint64 taken_at = 6;
-  // Which stay there (Stay.since). Unset where 0.17.2 kept it.
-  optional uint64 since = 7;
-  // The words it had before each of the edits it says now, oldest first.
-  repeated EarlierWords earlier = 8;
-  // The hub had it from an earlier try, and what that said wasn't read yet.
-  bool unread = 9;
-}
-
-message EarlierWords {
-  uint64 edited_in = 1; // as QueuedText.edited_in
-  Edit words = 2;
+  bytes send_id = 10;
 }
 
 message GroupNames {
@@ -553,7 +435,7 @@ message QueuedSince {
 
 message QueuedText {
   // What 0.17.2 and before repeated of `content`.
-  reserved 1, 3, 12;
+  reserved 1, 3, 12, 63, 64;
   // As SendMessage.send_id: the same on every try.
   bytes send_id = 2;
   // The whole message: a text, reaction or edit.
@@ -584,11 +466,6 @@ message QueuedText {
   // The newest edit of the message a deletion deletes that wasn't known to
   // be stored as it was queued: told of should the deletion not go through.
   Edit edit = 62;
-  // The number of the edit whose words a sent text has here: they go with
-  // it where it is sent again after a failover.
-  uint64 edited_in = 63;
-  // The log's newest entry as it was tried first; 0 where that isn't known.
-  uint64 tried_at = 64;
   // The release set it publishes (SendMessage.set).
   bytes set = 65;
   // Its writer agreed that it goes signed in, though the log has no reason

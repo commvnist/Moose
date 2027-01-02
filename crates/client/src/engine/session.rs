@@ -87,6 +87,12 @@ impl Engine {
         self.session.max_release_files().min(MAX_RELEASE_FILES)
     }
 
+    /// The numbers of the messages that this server lost as it was put back to
+    /// an older backup: what this device holds of them is nowhere else.
+    pub fn numbers_lost(&self) -> &[pb::NumbersLost] {
+        self.messages.numbers_lost()
+    }
+
     /// The secret path a private server's addresses start with, as it said
     /// when this device signed in; none anywhere else. Kept out of logs and
     /// of this engine's saved state.

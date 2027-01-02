@@ -1,7 +1,6 @@
 //! The messages side of the engine: what of each channel was shown, read,
 //! pinned and deleted and how more of it is asked for, what this device's
-//! texts hubs took, automod and reports, edits and reactions a person makes
-//! on several devices, how long a message stays and when a request is dated,
+//! texts the server took, automod and reports, how long a message stays and when a request is dated,
 //! what a message carries beyond its text, and mentions. Slow mode belongs to
 //! [`crate::outbox`].
 //!
@@ -14,24 +13,24 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use moose_core::keys::PublicKey;
-use moose_proto::v1::{self as pb, Stay};
+use moose_e2ee::encryption::message_ref;
+use moose_proto::v1 as pb;
 
-use crate::divergence::taken_over::{UNNAMED, target};
 use crate::layout::Seen;
 use crate::out::Out;
 use crate::session::Session;
-use crate::{Event, Id, Queued, SENT_KEPT, SentText, ServerClock, keep_early};
+use crate::{Event, Id, SENT_KEPT, SentText, keep_early};
 use channel::ChannelMessages;
 use channel::first_opening;
 pub(crate) use channel::{FirstOpening, OPENED_KEPT};
 use moderation::Moderation;
 
 pub(crate) mod channel;
+pub(crate) mod deleted;
 pub(crate) mod deletions;
 pub mod library;
 pub mod mentions;
 pub mod moderation;
-pub(crate) mod own_changes;
 pub(crate) mod pages;
 pub(crate) mod pins;
 pub mod polls;
@@ -61,9 +60,13 @@ pub(crate) struct Messages {
     /// deletions it heard of: it asks for all of them in each channel it
     /// has no record for.
     deletions_missed: bool,
-    /// This device's texts hubs took lately, newest last, at most
-    /// `SENT_KEPT`: sent again if a split drops them.
+    /// This device's texts the server took lately, newest last, at most
+    /// `SENT_KEPT`.
     sent: VecDeque<SentText>,
+    /// What this device knows to be deleted, whatever a server holds.
+    deleted: deleted::Deleted,
+    /// The numbers of the messages the server lost, as it said last.
+    numbers_lost: Vec<pb::NumbersLost>,
     /// What this connection asked of reports.
     moderation: Moderation,
 }
@@ -74,7 +77,6 @@ pub(crate) struct Reading<'a> {
     channel: Id,
     ch: &'a mut ChannelMessages,
     opened_recent: &'a mut VecDeque<(Id, [u8; 32])>,
-    sent: &'a VecDeque<SentText>,
 }
 
 impl Reading<'_> {
@@ -92,11 +94,6 @@ impl Reading<'_> {
     /// whether it is shown ([`first_opening`]).
     pub(crate) fn first_opening(&mut self, body: [u8; 32], opening: FirstOpening) -> bool {
         first_opening(self.ch, self.opened_recent, self.channel, body, opening)
-    }
-
-    /// A message stored at `at` is written here.
-    pub(crate) fn written(&mut self, at: u64) {
-        self.ch.written_at = self.ch.written_at.max(at);
     }
 
     /// `m` waits for the group to be able to open it.
@@ -122,12 +119,6 @@ impl Reading<'_> {
     /// heard them all.
     pub(crate) fn missed_as_it_came(&mut self) {
         self.ch.deletions_caught_up = false;
-    }
-
-    /// Whether this device's text, message `id`, is still to be compared.
-    pub(crate) fn unread(&self, id: u64) -> bool {
-        let unread = |t: &SentText| t.unread && (t.channel, t.id) == (self.channel, id);
-        self.sent.iter().any(unread)
     }
 }
 
@@ -173,7 +164,7 @@ impl Messages {
         if ch.ready {
             return Readied::Already;
         }
-        (ch.ready, ch.newest_read, ch.whole) = (true, false, None);
+        (ch.ready, ch.newest_read) = (true, false);
         out.tell(Event::ChannelReady { channel });
         Readied::Now
     }
@@ -256,7 +247,6 @@ impl Messages {
             channel,
             ch: self.channels.entry(channel).or_default(),
             opened_recent: &mut self.opened_recent,
-            sent: &self.sent,
         }
     }
 
@@ -285,93 +275,85 @@ impl Messages {
                 FirstOpening {
                     id: o.message_id,
                     reference: o.message_ref.as_slice().try_into().ok(),
-                    since: o.since,
-                    last: o.last,
                 },
             );
         }
     }
 
-    /// Whether a text with `send_id` is among those hubs took lately.
+    /// Whether a text with `send_id` is among those the server took lately.
     pub(crate) fn sent_with(&self, send_id: [u8; 16]) -> bool {
-        self.sent.iter().any(|t| t.text.send_id == send_id)
+        self.sent.iter().any(|t| t.send_id == send_id)
     }
 
-    /// Whether message `id` of `channel`, in the stay that began at `since`,
-    /// is noted as this device's.
-    pub(crate) fn noted(&self, channel: Id, id: u64, since: u64) -> bool {
-        let noted = |t: &SentText| (t.channel, t.id, t.since) == (channel, id, since);
-        self.sent.iter().any(noted)
-    }
-
-    /// Makes room to note one more text: answers the one that drops out,
-    /// where as many as are kept are.
-    #[must_use]
-    pub(crate) fn make_room_for_sent(&mut self) -> Option<SentText> {
-        if self.sent.len() >= SENT_KEPT {
-            return self.sent.pop_front();
+    /// Notes that the server took the text with `send_id` as message `id` of
+    /// `channel`.
+    pub(crate) fn note_sent(&mut self, channel: Id, id: u64, send_id: [u8; 16]) {
+        if self.sent.iter().any(|t| (t.channel, t.id) == (channel, id)) {
+            return;
         }
-        None
-    }
-
-    /// Notes `text`, the newest a hub took, after
-    /// [`Messages::make_room_for_sent`].
-    pub(crate) fn note_sent(&mut self, text: SentText) {
-        self.sent.push_back(text);
-    }
-
-    /// `author` deleted the message with ref `reference`: a split that drops
-    /// it doesn't have it sent again.
-    pub(crate) fn forget_sent_text(&mut self, author: &PublicKey, reference: &[u8; 16]) {
-        self.sent
-            .retain(|t| moose_e2ee::encryption::message_ref(author, &t.text.send_id) != *reference);
-    }
-
-    /// Nor the edits of `channel` that `named` picks.
-    pub(crate) fn forget_sent_edits(&mut self, channel: Id, named: &impl Fn(&Queued) -> bool) {
-        self.sent
-            .retain(|t| t.channel != channel || !named(&t.text));
-    }
-
-    /// Nor what names message `id` of `channel` in the stay `there`, which
-    /// was deleted: the message, a change of it, and an answer in its thread.
-    pub(crate) fn forget_sent_deleted(&mut self, channel: Id, there: &Stay, id: u64) {
-        self.sent.retain(|t| {
-            t.channel != channel
-                || t.stay() != *there
-                || (t.id != id
-                    && target(&t.text.content) != Some(id)
-                    && t.text.thread.is_none_or(|t| t.id != id))
+        if self.sent.len() >= SENT_KEPT {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(SentText {
+            id,
+            channel,
+            send_id,
         });
     }
 
-    /// Nor a text whose time to disappear is up by `clock` at `now`.
-    pub(crate) fn forget_due_sent(&mut self, clock: ServerClock, now: u64) {
+    /// `author`, this member, deleted the message with ref `reference`.
+    pub(crate) fn forget_sent_text(&mut self, author: &PublicKey, reference: &[u8; 16]) {
         self.sent
-            .retain(|t| !clock.is_due(t.text.kept_from(t.taken_at), t.text.lasting.after, now));
+            .retain(|t| message_ref(author, &t.send_id) != *reference);
+    }
+
+    /// Message `id` of `channel` was deleted.
+    pub(crate) fn forget_sent_deleted(&mut self, channel: Id, id: u64) {
+        self.sent.retain(|t| (t.channel, t.id) != (channel, id));
+    }
+
+    /// The ref of message `id` of `channel`, where this device sent it, as
+    /// `me`, or opened it.
+    pub(crate) fn reference_at(&self, channel: Id, id: u64, me: &PublicKey) -> Option<[u8; 16]> {
+        let sent = self
+            .sent
+            .iter()
+            .find(|t| (t.channel, t.id) == (channel, id));
+        if let Some(sent) = sent {
+            return Some(message_ref(me, &sent.send_id));
+        }
+        let mut opened = self.channels.get(&channel)?.opened.values();
+        opened.find(|o| o.id == id)?.reference
+    }
+
+    pub(crate) fn deleted(&self) -> &deleted::Deleted {
+        &self.deleted
+    }
+
+    pub(crate) fn deleted_mut(&mut self) -> &mut deleted::Deleted {
+        &mut self.deleted
+    }
+
+    /// The server lost the messages with these numbers. Whether that is new.
+    pub(crate) fn set_numbers_lost(&mut self, lost: Vec<pb::NumbersLost>) -> bool {
+        let new = self.numbers_lost != lost;
+        self.numbers_lost = lost;
+        new
+    }
+
+    pub(crate) fn numbers_lost(&self) -> &[pb::NumbersLost] {
+        &self.numbers_lost
     }
 
     pub(crate) fn restore_sent(&mut self, saved: Vec<pb::SentText>) {
-        self.sent = saved
-            .into_iter()
-            .filter_map(|t| {
-                let text = t.text?;
-                let send_id = text.send_id.clone().try_into().ok()?;
-                Some(SentText {
-                    hub: t.hub,
-                    space: t.space,
-                    since: t.since.unwrap_or(UNNAMED),
-                    id: t.id,
-                    channel: t.channel,
-                    text: Queued::restored(text, send_id),
-                    taken_at: t.taken_at,
-                    earlier: { t.earlier.into_iter() }
-                        .filter_map(|e| Some((e.edited_in, e.words?)))
-                        .collect(),
-                    unread: t.unread,
-                })
+        let saved = saved.into_iter().filter_map(|t| {
+            Some(SentText {
+                id: t.id,
+                channel: t.channel,
+                send_id: t.send_id.try_into().ok()?,
             })
-            .collect();
+        });
+        self.sent = saved.collect();
     }
 
     /// Whether the saved state's record of deletions is whole (`kept`).
@@ -381,26 +363,14 @@ impl Messages {
 
     pub(crate) fn save(&self, state: &mut pb::ClientState) {
         state.deletions_kept = !self.deletions_missed;
-        state.sent = self
-            .sent
-            .iter()
-            .map(|t| pb::SentText {
-                hub: t.hub.clone(),
-                space: t.space,
-                id: t.id,
-                channel: t.channel,
-                text: Some(t.text.saved()),
-                taken_at: t.taken_at,
-                since: Some(t.since),
-                earlier: { t.earlier.iter() }
-                    .map(|(edited_in, words)| pb::EarlierWords {
-                        edited_in: *edited_in,
-                        words: Some(words.clone()),
-                    })
-                    .collect(),
-                unread: t.unread,
-            })
-            .collect();
+        self.deleted.save(state);
+        state.numbers_lost.clone_from(&self.numbers_lost);
+        let sent = self.sent.iter().map(|t| pb::SentText {
+            id: t.id,
+            channel: t.channel,
+            send_id: t.send_id.to_vec(),
+        });
+        state.sent = sent.collect();
         state.deletions = self
             .channels
             .iter()
@@ -436,35 +406,26 @@ impl Messages {
                     body_id: body.to_vec(),
                     message_id: opening.id,
                     message_ref: of.map_or_else(Vec::new, |of| of.to_vec()),
-                    since: opening.since,
-                    last: opening.last,
                 })
             })
             .collect();
     }
 }
 
-/// The channels and what hubs took, for the delegates of the engine's Hosts.
+#[cfg(test)]
 impl Messages {
-    pub(crate) fn lent_channels(&self) -> &BTreeMap<Id, ChannelMessages> {
+    pub(crate) fn channels(&self) -> &BTreeMap<Id, ChannelMessages> {
         &self.channels
     }
 
-    pub(crate) fn lent_channels_mut(&mut self) -> &mut BTreeMap<Id, ChannelMessages> {
+    pub(crate) fn channels_mut(&mut self) -> &mut BTreeMap<Id, ChannelMessages> {
         &mut self.channels
     }
 
-    pub(crate) fn lent_sent(&self) -> &VecDeque<SentText> {
-        &self.sent
-    }
-
-    pub(crate) fn lent_sent_mut(&mut self) -> &mut VecDeque<SentText> {
+    pub(crate) fn sent_mut(&mut self) -> &mut VecDeque<SentText> {
         &mut self.sent
     }
-}
 
-#[cfg(test)]
-impl Messages {
     pub(crate) fn set_deletions_missed(&mut self, missed: bool) {
         self.deletions_missed = missed;
     }

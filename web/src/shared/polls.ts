@@ -2,7 +2,6 @@
 // itself from the votes it has: the newest of each person's counts.
 
 import type { ChatMessage } from "./protocol";
-import { numberOf } from "./sorted";
 
 export interface Tally {
   /// Who chose each option, by its place among them.
@@ -21,7 +20,7 @@ export function countVotes(poll: ChatMessage, votes: readonly ChatMessage[], me:
   const newest = new Map<string, number[]>();
   for (const m of votes) {
     const { vote, sender } = m;
-    if (!vote || m.deleted || m.channel !== poll.channel || vote.target !== numberOf(poll) || poll.ref === undefined || m.targetRef !== poll.ref) continue;
+    if (!vote || m.deleted || m.channel !== poll.channel || vote.target !== poll.id || poll.ref === undefined || m.targetRef !== poll.ref) continue;
     if (endsAt !== null && m.serverTime > endsAt) continue;
     const chosen = [...new Set(vote.choices)];
     const counts = chosen.every((c) => c < options.length) && (several || chosen.length <= 1);

@@ -2,6 +2,7 @@
 
 use crate::group_names::GroupNames;
 use crate::groups::Unclaimable;
+use crate::messages::channel::ChannelMessages;
 use crate::*;
 
 /// Narrow test accessors for state `Engine` still owns directly. Tests use
@@ -159,12 +160,12 @@ impl Engine {
         &mut self.device
     }
 
-    pub(crate) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        self.messages.lent_channels()
+    pub(crate) fn channels(&self) -> &BTreeMap<Id, ChannelMessages> {
+        self.messages.channels()
     }
 
-    pub(crate) fn channels_mut(&mut self) -> &mut BTreeMap<Id, Channel> {
-        self.messages.lent_channels_mut()
+    pub(crate) fn channels_mut(&mut self) -> &mut BTreeMap<Id, ChannelMessages> {
+        self.messages.channels_mut()
     }
 
     pub(crate) fn slots(&self) -> &BTreeMap<Id, Slot> {
@@ -215,12 +216,8 @@ impl Engine {
         self.out.events_mut()
     }
 
-    pub(crate) fn sent(&self) -> &VecDeque<SentText> {
-        self.messages.lent_sent()
-    }
-
     pub(crate) fn sent_mut(&mut self) -> &mut VecDeque<SentText> {
-        self.messages.lent_sent_mut()
+        self.messages.sent_mut()
     }
 
     pub(crate) fn server_clock_mut(&mut self) -> &mut ServerClock {

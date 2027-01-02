@@ -660,42 +660,6 @@ fn messages_that_came_late_are_asked_for_together_and_once() {
     assert!(asked(&mut r, 5..10).is_empty());
 }
 
-/// Its answer shows nobody a message.
-#[test]
-fn a_message_that_came_late_is_asked_for_though_a_failover_looks_at_its_number() {
-    for sent in [false, true] {
-        let mut r = Read::owned();
-        let channel = r.channel;
-        r.requests();
-        let ids = |from: u64, to: u64| {
-            Request::GetHistory(pb::GetHistory {
-                channel,
-                ids: (from..to).collect(),
-                ..Default::default()
-            })
-        };
-        let ask = crate::divergence::taken_over::Ask::Block(100);
-        let looks = Pending::Numbers { channel, ask };
-        r.e.request(looks, ids(100, 150));
-        if sent {
-            r.e.pump();
-            assert_eq!(r.requests().len(), 1);
-        }
-        r.e.channels_mut()
-            .entry(channel)
-            .or_default()
-            .late_mut()
-            .insert(120);
-        r.e.ask_late(channel);
-        r.e.pump();
-        let asks = r.requests().into_iter().filter(|(_, q)| match q {
-            Request::GetHistory(h) => h.ids == [120],
-            _ => false,
-        });
-        assert_eq!(asks.count(), 1, "{sent}");
-    }
-}
-
 /// The change that removed it came as it couldn't be told.
 #[test]
 fn who_is_refused_the_log_as_no_member_knows_they_were_removed() {

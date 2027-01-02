@@ -1,7 +1,7 @@
 //! Hearing of deletions: which a channel's messages this device keeps may
 //! have missed, asked for so that none of them comes back.
 
-use moose_proto::v1::{self as pb, client_frame::Request};
+use moose_proto::v1::{self as pb, client_frame::Request, community_entry::Change};
 
 use super::Messages;
 use crate::out::Out;
@@ -31,6 +31,15 @@ pub(crate) enum Answered {
 pub(crate) enum Waited {
     ForThem,
     No,
+}
+
+/// The message a moderator's `change` deletes, by channel and number.
+pub(crate) fn deleted_by(change: &Change) -> Option<(Id, u64)> {
+    let Change::DeleteMessage(d) = change else {
+        return None;
+    };
+    let id = <[u8; 8]>::try_from(d.message_id.as_slice()).ok()?;
+    Some((d.channel, u64::from_be_bytes(id)))
 }
 
 /// Looks at `page`, the deletions after message `after`, which isn't read

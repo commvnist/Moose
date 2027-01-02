@@ -46,15 +46,6 @@ pub(crate) struct BackPage {
     newest: Option<u64>,
 }
 
-/// Where the way back from a channel's newest message stands.
-#[must_use]
-pub(crate) enum ReadBack {
-    /// The next page further back is asked for.
-    Further,
-    /// The newest messages are read; `whole` where they are all there is.
-    Newest { whole: bool },
-}
-
 /// A page of pin lists, before it is read.
 #[must_use]
 pub(crate) struct PinPage {
@@ -90,12 +81,10 @@ impl Messages {
         ThreadPage { ids, had, next }
     }
 
-    /// A page of `channel` was read, whose newest message is `newest` and
-    /// was stored last at `written`.
-    pub(crate) fn page_taken(&mut self, channel: Id, newest: Option<u64>, written: Option<u64>) {
+    /// A page of `channel` was read, whose newest message is `newest`.
+    pub(crate) fn page_taken(&mut self, channel: Id, newest: Option<u64>) {
         // What this device reads from here on, it hears the deletion of.
         let ch = self.channels.entry(channel).or_default();
-        ch.written_at = ch.written_at.max(written.unwrap_or(0));
         if ch.heard_deletions.is_none() {
             ch.heard_deletions = Some(newest.unwrap_or(0));
             ch.deletions_from = newest.unwrap_or(0);
@@ -112,7 +101,7 @@ impl Messages {
         page: BackPage,
         shown: usize,
         out: &mut Out,
-    ) -> ReadBack {
+    ) {
         let BackPage {
             mut back,
             empty,
@@ -147,7 +136,6 @@ impl Messages {
         match next {
             Some(before) if full && short => {
                 ask_back(out, channel, before, BACK_PAGE, back);
-                ReadBack::Further
             }
             _ => {
                 self.channels.entry(channel).or_default().newest_read = true;
@@ -155,7 +143,6 @@ impl Messages {
                     channel,
                     newest: back.newest,
                 });
-                ReadBack::Newest { whole: !full }
             }
         }
     }
@@ -285,11 +272,9 @@ impl Messages {
         if late.is_empty() {
             return;
         }
-        for (pending, request) in out.requests.outstanding_requests() {
-            // What only settles a failover shows nobody a message.
+        for (_, request) in out.requests.outstanding_requests() {
             if let Request::GetHistory(h) = request
                 && h.channel == channel
-                && !matches!(pending, Pending::Numbers { .. })
             {
                 h.ids.iter().for_each(|id| {
                     late.remove(id);

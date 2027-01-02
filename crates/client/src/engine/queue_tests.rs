@@ -196,15 +196,9 @@ fn a_queued_text_given_again_takes_its_place_unless_it_was_sent_or_done_with() {
     // Sent: neither queues it.
     let sent = Queued::text("sent");
     e.sent_mut().push_back(SentText {
-        hub: "chat.example".into(),
-        space: 0,
-        since: 0,
         id: 9,
         channel: 1,
-        text: sent.clone(),
-        taken_at: 0,
-        earlier: Vec::new(),
-        unread: false,
+        send_id: sent.send_id,
     });
     assert!(!e.take_over(&since(1, &sent, false), T0).unwrap());
     e.queue_again(&since(1, &sent, false)).unwrap();
