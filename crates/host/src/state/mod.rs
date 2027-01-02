@@ -12,7 +12,7 @@ mod store;
 pub use store::newest_of;
 pub use store::{Store, read};
 
-use crate::{machine::Uptime, time::Moment};
+use crate::{machine::Uptime, release::history::Remembered, time::Moment};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
@@ -281,6 +281,8 @@ pub struct State {
     pub look: Look,
     /// The newest version that was tried and didn't get well.
     pub update_failed: Option<Version>,
+    /// What was seen of the list that the releases bring.
+    pub history: Remembered,
     pub backup: Backups,
     pub nights: Nights,
     /// The SHA-256 of a private server's next link, which works already and isn't

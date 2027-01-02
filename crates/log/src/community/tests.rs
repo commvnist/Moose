@@ -1812,7 +1812,7 @@ fn whoever_only_got_at_the_owners_sign_in_gives_the_community_to_nobody() {
     }
 }
 
-/// `cargo test --release -p moose-core replay_benchmark -- --ignored --nocapture`
+/// `cargo test --release -p moose-log replay_benchmark -- --ignored --nocapture`
 #[test]
 #[ignore = "run by hand with --release"]
 fn replay_benchmark_a_year_of_a_1000_member_community() {
@@ -1826,6 +1826,20 @@ fn replay_benchmark_a_year_of_a_1000_member_community() {
     // bound catches a return of per-entry work that grows with the
     // community (it was 165 s before).
     assert!(result.tracked_ms < 2000.0, "{result:?}");
+}
+
+/// `cargo test --release -p moose-log replay_benchmark -- --ignored --nocapture`
+#[test]
+#[ignore = "run by hand with --release"]
+fn replay_benchmark_40_000_entries_of_a_1000_member_community() {
+    let built = benchmark_log(1000, 40_000).unwrap();
+    let bytes: usize = built.log.iter().map(|entry| entry.encoded_len()).sum();
+    println!("{} entries, {bytes} bytes", built.log.len());
+    let start = std::time::Instant::now();
+    let now_ms = || start.elapsed().as_secs_f64() * 1000.0;
+    let result = benchmark_replay(1000, 40_000, &now_ms).unwrap();
+    println!("{result:?}");
+    assert_eq!((result.entries, result.members), (40_002, 1002));
 }
 
 #[test]

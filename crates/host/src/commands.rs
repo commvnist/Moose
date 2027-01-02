@@ -35,6 +35,7 @@ pub fn main(machine: &Machine, typed: &[String]) -> Exit {
         Command::Stop => return change::stop(machine),
         Command::Tick => return tick::tick(machine),
         Command::AutoUpdate { on } => return release::auto_update(machine, on),
+        Command::Releases { forget } => return release::command(machine, forget),
         _ => {
             return talk.trouble(&Trouble::as_before(
                 "This program can't do that yet: sudo moose does",

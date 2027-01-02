@@ -12,8 +12,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -22,7 +24,7 @@ import java.util.regex.Pattern;
  * desktop/src/install.js and of what it takes from webcheck.js
  * (docs/adr/0019-updates-that-install-themselves.md). Change them together.
  * A release counts once this phone has seen it on the project's page,
- * unchanged, for three days.
+ * unchanged, for three days. One that hides another never does (UpdateNotes).
  */
 final class Releases {
     static final long DAY_MS = 24 * 3600_000L;
@@ -32,6 +34,9 @@ final class Releases {
     private static final int KEPT = 20;
 
     private static final Pattern LISTED = Pattern.compile("([0-9a-f]{64}) {2}([A-Za-z0-9_][A-Za-z0-9._/-]*)");
+    private static final Pattern FILE = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,99}");
+    private static final Pattern NEEDED = Pattern.compile("# Needed: (.*?)\r?");
+    private static final int LONGEST_SIGNATURE = 2000;
     private static final Pattern VERSION = Pattern.compile("([0-9]{1,6})\\.([0-9]{1,6})\\.([0-9]{1,6})");
     private static final Pattern SIGNER = Pattern.compile("releases@moose namespaces=\"([^\"]*)\" ssh-ed25519 ([A-Za-z0-9+/=]+)(?: .*|\r?)");
     private static final Pattern ARMOUR = Pattern.compile("-----BEGIN SSH SIGNATURE-----\n([A-Za-z0-9+/=\n]+)\n-----END SSH SIGNATURE-----\n?");
@@ -39,10 +44,14 @@ final class Releases {
     /** A release that waits: the SHA-256 of its list of files, and how long it was seen there, last at `at`. */
     record Waiting(String version, String sums, boolean urgent, long waited, long at) {}
 
-    /** What the page says of one version: its list, and the hash the list has for this app's file (null: none). */
-    record Said(String sums, boolean urgent, String hash) {
+    /**
+     * What the page says of one version: its list of files, the hash that has
+     * for this app's file (null: none), and all releases before it (null: it
+     * is from before there was a list of them).
+     */
+    record Said(String sums, boolean urgent, String hash, ReleaseHistory history) {
         /** It isn't there, or isn't signed as a release is. */
-        static final Said GONE = new Said(null, false, null);
+        static final Said GONE = new Said(null, false, null, null);
     }
 
     interface Ask {
@@ -100,20 +109,36 @@ final class Releases {
         return null;
     }
 
-    /** What the three files say of `version`. */
-    static Said read(String version, byte[] sums, byte[] signature, byte[] about, String name, String signers) {
-        if (!signedBy(signers, sums, new String(signature, StandardCharsets.UTF_8))) return Said.GONE;
-        Map<String, String> listed = listOf(new String(sums, StandardCharsets.UTF_8));
+    /** What a release's files say of `version`. `list`: its RELEASES, or null where it has none. */
+    static Said read(String version, byte[] sums, List<byte[]> signatures, byte[] about, byte[] list, String name, String signers) {
+        if (!signed(signers, sums, signatures)) return Said.GONE;
+        Map<String, String> listed = sumsOf(new String(sums, StandardCharsets.UTF_8));
         if (listed == null || !sha256(about).equals(listed.get("RELEASE"))) return Said.GONE;
-        List<String> lines = Arrays.asList(new String(about, StandardCharsets.UTF_8).split("\n"));
+        String said = new String(about, StandardCharsets.UTF_8);
+        List<String> lines = Arrays.asList(said.split("\n", -1));
         if (!lines.get(0).equals("Moose v" + version)) return Said.GONE;
-        return new Said(sha256(sums), lines.contains("urgent yes"), listed.get(name));
+        ReleaseHistory history = null;
+        if (listed.containsKey(ReleaseHistory.LIST)) {
+            if (list == null || !sha256(list).equals(listed.get(ReleaseHistory.LIST))) return Said.GONE;
+            history = ReleaseHistory.read(said, new String(list, StandardCharsets.UTF_8), sha256(sums));
+            if (history == null) return Said.GONE;
+        }
+        return new Said(sha256(sums), lines.contains("urgent yes"), listed.get(name), history);
+    }
+
+    /** The lines of a release's SHA256SUMS, by the file's name, or null where one isn't such a line. They are plain names, and the last line is whole. */
+    static Map<String, String> sumsOf(String sums) {
+        Map<String, String> listed = sums.endsWith("\n") ? listOf(sums) : null;
+        if (listed == null) return null;
+        for (String name : listed.keySet()) if (!FILE.matcher(name).matches()) return null;
+        return listed;
     }
 
     /** The lines "&lt;sha256&gt;  &lt;name&gt;" of `list`, by name, or null where one isn't such a line. */
     static Map<String, String> listOf(String list) {
         Map<String, String> found = new HashMap<>();
-        for (String line : list.replaceFirst("\n$", "").split("\n", -1)) {
+        String lines = list.endsWith("\n") ? list.substring(0, list.length() - 1) : list;
+        for (String line : lines.split("\n", -1)) {
             Matcher one = LISTED.matcher(line);
             if (!one.matches() || found.put(one.group(2), one.group(1)) != null) return null;
         }
@@ -121,43 +146,73 @@ final class Releases {
     }
 
     /**
-     * Whether `armoured` is `ssh-keygen -Y sign`'s signature of `bytes` for a
-     * release, by one of the keys in `signers` (allowed_signers; OpenSSH's
-     * PROTOCOL.sshsig).
+     * The files that hold a release's signatures, one for each key that has
+     * to sign it: `signers` (deploy/release-signers) says how many that is.
+     * None where it doesn't, and then no release is taken.
      */
-    static boolean signedBy(String signers, byte[] bytes, String armoured) {
-        Matcher body = ARMOUR.matcher(armoured.replace("\r\n", "\n"));
-        if (!body.matches()) return false;
+    static List<String> signatureFiles(String signers) {
+        List<String> said = new ArrayList<>();
+        for (String line : signers.split("\n")) {
+            Matcher one = NEEDED.matcher(line);
+            if (one.matches()) said.add(one.group(1));
+        }
+        if (said.equals(List.of("1"))) return List.of("SHA256SUMS.sig");
+        return said.equals(List.of("2")) ? List.of("SHA256SUMS.sig", "SHA256SUMS.sig2") : List.of();
+    }
+
+    /** Whether each of `signatures` is one of `bytes`, by as many of the keys in `signers` as are needed, each counted once. */
+    static boolean signed(String signers, byte[] bytes, List<byte[]> signatures) {
+        int needed = signatureFiles(signers).size();
+        Set<String> by = new HashSet<>();
+        for (byte[] file : signatures) {
+            String key = signer(signers, bytes, file);
+            if (key == null) return false;
+            by.add(key);
+        }
+        return needed > 0 && by.size() >= needed;
+    }
+
+    /**
+     * Whose `file` is as `ssh-keygen -Y sign`'s signature of `bytes` for a
+     * release: one of the keys in `signers` (allowed_signers; OpenSSH's
+     * PROTOCOL.sshsig), or null.
+     */
+    private static String signer(String signers, byte[] bytes, byte[] file) {
+        if (file.length > LONGEST_SIGNATURE) return null;
+        Matcher armour = ARMOUR.matcher(new String(file, StandardCharsets.UTF_8));
+        if (!armour.matches()) return null;
         try {
-            byte[] blob = Base64.getMimeDecoder().decode(body.group(1));
+            String body = armour.group(1).replace("\n", "");
+            byte[] blob = Base64.getDecoder().decode(body);
+            // Java passes over what the last letter has too much.
+            if (!Base64.getEncoder().encodeToString(blob).equals(body)) return null;
             DataInputStream in = new DataInputStream(new ByteArrayInputStream(blob));
             byte[] magic = new byte[6];
             in.readFully(magic);
-            if (!text(magic).equals("SSHSIG") || in.readInt() != 1) return false;
+            if (!text(magic).equals("SSHSIG") || in.readInt() != 1) return null;
             byte[] key = string(in);
             byte[] namespace = string(in);
             byte[] reserved = string(in);
             byte[] algorithm = string(in);
             byte[] signature = string(in);
-            String hash = text(algorithm).equals("sha512") ? "SHA-512" : text(algorithm).equals("sha256") ? "SHA-256" : null;
-            if (in.available() > 0 || hash == null || !text(namespace).equals("moose-release") || !knows(signers, key)) return false;
+            if (in.available() > 0 || reserved.length > 0 || !text(algorithm).equals("sha512") || !text(namespace).equals("moose-release") || !knows(signers, key)) return null;
             DataInputStream point = new DataInputStream(new ByteArrayInputStream(key));
             DataInputStream value = new DataInputStream(new ByteArrayInputStream(signature));
-            if (!text(string(point)).equals("ssh-ed25519") || !text(string(value)).equals("ssh-ed25519")) return false;
+            if (!text(string(point)).equals("ssh-ed25519") || !text(string(value)).equals("ssh-ed25519")) return null;
             byte[] raw = string(point);
             byte[] signed = string(value);
-            if (raw.length != 32 || point.available() > 0 || value.available() > 0) return false;
+            if (raw.length != 32 || point.available() > 0 || value.available() > 0) return null;
 
             ByteArrayOutputStream said = new ByteArrayOutputStream();
             DataOutputStream out = new DataOutputStream(said);
             out.write(magic);
-            for (byte[] part : new byte[][] { namespace, reserved, algorithm, MessageDigest.getInstance(hash).digest(bytes) }) {
+            for (byte[] part : new byte[][] { namespace, reserved, algorithm, MessageDigest.getInstance("SHA-512").digest(bytes) }) {
                 out.writeInt(part.length);
                 out.write(part);
             }
-            return Ed25519.signed(raw, said.toByteArray(), signed);
+            return Ed25519.signed(raw, said.toByteArray(), signed) ? hex(raw) : null;
         } catch (IOException | NoSuchAlgorithmException | IllegalArgumentException e) {
-            return false;
+            return null;
         }
     }
 

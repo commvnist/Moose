@@ -84,6 +84,7 @@ function ready(more = {}, offered = true) {
     look: async (/** @type {string | null} */ now) => void looked.push(now),
     take: async () => (offered ? installer : null),
     answered: async (/** @type {"asked" | "offered"} */ what, /** @type {string | null} */ version) => void (kept[what] = /** @type {any} */ (version)),
+    told: async (/** @type {"hides" | "missing"} */ what) => void (/** @type {any} */ (kept)[what].told = true),
     failed: async () => {},
     putOff: async () => void (state.putOff += 1),
   };
@@ -270,6 +271,17 @@ test("what meets a call waits for its end, said once and one thing after the oth
   updates.tell();
   await calmed();
   assert.equal(shown.length, 1);
+});
+
+test("that a version hides another, or the one that runs is missing, is told once, with both sums", async () => {
+  const hides = { version: "1.2.0", number: 7, here: "a".repeat(64), there: "b".repeat(64), told: false };
+  const { updates } = ready({ ready: null, hides, ran: { version: "1.0.0", sums: null }, missing: { since: 1, long: true, told: false } });
+  for (let i = 0; i < 3; i++) {
+    updates.tell();
+    await settled();
+  }
+  assert.deepEqual(shown.map(({ message }) => message), ["Moose 1.2.0 hides another release. Don't install it", "Moose 1.0.0, which runs here, isn't among the releases that everybody gets"]);
+  assert.ok(shown[0].detail.includes(hides.here) && shown[0].detail.includes(hides.there));
 });
 
 test("a message that failed or a file that waits holds nothing back that the person asked for", async () => {

@@ -20,6 +20,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -76,7 +78,7 @@ final class AppUpdate {
         if (newest == null) throw new IOException("the releases page names no version");
         UpdateNotes notes = notes();
         long now = System.currentTimeMillis();
-        notes.waiting = Releases.look(notes.waiting, now, current(), newest, AppUpdate::about);
+        notes.look(now, current(), newest, AppUpdate::about);
         notes.looked = now;
         notes.tidy(current());
         notes.write();
@@ -87,9 +89,15 @@ final class AppUpdate {
     private static Releases.Said about(String version) {
         try {
             byte[] sums = text(version, "SHA256SUMS");
-            byte[] signature = sums == null ? null : text(version, "SHA256SUMS.sig");
-            byte[] about = signature == null ? null : text(version, "RELEASE");
-            return about == null ? Releases.Said.GONE : Releases.read(version, sums, signature, about, FILE, BuildConfig.RELEASE_SIGNERS);
+            byte[] about = sums == null ? null : text(version, "RELEASE");
+            if (about == null) return Releases.Said.GONE;
+            List<byte[]> signatures = new ArrayList<>();
+            for (String name : Releases.signatureFiles(BuildConfig.RELEASE_SIGNERS)) {
+                byte[] signature = text(version, name);
+                if (signature == null) return Releases.Said.GONE;
+                signatures.add(signature);
+            }
+            return Releases.read(version, sums, signatures, about, text(version, ReleaseHistory.LIST), FILE, BuildConfig.RELEASE_SIGNERS);
         } catch (IOException e) {
             Log.i("Moose", "no answer about version " + version, e);
             return null;

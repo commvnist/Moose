@@ -1,7 +1,7 @@
 //! Releases for tests, signed with a key of theirs, and the page they are on.
-//! In tests, and only there, [`super::signature::trusted`] is that key.
+//! In tests, and only there, [`trust`] is what a new [`super::Releases`] goes by.
 
-use super::{NOTICE, RELEASES, SUMS, image, program, signature};
+use super::{NOTICE, RELEASES, SUMS, history, image, program, signature};
 use crate::{
     machine::made_up::{Page, World, docker::Dockers},
     pipe::Sum,
@@ -14,6 +14,22 @@ use std::collections::BTreeMap;
 /// No secret: whoever reads this has it.
 pub fn key() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])
+}
+pub fn second_key() -> SigningKey {
+    SigningKey::from_bytes(&[9; 32])
+}
+pub fn trust() -> signature::Trust {
+    signature::Trust {
+        keys: signature::Keys::of(vec![key().verifying_key()]),
+        needed: 1,
+    }
+}
+/// As [`trust`] is once a second key is needed.
+pub fn trust_in_both() -> signature::Trust {
+    signature::Trust {
+        keys: signature::Keys::of(vec![key().verifying_key(), second_key().verifying_key()]),
+        needed: 2,
+    }
 }
 
 /// A signature's file, as ssh-keygen writes it.
@@ -51,6 +67,10 @@ pub struct MadeUpRelease {
     /// All but SHA256SUMS, its signature and RELEASE.
     pub files: BTreeMap<String, Vec<u8>>,
     pub key: SigningKey,
+    /// Who signs it too.
+    pub second: Option<SigningKey>,
+    /// Its list of the releases before it. None: it is as old as having none.
+    pub list: Option<String>,
 }
 
 impl MadeUpRelease {
@@ -82,7 +102,26 @@ impl MadeUpRelease {
                 .map(|(name, data)| (name.to_string(), data))
                 .collect(),
             key: key(),
+            second: None,
+            list: Some(history::BEGIN.into()),
         }
+    }
+    /// The same as the one after `before`, whose line its list ends with.
+    pub fn after(mut self, before: &MadeUpRelease) -> MadeUpRelease {
+        self.list = Some(before.list_with_it());
+        self
+    }
+    /// The list that the next one brings.
+    pub fn list_with_it(&self) -> String {
+        let list = self.list.clone().unwrap_or(history::BEGIN.into());
+        let read = history::lines(list.as_bytes()).unwrap();
+        let sums = Sum::of(&self.all()[SUMS]).sha256;
+        format!(
+            "{list}{} {} 2027-01-02 {sums} {}\n",
+            read.number() + 1,
+            self.version,
+            read.last()
+        )
     }
     pub fn saying(mut self, line: &str) -> MadeUpRelease {
         self.says.push(line.into());
@@ -92,13 +131,20 @@ impl MadeUpRelease {
     /// Every file of it, the signed ones too.
     pub fn all(&self) -> BTreeMap<String, Vec<u8>> {
         let mut all = self.files.clone();
-        let sizes = self
-            .files
+        let mut log = None;
+        if let Some(list) = &self.list {
+            let read = history::lines(list.as_bytes()).unwrap();
+            log = Some(format!("log {} {}", read.number(), read.last()));
+            all.insert(history::LIST.into(), list.clone().into_bytes());
+        }
+        let sizes: Vec<String> = all
             .iter()
-            .map(|(name, data)| format!("size {} {name}", data.len()));
+            .map(|(name, data)| format!("size {} {name}", data.len()))
+            .collect();
         let lines: Vec<String> = [format!("Moose v{}", self.version)]
             .into_iter()
             .chain(self.says.iter().cloned())
+            .chain(log)
             .chain(sizes)
             .collect();
         all.insert(NOTICE.into(), (lines.join("\n") + "\n").into_bytes());
@@ -107,36 +153,47 @@ impl MadeUpRelease {
             .map(|(name, data)| format!("{}  {name}\n", Sum::of(data).sha256))
             .collect();
         all.insert(signature::FILES[0].into(), sign(&self.key, sums.as_bytes()));
+        if let Some(second) = &self.second {
+            all.insert(signature::FILES[1].into(), sign(second, sums.as_bytes()));
+        }
         all.insert(SUMS.into(), sums.into_bytes());
         all
     }
 
+    /// Its files as pages. The page says of a signature it lacks that it isn't
+    /// there.
+    fn pages(&self) -> BTreeMap<String, Page> {
+        let gone = signature::FILES.map(|name| (name.to_string(), not_there()));
+        let all = self.all().into_iter();
+        gone.into_iter()
+            .chain(all.map(|(name, data)| (name, Page::of(&data))))
+            .collect()
+    }
     /// Puts it on Moose's page under its version.
     pub fn publish(&self, world: &mut World) {
-        for (name, data) in self.all() {
-            world
-                .pages
-                .insert(address(self.version, &name), Page::of(&data));
+        for (name, page) in self.pages() {
+            world.pages.insert(address(self.version, &name), page);
         }
     }
     /// The same, and as the newest.
     pub fn publish_newest(&self, world: &mut World) {
-        for (name, data) in self.all() {
-            world.pages.insert(newest_address(&name), Page::of(&data));
-            world
-                .pages
-                .insert(address(self.version, &name), Page::of(&data));
+        self.publish(world);
+        for (name, page) in self.pages() {
+            world.pages.insert(newest_address(&name), page);
         }
     }
     /// Takes it from under its version again: the page says that it isn't there.
     pub fn withdraw(&self, world: &mut World) {
         for name in self.all().keys() {
-            let gone = Page {
-                code: 404,
-                ..Page::default()
-            };
-            world.pages.insert(address(self.version, name), gone);
+            world.pages.insert(address(self.version, name), not_there());
         }
+    }
+}
+
+fn not_there() -> Page {
+    Page {
+        code: 404,
+        ..Page::default()
     }
 }
 

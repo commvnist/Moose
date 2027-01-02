@@ -338,6 +338,8 @@ fn an_image_that_lost_power_broke_is_loaded_again_and_needs_room() {
 struct Nights {
     world: MadeUp,
     wait: Wait,
+    /// The newest on the page, which the next one goes on from.
+    last: std::cell::RefCell<Option<MadeUpRelease>>,
 }
 
 impl Nights {
@@ -355,6 +357,7 @@ impl Nights {
                 days: 3,
                 asked: false,
             },
+            last: Default::default(),
         }
     }
     fn state(&self) -> State {
@@ -394,8 +397,21 @@ impl Nights {
         let seen = state.seen.iter().find(|seen| seen.version == version);
         seen.map(|seen| seen.waited)
     }
+    /// As the next one after the newest there, unless it is that one.
     fn publish(&self, release: &MadeUpRelease) {
+        let mut last = self.last.borrow_mut();
+        let release = match last.take() {
+            Some(before) if before.version != release.version => release.clone().after(&before),
+            _ => release.clone(),
+        };
+        self.publish_as_it_is(&release);
+        *last = Some(release);
+    }
+    fn publish_as_it_is(&self, release: &MadeUpRelease) {
         self.world.with(|w| release.publish_newest(w));
+    }
+    fn hides(&self) -> Option<Version> {
+        self.state().history.hides.map(|hides| hides.version)
     }
 }
 
@@ -413,19 +429,24 @@ fn a_version_waits_three_nights_by_what_this_machine_saw() {
     nights.publish(&release);
     nights.look();
     assert_eq!((nights.due(), nights.waited(v(1, 0))), (None, Some(0)));
-    // Other files under the same version wait anew, and are another release.
+    // Other files under the same version are another release, which hides this.
     nights.pass(3);
     assert_eq!(nights.due(), Some(v(1, 0)));
     let mut other = release.clone();
     other.files.insert("compose.yaml".into(), b"other".to_vec());
     nights.publish(&other);
     assert_eq!((nights.due(), nights.night()), (None, None));
-    assert_eq!(nights.waited(v(1, 0)), Some(0));
-    assert_eq!(nights.state().seen.len(), 1);
+    assert_eq!(
+        (nights.waited(v(1, 0)), nights.hides()),
+        (None, Some(v(1, 0)))
+    );
+    nights.publish(&release);
+    nights.look();
+    assert_eq!((nights.waited(v(1, 0)), nights.hides()), (Some(0), None));
     // A false one is let go and not noted.
     let other = MadeUpRelease {
         key: SigningKey::from_bytes(&[8; 32]),
-        ..release
+        ..other
     };
     nights.publish(&other);
     nights.look();
@@ -650,6 +671,7 @@ fn what_is_handed_over_is_checked_again() {
         next.join(SUMS),
         next.join(signature::FILES[0]),
         next.join(NOTICE),
+        next.join(history::LIST),
         new,
     ] {
         let world = page(&MadeUpRelease::new(v(1, 0)));
@@ -726,4 +748,339 @@ fn updating_by_itself_is_turned_on_and_off() {
         .with(|w| w.disk.set(&env, b"MOOSE_SOURCE=built:/src/deploy\n"));
     assert_eq!(run("on"), Exit::NotDone);
     assert_eq!(nights.state().auto_update, Some(false));
+}
+
+// ---- The list of all releases ----
+
+/// 1.1.0, 1.2.0 and so on, each after the one before.
+fn line_of(many: u32) -> Vec<MadeUpRelease> {
+    let mut all: Vec<MadeUpRelease> = Vec::new();
+    for minor in 1..=many {
+        let next = MadeUpRelease::new(v(minor, 0));
+        let next = match all.last() {
+            Some(before) => next.after(before),
+            None => next,
+        };
+        all.push(next);
+    }
+    all
+}
+
+/// Another release under the same version, by the same key.
+fn made_for_one(release: &MadeUpRelease) -> MadeUpRelease {
+    let mut other = release.clone();
+    other.files.insert("compose.yaml".into(), b"false".to_vec());
+    other
+}
+
+fn names_all_before(release: &MadeUpRelease) -> State {
+    let world = page(release);
+    let got = newest(&world, &ran(v(0, 0))).unwrap();
+    let mut state = ran(v(0, 0));
+    taken(&mut state, &got);
+    state
+}
+
+#[test]
+fn log_goes_on_from_what_was_seen() {
+    let all = line_of(5);
+    // Never seen one: a first install, or a first release with a list.
+    for release in [&all[0], &all[4]] {
+        assert!(newest(&page(release), &ran(v(0, 0))).is_ok());
+        assert!(
+            releases(&page(release).machine(), Source::Ours)
+                .newest(None, false)
+                .is_ok()
+        );
+    }
+    // A backup of a while ago, or a machine that was off, and the same again.
+    let seen = names_all_before(&all[1]);
+    for release in &all[1..] {
+        assert!(newest(&page(release), &seen).is_ok(), "{}", release.version);
+    }
+    // The newest was taken back before it ran here: the one before is a good one.
+    let seen = names_all_before(&all[4]);
+    assert!(newest(&page(&all[3]), &seen).is_ok());
+}
+
+#[test]
+fn log_that_forks_is_refused() {
+    let all = line_of(4);
+    let seen = names_all_before(&all[1]);
+    let other = made_for_one(&all[1]);
+    let after = MadeUpRelease::new(v(3, 0)).after(&other);
+    for release in [other, after] {
+        let fault = newest(&page(&release), &seen).unwrap_err();
+        assert!(fault.is(Kind::Refused), "{fault}");
+        let known = seen.history.known.as_ref().unwrap();
+        let here = known.hashes.last().unwrap();
+        assert!(
+            fault.what.contains("hides another") && fault.what.contains(here),
+            "{fault}"
+        );
+    }
+}
+
+#[test]
+fn log_cut_short_is_refused() {
+    let all = line_of(4);
+    let seen = names_all_before(&all[3]);
+    // Newer than all that was seen, and silent about some of it.
+    for before in &all[..3] {
+        let short = MadeUpRelease::new(v(9, 0)).after(before);
+        assert!(newest(&page(&short), &seen).unwrap_err().is(Kind::Refused));
+    }
+    assert!(newest(&page(&MadeUpRelease::new(v(9, 0))), &seen).is_err());
+    // Or about all of it, or not telling the truth of its own list.
+    let mut none = MadeUpRelease::new(v(9, 0));
+    none.list = None;
+    assert!(newest(&page(&none), &seen).unwrap_err().is(Kind::Refused));
+    assert!(newest(&page(&none), &ran(v(0, 0))).is_err());
+    let world = page(&all[3]);
+    world.with(|w| {
+        let list = all[1].list.clone().unwrap().into_bytes();
+        w.pages
+            .get_mut(&newest_address(history::LIST))
+            .unwrap()
+            .body = list;
+    });
+    assert!(newest(&world, &seen).unwrap_err().is(Kind::Damaged));
+}
+
+#[test]
+fn a_false_release_waits_for_nothing_and_its_owner_is_told_once() {
+    let nights = Nights::new(ran(v(0, 0)));
+    let all = line_of(3);
+    nights.publish_as_it_is(&all[0]);
+    nights.look();
+    let false_one = MadeUpRelease::new(v(2, 0)).after(&made_for_one(&all[0]));
+    nights.publish_as_it_is(&false_one);
+    nights.look();
+    assert_eq!(
+        (nights.hides(), nights.waited(v(2, 0))),
+        (Some(v(2, 0)), None)
+    );
+    let state = nights.state();
+    assert_eq!(state.look.newest, Some(v(1, 0)));
+    assert!(state.say.unwrap().contains("hides another"));
+    assert_eq!(warnings(&nights.state(), Moment(0)).len(), 1);
+    nights.write(|s| s.say = None);
+    nights.look();
+    assert!(nights.state().say.is_none());
+    // No page that doesn't answer makes it good, and the true one does.
+    let pages = nights.world.with(|w| std::mem::take(&mut w.pages));
+    nights.look();
+    assert!(nights.hides().is_some());
+    nights.world.with(|w| w.pages = pages);
+    nights.publish_as_it_is(&all[1]);
+    nights.look();
+    assert_eq!((nights.hides(), nights.waited(v(2, 0))), (None, Some(0)));
+}
+
+#[test]
+fn release_missing_from_the_public_log_warns() {
+    /// What runs here, what the page shows each night, the night it is told.
+    type Case<'a> = (
+        &'a str,
+        &'a MadeUpRelease,
+        Vec<Option<&'a MadeUpRelease>>,
+        Option<usize>,
+    );
+    let all = line_of(4);
+    let other = made_for_one(&all[1]);
+    let cases: [Case; 6] = [
+        ("the newest", &all[1], vec![Some(&all[1]); 12], None),
+        ("an older one", &all[1], vec![Some(&all[3]); 12], None),
+        (
+            "made for it alone",
+            &other,
+            vec![Some(&all[2]); 12],
+            Some(7),
+        ),
+        ("no answer", &other, vec![None; 12], None),
+        (
+            "taken back for good",
+            &all[1],
+            vec![Some(&all[0]); 12],
+            Some(7),
+        ),
+        (
+            "taken back, and the next one soon after",
+            &all[1],
+            [vec![Some(&all[0]); 5], vec![Some(&all[2]); 7]].concat(),
+            None,
+        ),
+    ];
+    for (what, runs, shown, expected) in cases {
+        let nights = Nights::new(names_all_before(runs));
+        nights.write(|s| updated(s, runs.version));
+        let mut told = None;
+        for (night, shown) in shown.into_iter().enumerate() {
+            nights.world.with(|w| w.pages.clear());
+            if let Some(release) = shown {
+                nights.publish_as_it_is(release);
+            }
+            nights.night();
+            let state = nights.state();
+            let now = nights.world.machine().clock.now();
+            let warns = warnings(&state, now)
+                .iter()
+                .any(|text| text.contains("isn't among"));
+            if warns && told.is_none() {
+                assert!(state.say.unwrap().contains("isn't among"), "{what}");
+                told = Some(night);
+            }
+            assert_eq!(warns, told.is_some(), "{what}, night {night}");
+        }
+        assert_eq!(told, expected, "{what}");
+    }
+}
+
+#[test]
+fn what_runs_is_known_by_how_it_came() {
+    let release = &line_of(1)[0];
+    let sum = Some(Sum::of(&release.all()[SUMS]).sha256);
+    let runs = |state: &State| state.history.runs.clone().unwrap().sha256;
+    // By the owner's word, at night, or in a way that nothing is known of.
+    let mut state = names_all_before(release);
+    updated(&mut state, release.version);
+    assert_eq!(runs(&state), sum);
+    updated(&mut state, release.version);
+    assert_eq!(runs(&state), sum);
+    let nights = Nights::new(ran(v(0, 0)));
+    nights.publish_as_it_is(release);
+    nights.look();
+    nights.write(|s| updated(s, release.version));
+    assert_eq!(runs(&nights.state()), sum);
+    updated(&mut state, v(2, 0));
+    assert_eq!(runs(&state), None);
+}
+
+#[test]
+fn an_owner_sees_what_is_known_and_can_begin_anew() {
+    let nights = Nights::new(ran(v(0, 0)));
+    let machine = nights.world.machine();
+    let run = |typed: &[&str]| {
+        let typed: Vec<String> = typed.iter().map(|word| word.to_string()).collect();
+        let exit = crate::commands::main(&machine, &typed);
+        (exit, nights.world.with(|w| w.terminal.said.join("\n")))
+    };
+    assert!(run(&["releases"]).1.contains("hasn't seen"));
+    let all = line_of(2);
+    nights.publish_as_it_is(&made_for_one(&all[0]));
+    nights.look();
+    let here = nights.state().history.known.unwrap().hashes.pop().unwrap();
+    assert!(run(&["releases"]).1.contains(&here));
+    nights.publish_as_it_is(&all[1]);
+    nights.look();
+    assert_eq!(nights.hides(), Some(v(2, 0)));
+    assert_eq!(run(&["releases", "forget"]).0, Exit::Done);
+    nights.look();
+    assert_eq!((nights.hides(), nights.waited(v(2, 0))), (None, Some(0)));
+}
+
+// ---- A second key ----
+
+/// A server that wants both.
+fn wants_both(machine: &Machine) -> Releases<'_> {
+    Releases {
+        trust: Ok(made_up::trust_in_both()),
+        ..releases(machine, Source::Ours)
+    }
+}
+
+fn by_both(release: MadeUpRelease) -> MadeUpRelease {
+    MadeUpRelease {
+        second: Some(made_up::second_key()),
+        ..release
+    }
+}
+
+#[test]
+fn one_signature_is_not_enough() {
+    let release = MadeUpRelease::new(v(1, 0));
+    let taken = |release: &MadeUpRelease| {
+        let world = page(release);
+        let machine = world.machine();
+        wants_both(&machine).newest(Some(&ran(v(0, 0))), false)
+    };
+    assert!(taken(&by_both(release.clone())).is_ok());
+    assert!(taken(&release).is_err());
+    let stranger = SigningKey::from_bytes(&[8; 32]);
+    let second = made_up::second_key();
+    for (key, second) in [
+        (made_up::key(), stranger.clone()),
+        (stranger, second.clone()),
+        (made_up::key(), made_up::key()),
+        (second.clone(), second),
+    ] {
+        let release = MadeUpRelease {
+            key,
+            second: Some(second),
+            ..release.clone()
+        };
+        assert!(taken(&release).unwrap_err().is(Kind::Refused));
+    }
+    // One who wants one only takes what both signed.
+    assert!(newest(&page(&by_both(release)), &ran(v(0, 0))).is_ok());
+}
+
+#[test]
+fn a_server_goes_back_to_a_release_from_before_the_second_key() {
+    let all = line_of(2);
+    let state = State {
+        newest_ran: Some(v(2, 0)),
+        ..names_all_before(&all[1])
+    };
+    let back = |release: &MadeUpRelease, state: &State| {
+        let world = page(release);
+        let machine = world.machine();
+        wants_both(&machine)
+            .to_go_back(state, release.version)
+            .map(drop)
+    };
+    assert_eq!(back(&all[0], &state), Ok(()));
+    // Not to one that only whoever has one of the keys vouches for.
+    assert!(
+        back(&made_for_one(&all[0]), &state)
+            .unwrap_err()
+            .is(Kind::Refused)
+    );
+    let forgot = State {
+        history: Default::default(),
+        ..state
+    };
+    assert!(back(&all[0], &forgot).is_err());
+}
+
+#[test]
+fn the_program_that_brings_the_second_key_gets_what_the_one_before_left_out() {
+    let release = by_both(MadeUpRelease::new(v(1, 0)));
+    for (release, works) in [
+        (release.clone(), true),
+        (
+            MadeUpRelease {
+                second: None,
+                ..release
+            },
+            false,
+        ),
+    ] {
+        let world = page(&release);
+        let end = world.run(|machine| {
+            let releases = releases(machine, Source::Ours);
+            let got = releases.newest(None, false).unwrap();
+            let lock = locks::take_now(machine, "an update").unwrap();
+            releases.hand_over(&got, &["update".into()], lock).err()
+        });
+        assert!(matches!(end, End::Became { .. }));
+        let taken = world.run(|machine| {
+            let releases = Releases {
+                own: v(1, 0),
+                ..wants_both(machine)
+            };
+            releases.taken_over().map(|both| both.is_some())
+        });
+        assert_eq!(taken.ended().ok(), works.then_some(true));
+    }
 }

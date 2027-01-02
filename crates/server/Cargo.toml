@@ -55,3 +55,6 @@ moose-client.workspace = true
 moose-bot.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
+# For measuring batches larger than the server takes, and what sealing costs.
+voprf.workspace = true
+chacha20poly1305.workspace = true

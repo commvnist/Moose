@@ -18,6 +18,10 @@ pub enum Command {
     AutoUpdate {
         on: bool,
     },
+    /// What was seen of the list of all releases.
+    Releases {
+        forget: bool,
+    },
     /// With the data of a backup, or with today's.
     Rollback {
         with_data: Option<Which>,
@@ -126,6 +130,8 @@ sudo moose <command>
   update                      back up, then update; goes back by itself if it fails
   update --newest             the same, after a rollback
   auto-update on|off          have new versions installed at night by themselves
+  releases                    the newest release seen here, to compare with other servers
+  releases forget             go by it no longer, once you know that it was false
   rollback                    go back to the version before, with messages as they are
   rollback --with-data [<backup>]
                               the same, with what a backup holds
@@ -172,6 +178,9 @@ pub fn parse(typed: &[String]) -> Result<Command, String> {
         },
         "auto-update" => Command::AutoUpdate {
             on: words.one_of(&[("on", true), ("off", false)])?,
+        },
+        "releases" => Command::Releases {
+            forget: words.one_or(false, &[("forget", true)])?,
         },
         "rollback" => {
             let with_data = words.flag("--with-data");
@@ -440,6 +449,8 @@ mod tests {
             ("update", Update { newest: false }),
             ("update --newest", Update { newest: true }),
             ("auto-update off", AutoUpdate { on: false }),
+            ("releases", Releases { forget: false }),
+            ("releases forget", Releases { forget: true }),
             ("rollback", Rollback { with_data: None }),
             (
                 "rollback --with-data",

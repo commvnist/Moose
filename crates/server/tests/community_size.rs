@@ -17,6 +17,8 @@
 //! read, and every event taken as it comes.
 
 mod common;
+#[path = "community_size/token_costs.rs"]
+mod token_costs;
 
 use common::*;
 use std::collections::HashMap;

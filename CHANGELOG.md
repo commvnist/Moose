@@ -57,6 +57,11 @@ do nothing any more, and the update removes the Valkey container.
   server stores, what it tells of whom, and for how long.
 - **The app asks now and then whether you still have your recovery key:** 30
   days after you saved it, 90 days after that, then twice a year.
+- **Each release names all releases before it,** in the new file `RELEASES`. The
+  desktop and Android apps remember what they saw and refuse a version that hides
+  another, as one made for you alone would. They also tell you if the version
+  you run isn't among those everybody gets. Keep a copy of the list and compare it
+  with others: [docs/releases.md](docs/releases.md#the-list-of-all-releases).
 
 ### Removed
 

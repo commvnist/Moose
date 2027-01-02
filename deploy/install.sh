@@ -59,8 +59,10 @@ IMAGE="${MOOSE_IMAGE:-}"
 # than the one checked. Only ensure_env writes IMAGE down, once it's allowed.
 unset MOOSE_IMAGE COMPOSE_FILE COMPOSE_PROJECT_NAME
 RELEASES=https://github.com/commvnist/Moose/releases
-# The keys a release may be signed with: the lines of deploy/release-signers.
+# The keys a release may be signed with, and how many of them it takes: the
+# lines of deploy/release-signers.
 SIGNERS='
+# Needed: 1
 releases@moose namespaces="git,moose-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN8+Jg/CYpprK1fN+DpYk7j0f6tQ25aHpBWLiE3JAdbv Moose releases
 '
 # The server image among a release's files.
@@ -886,7 +888,7 @@ download() { # download <name> <to> <most bytes>
 # Fills next/ with what a release says of itself, checked. Sets VERSION and
 # FROM, where its other files are.
 get_release() { # get_release <newest | its version>
-    local said f
+    local said f signatures by=""
     case "$1" in newest) FROM="$RELEASES/latest/download" ;; *) FROM="$RELEASES/download/v$1" ;; esac
     FROM="${MOOSE_RELEASE:-$FROM}"
     command -v ssh-keygen >/dev/null 2>&1 || fail "ssh-keygen isn't installed, and it checks who signed a release. Install it (the package openssh-client on Debian and Ubuntu), then run this again. $SAFE"
@@ -894,12 +896,23 @@ get_release() { # get_release <newest | its version>
     case "$(ssh-keygen -Y verify 2>&1 < /dev/null || :)" in
         *'unknown option'* | *'illegal option'*) fail "This machine's ssh-keygen is too old to check who signed a release: it takes OpenSSH 8.1 or later$(ssh -V 2>&1 | sed -n 's/^\(OpenSSH_[^ ,]*\).*/, and this is \1/p'). Update the system, then run this again. $SAFE" ;;
     esac
+    case "$(printf '%s' "$SIGNERS" | grep '^# Needed: ')" in
+        '# Needed: 1') signatures=SHA256SUMS.sig ;;
+        '# Needed: 2') signatures="SHA256SUMS.sig SHA256SUMS.sig2" ;;
+        *) fail "This script doesn't say how many keys have to sign a release, so it can't check one. $SAFE" ;;
+    esac
     make_next
-    for f in SHA256SUMS SHA256SUMS.sig; do download "$f" "$NEXT/$f" 1000000; done
+    for f in SHA256SUMS $signatures; do download "$f" "$NEXT/$f" 1000000; done
     : > "$NEXT/.answered"
     printf '%s' "$SIGNERS" > "$NEXT/.signers" || fail "$(no_room) $SAFE"
-    said="$(ssh-keygen -Y verify -f "$NEXT/.signers" -I releases@moose -n moose-release -s "$NEXT/SHA256SUMS.sig" < "$NEXT/SHA256SUMS" 2>&1)" \
-        || fail "The release at $FROM isn't signed with a key this server trusts, so none of it was used. Someone may have changed it, or the release key was replaced. Don't get past this with another install script or key from that page or its repository: they may have been changed too. Ask people you know who run a server, or the maintainers elsewhere. More: \"If a release is refused\" in docs/releases.md. ssh-keygen said: $(printf '%s\n' "$said" | last_line) $SAFE"
+    for f in $signatures; do
+        said="$(ssh-keygen -Y verify -f "$NEXT/.signers" -I releases@moose -n moose-release -s "$NEXT/$f" < "$NEXT/SHA256SUMS" 2>&1)" \
+            || fail "The release at $FROM isn't signed with a key this server trusts, so none of it was used. Someone may have changed it, or the release key was replaced. Don't get past this with another install script or key from that page or its repository: they may have been changed too. Ask people you know who run a server, or the maintainers elsewhere. More: \"If a release is refused\" in docs/releases.md. ssh-keygen said: $(printf '%s\n' "$said" | last_line) $SAFE"
+        by="$by $(printf '%s\n' "$said" | sed -n 's/.* key \(SHA256:[^ ]*\)$/\1/p')"
+    done
+    # shellcheck disable=SC2086 # Each is a word.
+    [ "$signatures" = SHA256SUMS.sig ] || [ "$(printf '%s\n' $by | sort -u | grep -c .)" = 2 ] \
+        || fail "The release at $FROM is signed twice by one key, and it takes two, so none of it was used. Someone may have changed it. Ask people you know who run a server, or the maintainers elsewhere. More: \"If a release is refused\" in docs/releases.md. $SAFE"
     rm -f "${NEXT:?}/RELEASE"
     fetch RELEASE
     read_release
