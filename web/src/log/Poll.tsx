@@ -75,7 +75,9 @@ export function Poll({
                 <span className="tally">
                   {count} <span className="visually-hidden">{count === 1 ? "vote" : "votes"}</span>
                 </span>
-                <span className="poll-bar" aria-hidden="true" style={{ width: total ? `${(count / total) * 100}%` : 0 }} />
+                <span className="poll-bar" aria-hidden="true">
+                  <span style={{ width: total ? `${(count / total) * 100}%` : 0 }} />
+                </span>
               </button>
               {count > 0 && <small className="muted poll-voters">{names[i]}</small>}
             </li>

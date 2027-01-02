@@ -103,8 +103,13 @@ test("a changed vote counts once", async ({ page }) => {
   await option(page, "south").click();
   await counts(page, 0, 1);
 
+  // How much of its line each option's bar fills.
+  const filled = () => page.locator(".poll-bar").evaluateAll((bars) => bars.map((b) => Math.round((100 * b.firstElementChild!.clientWidth) / b.clientWidth)));
+  await expect.poll(filled).toEqual([0, 100]);
+
   await voted(page, id, [0]);
   await counts(page, 1, 1);
+  await expect.poll(filled).toEqual([50, 50]);
   await voted(page, id, [1]);
   await counts(page, 0, 2);
   await expect.poll(async () => (await asked(page, "vote")).map((r) => r.choices)).toEqual([[0], [1]]);
