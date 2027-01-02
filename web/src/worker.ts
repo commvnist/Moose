@@ -13,9 +13,6 @@ import init, {
   lock_pin_secret,
   open_community_name,
   bot_card,
-  account_code,
-  is_account_code,
-  PasswordLogin,
   PasswordRegistration,
   Session,
   add_this_device,
@@ -300,6 +297,7 @@ import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfi
 import { block, blockedChanged, blockedIn, unblock } from "./worker/blocking";
 import { calledIn, memberName, nameOf, isVerified, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey, follow, heldBack, keysShown } from "./worker/verifying";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
+import { NO_MATCH, noteCode, ownCode, ownLogin, signInByPassword, type PasswordMade } from "./worker/password";
 import { devices, homeName, info, keysOf, movedTo, type DocumentInfo, type Keys } from "./worker/document";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
@@ -1548,33 +1546,13 @@ async function systemState(): Promise<SystemState | null> {
   return { kind, state: waitsFor ?? (keepFailed && !trial ? "failed" : "waits") };
 }
 
-/// The account code, which belongs to the password the account has now, and
-/// that password's wrap, which holds it.
-async function ownCode(): Promise<{ code: string; wrapped: string }> {
-  if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device first.");
-  const wrapped = (await vaultItems(saved.token)).find((i) => i.item === "wrap/password")?.ciphertext;
-  if (!wrapped) throw new Problem("Your account has no password yet.");
-  try {
-    return { code: account_code(wrapped, saved.vaultKey), wrapped };
-  } catch {
-    throw new Problem("Your server didn't give what belongs to your password. Try again in a moment.");
-  }
-}
-
-/// A sign-in by `password` on a device of the account, which has the code
-/// that goes with it.
-async function ownLogin(password: string): Promise<{ login: PasswordLogin; wrapped: string }> {
-  const { code, wrapped } = await ownCode();
-  return { login: new PasswordLogin(password, code), wrapped };
-}
-
 /// Throws unless `password` is the account's, by the home's own answer to it,
 /// which only that opens, and by the vault key it unwraps. Answers the key
 /// that this gave.
 async function provePassword(password: string): Promise<SignInKey> {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device first.");
   const wrong = "That isn't your account password.";
-  const { login, wrapped } = await ownLogin(password);
+  const { login, wrapped } = await ownLogin(password, vaultItems);
   try {
     const started = await api<{ response: string }>("/v1/account/password/login/start", { name: homeName(saved), request: login.request });
     let exportKey: string;
@@ -10029,22 +10007,6 @@ async function syncOnce() {
 
 type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members" | "status" | "strict" | "helpers";
 
-/// Keeps the account code, for when this device is signed out of its account
-/// and its person signs in to it again by the password. Another account's
-/// doesn't open.
-function noteCode(wrapped: string | undefined) {
-  if (!saved?.vaultKey || !wrapped) return;
-  let code: string;
-  try {
-    code = account_code(wrapped, saved.vaultKey);
-  } catch {
-    return;
-  }
-  if (code === saved.accountCode) return;
-  saved.accountCode = code;
-  void persist().catch((error: unknown) => console.warn("moose: the account code isn't kept yet:", error));
-}
-
 /// `items`, the account's vault as its home gave it just now.
 function noteVault(items: VaultItem[]): VaultItem[] {
   const has = items.some((i) => i.item === "wrap/password");
@@ -11664,15 +11626,6 @@ function sayWhereLeft() {
   if (leaving && !leaving.noted) throw new Problem(whyLeft()!, "UNDELETED");
 }
 
-/// What a new password comes with (`PasswordRegistration.finish`): what its
-/// home is given, its export key, and the vault key wrapped under it with the
-/// new account code.
-interface PasswordMade {
-  upload: string;
-  exportKey: string;
-  wrapped: string;
-}
-
 /// Changes the account's password: proves the current one to the home and
 /// wraps the vault key, which stays, under the new one. The recovery key's
 /// order stands in for a password that was forgotten. Answers the recovery
@@ -11706,7 +11659,7 @@ async function changePassword(
     await setPassword(token, vaultKey, next, () => ({ passkey: { ceremony, credential } }), kept);
     return lastSight(kept);
   }
-  const { login } = await ownLogin(current);
+  const { login } = await ownLogin(current, vaultItems);
   try {
     const proof = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
       name: homeName(saved),
@@ -12125,7 +12078,7 @@ async function wayShown(way: WayIn, order: "move" | "add-passkey" | "remove-pass
     if (!isRecoveryKey(way.recovery.trim())) throw new Problem("That isn't your recovery key.");
     return { recovery: recovery_order(way.recovery.trim(), location.hostname, order, subject, saved.token) };
   }
-  const { login } = await ownLogin(way.password);
+  const { login } = await ownLogin(way.password, vaultItems);
   try {
     const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
       name: homeName(saved),
@@ -13332,40 +13285,6 @@ async function signingIn(): Promise<{ deviceKey: string; pending: PendingDevice 
   return { deviceKey: pending.deviceKey, pending };
 }
 
-/// Signs in to the account `name` here by its password, for the device `of`
-/// gives, asked once the password is known to be right, or for none. `typed`:
-/// the account code; left empty, the one that a device signed out of its
-/// account still has.
-async function signInByPassword(name: string, password: string, typed: string, of?: (name: string) => ReturnType<typeof signingIn>) {
-  const code = typed.trim() || saved?.accountCode;
-  if (!code) throw new Problem("Enter your account code too.", "CODE");
-  if (!is_account_code(code)) throw new Problem("That isn't an account code. Check it for a missing or mistyped character.", "CODE");
-  const login = new PasswordLogin(password, code);
-  try {
-    const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", { name, request: login.request });
-    let finished: { finalization: string; exportKey: string };
-    try {
-      finished = JSON.parse(login.finish(started.response)) as typeof finished;
-    } catch {
-      throw new Problem(
-        typed.trim()
-          ? "That name, password and account code don't match an account here."
-          : "That didn't sign you in. If your password was changed on another device, type its new account code too.",
-        NO_MATCH,
-      );
-    }
-    const device = await of?.(name);
-    const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {
-      ceremony: started.ceremony,
-      finalization: finished.finalization,
-      ...(device ? { device_key: device.deviceKey } : {}),
-    });
-    return { session, exportKey: finished.exportKey, device };
-  } finally {
-    login.free();
-  }
-}
-
 /// Ends a sign-in for `device`, once its session and vault key are at hand.
 async function signedInBy(
   session: { token: string; name: string },
@@ -13591,9 +13510,6 @@ function namesHere(asTyped: string): string[] {
   return JSON.parse(names_meant(at < 0 ? typed : typed.slice(0, at))) as string[];
 }
 
-/// The code of a problem with a name and what was given with it: together
-/// they are no account's here, whichever of the two is wrong.
-const NO_MATCH = "NO_MATCH";
 /// The longest wait, in seconds, for the server to take the next name.
 const NEXT_NAME_WAIT_S = 10;
 
@@ -16927,7 +16843,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     }
     case "accountCode":
-      return (await ownCode()).code;
+      return (await ownCode(vaultItems)).code;
     case "signUpAgain":
       return signUpAgain(request.password);
     case "signInRecovery":
