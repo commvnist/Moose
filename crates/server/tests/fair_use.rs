@@ -79,7 +79,7 @@ async fn issued(client: &mut Client, class: Class, channel: u64, count: usize) -
 /// Takes all of a new member's allowance of SEND tokens but `left` units:
 /// the four free ones of the hour and the rest of 200.
 async fn spend_new_allowance(client: &mut Client, channel: u64, left: usize) {
-    for count in [64, 64, 64, 12 - left] {
+    for count in [64, 64, 64, 12 - left].into_iter().filter(|n| *n > 0) {
         assert_eq!(issued(client, Class::Send, channel, count).await, count);
     }
 }
@@ -154,8 +154,9 @@ fn waits_for_allowance(refused: &pb::Error, most_ms: u32) {
 /// Nothing is left of either allowance of texts of `member` in `space`.
 fn drain(server: &TestServer, space: u64, member: &PublicKey) {
     let fair = &server.app.delivery.fair_use;
-    fair.take_texts(space, member, false, 600).unwrap();
-    fair.take_texts(space, member, true, 200).unwrap();
+    for new in [false, true] {
+        while fair.take_texts(space, member, new, 1).is_ok() {}
+    }
 }
 
 // -- Tests ------------------------------------------------------------------

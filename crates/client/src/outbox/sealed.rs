@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use moose_core::community::{ChannelKind, Id};
+use moose_core::community::{ChannelKind, Community, Id};
 use moose_core::member::SENDER_BYTES;
 use moose_core::permissions::Permissions;
 use moose_core::tokens::{self, Blinded, Class, Token};
@@ -445,8 +445,12 @@ impl Outbox {
         pay: &mut Pay,
         signing: Signing,
     ) -> DeletionPlan {
-        // In a conversation every message is sent signed in.
-        if around.community().is_none_or(|c| c.is_conversation()) {
+        // In a conversation and in a library every message is sent signed in,
+        // and so is what deletes one.
+        let signed = |c: &Community| {
+            c.is_conversation() || c.channels.get(&channel).is_some_and(|ch| ch.library)
+        };
+        if around.community().is_none_or(signed) {
             return DeletionPlan::Signed;
         }
         loop {

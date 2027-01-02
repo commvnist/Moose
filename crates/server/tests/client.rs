@@ -17292,6 +17292,9 @@ async fn a_list_altered_or_too_long_is_not_shown() {
     // One that says it is longer than a list can be isn't sent at all, and
     // one that is would not be read.
     let set = owner_peer.opened_set(library, item.id).await;
+    owner_peer
+        .set_file(&server, library, &set, false, "a.bin", b"a file")
+        .await;
     let long = vec![0u8; moose_client::library::MAX_LIST + 1];
     assert_eq!(moose_client::library::read_list(&long), None);
     let mut list = owner_peer
@@ -17410,6 +17413,32 @@ async fn a_moderator_deletes_a_release_of_100_files_with_one_entry() {
             .await
             .unwrap();
     assert_eq!(left, 0);
+}
+
+/// Without being asked whether the server may know: it knows who publishes.
+#[tokio::test]
+async fn a_publisher_deletes_their_own_version_and_its_file() {
+    let (server, owner, owner_peer, general, library) = with_library(100).await;
+    let (server, _owner, mut owner_peer, mut bob_peer, _) =
+        bob_joins(server, owner, owner_peer, general).await;
+    alongside(&mut owner_peer, bob_peer.ready(library)).await;
+    let item = owner_peer.library_item(library).await;
+    let (version, _) = owner_peer
+        .release(&server, library, &item, "1.0", &["a.bin".to_owned()])
+        .await;
+    alongside(&mut owner_peer, bob_peer.text(library, "notes of 1.0")).await;
+    let named = [(version.id, version.reference)];
+    let (thread, now) = (Some(root_of(&item)), owner_peer.clock());
+    owner_peer
+        .engine
+        .delete_message(library, &named, thread, Signing::Never, now);
+    owner_peer.until(|e| deletes(e, &version)).await;
+    alongside(&mut owner_peer, bob_peer.until(|e| deletes(e, &version))).await;
+    let hangs: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs WHERE message IS NOT NULL")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(hangs, 0);
 }
 
 /// A version as large as one message takes: sent signed in, its report fits

@@ -282,6 +282,8 @@ async fn no_kind_of_request_gives_the_door_to_a_server_that_isnt_told() {
         // a_failover_gives_the_door_to_no_home_only_someone_banned_has.
         "/v1/peer/failover",
         "/v1/peer/reach",
+        // Of a library, which no conversation has; pulled as the rest is.
+        "/v1/peer/spaces/{space}/releases/{message}",
     ];
     for kind in kinds {
         let mut parts = kind.split("{space}");

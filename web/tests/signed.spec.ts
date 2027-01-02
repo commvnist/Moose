@@ -64,14 +64,14 @@ const turnedOn = (page: Page) =>
   tell(page, (fake) => {
     const c = fake.screen.view!.community!.channels[0];
     c.signedUntil = Math.floor(Date.now() / 1000) + 3600;
-    fake.set({});
+    fake.set({ view: structuredClone(fake.screen.view) });
   });
 
 /// This member moderates nothing.
 const plain = (page: Page) =>
   tell(page, (fake) => {
     fake.screen.view!.community!.channels[0].canManageMessages = false;
-    fake.set({});
+    fake.set({ view: structuredClone(fake.screen.view) });
   });
 
 test("a moderator turns it on for an hour and everyone sees it", async ({ page }) => {
@@ -125,7 +125,7 @@ test("it goes away when its time is over", async ({ page }) => {
   await open(page);
   await tell(page, (fake) => {
     fake.screen.view!.community!.channels[0].signedUntil = Math.floor(Date.now() / 1000) + 3;
-    fake.set({});
+    fake.set({ view: structuredClone(fake.screen.view) });
   });
   await expect(line(page)).toBeVisible();
   await expect(line(page)).toHaveCount(0, { timeout: 15_000 });
@@ -195,7 +195,7 @@ test("by keyboard and at 360 px", async ({ page }) => {
 
   await tell(page, (fake) => {
     fake.screen.view!.community!.channels[0].signedUntil = 0;
-    fake.set({});
+    fake.set({ view: structuredClone(fake.screen.view) });
   });
   await page.getByRole("button", { name: "Require signed sending…" }).press("Enter");
   const require = page.getByRole("dialog", { name: "Require signed sending" });

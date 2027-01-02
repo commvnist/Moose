@@ -141,7 +141,7 @@ class Engine {
   }
   queued() {
     return JSON.stringify(
-      this.texts.filter((t) => !t.edits && !t.deletes).map((t) => ({ ...t, queuedAt: t.queuedAt ?? 1, thread: null, title: "", attachments: t.attachments ?? [], replyTo: null, targetRef: null, emoji: [], previews: [] })),
+      this.texts.filter((t) => !t.edits && !t.deletes).map((t) => ({ ...t, queuedAt: t.queuedAt ?? 1, thread: null, title: "", tags: [], attachments: t.attachments ?? [], replyTo: null, targetRef: null, emoji: [], previews: [] })),
     );
   }
   former() {

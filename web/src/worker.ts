@@ -4389,7 +4389,7 @@ function deletingTells(where: string, k: Emptying, channel: number, id: number):
   if (where.includes("/")) return false;
   const named = withEdits(k, channel, id);
   const m = named[0];
-  if (!m?.ref || named.every((x) => x.known)) return false;
+  if (!m?.ref || m.library || named.every((x) => x.known)) return false;
   return tellsServer.has(deletionKey(m.sender, m.ref)) || sessionIn(k)?.seals_deletions(channel) === false;
 }
 
