@@ -343,14 +343,27 @@ test("what can't be shown is tried again by every button that says so, and shows
   expect(await starts()).toBe(before);
 });
 
-/// Has the server be one that went back to an older state and lacks `missing` changes; none: it didn't.
+/// Has the server be one that went back to an older state and lacks `missing` changes, which this person decides about; none: it didn't.
 const showWentOn = (page: Page, missing: number) =>
   page.evaluate((missing) => {
     const { fake } = window as unknown as { fake: Fake };
-    const all = Array.from({ length: missing }, (_, i) => ({ text: `Ada removed somebody with a name of some length, number ${i + 1}`, at: 1, isIn: true, undue: false, again: "here", who: [] }));
-    const wentOn = { id: `${missing}`, missing: all, others: 0, also: [], othersDone: 0, looking: false, readable: true };
+    const all = Array.from({ length: missing }, (_, i) => ({ id: `${i}`, text: `Ada removed somebody with a name of some length, number ${i + 1}`, at: 1, isIn: true, undue: false, byRight: false, again: "here", who: null }));
+    const wentOn = { id: `${missing}`, decides: "you", owner: null, missing: all, others: 0, also: [], looking: false, readable: true, starting: false, given: false, knewLess: false, notTheOwner: null };
     fake.set({ view: { ...fake.screen.view!, wentOn: missing ? wentOn : null } as never });
   }, missing);
+
+/// A server that went back, as whoever doesn't own the community sees it.
+const NOT_MINE = { id: "1", decides: "owner", owner: "Ada", missing: [], others: 0, also: [], looking: false, readable: true, starting: false, given: false, knewLess: false, notTheOwner: null };
+
+/// Has the view say what is so of a server that went back.
+const wentOnShown = (page: Page) => (wentOn: Record<string, unknown> | null, lost: { joinLost?: boolean; keysLost?: boolean; keysReplaced?: boolean } = {}) =>
+  page.evaluate(
+    ([wentOn, lost]) => {
+      const { fake } = window as unknown as { fake: Fake };
+      fake.set({ view: { ...fake.screen.view!, joinLost: false, keysLost: false, keysReplaced: false, wentOn: wentOn as never, ...(lost as object) } });
+    },
+    [wentOn, lost] as const,
+  );
 
 /// The page in both themes, on a computer and on a phone.
 async function look(page: Page, name: string) {
@@ -370,111 +383,101 @@ async function look(page: Page, name: string) {
   await settled(page);
 }
 
-test("a server that was put back to an older state says what is missing, and is followed once the person says so", async ({ page }) => {
+test("the owner of a server that was put back to an older state chooses what is done again and starts over", async ({ page }) => {
   await open(page, "n=30");
   const day = Date.UTC(2026, 2, 12, 12) / 1000;
-  const show = (wentOn: Record<string, unknown> | null, lost: { joinLost?: boolean; keysLost?: boolean; keysReplaced?: boolean } = {}) =>
-    page.evaluate(
-      ([wentOn, lost]) => {
-        const { fake } = window as unknown as { fake: Fake };
-        fake.set({ view: { ...fake.screen.view!, joinLost: false, keysLost: false, keysReplaced: false, wentOn: wentOn as never, ...(lost as object) } });
-      },
-      [wentOn, lost] as const,
-    );
+  const show = wentOnShown(page);
   const region = page.getByRole("region", { name: "The server went back to an older state" });
   const notice = region.getByRole("status");
   const items = region.getByRole("listitem");
-  const buttons = region.getByRole("button");
-  const goOn = region.getByRole("button", { name: "Go on with the server's state" });
-  const dialog = page.getByRole("alertdialog", { name: "Go on with the server's state?" });
-  const wentOn = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.wentOn);
-  const at = (id: string) => `${new URL(page.url()).host} ${id}`;
+  const start = region.getByRole("button", { name: "Start over from here" });
+  const dialog = page.getByRole("alertdialog", { name: "Start over from here?" });
+  const startedOver = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.startedOver);
+  const where = new URL(page.url()).host;
   await expect(region).toHaveCount(0);
-  const change = (text: string, more = {}) => ({ text, at: day, isIn: false, undue: false, again: "here", who: [], ...more });
-  const state = { id: "1", missing: [change("Ada removed Cara", { isIn: true }), change("You banned Ben", { isIn: true })], others: 2, also: ["Ada made the channel plans"], othersDone: 0, looking: false, readable: true };
+  const change = (id: string, text: string, more = {}) => ({ id, text, at: day, isIn: false, undue: false, byRight: false, again: "here", who: null, ...more });
+  const state = {
+    ...NOT_MINE,
+    id: "1",
+    decides: "you",
+    owner: null,
+    missing: [
+      change("a", "You banned Ben", { isIn: true }),
+      change("b", "Ada removed Cara", { isIn: true }),
+      change("c", "Eve removed a device, which counts again there", { again: "theirs", who: "Eve" }),
+      change("d", "Ada deleted the channel plans", { again: "you", at: 0 }),
+      change("e", "Mallory, whom you removed, made Eve an administrator, by the role deputies", { undue: true }),
+      change("f", "Ada offered the community to Dora", { undue: true, again: "nobody" }),
+      change("g", "Ada gave the role helpers to Eve", { undue: true, byRight: true }),
+    ],
+    others: 2,
+    also: ["Ada made the channel plans"],
+  };
   await show(state);
   // A press on its way to something else isn't one on what came by itself.
-  await goOn.click({ force: true });
+  await start.click({ force: true });
   await expect(dialog).toHaveCount(0);
-  await expect(items).toHaveText([/^Ada removed Cara \(.*\)$/, /^You banned Ben \(.*\)$/]);
-  await expect(notice).toContainText("And also: Ada made the channel plans and 1 other.");
-  await expect(notice).toContainText("This app does these again once you go on.");
+  // What was done by whoever may stays unless they say otherwise.
+  const ticked = async () => Promise.all((await region.getByRole("checkbox").all()).map((box) => box.isChecked()));
+  expect(await ticked()).toEqual([true, true, true, false]);
+  await expect(region.getByRole("list")).toHaveCount(3);
+  await expect(items).toHaveText([
+    /^You banned Ben \(.*\)$/,
+    /^Ada removed Cara \(.*\)$/,
+    /The app of Eve does this again by itself\.$/,
+    "Ada deleted the channel plans. Look at this yourself after you have started over.",
+    /^Mallory, whom you removed, made Eve an administrator/,
+    /This can't be undone\.$/,
+    /^Ada gave the role helpers to Eve/,
+  ]);
+  await expect(notice).toContainText("You decide for everybody how it goes on.");
+  await expect(notice).toContainText("Also missing there: Ada made the channel plans and 1 other.");
   await expect(notice).toContainText("Whoever is in there because of this can read what is written there until they are removed.");
-  await expect(buttons).toHaveText(["Go on with the server's state", "Not now"]);
-  await expect(goOn).toHaveAttribute("aria-disabled", "false");
+  await expect(start).toHaveAttribute("aria-disabled", "false");
   await look(page, "went-on");
-  // Put off it stays short, and what is missing after another going back is told anew.
-  await buttons.last().click();
-  await expect(notice).not.toContainText("Ada");
-  await expect(notice).toContainText("nothing you write here is sent");
-  await expect(buttons).toHaveText(["Go on with the server's state"]);
-  await look(page, "went-on-later");
-  // It is asked about again where somebody who was removed is in again.
-  await goOn.click();
-  await expect(dialog).toContainText("Ada removed Cara. You banned Ben. None of this counts there. Whoever is in there because of this can read");
+  // What they leave as it is there is said once more.
+  await region.getByRole("checkbox", { name: /Ada removed Cara/ }).uncheck();
+  await region.getByRole("checkbox", { name: /the role helpers/ }).check();
+  await start.click();
+  await expect(dialog).toContainText("You leave as it is there: Ada removed Cara.");
+  await expect(dialog).not.toContainText("Ben");
   await look(page, "went-on-asks");
   await dialog.getByRole("button", { name: "Cancel" }).click();
-  expect(await wentOn()).toEqual([]);
-  await goOn.click();
-  await dialog.getByRole("button", { name: "Go on" }).click();
-  await expect.poll(wentOn).toEqual([at("1")]);
-  // Each says who sees to it, where that differs.
-  await show({
-    ...state,
-    id: "2",
-    missing: [
-      change("Ada removed Dan", { again: "ask", who: ["Ada", "Eve"] }),
-      change("Eve removed a device, which counts again there", { again: "theirs", who: ["Eve"] }),
-      change("Ada deleted the channel plans", { again: "you" }),
-      change("Ada became the owner", { again: "nobody", at: 0 }),
-    ],
-    others: 0,
-    also: [],
-  });
-  await expect(items).toHaveText([/Ask Ada or Eve to see to this\.$/, /The app of Eve does this again, once it has gone on too\.$/, /Look at this yourself after you go on\.$/, "Ada became the owner. Nobody there may do this again."]);
-  await expect(goOn).toHaveAttribute("aria-disabled", "false");
-  await goOn.click();
-  await expect.poll(wentOn).toEqual([at("1"), at("2")]);
-  await expect(dialog).toHaveCount(0);
-  // What was done there by nobody who may is a list of its own, and asked about.
-  await show({
-    ...state,
-    id: "5",
-    missing: [
-      change("You removed Mallory", { isIn: true }),
-      change("Mallory, whom you removed, made Eve an administrator, by the role deputies", { undue: true }),
-      change("Dora took over the community, though it isn't offered to them by what this device knows", { undue: true, again: "nobody" }),
-    ],
-    others: 0,
-    othersDone: 6,
-    also: [],
-  });
-  await expect(region.getByRole("list")).toHaveCount(2);
-  await expect(notice).toContainText("Done there since, though by what this device knows it may not be:");
-  await expect(items.last()).toHaveText(/Nobody there can undo this\.$/);
-  // What was done isn't counted as missing.
-  await expect(notice).toContainText("And 6 other things.");
-  await expect(notice).not.toContainText("And also");
-  await look(page, "went-on-undue");
-  await expect(goOn).toHaveAttribute("aria-disabled", "false");
-  await goOn.click();
-  await expect(dialog).toContainText("You removed Mallory. That doesn't count there. Mallory, whom you removed, made Eve an administrator, by the role deputies. Dora took");
-  await expect(dialog).toContainText("All of this counts there.");
-  await expect(dialog).toContainText("Not all of it is put right by itself.");
-  await dialog.getByRole("button", { name: "Cancel" }).click();
-  // Nothing was taken away: one sentence and one button.
-  await show({ ...state, id: "3", missing: [], others: 1 });
-  await expect(notice).toContainText("Missing there: Ada made the channel plans. What you write");
-  await show({ ...state, id: "4", missing: [], others: 3, also: [] });
-  await expect(buttons).toHaveText(["Go on with the server's state"]);
-  await expect(notice).toContainText("3 changes are missing there.");
-  await show({ ...state, id: "", missing: [], others: 0, also: [], looking: true, readable: false });
-  await expect(buttons).toHaveCount(0);
-  await expect(notice).toContainText("finding out what is missing");
+  expect(await startedOver()).toEqual([]);
+  // More of the same, by the same people: what they chose stays.
+  await show({ ...state, missing: state.missing.map((m) => (m.id === "e" ? { ...m, text: `${m.text}, and 3 others` } : m)) });
+  expect(await ticked()).toEqual([true, false, true, true]);
+  await start.click();
+  await dialog.getByRole("button", { name: "Start over" }).click();
+  await expect.poll(startedOver).toEqual([{ where, id: "1", done: ["a", "e", "g"] }]);
+  await show({ ...state, starting: true });
+  await expect(region.getByRole("button")).toHaveCount(0);
+  await expect(notice).toContainText("You started over from there. This app is putting right what you chose");
+  // Others know of it, and this device follows the server already.
+  await show({ ...state, id: "2", given: true });
+  await expect(notice).toContainText("Other members' apps know of changes that are missing there.");
+  await expect(notice).not.toContainText("waits here");
+});
+
+test("whoever doesn't own the community reads who decides how it goes on, and has nothing to choose", async ({ page }) => {
+  await open(page, "n=30");
+  const show = wentOnShown(page);
+  const region = page.getByRole("region", { name: "The server went back to an older state" });
+  const notice = region.getByRole("status");
+  const says = async (state: Record<string, unknown>, ...texts: string[]) => {
+    await show({ ...NOT_MINE, ...state });
+    for (const text of texts) await expect(notice).toContainText(text);
+    await expect(region.getByRole("button")).toHaveCount(0);
+    await expect(region.getByRole("list")).toHaveCount(0);
+  };
+  await says({}, "This server was put back to an older state. Ada, who owns this community, has to say how it goes on.", "what you write waits here");
+  await look(page, "went-on-waits");
+  await says({ knewLess: true }, "Ada started over from there, but didn't know all that this device does.", "once Ada has looked at it");
+  await says({ notTheOwner: "Mallory" }, "Mallory started over from there, but by what this device knows they don't own the community, or did it on a device they removed since, so this app doesn't follow.", "Ada, who owns this community");
+  await says({ decides: "nobody", owner: null }, "Whoever owns this community isn't in it there", "Ask whoever runs the server");
+  await says({ decides: "nobody", owner: null, looking: true, readable: false }, "finding out what is missing");
   await expect(notice).not.toContainText("join again");
-  await show({ ...state, id: "", missing: [], readable: false });
-  await expect(buttons).toHaveCount(0);
-  await expect(notice).toContainText("join again with a new invite");
+  await says({ decides: "nobody", owner: null, readable: false }, "join again with a new invite");
   await show(null, { joinLost: true });
   await expect(notice).toContainText("from before you joined");
   await look(page, "join-lost");
