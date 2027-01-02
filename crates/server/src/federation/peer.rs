@@ -1370,7 +1370,7 @@ pub async fn pull_to_file(
             ));
         }
         status => {
-            let answer = crate::servers::body_within(Ok(response), 0);
+            let answer = crate::push::body_within(Ok(response), 0);
             let answer = tokio::time::timeout(idle, answer)
                 .await
                 .map_err(|_| PullError::Unreachable("it answered too slowly".into()))?
@@ -1401,7 +1401,7 @@ pub async fn pull_to_file(
         let chunk = match tokio::time::timeout_at(silent.min(ends), response.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
             Ok(Ok(None)) => break Ok(false),
-            Ok(Err(e)) => break Err(PullError::Unreachable(crate::servers::said(e))),
+            Ok(Err(e)) => break Err(PullError::Unreachable(crate::push::said(e))),
             Err(_) if ends <= silent => break Ok(true),
             Err(_) => {
                 break Err(PullError::Unreachable(format!(

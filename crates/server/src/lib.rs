@@ -36,7 +36,7 @@ pub mod operations;
 pub(crate) use operations::allowances;
 #[doc(hidden)]
 pub use operations::allowances::mark as counted_as;
-pub use operations::{asks, budget, config, health, host, limits, trouble, upkeep};
+pub use operations::{asks, budget, card, config, health, host, limits, trouble, upkeep};
 pub mod presence;
 pub use presence::status;
 pub mod reports;
@@ -304,7 +304,7 @@ pub struct App {
     /// Reports of messages to moderators.
     pub reports: reports::Reports,
     /// This server's key and card.
-    pub server: servers::ServerIdentity,
+    pub server: card::ServerIdentity,
     /// Other servers' keys, from their cards.
     pub peers: servers::Peers,
     /// Places for copying from other servers, and what is known of them.
@@ -387,7 +387,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let reports = reports::Reports::new(pool.clone(), events.clone());
     let calls = calls::Calls::new(config.livekit.clone());
-    let server = servers::ServerIdentity::load(&pool, &config).await?;
+    let server = card::ServerIdentity::load(&pool, &config).await?;
     let peers = servers::Peers::new(config.peer_origins.clone(), config.door.clone());
     let network = network::Network::load(&pool, &config, &server).await?;
     let push = push::Push::load(&pool, &config).await?;
@@ -610,7 +610,7 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route(
             "/.well-known/moose/server",
-            get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
+            get(card::card).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
             "/.well-known/moose/network",

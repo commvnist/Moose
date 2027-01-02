@@ -81,7 +81,7 @@ pub async fn invite(config: &Config) -> Result<Option<String>, ServerError> {
         return Ok(None);
     }
     let pool = crate::db::open(config).await?;
-    let server = crate::servers::ServerIdentity::load(&pool, config).await?;
+    let server = crate::card::ServerIdentity::load(&pool, config).await?;
     Ok(Some(
         Invite {
             id: server.public(),
@@ -123,7 +123,7 @@ impl Network {
     pub async fn load(
         pool: &PgPool,
         config: &Config,
-        server: &crate::servers::ServerIdentity,
+        server: &crate::card::ServerIdentity,
     ) -> Result<Self, ServerError> {
         let none = || Network {
             id: None,
@@ -281,7 +281,7 @@ async fn stored_list(
 async fn keep(
     pool: &PgPool,
     id: &str,
-    server: &crate::servers::ServerIdentity,
+    server: &crate::card::ServerIdentity,
     servers: BTreeSet<Host>,
     stored: Option<Held>,
 ) -> Result<Held, ServerError> {

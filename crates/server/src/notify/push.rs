@@ -56,7 +56,6 @@ use crate::json::Json;
 use crate::limits::{ClientLimiter, Limiter};
 use crate::notify::places::{Places, stored_level};
 use crate::public_only::{Names, PublicOnly};
-use crate::servers::body_within;
 use crate::{App, push_line, random_bytes};
 
 /// The shortest time between two pushes to one device for one place: a
@@ -1182,6 +1181,58 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
             tracing::warn!(error = %e, "a home's answer to wakes didn't parse");
         }
     }
+}
+
+/// The most another server's refusal may take.
+const REFUSAL_BYTES: usize = 4096;
+
+/// What another server answered.
+pub struct Answer {
+    pub status: reqwest::StatusCode,
+    /// `Retry-After`, in seconds, if it named one.
+    pub retry_after: Option<u64>,
+    pub body: Vec<u8>,
+    /// Whether the request carried this server's door.
+    pub door: bool,
+}
+
+/// What went wrong with a request to another server, without the address it
+/// was sent to: a private server's has its secret in it, a path may name a
+/// person, and where people are at home isn't for the log.
+pub(crate) fn said(e: reqwest::Error) -> String {
+    e.without_url().to_string()
+}
+
+/// What `answer`, to a request to another server, says, failing past
+/// `max_bytes` of body.
+pub(crate) async fn body_within(
+    answer: reqwest::Result<reqwest::Response>,
+    max_bytes: usize,
+) -> Result<Answer, String> {
+    let mut response = answer.map_err(said)?;
+    let retry_after = response
+        .headers()
+        .get(axum::http::header::RETRY_AFTER)
+        .and_then(|wait| wait.to_str().ok()?.parse().ok());
+    // Why it refuses may take more than the small file asked for.
+    let max_bytes = if response.status().is_success() {
+        max_bytes
+    } else {
+        max_bytes.max(REFUSAL_BYTES)
+    };
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(said)? {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(format!("it answered more than {max_bytes} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Answer {
+        status: response.status(),
+        retry_after,
+        body,
+        door: false,
+    })
 }
 
 /// Forgets the wakes at the places `gone` of `batch`.

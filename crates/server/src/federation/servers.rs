@@ -1,8 +1,4 @@
-//! This server as other servers and apps see it: its server key, the card
-//! that publishes it, and reading other servers' cards.
-//!
-//! The key is made on the first start and kept in the database, so every
-//! process serving the domain signs with the same one. A card read from
+//! Reading other servers' cards. A card read from
 //! another server is trusted because it came from that server's own
 //! domain over HTTPS, from a public address, with no redirect (record
 //! 0002's rules for fetching what another server publishes).
@@ -12,25 +8,23 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
 use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt as _;
-use moose_crypto::keys::{PublicKey, Purpose, SigningKey};
+use moose_crypto::keys::{PublicKey, Purpose};
 use moose_identity::address::Host;
 use moose_identity::member::MEMBER_DOMAIN;
 use moose_proto::Message as _;
 use moose_proto::v1 as pb;
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use url::Url;
 
 use crate::App;
-use crate::config::Config;
 use crate::doors::{Door, Give};
 use crate::error::ServerError;
 use crate::limits::{Episodes, Limiter, Places};
 use crate::public_only::PublicOnly;
+pub use crate::push::Answer;
+use crate::push::{body_within, said};
 
 /// How long a card read from another server is used before it is read
 /// again: as long as its server says it may be cached.
@@ -54,86 +48,6 @@ const PEER_KEPT_DAYS: i32 = 90;
 /// many at once.
 const KEYS_EVERY: Duration = Duration::from_secs(3600);
 const KEYS_AT_ONCE: usize = 8;
-
-/// This server's key and card.
-pub struct ServerIdentity {
-    key: SigningKey,
-    /// The signed card, as served.
-    card: axum::body::Bytes,
-}
-
-impl ServerIdentity {
-    /// Reads the server key, making it on the first start, and signs the
-    /// card for `config`.
-    pub async fn load(pool: &PgPool, config: &Config) -> Result<Self, ServerError> {
-        // Processes starting together each offer a key; the first stored
-        // is everyone's.
-        let offered = SigningKey::generate().to_seed();
-        sqlx::query("INSERT INTO server_key (id, seed) VALUES (1, $1) ON CONFLICT (id) DO NOTHING")
-            .bind(offered.as_slice())
-            .execute(pool)
-            .await?;
-        let (seed, made_at): (Vec<u8>, i64) = sqlx::query_as(
-            "SELECT seed, extract(epoch FROM created_at)::bigint FROM server_key WHERE id = 1",
-        )
-        .fetch_one(pool)
-        .await?;
-        let seed: [u8; 32] = seed
-            .try_into()
-            .map_err(|_| ServerError::Corrupt("the server key is not 32 bytes".into()))?;
-        let key = SigningKey::from_seed(&seed);
-        let card = pb::ServerCard {
-            domain: config.domain.to_string(),
-            server_key: key.public().to_vec(),
-            version: 1,
-            networks: crate::network::id_of(config, &key.public())
-                .into_iter()
-                .collect(),
-            accepts: Some(pb::ServerAccepts {
-                hosting: true,
-                replicas: config.replicas,
-                members: config.hub_moves && config.host_for_members,
-                community_copies: config.replicas,
-                friends_doors: true,
-            }),
-            key_made_at: made_at.try_into().unwrap_or(0),
-        };
-        let card = key
-            .sign(Purpose::ServerCard, card.encode_to_vec())
-            .encode_to_vec()
-            .into();
-        Ok(Self { key, card })
-    }
-
-    pub fn public(&self) -> PublicKey {
-        self.key.public()
-    }
-
-    /// A secret only this server has, the same in each of its processes,
-    /// for the use `label` names.
-    pub(crate) fn secret(&self, label: &[u8]) -> [u8; 32] {
-        Sha256::digest([label, &self.key.to_seed()].concat()).into()
-    }
-
-    /// `body` signed with the server key for `purpose`.
-    pub fn sign(&self, purpose: Purpose, body: Vec<u8>) -> pb::Signed {
-        self.key.sign(purpose, body)
-    }
-}
-
-/// `GET /.well-known/moose/server`: this server's signed card. Any site
-/// may read it.
-pub async fn card(State(app): State<Arc<App>>) -> Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/x-protobuf"),
-            (header::CACHE_CONTROL, "max-age=3600"),
-        ],
-        app.server.card.clone(),
-    )
-        .into_response()
-}
 
 /// A failure reading another server's card.
 #[derive(Debug, thiserror::Error)]
@@ -919,61 +833,10 @@ pub async fn expire(app: &App) -> Result<(), ServerError> {
     Ok(())
 }
 
-/// The most another server's refusal may take.
-const REFUSAL_BYTES: usize = 4096;
-
-/// What another server answered.
-pub struct Answer {
-    pub status: reqwest::StatusCode,
-    /// `Retry-After`, in seconds, if it named one.
-    pub retry_after: Option<u64>,
-    pub body: Vec<u8>,
-    /// Whether the request carried this server's door.
-    pub door: bool,
-}
-
-/// What went wrong with a request to another server, without the address it
-/// was sent to: a private server's has its secret in it, a path may name a
-/// person, and where people are at home isn't for the log.
-pub(crate) fn said(e: reqwest::Error) -> String {
-    e.without_url().to_string()
-}
-
-/// What `answer`, to a request to another server, says, failing past
-/// `max_bytes` of body.
-pub(crate) async fn body_within(
-    answer: reqwest::Result<reqwest::Response>,
-    max_bytes: usize,
-) -> Result<Answer, String> {
-    let mut response = answer.map_err(said)?;
-    let retry_after = response
-        .headers()
-        .get(header::RETRY_AFTER)
-        .and_then(|wait| wait.to_str().ok()?.parse().ok());
-    // Why it refuses may take more than the small file asked for.
-    let max_bytes = if response.status().is_success() {
-        max_bytes
-    } else {
-        max_bytes.max(REFUSAL_BYTES)
-    };
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(said)? {
-        if body.len() + chunk.len() > max_bytes {
-            return Err(format!("it answered more than {max_bytes} bytes"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(Answer {
-        status: response.status(),
-        retry_after,
-        body,
-        door: false,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moose_crypto::keys::SigningKey;
 
     #[tokio::test]
     async fn a_card_that_couldnt_be_read_isnt_asked_for_again_within_a_minute() {

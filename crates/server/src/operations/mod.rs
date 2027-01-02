@@ -4,6 +4,7 @@
 pub(crate) mod allowances;
 pub mod asks;
 pub mod budget;
+pub mod card;
 pub mod config;
 pub mod health;
 pub mod host;
