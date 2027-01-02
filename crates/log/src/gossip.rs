@@ -247,6 +247,16 @@ pub fn to_gossip(log: &[Signed]) -> Option<&Signed> {
     log.iter().rev().find(|e| e.body.len() <= MAX_ENTRY_BYTES)
 }
 
+/// Whether the sender of a message that names the entry at `head` of `log`
+/// lacks the one at `later`: with it they'd have named another, unless every
+/// one since is too long for a message ([`to_gossip`]).
+pub fn message_lacks(log: &[Signed], head: u64, later: u64) -> bool {
+    let at = |sequence: u64| usize::try_from(sequence).unwrap_or(usize::MAX);
+    let since = at(head.saturating_add(1))..at(later.saturating_add(1)).min(log.len());
+    let since = log.get(since).unwrap_or_default();
+    since.iter().any(|e| e.body.len() <= MAX_ENTRY_BYTES)
+}
+
 /// The most encoded bytes of entries one answer carries: with the largest
 /// gossiped entry and the sealing around it, an answer always fits a sealed
 /// message.

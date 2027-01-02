@@ -299,6 +299,50 @@ fn an_entry_given_back_that_is_never_taken_or_refused_ends_with_its_message_mark
     }
 }
 
+/// Others send it a removal that the server keeps from it: it is given back to
+/// the server, and where that refuses, nothing more is sent.
+#[test]
+fn hidden_removal_that_others_send_is_taken_in_or_ends_sending() {
+    for refuses in [false, true] {
+        let (mut e, built) = member();
+        let change = Change::SetCommunity(pb::SetCommunity {
+            name: Some("Others".into()),
+            ..Default::default()
+        });
+        let (at, before) = (built.state.head_sequence + 1, built.state.head_hash);
+        let entry = sign_entry(&built.owner, at, Some(before), T0 / 1000, change);
+        let device = SigningKey::generate().public();
+        let delivery = || pb::EntriesDelivery {
+            entries: vec![entry.clone()],
+        };
+        e.entries_came(1, (5, T0 / 1000), device, delivery());
+        let none = || Reply::Entries(pb::Entries::default());
+        let id = asks(&mut e, is_fetch);
+        e.receive(&answered(id, none()), e.now_ms()).unwrap();
+        // The server says it has nothing, so whoever sent it is asked.
+        e.entries_came(1, (6, T0 / 1000), device, delivery());
+        let given = asks(
+            &mut e,
+            |r| matches!(r, Request::SubmitEntry(s) if s.relay.is_some()),
+        );
+        let answer = match refuses {
+            true => Reply::Error(pb::Error {
+                code: ErrorCode::EntryRefused.into(),
+                ..Default::default()
+            }),
+            false => Reply::EntryAccepted(pb::EntryAccepted::default()),
+        };
+        e.receive(&answered(given, answer), e.now_ms()).unwrap();
+        if refuses {
+            let id = asks(&mut e, is_fetch);
+            e.receive(&answered(id, none()), e.now_ms()).unwrap();
+        }
+        assert_eq!(e.log().last() == Some(&entry), !refuses);
+        let hiding = Event::Notice(Notice::HidingChanges);
+        assert_eq!(e.take().1.contains(&hiding), refuses);
+    }
+}
+
 /// Its sender did nothing wrong: they are asked again for what they name
 /// later, and their message isn't marked.
 #[test]

@@ -1014,6 +1014,9 @@ export interface View {
     /// them together. `strict`: the person chose never to send meanwhile.
     /// Null while it isn't known.
     trust?: { level: "fine" | "warn" | "paused"; since: number; moderators: number; strict: boolean } | null;
+    /// The members from whom the server keeps that something was taken away,
+    /// such as that somebody was removed (KeptFrom.tsx).
+    keptFrom?: string[];
     channels: Channel[];
     categories: Category[];
     members: Member[];

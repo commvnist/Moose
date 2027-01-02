@@ -4,7 +4,8 @@
 //! the entries this device fetches and gives back, and whether the server is
 //! hiding changes. Trust in the log ([`trust`]) keeps what moderators
 //! attested, what this member signed, and the person's choices while nobody
-//! in charge is seen.
+//! in charge is seen. Whether the server keeps a removal from another member
+//! ([`kept_back`]) is told by the heads they name.
 //!
 //! [`History`] reads what it is lent ([`Around`]) and asks and tells through
 //! [`Out`]. What reaches into another module is left to the engine
@@ -21,9 +22,11 @@ use crate::outbox::Outbox;
 use crate::session::Session;
 use crate::{Accounts, ENTRIES_PAGE, Keys, Outgoing, Pending, Whose};
 use catch_up::Gossip;
+use kept_back::Watch;
 use trust::{Attestations, AwayAnswers};
 
 pub(crate) mod catch_up;
+pub(crate) mod kept_back;
 mod replay;
 pub(crate) mod trust;
 
@@ -93,6 +96,11 @@ impl<'a> Around<'a> {
         }
     }
 
+    /// The server's time, as far as this device knows it.
+    fn server_now(&self) -> u64 {
+        self.session.server_clock().at(self.clock.now)
+    }
+
     /// Whether the log lists this device.
     fn listed(&self) -> bool {
         let c = self.community();
@@ -134,6 +142,8 @@ pub(crate) struct History {
     attestations: Attestations,
     /// The person's choices about sending while nobody in charge is seen.
     away: AwayAnswers,
+    /// What others' heads say of what the server keeps from them.
+    watch: Watch,
     /// Entries are being fetched from the server.
     fetching_entries: bool,
     /// The server's log started elsewhere: nothing more is fetched.
@@ -165,7 +175,8 @@ impl History {
     }
 
     /// Forgets what belonged to one connection: heads are heard again from
-    /// the next messages, and attestations already heard stay.
+    /// the next messages. Attestations already heard stay, and who was seen to
+    /// lack a removal.
     pub(crate) fn disconnected(&mut self) {
         self.fetching_entries = false;
         self.gossip = Gossip::default();

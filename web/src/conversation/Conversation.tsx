@@ -15,6 +15,7 @@ import { slowmodeText } from "../slowmode";
 import { isLoading, isUnread } from "../shared/names";
 import { NameHere } from "../NamesAnew";
 import { OpenedNotice } from "../Opened";
+import { KeptFromNotice } from "../KeptFrom";
 import { OwnerAwayNotice } from "../OwnerAway";
 import { client } from "../session";
 import { takeBack } from "../Deleting";
@@ -1111,6 +1112,7 @@ export function Conversation({
         />
       )}
       <OpenedNotice client={client} channel={channel} me={me} nameOf={(id) => label(members.get(id))} onAccess={onAccess} onRemove={onRemove} />
+      <KeptFromNotice view={screen.view} />
       {!channel.opened && !readOnly && (
         <OwnerAwayNotice client={client} conversation={conversation} channel={channel} community={screen.view?.community ?? null} />
       )}
