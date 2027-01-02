@@ -3,15 +3,11 @@
 
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 import type { Client } from "./client";
-import { date } from "./shared/dates";
 import { Setting } from "./ui/Setting";
 import type { Screen } from "./shared/protocol";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, quietly } from "./ui/Notice";
-
-/// Whether this device can show the recovery key.
-export const keyHere = (screen: Screen) => screen.recoveryState === "plain" || screen.recoveryState === "copy";
 
 /// Beside a field that takes the recovery key, where this device can show it.
 export const KEY_HERE = "This device still has it: “Save…” under Settings › Privacy and security shows it.";
@@ -52,15 +48,14 @@ export function RecoverySetting({
   // Another device may have changed either since: offline, it shows what
   // was last known.
   useEffect(() => quietly(client.request({ op: "refreshRecovery" })), [client]);
-  const stuck = screen.stuckIn;
   const state = screen.recoveryState;
   const unsaved = isUnsaved(screen);
   const typed = screen.recoveryTyped;
   const left = {
-    plain: `${typed ? "You typed it here, but haven't said that you saved it." : "Not saved yet. It gets you back in if you lose your password and your devices."} This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}.`,
-    copy: `${typed ? "You typed it here, but haven't said that you saved it." : "Never saved."} This device has a copy that your password opens, which doesn't help if you lose that.`,
+    plain: `${typed ? "You typed it here, but haven't said that you saved it." : "Not saved yet. It gets you back in if you lose your password and your devices."} Once the app was closed, your password shows it.`,
+    copy: `${typed ? "You typed it here, but haven't said that you saved it." : "Not saved yet."} This device has a copy that your password opens, which doesn't help if you lose that.`,
     shut: `Never saved. The copy on this device can't be opened any more, as your password changed. ${HELPS}`,
-    gone: `Never saved, and gone from this device. ${HELPS}`,
+    gone: `Never saved, and not on this device any more. ${HELPS}`,
     held: null,
     unknown: "This device doesn't know whether you saved it. It gets you back in if you lose your password and your devices.",
   }[state];
@@ -72,10 +67,10 @@ export function RecoverySetting({
           left && !(state === "unknown" && screen.vaultLocked === "signedOut")
             ? left
             : screen.vaultLocked === "yes"
-              ? "Saved. It gets you back in, locks out a lost device, and opens what your server keeps for you."
+              ? "Saved. It gets you back in if you lose your password and your devices, and opens what your server keeps for you."
               : screen.vaultLocked === "signedOut"
                 ? "Sign in again on this device, so your recovery key can open what your server keeps for you."
-                : "Locks out a lost device that someone else may be using. Connect to your server to see whether it also opens what is kept there."
+                : "It gets you back in if you lose your password and your devices. Connect to your server to see whether it also opens what is kept there."
         }
       >
         {unsaved ? (
@@ -88,12 +83,6 @@ export function RecoverySetting({
           </button>
         )}
       </Setting>
-      {stuck.length > 0 && (
-        <p className="fine">
-          Changing your keys doesn't lock a lost device out of {new Intl.ListFormat("en").format(stuck)}, because
-          your new recovery key doesn't count there. To fix that, leave and join again with a new invite.
-        </p>
-      )}
     </>
   );
 }

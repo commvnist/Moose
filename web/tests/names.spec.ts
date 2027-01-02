@@ -204,7 +204,7 @@ test("anyone in a group starts its name anew once nobody came for long", async (
       atHome: true,
       home: {
         ...{ friends: [], requests: [], asked: [], dmsAtHome: false, devices: [], address: "ada@here.example", displayName: "Ada", moved: null, notice: null, passwordChanged: null, newSignIns: null },
-        ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [] },
+        ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
         conversations: [{ ...listed, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
         conversation: {
           ...{ ...listed, connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, gone: false },

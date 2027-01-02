@@ -221,7 +221,7 @@ function uncounted(...devices: string[]): Home {
   const home = new Home();
   home.devices = devices;
   const put = (item: string, value: unknown) => home.items.set(item, seal(item, JSON.stringify(value)));
-  put("identity", { identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+  put("identity", { identitySeed: SEED, document: "the first", later: { kept: true } });
   put("profile", { key: "the profile's" });
   put("friends", [{ id: "fay", addedAt: 1 }]);
   put("blocked", [{ id: "mallory", addedAt: 1 }]);
@@ -244,7 +244,7 @@ test("a vault without counters gets one in each item and an index, says nothing,
     expect(home.index().items[item], item).toBe(counterOf(home.text(item)));
   }
   expect(home.index().document).toBe(home.version);
-  expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+  expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", later: { kept: true } });
   expect(one.told).toEqual([]);
   expect(await missing(home)).toEqual([]);
   // Nothing is left to do: the next reading saves nothing.
@@ -265,12 +265,12 @@ for (const arrives of [false, true]) {
       await one.quiet();
       if (one.stops.after === 0) stopped += 1;
       // As it is left, the seed opens and a new device can sign in.
-      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", later: { kept: true } });
       expect(await missing(home), `after ${after}`).toEqual([]);
       one.restart();
       await one.read();
       await one.quiet();
-      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", later: { kept: true } });
       expect(await missing(home)).toEqual([]);
       expect(one.told).toEqual([]);
       expect([one.ids("friends"), one.ids("blocked"), one.ids("members")]).toEqual([["fay"], ["mallory"], ["club"]]);

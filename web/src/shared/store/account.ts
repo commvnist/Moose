@@ -1,6 +1,6 @@
 // This browser's saved account (store.ts).
 
-import type { KeptCopies, RecoveryCopy } from "../recoveryCopy";
+import type { KeptCopies } from "../recoveryCopy";
 import type { HeldKey, KeyDoubt } from "../keyChecks";
 import type { PlaceEntry } from "../levels";
 import type { Draft, PendingMessage, Remembered, Request, UploadChip } from "../protocol";
@@ -335,9 +335,19 @@ export interface Saved {
   /// last signed in to the account there. Another one later: the server was
   /// set up anew. Absent until read.
   homeKey?: string;
-  /// The recovery key, until the user saves it or it is 30 days old.
-  recovery: string | null;
-  recoveryMadeAt: number;
+  /// The vault keys from before the account's renewals, by the number of the
+  /// secret that went with each, and the devices that were off it as it was
+  /// last renewed (the vault's item `secrets`).
+  pastKeys?: Record<string, string>;
+  renewedOff?: string[];
+  /// The number of the account's secret that was newest as this device made
+  /// its own way into the account (`device-key/`): 1 where absent.
+  ownKeyOf?: number;
+  /// The home's vault is one from before this device's keys.
+  putBack?: true;
+  /// A renewal made here gave the account another code, and the person hasn't
+  /// said that they wrote it down.
+  newCode?: true;
   /// False until the person writes their first message; absent since.
   wrote?: false;
   friends: FriendEntry[];
@@ -392,20 +402,17 @@ export interface Saved {
   /// A log says the account's keys were changed, and no home does: the
   /// person is asked.
   heardKeys?: boolean;
-  /// Devices this one saw leave the account, by their names, until the home
-  /// says that the person removed them.
-  signedOut?: { device: string; label: string }[];
   /// On a move's new home's device: the name the account had, where it was
   /// taken there, until the person has read that.
   renamedFrom?: string;
   /// On the device a new account was made on: the user name it was to have,
   /// which was taken, until the person has read which it got.
   nameTaken?: string;
-  /// What is known of the recovery key whose public half is `of`: "gone" as
-  /// its time here was up unsaved, "held" once the person said that they
+  /// What is known of the recovery key whose public half is `of`:
+  /// "unsaved" since it was made here, "held" once the person said that they
   /// saved it, or typed it where this device couldn't show it, "typed" where
   /// it could.
-  recoverySaid?: { of: string; is: "gone" | "held" | "typed" };
+  recoverySaid?: { of: string; is: "unsaved" | "held" | "typed" };
   /// The last copy of the recovery key whose public half is `of` came to its
   /// end here, and whether the person was told.
   copyEnded?: { of: string; told: boolean };
@@ -422,17 +429,10 @@ export interface Saved {
   /// Whether direct conversations with new friends should be hosted on
   /// this account's server.
   dmsAtHome: boolean;
-  /// A key change this device sent its home and hasn't seen land: the new
-  /// keys (identity JSON, as `identity`), the rotation statement and the
-  /// new vault key, all base64url. Kept from before the finish is sent, so
-  /// a lost answer still ends with this device on the new keys.
-  keyChange?: KeptKeyChange;
   /// Key changes of others that logs reported, base64url identity keys,
   /// kept until the person's home confirms the new key (or 30 days).
   /// `followed` marks one taken whose old key's contact is still to go.
   follows?: { old: string; next: string; at: number; followed?: boolean }[];
-  /// When this device last took new keys of the account's own.
-  keysChangedAt?: number;
   /// This account's profile key (base64url), which its texts carry and
   /// the vault item `profile` holds, once one was made.
   profileKey?: string;
@@ -447,15 +447,6 @@ export interface Saved {
   keysTold?: string[];
   /// Profile keys others' messages carried, by their address.
   profileKeys?: Record<string, string>;
-  /// A new recovery key sent to the home and not yet seen there: shown
-  /// once the home's document names it, dropped otherwise.
-  recoveryChange?: {
-    fresh: string;
-    at: number;
-    /// Each member recovery key's seed sealed to the new key, by its public
-    /// half, for the member keys to take once the home holds the change.
-    members?: Record<string, string>;
-  };
   /// Member keys, as the vault item `members` last merged here.
   members?: MemberEntry[];
   /// The highest counters this device saw in the vault (vault.ts).
@@ -491,9 +482,6 @@ export interface Saved {
   /// The vault item of the secret that opened this device, until it is
   /// emptied: the device goes on without the system's key store.
   keyToEmpty?: string;
-  /// The keys were changed here, and the app's copy of what was damaged, which
-  /// has the old ones, isn't deleted yet.
-  copyGoes?: true;
   /// What this device has read, by server host or conversation key.
   read?: Record<string, ReadMarks>;
   /// The places whose messages' numbers are still to be settled.
@@ -535,23 +523,6 @@ export interface Anew {
 export interface ReadMarks {
   since: number;
   channels: Record<number, number>;
-}
-
-/// A key change kept until it is seen to land, with any earlier one still
-/// waiting to be seen (one answered 5xx, say): whichever the home turns
-/// out to hold is taken.
-export interface KeptKeyChange {
-  identity: string;
-  statement: string;
-  vaultKey: string;
-  /// The member keys after the change, and for each community whose member
-  /// key it replaces, the statement moving the membership, by root.
-  members?: MemberEntry[];
-  memberStatements?: Record<string, string>;
-  /// The copy of an unsaved recovery key, which the new sign-in opens: for
-  /// the new keys, as the old ones' goes with them.
-  copy?: RecoveryCopy;
-  earlier?: KeptKeyChange;
 }
 
 /// What an account that was saved may lack.

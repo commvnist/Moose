@@ -186,7 +186,7 @@ test("a poll works in a channel, a thread and a conversation", async ({ page }) 
       home: {
         ...{ friends: [], requests: [], asked: [], conversations: [], conversation, dmsAtHome: true, devices: [] },
         ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null, newSignIns: null },
-        ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [] },
+        ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
       },
     });
   });

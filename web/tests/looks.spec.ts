@@ -53,7 +53,7 @@ async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeo
       friends: friends.map((f, i) => ({ identity: f.identity, hex: f.id, address: f.address, name: f.name, conversation: `c${i + 2}`, waiting: false })),
       ...{ requests: [], asked: [], conversations: friends.map((f, i) => ({ ...tab(i + 2, f.name), call })), conversation: talking, dmsAtHome: false, devices: [] },
       ...{ address: "ada@here.example", displayName: "Ada", moved: null, notice: null, passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false },
-      ...{ listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [] },
+      ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
     } as unknown as Screen["home"],
     ...more,
   };

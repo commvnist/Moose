@@ -75,7 +75,6 @@ export type {
   SavedNotify,
   Anew,
   ReadMarks,
-  KeptKeyChange,
   KeptUnsent,
   KeptPublication,
   StoredFile,

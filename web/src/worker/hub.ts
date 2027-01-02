@@ -2,6 +2,7 @@
 // `join` as it starts. Features load before worker.ts's own body runs, so they
 // must not call any of it as they load: until then each throws.
 
+import type { Vault } from "../shared/pieces";
 import type { View } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";
 import type { Conn, Keeper, Space } from "./conn";
@@ -17,6 +18,7 @@ export interface Hub {
   api: <T>(path: string, body: unknown) => Promise<T>;
   admissionBody: (admission: { claimToken: string }, name: string) => object;
   persist: () => Promise<void>;
+  look: (vault: Vault) => Promise<void>;
   push: () => void;
   after: (c: Conn) => void;
   afterSpace: (c: Conn, s: Space) => void;
@@ -39,6 +41,7 @@ const early = (name: keyof Hub) => (): never => {
 
 export const hub: Hub = {
   persist: early("persist"),
+  look: early("look"),
   push: early("push"),
   after: early("after"),
   afterSpace: early("afterSpace"),

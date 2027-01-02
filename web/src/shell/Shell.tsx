@@ -1,7 +1,7 @@
 // The signed-in app: the rail of servers and what is beside it.
 
 import { useEffect, useRef, useState } from "react";
-import { KeyTaken, ListsFrom, NewSignIns, PasswordChanged, PasswordWaiting, useLockLeft } from "../AccountNotices";
+import { KeyTaken, ListsFrom, NewCode, NewSignIns, PasswordChanged, RenewalDue, useLockLeft } from "../AccountNotices";
 import { calls, useCallSounds, useInCall } from "../calls/live";
 import { Ringing } from "../calls/Ringing";
 import { useMuteKey, useTalkKey } from "../callHotkeys";
@@ -21,8 +21,6 @@ import { useRestartable } from "../restart";
 import { OwnSettings } from "../Settings";
 import { LinkDevice } from "../devices";
 import { LOCK_CHANGED } from "../settingsState";
-import { LastSight } from "../Setup";
-import { keyHere } from "../recovery";
 import { KeyDoubtNotices, openedLink } from "../KeyDoubts";
 import { invitedTo } from "../shared/links";
 import { platform } from "../platform";
@@ -131,7 +129,6 @@ export function Shell({
   }, [join, link, befriends]);
   return (
     <div className="shell">
-      <LastSight screen={screen} />
       <ErrorBoundary what="the notices" fallback={noticesFailed}>
         <NoticeBar />
         <ListsFrom at={screen.home?.listsFrom ? screen.home.listsFrom / 1000 : null} />
@@ -173,8 +170,9 @@ export function Shell({
           <>
             <PasswordChanged home={screen.home} />
             <KeyTaken places={screen.keyTakenIn} />
-            <PasswordWaiting home={screen.home} />
-            <NewSignIns home={screen.home} keyHere={keyHere(screen)} />
+            <RenewalDue home={screen.home} />
+            <NewCode home={screen.home} />
+            <NewSignIns home={screen.home} />
           </>
         )}
         <NoticeDialogs />
