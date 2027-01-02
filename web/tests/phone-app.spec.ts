@@ -99,7 +99,7 @@ test("every page of the app before sign-in leads back to the choice of a server,
     await each.close();
   }
   await open(page, "/", true);
-  await expect.poll(() => told(page)).toEqual(["signed in"]);
+  await expect.poll(() => told(page)).toEqual(["called Book club", "signed in"]);
   const website = await context.newPage();
   await open(website, "/", false, false);
   await expect(website.getByRole("heading", { name: "Welcome to Moose" })).toBeVisible();
@@ -164,10 +164,10 @@ test("a server's bare address under Add a server is explained, and an invite her
   for (const typed of ["b.example", "http://b.example/", "eve@b.example"]) {
     await adding.getByLabel("Invite link").fill(typed);
     await adding.getByRole("button", { name: "Continue" }).click();
-    await expect(adding.getByRole("status")).toContainText("b.example is a server's address.");
+    await expect(adding.getByRole("status")).toContainText("b.example is another server.");
   }
   await adding.getByRole("button", { name: "sign in to it" }).click();
-  await expect.poll(() => told(page)).toEqual(["signed in", "show b.example"]);
+  await expect.poll(() => told(page)).toEqual(["called Book club", "signed in", "show b.example"]);
   await adding.getByLabel("Invite link").fill("eve@mail.example");
   await adding.getByRole("button", { name: "Continue" }).click();
   await expect(adding.getByRole("alert")).toContainText("No Moose server answers at mail.example.");
@@ -232,7 +232,7 @@ test("the apps' rail lists the other servers with a mark for news, and a press o
   await expect(b).toHaveAccessibleName("b.example, another server, news");
   await expect(b.locator(".dot")).toBeVisible();
   await b.click();
-  await expect.poll(() => told(page)).toEqual(["signed in", "open https://b.example:8443/"]);
+  await expect.poll(() => told(page)).toEqual(["called Book club", "signed in", "open https://b.example:8443/"]);
   // None of them is sent anywhere, the worker included.
   expect(JSON.stringify(await page.workers()[0].evaluate(() => (self as unknown as { asked: unknown[] }).asked))).not.toMatch(/chess|b\.example/);
   const website = await context.newPage();

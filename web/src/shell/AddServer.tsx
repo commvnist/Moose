@@ -86,7 +86,7 @@ export function AddServer({ waits, onClose }: { waits: string | null; onClose: (
             {appServers ? (
               <>
                 If you have another account there,{" "}
-                <button type="button" className="link" onClick={() => appServers!.show(bare.link)}>
+                <button type="button" className="link" onClick={() => appServers!.show(bare.server)}>
                   sign in to it
                 </button>
                 .

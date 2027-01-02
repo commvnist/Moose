@@ -82,7 +82,7 @@ test("every combination of states gives the right line, unknowns included", () =
                     if (line.is === "protected") well++;
                   }
   expect(wrong.slice(0, 3)).toEqual([]);
-  expect(seen).toBe(3 * 6 * 2 * 3 * 2 * 10 * 2 * 3 * 2 * 2 * 4);
+  expect(seen).toBe(3 * 6 * 2 * 3 * 2 * 9 * 2 * 3 * 2 * 2 * 4);
   expect(well).toBeGreaterThan(0);
   expect(headline([], []).is).toBe("unknown");
 });

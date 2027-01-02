@@ -4171,8 +4171,8 @@ test("an account that owns its server's community is told how the machine does, 
     );
   const asked = () => app.worker.evaluate(() => (globalThis as any).inside.conn.session.hostAsked);
   const shown = () => app.worker.evaluate(() => (globalThis as any).inside.homeScreen()?.hostState ?? null);
-  const state = { now: 9, written: 8, backup: 7, stale: false, backupFailed: { at: 6, reason: "disk-full" }, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: true, updateFailed: null, updateStuck: 0, undone: 0, gap: null, diskUsed: 40, libraryUsed: 0, libraryMost: 0,
-    ...{ copied: 0, away: false, nightly: true, encrypted: false, backupAt: "03:30", backupWeeks: 4, calls: "ok", held: false, notice: false, blindSince: 0 },
+  const state = { now: 9, written: 8, backup: 7, stale: false, backupFailed: { at: 6, reason: "disk-full" }, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: true, updateFailed: null, updateStuck: 0, undone: 0, diskUsed: 40, libraryUsed: 0, libraryMost: 0,
+    ...{ copied: 0, backupWeeks: 4, calls: "ok", held: false, notice: false, blindSince: 0 },
     ...{ offer: "0.11.1", offerDue: 5, updateDays: 3, callNights: 0, hears: true, backupAsked: false, updateAsked: false, askedNothing: 0, certificateEnds: 0 },
     ...{ backupEvery: 0, backupRests: 0, copyEvery: 0, updateAt: "", moved: false, changing: null, ill: null, quietSince: 0, releaseHides: "", releaseMissing: "" } };
   await as(false);
@@ -4813,7 +4813,7 @@ test("what a community says is kept, and its threads, pins, commands and reports
   await expect.poll(() => connections(app, HOME)).toBe(1);
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await says(app, HOME, { space: "", events: [message(1, "first"), message(2, "second"), { type: "ready", channel: 1 }] });
-  await ask(app, { op: "switch", host: HOME });
+  await ask(app, { op: "community" });
   const asked = await app.worker.evaluate(async (home) => {
     const { conn, serve } = (globalThis as any).inside;
     const asked: string[] = [];
@@ -4883,7 +4883,7 @@ test("a thread open as its engine breaks and starts again is fetched again, thou
   const many = Array.from({ length: 60 }, (_, i) => message(i + 1, `message ${i + 1}`));
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await says(app, HOME, { space: "", events: [...many, { type: "ready", channel: 1 }] });
-  await ask(app, { op: "switch", host: HOME });
+  await ask(app, { op: "community" });
   await expect
     .poll(() => app.worker.evaluate(async (where) => (await (globalThis as any).inside.kept().newest({ where, root: "root " }, 100)).messages.length, HOME))
     .toBe(60);
@@ -4918,7 +4918,7 @@ test("a thread whose connection is cut and back at once is asked for again, and 
   await expect.poll(() => connections(app, HOME)).toBe(1);
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await says(app, HOME, { space: "", events: [message(5, "first"), inThread(6), inThread(7), { type: "ready", channel: 1 }] });
-  await ask(app, { op: "switch", host: HOME });
+  await ask(app, { op: "community" });
   await ask(app, { op: "openThread", channel: 1, root: 5 });
   await expect.poll(() => openThread(app, 5)).toMatchObject({ threads: [5] });
   await expect.poll(() => threadSpan(app)).toMatchObject({ asking: "asking", given: [] });
@@ -4944,7 +4944,7 @@ test("a long channel's old thread shows what its server gives at once, and goes 
   await expect.poll(() => connections(app, HOME)).toBe(1);
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await says(app, HOME, { space: "", events: [{ type: "ready", channel: 1 }] });
-  await ask(app, { op: "switch", host: HOME });
+  await ask(app, { op: "community" });
   const seen = await app.worker.evaluate(
     async ([home, last]) => {
       const g = globalThis as any;
@@ -5000,7 +5000,7 @@ test("a thread whose first message isn't here is asked for, and is gone only onc
   await expect.poll(() => connections(app, HOME)).toBe(1);
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await says(app, HOME, { space: "", events: [message(9, "newest"), { type: "ready", channel: 1 }] });
-  await ask(app, { op: "switch", host: HOME });
+  await ask(app, { op: "community" });
   const answer = (newest: number | null, ...more: unknown[]) => says(app, HOME, { space: "", events: [...more, { type: "historyRead", channel: 1, newest }] });
   await ask(app, { op: "openThread", channel: 1, root: 3 });
   await expect.poll(() => openThread(app, 3)).toEqual({ text: null, gone: null, threads: [], asked: [[3]] });
@@ -5099,12 +5099,11 @@ test("joining is tried again while many join from one network, and ends at once 
   await refused(full);
   await ask(app, { op: "cancelJoin" });
   expect(await waits()).toBe(null);
-  // The account's own connection begins anew. A slow machine may have tried
-  // once more before it was cancelled.
-  await app.page.waitForTimeout(1500);
-  const tried = await connections(app, HOME);
+  // The account's own connection begins anew, and joins nothing.
+  const joins = () => app.worker.evaluate(() => !!(globalThis as any).inside.conn.joining);
   await app.page.waitForTimeout(3000);
-  expect(await connections(app, HOME)).toBe(tried);
+  expect([await joins(), await waits()]).toEqual([false, null]);
+  const tried = await connections(app, HOME);
   // A refusal that doesn't pass ends it.
   await join();
   await expect.poll(() => connections(app, HOME)).toBe(tried + 1);

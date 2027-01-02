@@ -207,9 +207,9 @@ test("a message shows by the phone while nobody looks, goes when it is deleted, 
   const tap = (query: string) => page.evaluate((detail) => dispatchEvent(new CustomEvent("mooseopen", { detail })), query);
   await tap("open=elsewhere.example&c=0");
   await page.waitForTimeout(200);
-  expect(await asked(page, "switch")).toEqual([]);
+  expect(await asked(page, "community")).toEqual([]);
   await tap("open=here.example&c=0");
-  await expect.poll(() => asked(page, "switch")).toEqual([{ op: "switch", host: "here.example" }]);
+  await expect.poll(() => asked(page, "community")).toEqual([{ op: "community" }]);
 });
 
 test("turned on, the phone is asked once for an address, also while its answer takes long", async ({ page }) => {
