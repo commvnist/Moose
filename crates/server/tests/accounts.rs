@@ -1155,7 +1155,7 @@ async fn accounts_made_with_a_members_invites_count_as_who_they_brought() {
 
     // Nobody else joins by it today, but for those ten.
     let (carol, made) = (Person::new(), Person::new());
-    make_strangers_account(&server, &made, "made").await;
+    make_home_account(&server, &made, "made").await;
     sqlx::query("UPDATE identities SET document = $1 WHERE identity_key = $2")
         .bind(made.document(1, vec![]).encode_to_vec())
         .bind(made.id().as_bytes().as_slice())

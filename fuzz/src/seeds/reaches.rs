@@ -543,7 +543,6 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
         "devices",
         &[
             "DeviceRemoval",
-            "Move",
             "VaultChange",
             "SessionRequest",
             "IdentityPut",
@@ -553,11 +552,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
         ],
     ),
     ("requests", "settings", &["Settings"]),
-    (
-        "requests",
-        "locks and wakes",
-        &["LockPut", "LockOpen", "Wakes", "WakesAnswer"],
-    ),
+    ("requests", "locks", &["LockPut", "LockOpen"]),
     ("requests", "quiet", &["Quiet", "quiet until"]),
     ("requests", "vault", &["vault"]),
     ("requests", "inbox", &["inbox post"]),

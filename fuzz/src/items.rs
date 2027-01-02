@@ -228,9 +228,9 @@ fn proof(choice: u8, bytes: &[u8]) {
             if name.contains('\0') || others.contains('\0') {
                 return;
             }
-            let made = account::sign_move_proof(&me.key, &host, &name, at);
+            let made = account::sign_member_proof(&me.key, &host, &name, at);
             let key = me.key.public();
-            let good = account::verify_move_proof(&key, &made, &other, &others, then);
+            let good = account::verify_member_proof(&key, &made, &other, &others, then);
             (good, (&host, name, at) == (&other, others, then))
         }
         1 => {

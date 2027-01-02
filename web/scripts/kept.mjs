@@ -13,7 +13,7 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 /// these, wherever they stand. Adding a use adds its line here.
 const PROTOCOL = [
   // Signatures (crates/crypto/src/keys.rs).
-  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,call-ask,call-setup,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
+  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,member-proof,server-card,call-ask,call-setup,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
     // An account's steps, its ways and its vault's id (crates/identity/src/chain.rs, ways.rs).
     .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,way password,vault-id")
     // Vaults, recovery, messages, names, tokens, reports, bots and files.

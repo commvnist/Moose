@@ -797,18 +797,18 @@ pub fn merge_fork(identity_seed: &str, winner: &str, loser: &str) -> Result<Stri
     Ok(b64(&merged.encode_to_vec()))
 }
 
-/// The identity's move proof for making the server whose domain is `host`
-/// (as its addresses name it) its home under `name`, at
+/// The identity's proof that it may make its account again, named `name`, at
+/// the server whose domain is `host` (as its addresses name it), at
 /// `now_ms`: the signature, unpadded base64url.
 #[wasm_bindgen]
-pub fn move_proof(
+pub fn member_proof(
     identity_seed: &str,
     host: &str,
     name: &str,
     now_ms: f64,
 ) -> Result<String, JsError> {
     let host = Host::parse(host).map_err(err)?;
-    let signature = moose_core::account::sign_move_proof(
+    let signature = moose_core::account::sign_member_proof(
         &signing_key(identity_seed)?,
         &host,
         name,
@@ -850,8 +850,7 @@ pub fn notice_answer(device_seed: &str, host: &str, ids: &str) -> Result<String,
 /// device `subject` deletes what it kept. `password`: the OPAQUE upload
 /// `subject` becomes the account's password. `delete`: the account of the
 /// identity key `subject` is deleted. `sign-in`: `subject` is the server's
-/// challenge, and `token` the account's name as it is written. `move`: the
-/// account may move to the server `subject`, a host. `account`: the vault
+/// challenge, and `token` the account's name as it is written. `account`: the vault
 /// keeps `subject` as the key's word on whose it is. `wrap`: `subject` is the
 /// vault key sealed to this key. All else but the order, the key and the host
 /// is unpadded base64url.
@@ -866,11 +865,6 @@ pub fn recovery_order(
     use moose_core::account::RecoveryOrder;
     let recovery = RecoveryKey::parse(recovery).map_err(err)?.signing_key();
     let host = Host::parse(host).map_err(err)?;
-    if order == "move" {
-        let to = Host::parse(subject).map_err(err)?;
-        let signed = RecoveryOrder::Move(&to).sign(&recovery, &host, &unb64(token)?);
-        return Ok(b64(&signed));
-    }
     let subject = unb64(subject)?;
     let key = || PublicKey::from_bytes(&subject).map_err(err);
     let signed = |order: RecoveryOrder, token: &[u8]| b64(&order.sign(&recovery, &host, token));
@@ -924,32 +918,6 @@ pub fn device_order(
         _ => return Err(JsError::new("no such order")),
     };
     Ok(b64(&order.sign(&device, &host, &challenge)))
-}
-
-/// The member part of a move proof ([`move_proof`]) by an identity that
-/// took part in the new home's community under the member key `seed`: JSON
-/// `{profile, signature}`, the profile binding the member key to the
-/// identity whose seed and document (encoded, signed) are given, and the
-/// member key's signature on the same proof, base64url.
-#[wasm_bindgen]
-pub fn member_move_proof(
-    seed: &str,
-    identity_seed: &str,
-    document: &str,
-    host: &str,
-    name: &str,
-    now_ms: f64,
-) -> Result<String, JsError> {
-    let member = signing_key(seed)?;
-    let host = Host::parse(host).map_err(err)?;
-    let profile = moose_core::member::profile(
-        &signing_key(identity_seed)?,
-        &verify_document(&signed(document)?).map_err(err)?,
-        &member.public(),
-    );
-    let signature =
-        moose_core::account::sign_move_proof(&member, &host, name, (now_ms / 1000.0) as u64);
-    Ok(json!({ "profile": b64(&profile), "signature": b64(&signature) }).to_string())
 }
 
 /// A key change for the identity whose document is `document`, with the

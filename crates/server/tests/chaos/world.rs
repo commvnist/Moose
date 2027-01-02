@@ -10,8 +10,10 @@ use moose_core::address::Address;
 use moose_core::encryption::GroupMode;
 use moose_core::identity::{
     DocumentContent, RecoveryKey, issue_device_certificate, rotate_identity, sign_document,
+    verify_document,
 };
 use moose_core::keys::{PublicKey, SigningKey};
+use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, community_entry::Change, content::Kind};
 use tokio::sync::{Notify, mpsc};
 
@@ -213,6 +215,7 @@ impl World {
         human.version = 1;
         self.written.insert(human.identity.public(), i);
         self.people.push(human);
+        self.new_keys.insert(i);
         self.add_device(i);
     }
 
@@ -484,15 +487,6 @@ impl World {
             })
         })
         .await;
-        // An account names an identity the server has seen.
-        for human in &self.people {
-            sqlx::query("INSERT INTO home_accounts (name, identity_key) VALUES ($1, $2)")
-                .bind(&human.name)
-                .bind(human.identity.public().as_bytes().as_slice())
-                .execute(&self.host.pool)
-                .await
-                .unwrap();
-        }
         self.run(3_000).await;
     }
 
@@ -824,6 +818,7 @@ impl World {
     /// Lets everything happen and then time go on, up to `end`. False once
     /// it is there.
     async fn pass(&mut self, end: u64) -> bool {
+        self.make_accounts().await;
         let mut waiting_since: Option<Duration> = None;
         loop {
             if self.step().await {
@@ -873,7 +868,7 @@ impl World {
             .unwrap_or(end);
         let next = next.clamp(now + 5, now + self.leap).min(end);
         clock::pass(Duration::from_millis(next - now));
-        self.set_clocks().await;
+        self.host.set_clock().await;
         // The timers of everything here notice.
         tokio::time::sleep(Duration::from_millis(3)).await;
         true
@@ -892,23 +887,32 @@ impl World {
         }
     }
 
-    async fn set_clocks(&mut self) {
-        self.host.set_clock().await;
-        for person in self.new_keys.clone() {
-            // Once the server has seen them.
+    /// Whoever is new here, or has another key, has an account under it
+    /// before their devices sign in.
+    async fn make_accounts(&mut self) {
+        for person in std::mem::take(&mut self.new_keys) {
             let human = &self.people[person];
-            let moved = sqlx::query(
-                "UPDATE home_accounts SET identity_key = $2
-                 WHERE name = $1 AND EXISTS (SELECT 1 FROM identities WHERE identity_key = $2)",
+            sqlx::query(
+                "WITH person AS (
+                     INSERT INTO identities (identity_key, document, version, recovery_key, address)
+                     VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING)
+                 INSERT INTO home_accounts (name, identity_key) VALUES ($6, $1)
+                 ON CONFLICT (name) DO UPDATE SET identity_key = $1",
+            )
+            .bind(human.identity.public().as_bytes().as_slice())
+            .bind(human.document.encode_to_vec())
+            .bind(human.version as i64)
+            .bind(human.recovery.public().sign_key.to_vec())
+            .bind(
+                verify_document(&human.document)
+                    .unwrap()
+                    .address
+                    .to_string(),
             )
             .bind(&human.name)
-            .bind(human.identity.public().as_bytes().as_slice())
             .execute(&self.host.pool)
             .await
             .unwrap();
-            if moved.rows_affected() > 0 {
-                self.new_keys.remove(&person);
-            }
         }
     }
 
@@ -917,7 +921,7 @@ impl World {
         let awake = Duration::from_secs(3660);
         clock::sleep_through(by.saturating_sub(awake));
         clock::pass(awake.min(by));
-        self.set_clocks().await;
+        self.host.set_clock().await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         self.run(1_000).await;
     }

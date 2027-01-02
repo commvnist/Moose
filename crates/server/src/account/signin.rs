@@ -6,7 +6,6 @@
 use std::time::Duration;
 
 use moose_identity::account::DeviceOrder;
-use moose_identity::address::Host;
 
 use super::*;
 use crate::push::Kind;
@@ -304,72 +303,6 @@ pub(super) async fn guessed<T>(
     }
 }
 
-// -- Moving ------------------------------------------------------------------
-
-/// The server an account is to move to.
-#[derive(Deserialize, Serialize, Debug)]
-pub struct MoveAllow {
-    pub to: String,
-    pub proof: Proof,
-}
-
-/// `POST /v1/account/move/allow`: the asking device, which `may_move`, may
-/// name the server `to` as the account's home for a day.
-pub async fn move_allow(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<MoveAllow>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let to = Host::parse(&body.to).map_err(|_| Failure::malformed())?;
-    let session = bearer_hash(&headers)?;
-    guessed(&app, peer, &headers, &name, &body.proof, async {
-        let shown = body.proof.take(&app, &name).await?;
-        let mut tx = app.pool.begin().await?;
-        lock_account(&mut tx, &name, &headers).await?;
-        let device = may_move_now(&mut tx, &name, &headers).await?;
-        let order = RecoveryOrder::Move(&to);
-        shown.check(&app, &mut tx, &name, order, &session).await?;
-        sqlx::query(
-            "INSERT INTO moves_allowed (name, device_key, host, until)
-             VALUES ($1, $2, $3, now() + interval '1 day')
-             ON CONFLICT (name) DO UPDATE SET device_key = $2, host = $3, until = excluded.until",
-        )
-        .bind(&name)
-        .bind(&device)
-        .bind(to.as_str())
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(StatusCode::NO_CONTENT)
-    })
-    .await
-}
-
-/// Whether `device` may name `to` as the home of the account with this
-/// identity key: its person showed a way in for that, or the account was
-/// said to be there already.
-pub(super) async fn move_allowed(
-    conn: &mut sqlx::PgConnection,
-    identity: &[u8],
-    device: &[u8],
-    to: &address::Address,
-) -> Result<bool, ServerError> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM moves_allowed m JOIN home_accounts a USING (name)
-                        WHERE a.identity_key = $1 AND m.device_key = $2 AND m.host = $3
-                          AND m.until > now())
-             OR EXISTS (SELECT 1 FROM announced_moves WHERE identity_key = $1 AND address = $4)",
-    )
-    .bind(identity)
-    .bind(device)
-    .bind(to.host().as_str())
-    .bind(to.to_string())
-    .fetch_one(conn)
-    .await?)
-}
-
 // -- A new password without the old one ---------------------------------------
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -429,12 +362,6 @@ pub async fn password_request(
             StatusCode::CONFLICT,
             ErrorCode::NotPermitted,
             "A new password waits already. Cancel that one first.",
-        ));
-    }
-    let document = account_document(&mut tx, &name).await?;
-    if document.is_none_or(|d| *d.address.host() != app.config.domain) {
-        return Err(not_yet(
-            "Your account moved. Set a password at its new home.",
         ));
     }
     // An account's first devices count as there for ever: then the account
@@ -733,9 +660,6 @@ pub(crate) async fn document_brought(
     let Some(name) = name else {
         return Ok(true);
     };
-    if before.address != after.address && waiting(conn, &name).await?.is_some() {
-        return Ok(false);
-    }
     let off = taken_off(before, after);
     if !takes_off(conn, &name, &off, None).await? {
         return Ok(false);

@@ -293,7 +293,6 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
         .as_ref()
         .ok_or_else(|| ServerError::Corrupt("MOOSE_DOOR is not set".into()))?
         .hash();
-    let domain = config.domain.to_string();
     let load = |space| {
         let (pool, here) = (pool.clone(), Some(config.domain.clone()));
         CommunityService::load_space(pool, crate::events::Events::new(1), space, None, here)
@@ -305,27 +304,22 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     let devices: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM (
              SELECT FROM account_sessions s JOIN home_accounts a USING (name)
-             LEFT JOIN identities i USING (identity_key)
              WHERE s.expires_at > now() AND a.suspended_at IS NULL
-               AND split_part(coalesce(i.address, '@' || $2), '@', 2) = $2
-               AND a.identity_key <> ALL($3)
+               AND a.identity_key <> ALL($2)
              GROUP BY s.name, coalesce(s.device_key, s.token_hash)
              HAVING NOT bool_or(s.door_known IS NOT DISTINCT FROM $1)) AS outside",
     )
     .bind(&door)
-    .bind(&domain)
     .bind(&barred)
     .fetch_one(&pool)
     .await?;
     // Accounts signed in here that aren't told a new door.
     let banned: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM home_accounts a LEFT JOIN identities i USING (identity_key)
-         WHERE a.identity_key = ANY($2) AND a.suspended_at IS NULL
-           AND split_part(coalesce(i.address, '@' || $1), '@', 2) = $1
+        "SELECT count(*) FROM home_accounts a
+         WHERE a.identity_key = ANY($1) AND a.suspended_at IS NULL
            AND EXISTS (SELECT 1 FROM account_sessions s
                        WHERE s.name = a.name AND s.expires_at > now())",
     )
-    .bind(&domain)
     .bind(&barred)
     .fetch_one(&pool)
     .await?;
@@ -349,21 +343,15 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
         members.remove(key);
     }
     let members: Vec<Vec<u8>> = members.into_iter().collect();
-    // Members whose app hasn't come through the door yet. At home here are
-    // the accounts that haven't moved away, known also by the member keys
-    // they showed; one who joined under a member key they never showed
-    // counts here, and their devices above.
+    // Members without an account, bots that is, whose program hasn't come
+    // through the door yet.
     let elsewhere: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM unnest($3::bytea[]) AS member (key)
+        "SELECT count(*) FROM unnest($2::bytea[]) AS member (key)
          LEFT JOIN identities i ON i.identity_key = member.key
          WHERE i.door_known IS DISTINCT FROM $1
-           AND NOT EXISTS (SELECT 1 FROM home_accounts a
-                           WHERE a.identity_key = member.key
-                             AND split_part(coalesce(i.address, '@' || $2), '@', 2) = $2)
-           AND NOT EXISTS (SELECT 1 FROM account_member_keys k WHERE k.member_key = member.key)",
+           AND NOT EXISTS (SELECT 1 FROM home_accounts a WHERE a.identity_key = member.key)",
     )
     .bind(&door)
-    .bind(&domain)
     .bind(members)
     .fetch_one(&pool)
     .await?;

@@ -64,7 +64,6 @@ such as your network address and who sends each message signed in.
 | `profiles` | `name`, `sealed`, `updated_at` | The person's picture, status line and description, sealed and padded to one size, and when they last changed them. | It is replaced, or with the account. |
 | `account_settings` | `name`, `friend_requests`, `dms_at_home` | Whether the person takes friend requests, and whether their direct conversations are to be on this server. | It is changed, or with the account. |
 | `account_admissions` | `code_hash`, `name` | By which invite the account was made, as a hash of its code. With the log, this tells who made that invite. | With the account. |
-| `account_member_keys` | `member_key`, `name` | Which member keys belong to the account, for someone who was a member here before they moved their account here. | With the account. |
 | `account_sessions` | `id`, `name`, `token_hash`, `created_at`, `expires_at`, `signed_in_at`, `used_at` | Each place where the account is signed in: a hash of the secret it shows, when that was last renewed, when it ends, when the person signed in, and the day it was last used. | Sign-out, removal of the device, a suspension or a change of keys, or with the account. Else 180 days after the last use for a device that showed its key, and 30 days after the last renewal for others. |
 | `account_sessions` | `device_key`, `proved_device`, `made_under`, `linked_by`, `door_known` | Which device it is, whether it showed that it holds its key, the key it first named, which device linked it, and a hash of the private link it last came in by. | As above. |
 | `sign_in_places` | `name`, `place`, `last_at`, `sealed` | The networks the account signed in from, each as a hash, with the day of the last sign-in. Part of the key to the hash is in a file outside the database and its backups. Whoever has both can find IPv4 addresses by trying them all. | 100 days after the last sign-in from there. Only the last 10 are kept. |
@@ -87,8 +86,6 @@ such as your network address and who sends each message signed in.
 | `signed_out_devices` | `identity_key`, `device_key`, `at` | Devices that are no longer on the account, and since when. | With the account. |
 | `removed_devices` | `identity_key`, `device_key`, `at`, `lapses_at` | Devices that the person removed and wants erased, and since when. | With the account, and then 180 days more, so that the device still hears it. |
 | `device_locks` | `id`, `name`, `device_key`, `share`, `auth_hashes`, `failures` | For each device with remote wipe on: the part it needs from the server to open what it keeps, hashes of what it shows to get it, and the wrong tries so far. | The device is removed, its lock changed or turned off, the account's keys changed, or after 10 wrong tries. After the account is deleted a row can stay for good, without the name and the device's key. |
-| `announced_moves` | `identity_key`, `address`, `version`, `lapses_at` | To which address the person moved their account. | They move on or come back. After the account here is deleted, 180 days. |
-| `moves_allowed` | `name`, `device_key`, `host`, `until` | To which server a device may move the account. | A day. |
 
 ## Friends and invitations
 
@@ -191,7 +188,7 @@ is closed. What is pushed doesn't say who wrote or what.
 | `push_subscriptions` | `session`, `endpoint`, `p256dh`, `auth`, `updated_at` | Where a signed-in device gets its notifications: the address at its push service, which shows whose service it is, and the keys to encrypt them for it. | Notifications are turned off, the push service says that it is gone, or with the sign-in. |
 | `push_tokens` | `id`, `hash`, `session`, `created_at` | That a device let other servers wake it through this one, and since when, but not which servers. | With the sign-in. Only the last 2,000 are kept. |
 | `push_waiting` | `session`, `place`, `kind`, `id`, `at` | That a notification waits for an Android phone that connects to this server itself, of which kind, and since when. | The phone has it, or a day. |
-| `push_wakes` | `space`, `device`, `home`, `token`, `level`, `places`, `updated_at` | Which devices to wake for a space: the server their account is on, what they want to hear of, and which channels and threads they chose, muted or follow. | They turn it off, or 30 days after the device last connected. |
+| `push_wakes` | `space`, `device`, `token`, `level`, `places`, `updated_at` | Which devices to wake for a space: the server their account is on, what they want to hear of, and which channels and threads they chose, muted or follow. | They turn it off, or 30 days after the device last connected. |
 | `push_vapid` | `id`, `secret` | The server's own key towards push services. | For ever. It names nobody. |
 
 ## Reports

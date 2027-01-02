@@ -409,6 +409,9 @@ pub struct Client {
     pub frame_spaces: Vec<u64>,
     /// Said as it signs in (`Auth.says_got`).
     pub says_got: bool,
+    /// Whoever signs in without an account is made one first.
+    pub makes_account: bool,
+    pool: PgPool,
 }
 
 impl Client {
@@ -453,6 +456,8 @@ impl Client {
             space: 0,
             frame_spaces: Vec::new(),
             says_got: false,
+            makes_account: true,
+            pool: server.pool.clone(),
         };
         let Frame::Challenge(challenge) = client.frame().await else {
             panic!("expected a challenge first")
@@ -499,6 +504,9 @@ impl Client {
         challenge: pb::Challenge,
         hidden: pb::Hidden,
     ) -> Result<pb::Ready, pb::Error> {
+        if self.makes_account {
+            account_for(&self.pool, &document).await;
+        }
         let signature = person.device.sign(
             Purpose::LoginChallenge,
             pb::LoginChallenge {
@@ -519,6 +527,18 @@ impl Client {
             Ok(other) => panic!("unexpected reply {other:?}"),
             Err(e) => Err(e),
         }
+    }
+
+    /// As [`Client::login_with`], for one who is made no account.
+    pub async fn login_without_account(
+        server: &TestServer,
+        person: &Person,
+        document: Signed,
+    ) -> (Self, Result<pb::Ready, pb::Error>) {
+        let (mut client, challenge) = Client::open(server).await;
+        client.makes_account = false;
+        let result = client.sign_in(person, document, challenge).await;
+        (client, result)
     }
 
     pub async fn login(server: &TestServer, person: &Person) -> (Self, pb::Ready) {
@@ -858,25 +878,48 @@ impl Log {
     }
 }
 
-/// As [`make_home_account`], for `person` who may have come here only once.
-pub async fn make_strangers_account(server: &TestServer, person: &Person, name: &str) {
+/// Makes the person of `document` an account with a name of its own, as
+/// open sign-up would, unless they have one, had one that is closed, or
+/// changed this key for another.
+pub async fn account_for(pool: &PgPool, document: &Signed) {
+    let Ok(known) = moose_core::identity::verify_document(document) else {
+        return;
+    };
+    let key = known.identity_key.to_vec();
+    let name: String = key[..12].iter().map(|b| format!("{b:02x}")).collect();
     sqlx::query(
-        "INSERT INTO identities (identity_key, document, version, recovery_key, address)
-         VALUES ($1, '', 1, $2, $3) ON CONFLICT DO NOTHING",
+        "WITH person AS (
+             INSERT INTO identities (identity_key, document, version, recovery_key, address)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING)
+         INSERT INTO home_accounts (name, identity_key, open_signup)
+         SELECT $6, $1, true
+         WHERE NOT EXISTS (SELECT 1 FROM identity_rotations WHERE old_identity_key = $1)
+           AND NOT EXISTS (SELECT 1 FROM closed_identities WHERE key_hash = $7)
+         ON CONFLICT DO NOTHING",
     )
-    .bind(person.id().to_vec())
-    .bind(person.recovery.public().sign_key.to_vec())
-    .bind(format!("{name}@home.example"))
-    .execute(&server.pool)
+    .bind(&key)
+    .bind(document.encode_to_vec())
+    .bind(known.version as i64)
+    .bind(known.recovery.sign_key.to_vec())
+    .bind(known.address.to_string())
+    .bind(format!("p{name}"))
+    .bind(<sha2::Sha256 as sha2::Digest>::digest(&key).as_slice())
+    .execute(pool)
     .await
     .unwrap();
-    make_home_account(server, person, name).await;
 }
 
-/// Makes `person`, signed in here at least once, a home account of
-/// `server`, as registering would.
+/// As [`account_for`], for the person whose device `engine` runs.
+pub async fn account_for_engine(pool: &PgPool, engine: &moose_client::Engine) {
+    let state = pb::ClientState::decode(engine.snapshot().as_slice()).unwrap();
+    account_for(pool, &state.document.unwrap()).await;
+}
+
+/// Makes `person` an account of `server` named `name`, as an invite to its
+/// community would, or gives the one they have that name.
 pub async fn make_home_account(server: &TestServer, person: &Person, name: &str) {
-    sqlx::query("INSERT INTO home_accounts (name, identity_key) VALUES ($1, $2)")
+    account_for(&server.pool, &person.document(1, vec![])).await;
+    sqlx::query("UPDATE home_accounts SET name = $1, open_signup = false WHERE identity_key = $2")
         .bind(name)
         .bind(person.id().as_bytes().as_slice())
         .execute(&server.pool)

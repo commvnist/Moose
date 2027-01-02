@@ -1,9 +1,7 @@
 //! Device login and the identity documents this server holds.
 
 use std::collections::HashSet;
-use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
 
 use futures_util::TryStreamExt;
 use futures_util::future::BoxFuture;
@@ -16,51 +14,11 @@ use sqlx::PgPool;
 use crate::community::CommunityService;
 use crate::error::{ApiError, ServerError};
 use crate::events::Events;
-use crate::limits::{Episodes, Limiter};
 use crate::told;
 
-/// How many documents of people not seen here before are kept, per site
-/// (an IPv6 /56, else the IPv4 address) and in all: of one past either,
-/// nothing is kept and nobody is refused, so its person signs in as before
-/// and only their later documents go unchecked against this one here. It
-/// bounds what invented identities can store in [`UNLISTED_DAYS`] days: at
-/// 8 KiB each, about 1 GB from one site.
-pub struct Newcomers {
-    by_site: Limiter<String>,
-    all: Limiter<()>,
-    unkept: Episodes<()>,
-}
-
-impl Default for Newcomers {
-    fn default() -> Self {
-        Self {
-            by_site: Limiter::new(60.0 / 3600.0, 100.0),
-            all: Limiter::new(500.0 / 3600.0, 2000.0),
-            unkept: Episodes::default(),
-        }
-    }
-}
-
-impl Newcomers {
-    /// Whether the document of someone new here, from `ip`, is kept.
-    pub fn keeps(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let site = crate::community::site(ip);
-        let kept = self.by_site.take(&site, now).is_ok() && self.all.take(&(), now).is_ok();
-        if !kept && self.unkept.first((), now) {
-            tracing::warn!(
-                "more new people sign in than documents are kept for; they sign in all the same"
-            );
-        }
-        kept
-    }
-}
-
 /// How long the document of someone without an account here, whom no space
-/// here lists, is kept after they last signed in. It holds their keys and
-/// removed devices to what this server saw: once gone, a device they
-/// removed could sign in with a document from before, until one of their
-/// own does, but to nothing, since nothing here is theirs any more.
+/// here lists, is kept after it last changed: a bot's that was removed, or
+/// that of somebody whose account wasn't made after all.
 const UNLISTED_DAYS: i32 = 90;
 
 /// Deletes the documents of people not seen for [`UNLISTED_DAYS`] days who
@@ -141,11 +99,37 @@ pub(crate) fn read_login<'a>(
     Ok((presented, claimed, device))
 }
 
-/// Checks a login: the document verifies, the device signed this server's
-/// challenge, and the newest document this server knows still lists the
-/// device. `known` is what the community log knows of the identity, if it
-/// is a member, since its log can carry newer recovery changes; `keeps`,
-/// whether the document of someone new here is stored.
+/// What someone hears who signs in without an account here.
+const NO_ACCOUNT: &str = "You have no account on this server. Make one here first.";
+/// And on a device that holds the keys from before they were changed.
+const KEYS_CHANGED: &str =
+    "Your account has new keys since. Sign in again on this device to use them.";
+
+/// Why nobody signs in here with `identity`, which has no account here and is
+/// no bot of this server's community.
+async fn no_account(pool: &PgPool, identity: &PublicKey) -> Result<ApiError, sqlx::Error> {
+    let changed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM identity_rotations WHERE old_identity_key = $1)",
+    )
+    .bind(identity.as_bytes().as_slice())
+    .fetch_one(pool)
+    .await?;
+    Ok(if changed {
+        // Has the app look for the change.
+        ApiError::new(ErrorCode::DeviceRevoked, KEYS_CHANGED)
+    } else {
+        ApiError::new(ErrorCode::NotAuthenticated, NO_ACCOUNT)
+    })
+}
+
+/// Checks a login: the identity has an account here or is a bot that this
+/// server's community names (`bot`), its document verifies, the device signed
+/// this server's challenge, and the newest document this server knows still
+/// lists the device. `known` is what the community log knows of the identity,
+/// if it is a member, since its log can carry newer recovery changes.
+///
+/// Whoever is in a log here without an account, as after a restore, is no
+/// exception.
 pub async fn login(
     pool: &PgPool,
     events: &Arc<Events>,
@@ -153,7 +137,7 @@ pub async fn login(
     nonce: &[u8],
     auth: &pb::Auth,
     known: Option<KnownIdentity>,
-    keeps: impl FnOnce() -> bool,
+    bot: bool,
 ) -> Result<Session, LoginError> {
     let (presented, claimed, device) =
         read_login(server_name, nonce, auth).map_err(LoginError::Api)?;
@@ -162,17 +146,11 @@ pub async fn login(
     if let Some(why) = crate::operator::shut_out(pool, &keys).await? {
         return Err(LoginError::Api(why));
     }
-    let new = known.is_none()
-        && stored_document(pool, &claimed.identity_key)
-            .await?
-            .is_none();
-    let document = if new && !keeps() {
-        claimed
-    } else {
-        accept_document(pool, events, presented, known, Some((&device, server_name)))
-            .await?
-            .0
-    };
+    if !bot && !holds_account(pool, &claimed.identity_key).await? {
+        let why = no_account(pool, &claimed.identity_key).await?;
+        return Err(LoginError::Api(why));
+    }
+    let (document, _) = accept_document(pool, events, presented, known, Some(&device)).await?;
     match document.device(&device) {
         Ok(_) => {
             // Seen today, for [`expire`].
@@ -261,7 +239,6 @@ impl From<sqlx::Error> for LoginError {
 pub async fn publish(
     pool: &PgPool,
     events: &Arc<Events>,
-    server_name: &str,
     publisher: &Session,
     presented: &Signed,
     known: KnownIdentity,
@@ -275,7 +252,7 @@ pub async fn publish(
             "You can only publish your own identity.",
         )));
     }
-    let device = Some((&publisher.device, server_name));
+    let device = Some(&publisher.device);
     let (_, changed) = accept(pool, events, presented, Some(known), device, late).await?;
     Ok(changed)
 }
@@ -287,16 +264,14 @@ pub async fn publish(
 /// the open connections of the devices it newly revokes, wherever they
 /// are.
 ///
-/// `device` is the device that signed for the request, if one did, and this
-/// server's name. An account here takes a new address only from a device
-/// signed in to it (`may_readdress`); from anyone else the document is
-/// answered for, and not stored.
+/// `device` is the device that signed for the request, if one did. One that gives an account here another address is answered
+/// for, and not stored.
 pub async fn accept_document(
     pool: &PgPool,
     events: &Arc<Events>,
     presented: &Signed,
     known: Option<KnownIdentity>,
-    device: Option<(&PublicKey, &str)>,
+    device: Option<&PublicKey>,
 ) -> Result<(Document, Option<Signed>), LoginError> {
     let late = Box::pin(std::future::ready(()));
     accept(pool, events, presented, known, device, late).await
@@ -308,7 +283,7 @@ async fn accept(
     events: &Arc<Events>,
     presented: &Signed,
     known: Option<KnownIdentity>,
-    device: Option<(&PublicKey, &str)>,
+    device: Option<&PublicKey>,
     late: BoxFuture<'static, ()>,
 ) -> Result<(Document, Option<Signed>), LoginError> {
     let mut late = Some(late);
@@ -330,7 +305,7 @@ async fn accept_over_stored(
     events: &Arc<Events>,
     presented: &Signed,
     known: Option<KnownIdentity>,
-    device: Option<(&PublicKey, &str)>,
+    device: Option<&PublicKey>,
     late: &mut Option<BoxFuture<'static, ()>>,
 ) -> Result<Option<(Document, Option<Signed>)>, LoginError> {
     let document =
@@ -408,7 +383,6 @@ async fn accept_over_stored(
         .and_then(|s| identity::verify_document(s).ok())
         && held.address != newest.address
         && holds_account(pool, &newest.identity_key).await?
-        && !may_readdress(pool, &held, &newest, device).await?
     {
         return Ok(Some((newest, None)));
     }
@@ -418,7 +392,7 @@ async fn accept_over_stored(
         .as_ref()
         .and_then(|s| identity::verify_document(s).ok());
     let by = match device {
-        Some((d, _))
+        Some(d)
             if account
                 && crate::account::device_signed_in(pool, &newest.identity_key, d).await? =>
         {
@@ -450,7 +424,6 @@ async fn accept_over_stored(
             note_listed(&mut tx, listing).await?;
         }
     }
-    forget_other_move(&mut *tx, &newest).await?;
     // Removals new against the stored document; the rest were closed
     // when their removal was stored. With none stored, every removal:
     // a device may have signed in on the community's copy, which is
@@ -471,15 +444,6 @@ async fn accept_over_stored(
     .map_err(ServerError::from)?;
     events.devices_revoked(identity, newly_revoked);
     Ok(Some((newest, Some(presented.clone()))))
-}
-
-/// Drops what was said of a move elsewhere than `document`'s address: the
-/// account went on from there, or came back.
-pub(crate) async fn forget_other_move(
-    db: impl sqlx::PgExecutor<'_>,
-    document: &Document,
-) -> Result<(), ServerError> {
-    crate::account::records::forget_other_move(db, document).await
 }
 
 /// Stores the account's new document, as `identity_put` verified it.
@@ -605,31 +569,6 @@ pub(crate) async fn holds_account(
             .bind(identity_key.as_bytes().as_slice())
             .fetch_one(pool)
             .await?,
-    )
-}
-
-/// Whether `device` may give the account whose document is `held` the
-/// address in `new`: only one signed in to the account, which the identity
-/// key alone can't make, and only for another server, by the rule for moves
-/// (`crate::account::device_may_move`), or a move back to `server_name`,
-/// this one, not for another name here. The address is where people are sent
-/// who look the account up, and where its own devices go.
-async fn may_readdress(
-    pool: &PgPool,
-    held: &Document,
-    new: &Document,
-    device: Option<(&PublicKey, &str)>,
-) -> Result<bool, ServerError> {
-    let Some((device, server_name)) = device else {
-        return Ok(false);
-    };
-    if held.address.host() == new.address.host() || held.revoked.contains(device) {
-        return Ok(false);
-    }
-    Ok(
-        crate::account::device_signed_in(pool, &held.identity_key, device).await?
-            && (new.address.host().to_string() == server_name
-                || crate::account::device_may_move(pool, held, device, &new.address).await?),
     )
 }
 

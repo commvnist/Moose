@@ -50,7 +50,6 @@ pub mod doors;
 pub mod link;
 pub mod operator;
 pub mod places;
-pub(crate) mod records;
 pub mod signin;
 pub mod vault;
 use signin::{drop_password, note_removal};
@@ -353,8 +352,8 @@ pub(crate) fn decode_b64(text: &str) -> Result<Vec<u8>, Failure> {
 // -- Request and response bodies ------------------------------------------
 
 /// What allows creating an account here: an invite to this server's
-/// community, the setup link's claim token, or, for an identity moving its
-/// home here, proof that it is a member of this server's community.
+/// community, the setup link's claim token, or, for a member whose
+/// account was lost when the server was put back to a backup, proof of that.
 #[derive(Deserialize, Serialize, Debug, Default, Clone)]
 pub struct Admission {
     #[serde(default)]
@@ -368,28 +367,20 @@ pub struct Admission {
     pub open: bool,
 }
 
-/// An identity's proof that it may make this server its home: its current
-/// document (protobuf, unpadded base64url), naming the home it has now,
-/// and its identity key's move-proof signature over this server, the
-/// account name asked for and `time` (seconds since the Unix epoch, within
-/// 5 minutes of this server's clock when registration starts).
+/// A member's proof that they may make their account here again: their
+/// current document (protobuf, unpadded base64url) and their identity key's
+/// signature over this server, the account name asked for and `time` (seconds
+/// since the Unix epoch, within 5 minutes of this server's clock when
+/// registration starts).
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct MemberProof {
     pub document: String,
     pub signature: String,
     pub time: u64,
-    /// For a member who took part here under a member key (decision record
-    /// 0006): the profile binding the member key to the identity (encoded
-    /// `MemberProfile`), and the member key's own signature on the same
-    /// move proof, both base64url.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_signature: Option<String>,
 }
 
-/// How far a move proof's time may be from this server's clock.
-const MOVE_PROOF_SECONDS: u64 = 5 * 60;
+/// How far a member proof's time may be from this server's clock.
+const MEMBER_PROOF_SECONDS: u64 = 5 * 60;
 
 /// What a new account starts with: its identity document, naming
 /// `{name}@{this server}`, its first vault, and the vault key wrapped for
@@ -401,8 +392,8 @@ pub struct NewAccount {
     pub vault: Vec<VaultPiece>,
     #[serde(default)]
     pub wraps: Wraps,
-    /// The device making the account, one the document lists. Apps before
-    /// 0.7 leave it out: theirs is the last, added for this.
+    /// The device making the account, one the document lists: the last of it
+    /// where it is left out.
     #[serde(default)]
     pub device_key: Option<String>,
 }
@@ -583,8 +574,6 @@ pub(crate) async fn expire_others(pool: &PgPool) -> Result<(), ServerError> {
         .await?;
     for lapsed in [
         "DELETE FROM removed_devices WHERE lapses_at < now()",
-        "DELETE FROM moves_allowed WHERE until < now()",
-        "DELETE FROM announced_moves WHERE lapses_at < now()",
         "UPDATE home_accounts SET quiet_until = NULL WHERE quiet_until <= now()",
     ] {
         sqlx::query(lapsed).execute(pool).await?;
@@ -662,29 +651,20 @@ fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure
         .map_err(Failure::limited)
 }
 
-/// Whether `identity` is that of an account here that an invite, the
-/// setup link or a move made: one made by open sign-up costs no more than
-/// waiting, and counts once it is a member, as anyone does.
-pub async fn is_here(pool: &PgPool, identity: &PublicKey) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1 AND NOT open_signup)",
-    )
-    .bind(identity.as_bytes().as_slice())
-    .fetch_one(pool)
-    .await
-}
-
-/// Whether `identity` is that of an account at home here, however it was
-/// made.
-pub(crate) async fn at_home(pool: &PgPool, identity: &PublicKey) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
+/// Whether the account here of `identity` was made by open sign-up; `None`
+/// where it has none.
+pub(crate) async fn signed_up_openly(
+    pool: &PgPool,
+    identity: &PublicKey,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar("SELECT open_signup FROM home_accounts WHERE identity_key = $1")
         .bind(identity.as_bytes().as_slice())
-        .fetch_one(pool)
+        .fetch_optional(pool)
         .await
 }
 
 /// Open sign-ups, counted once a name is found free, so trying taken names
-/// costs nothing. Invites, the setup link and moves never count.
+/// costs nothing. Invites and the setup link never count.
 struct OpenSignUps {
     /// Per site, an IPv6 /56 or an IPv4 address: what one home or office
     /// is given, so more /64s make no more accounts.
@@ -761,25 +741,21 @@ enum Admitted {
     /// Open sign-up, which the server's settings allow: an account that
     /// joins no community.
     Open,
-    /// A member of this server's community moving its home here: `known`
-    /// is what the community's log knows of the identity, with the
-    /// document the proof carried offered to it; `member_key` is one the
-    /// proof showed to be the identity's here.
-    Member {
-        known: Box<KnownIdentity>,
-        member_key: Option<PublicKey>,
-    },
+    /// A member of this server's community whose account was lost: what the
+    /// community's log knows of the identity, with the document the proof
+    /// carried offered to it.
+    Member(Box<KnownIdentity>),
 }
 
 fn not_a_member() -> Failure {
     Failure::new(
         StatusCode::FORBIDDEN,
         ErrorCode::NotPermitted,
-        "You can only make a server your home if you're a member of its community.",
+        "Your account can be made again only once this server knows you as a member of its community.",
     )
 }
 
-/// Whether a request starts or finishes registering: a move proof's time is
+/// Whether a request starts or finishes registering: a member proof's time is
 /// judged when it starts, since finishing may take as long again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -787,7 +763,7 @@ enum Stage {
     Finish,
 }
 
-/// Checks a move proof for `name`: the document verifies, its identity key
+/// Checks a member proof for `name`: the document verifies, its identity key
 /// signed this server, `name` and the time, the time is near this server's
 /// clock at the start, and the community's log lists the identity as a
 /// member and accepts the document as the identity's.
@@ -801,7 +777,7 @@ async fn admit_member(
         .map_err(|_| Failure::malformed())?;
     let document = identity::verify_document(&signed).map_err(|_| Failure::malformed())?;
     let signature = decode_b64(&proof.signature)?;
-    moose_identity::account::verify_move_proof(
+    moose_identity::account::verify_member_proof(
         &document.identity_key,
         &signature,
         &app.config.domain,
@@ -809,7 +785,7 @@ async fn admit_member(
         proof.time,
     )
     .map_err(|_| not_a_member())?;
-    if stage == Stage::Start && now_seconds().abs_diff(proof.time) > MOVE_PROOF_SECONDS {
+    if stage == Stage::Start && now_seconds().abs_diff(proof.time) > MEMBER_PROOF_SECONDS {
         return Err(Failure::new(
             StatusCode::FORBIDDEN,
             ErrorCode::NotPermitted,
@@ -817,28 +793,9 @@ async fn admit_member(
         ));
     }
     not_shut_out(app, &document.identity_key, None).await?;
-    let member_key = shown_member_key(app, proof, &document, name);
-    if let Some(member_key) = &member_key {
-        not_shut_out(app, member_key, None).await?;
-    }
     let community = &app.community;
-    let mut known = match community.member_identity(&document.identity_key).await {
-        Some(known) => known,
-        // Not a member by its identity: perhaps by a member key the proof
-        // binds to it.
-        None => {
-            let Some(member_key) = member_key else {
-                return Err(not_a_member());
-            };
-            if community.member_identity(&member_key).await.is_none() {
-                return Err(not_a_member());
-            }
-            let known = KnownIdentity::first_seen(&signed).map_err(|_| Failure::malformed())?;
-            return Ok(Admitted::Member {
-                known: Box::new(known),
-                member_key: Some(member_key),
-            });
-        }
+    let Some(mut known) = community.member_identity(&document.identity_key).await else {
+        return Err(not_a_member());
     };
     match known.offer_document(&signed) {
         Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
@@ -846,10 +803,7 @@ async fn admit_member(
         // is not this document's holder.
         Err(_) => return Err(not_a_member()),
     }
-    Ok(Admitted::Member {
-        known: Box::new(known),
-        member_key,
-    })
+    Ok(Admitted::Member(Box::new(known)))
 }
 
 /// Refuses an identity whose account here is suspended or was deleted, by
@@ -868,35 +822,6 @@ pub(crate) async fn not_shut_out(
             &why.message,
         )),
     }
-}
-
-/// The member key `proof` shows `document`'s identity holds: its profile
-/// binds the key to that identity, and the key signed the same move proof
-/// for `name` here. Showing the link to this server is what becoming its
-/// home does anyway. None where any of it is missing or doesn't hold.
-fn shown_member_key(
-    app: &App,
-    proof: &MemberProof,
-    document: &moose_identity::identity::Document,
-    name: &str,
-) -> Option<PublicKey> {
-    let (Some(profile), Some(signature)) = (&proof.member_profile, &proof.member_signature) else {
-        return None;
-    };
-    let (member_key, behind) =
-        moose_identity::member::read_profile(&decode_b64(profile).ok()?).ok()?;
-    if behind.identity_key != document.identity_key {
-        return None;
-    }
-    moose_identity::account::verify_move_proof(
-        &member_key,
-        &decode_b64(signature).ok()?,
-        &app.config.domain,
-        name,
-        proof.time,
-    )
-    .ok()?;
-    Some(member_key)
 }
 
 /// Whether the account here of whoever has one of `keys` was made with the
@@ -935,9 +860,9 @@ pub(crate) async fn preview_invite(
 }
 
 /// Checks that the request may create an account named `name`: a member's
-/// move proof, a valid invite to this server's community, or the claim
+/// proof, a valid invite to this server's community, or the claim
 /// token while the server is unclaimed. `create_account` checks the counts,
-/// and a move's existing account, again under a lock.
+/// and that a member has no account, again under a lock.
 async fn admit(
     app: &App,
     admission: &Admission,
@@ -983,66 +908,44 @@ async fn admit(
     ))
 }
 
-/// Whether an account other than `replacing`, which a move replaces, holds
-/// `name`, or a deleted one held it.
-async fn name_taken(
-    db: impl sqlx::PgExecutor<'_>,
-    name: &str,
-    replacing: Option<&str>,
-) -> Result<bool, Failure> {
+/// Whether an account holds `name`, or a deleted one held it.
+async fn name_taken(db: impl sqlx::PgExecutor<'_>, name: &str) -> Result<bool, Failure> {
     let taken: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM home_accounts
-                        WHERE name = $1 AND name IS DISTINCT FROM $2)
+        "SELECT EXISTS (SELECT 1 FROM home_accounts WHERE name = $1)
              OR EXISTS (SELECT 1 FROM closed_names WHERE name = $1)",
     )
     .bind(name)
-    .bind(replacing)
     .fetch_one(db)
     .await?;
     Ok(taken)
 }
 
-/// For a move: the account here that the newest of the identity's earlier
-/// keys holds, if the move replaces it, which it does only once that key
-/// itself signed a document naming another home. An account still at home
-/// here stays as it is, whoever asks: "Change keys", signed in to it, is
-/// what replaces its ways in. Someone who moved away and changed keys
-/// before this server heard of the move still gets in, with an account
-/// beside the old one under another name. That happens once: an identity
-/// with two accounts left behind is refused a third.
+/// Refuses a member who has an account here: the identity key alone never
+/// gets anybody into one (a stolen device holds it). One under a key from
+/// before their last key change, which a server put back to a backup may
+/// have, stays as it is, and they get another beside it, once: somebody with
+/// two such accounts is refused a third.
 ///
-/// An account counts as the identity's only if the recovery key its own
-/// document names signed the change away from its key. Any other is passed
-/// over, as a stranger's.
-///
-/// An account the identity's current key holds is refused, whatever
-/// document anyone presents: the identity key alone never replaces an
-/// account's way in (a stolen device holds it), so moving back there is
-/// signing in to that account.
-async fn moving_from(
-    app: &App,
-    conn: &mut sqlx::PgConnection,
-    known: &KnownIdentity,
-) -> Result<Option<String>, Failure> {
+/// An account counts as theirs only if the recovery key its own document
+/// names signed the change away from its key: the log pins the recovery key
+/// a member joined with, which only the identity key vouched for. Any other
+/// is passed over, as a stranger's.
+async fn has_none(conn: &mut sqlx::PgConnection, known: &KnownIdentity) -> Result<(), Failure> {
     let refused = |message| Failure::new(StatusCode::FORBIDDEN, ErrorCode::NotPermitted, message);
     let current = known.document().identity_key.to_vec();
     let keys: Vec<Vec<u8>> = known.key_history().iter().map(|k| k.to_vec()).collect();
-    // The account is locked before its document, as `identity_put` does.
-    let held: Vec<(String, Vec<u8>)> = sqlx::query_as(
-        "SELECT name, identity_key FROM home_accounts WHERE identity_key = ANY($1)
-         ORDER BY array_position($1, identity_key) DESC FOR UPDATE",
+    // The accounts are locked before their documents, as `identity_put` does.
+    let held: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT identity_key FROM home_accounts WHERE identity_key = ANY($1) FOR UPDATE",
     )
     .bind(&keys)
     .fetch_all(&mut *conn)
     .await?;
-    if held.iter().any(|(_, key)| *key == current) {
+    if held.contains(&current) {
         return Err(refused(HAS_ACCOUNT));
     }
-    // The log pins the recovery key a member joined with, which only the
-    // identity key vouched for. The account's own document says whose
-    // recovery key may move it.
-    let mut earlier = Vec::new();
-    for (name, key) in held {
+    let mut earlier = 0;
+    for key in held {
         let stored: Vec<u8> = sqlx::query_scalar(
             "SELECT document FROM identities WHERE identity_key = $1 FOR UPDATE",
         )
@@ -1052,34 +955,25 @@ async fn moving_from(
         let corrupt = |e: &dyn std::fmt::Display| ServerError::Corrupt(e.to_string());
         let stored = Signed::decode(stored.as_slice()).map_err(|e| corrupt(&e))?;
         let stored = identity::verify_document(&stored).map_err(|e| corrupt(&e))?;
-        if known.follows_from(&stored) {
-            earlier.push((name, stored));
-        }
+        earlier += usize::from(known.follows_from(&stored));
     }
-    let Some((name, document)) = earlier.first() else {
-        return Ok(None);
-    };
-    if *document.address.host() != app.config.domain {
-        return Ok(Some(name.clone()));
-    }
-    if earlier.len() > 1 {
+    if earlier > 1 {
         return Err(refused(
             "You already have two accounts here from before your keys changed. Sign in to one of them instead.",
         ));
     }
-    Ok(None)
+    Ok(())
 }
 
-/// Refuses a name another account holds, and a move to a server where the
-/// identity's current key holds an account. Registration start runs it early; account
-/// creation runs it again under the admission lock.
+/// Refuses a name another account holds, and a member who has an account
+/// here. Registration start runs it early; account creation runs it again
+/// under the admission lock.
 async fn check_free(app: &App, name: &str, admitted: &Admitted) -> Result<(), Failure> {
-    let mut replacing = None;
-    if let Admitted::Member { known, .. } = admitted {
+    if let Admitted::Member(known) = admitted {
         let mut conn = app.pool.acquire().await?;
-        replacing = moving_from(app, &mut conn, known).await?;
+        has_none(&mut conn, known).await?;
     }
-    if name_taken(&app.pool, name, replacing.as_deref()).await? {
+    if name_taken(&app.pool, name).await? {
         return Err(name_taken_failure());
     }
     Ok(())
@@ -1117,7 +1011,7 @@ async fn create_account(
         )));
     }
     let known = match &admitted {
-        Admitted::Member { known, .. } => Some(known.as_ref()),
+        Admitted::Member(known) => Some(known.as_ref()),
         _ => None,
     };
     not_shut_out(app, &document.identity_key, known).await?;
@@ -1129,17 +1023,14 @@ async fn create_account(
             ));
         }
         Some(key) => Some(key),
-        // Added to the document last, after those that an account moving
-        // here had at its old home.
         None => document.devices.last().map(|d| d.device_key),
     };
-    if !matches!(admitted, Admitted::Member { .. }) {
+    if !matches!(admitted, Admitted::Member(_)) {
         // Storing a verified identity document is harmless even if the
-        // account is then refused: the gateway stores the documents of
-        // everyone who signs in. A move's is stored below, only once its
-        // checks pass, since it names this server as the identity's home.
-        // What the community's log knows of the identity counts too: its
-        // member may have no document here, after a move of the community.
+        // account is then refused: nothing here goes by it. A member's is
+        // stored below, only once its checks pass. What the community's log
+        // knows of the identity counts too: its member may have no document
+        // here, where the server was put back to a backup.
         // Someone who has an account here hears so first, whatever name
         // and document they came with; the insert below checks it again.
         if holds_account(&app.pool, &document.identity_key).await? {
@@ -1163,14 +1054,13 @@ async fn create_account(
         .bind(ADMISSION_LOCK)
         .execute(&mut *tx)
         .await?;
-    let mut replacing = None;
     match &admitted {
-        Admitted::Member { known, .. } => {
-            replacing = moving_from(app, &mut tx, known).await?;
-            if name_taken(&mut *tx, name, replacing.as_deref()).await? {
+        Admitted::Member(known) => {
+            has_none(&mut tx, known).await?;
+            if name_taken(&mut *tx, name).await? {
                 return Err(name_taken_failure());
             }
-            store_moved(&mut tx, known, &signed).await?;
+            store_members(&mut tx, known, &signed).await?;
         }
         // Checked at admission: a claimed server stays claimed.
         Admitted::Open => {}
@@ -1208,53 +1098,18 @@ async fn create_account(
                 .map_err(Failure::invite_refused)?;
         }
     }
-    if let Some(old) = &replacing {
-        // A move back after a key change: the account left behind takes
-        // the current key, the new name and password, and loses its vault
-        // (sealed under a vault key the change replaced), its sessions and
-        // its devices' remote-wipe shares. Its inbox and contacts follow the
-        // rename.
-        sqlx::query(
-            "UPDATE home_accounts SET name = $2, opaque_record = $3, identity_key = $4
-             WHERE name = $1",
-        )
-        .bind(old)
-        .bind(name)
-        .bind(opaque_record)
-        .bind(document.identity_key.as_bytes().as_slice())
-        .execute(&mut *tx)
-        .await?;
-        for delete in [
-            "DELETE FROM account_sessions WHERE name = $1",
-            // Remote-wipe shares of devices the key change retired.
-            "DELETE FROM device_locks WHERE name = $1",
-            "DELETE FROM password_requests WHERE name = $1",
-            "UPDATE home_accounts SET device_removed_at = now() WHERE name = $1",
-        ] {
-            sqlx::query(delete).bind(name).execute(&mut *tx).await?;
-        }
-        // Of passwords the key change ended.
-        sqlx::query("DELETE FROM account_notices WHERE name = $1")
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
-    }
-    let inserted = if replacing.is_some() {
-        1
-    } else {
-        sqlx::query(
-            "INSERT INTO home_accounts (name, identity_key, opaque_record, open_signup)
+    let inserted = sqlx::query(
+        "INSERT INTO home_accounts (name, identity_key, opaque_record, open_signup)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT DO NOTHING",
-        )
-        .bind(name)
-        .bind(document.identity_key.as_bytes().as_slice())
-        .bind(opaque_record)
-        .bind(matches!(admitted, Admitted::Open))
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-    };
+    )
+    .bind(name)
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(opaque_record)
+    .bind(matches!(admitted, Admitted::Open))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     if inserted == 0 {
         let held: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)",
@@ -1268,20 +1123,6 @@ async fn create_account(
             name_taken_failure()
         });
     }
-    if let Admitted::Member {
-        member_key: Some(member_key),
-        ..
-    } = &admitted
-    {
-        sqlx::query(
-            "INSERT INTO account_member_keys (member_key, name) VALUES ($1, $2)
-             ON CONFLICT (member_key) DO UPDATE SET name = excluded.name",
-        )
-        .bind(member_key.as_bytes().as_slice())
-        .bind(name)
-        .execute(&mut *tx)
-        .await?;
-    }
     if let Admitted::Invite { code_hash, .. } = &admitted {
         sqlx::query("INSERT INTO account_admissions (code_hash, name) VALUES ($1, $2)")
             .bind(code_hash)
@@ -1291,15 +1132,6 @@ async fn create_account(
     }
     vault::replace(&mut tx, name, whole, &document.recovery.sign_key).await?;
     crate::identity::note_listed(&mut tx, &document).await?;
-    // What an account they left behind here had said stands with this one.
-    for table in ["removed_devices", "announced_moves"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE {table} SET lapses_at = NULL WHERE identity_key = $1"
-        )))
-        .bind(document.identity_key.as_bytes().as_slice())
-        .execute(&mut *tx)
-        .await?;
-    }
     let token = new_session(&mut tx, name, device).await?;
     tx.commit().await?;
     Ok(SessionBody {
@@ -1308,10 +1140,10 @@ async fn create_account(
     })
 }
 
-/// Stores a moving identity's new document, which must verify as the
-/// identity's next document after every one this server knows: the log's,
+/// Stores a member's document for the account they make again, which must
+/// verify as their next one after every one this server knows: the log's,
 /// the proof's and the stored one.
-async fn store_moved(
+async fn store_members(
     conn: &mut sqlx::PgConnection,
     known: &KnownIdentity,
     signed: &Signed,
@@ -1336,14 +1168,14 @@ async fn store_moved(
         Ok(_) if document.version > before => {}
         Err(IdentityError::NotCurrentIdentity | IdentityError::RecoveryMismatch) => {
             return Err(Failure::bad_request(
-                "The identity document must be the moving identity's, with its recovery key.",
+                "The identity document must be yours, with your recovery key.",
             ));
         }
         _ => {
             return Err(Failure::new(
                 StatusCode::CONFLICT,
                 ErrorCode::StaleHead,
-                "Your account changed on another device while moving. Start again.",
+                "Your account changed on another device meanwhile. Start again.",
             ));
         }
     }
@@ -2027,8 +1859,8 @@ pub async fn delete(
     let order = RecoveryOrder::Delete(&identity);
     let session = bearer_hash(&headers)?;
     check_order(&app, &mut tx, &name, order, &body.recovery, &session).await?;
-    let keys = crate::operator::keys_here(&mut tx, &name).await?;
-    if crate::operator::owns(&app.community, &keys).await {
+    let key = crate::operator::key_of(&mut tx, &name).await?;
+    if crate::operator::owns(&app.community, &key.unwrap_or_default()).await {
         return Err(Failure::new(
             StatusCode::CONFLICT,
             ErrorCode::NotPermitted,
@@ -2038,7 +1870,7 @@ pub async fn delete(
     if body.check {
         return Ok(StatusCode::NO_CONTENT);
     }
-    crate::operator::erase(&mut tx, &app.config.domain, &name, true).await?;
+    crate::operator::erase(&mut tx, &name, true).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2736,108 +2568,6 @@ async fn erasable(
     .await?)
 }
 
-/// Whether `asking`, a listed device of this account, may name another
-/// server as its home: the account's devices follow there, and then delete
-/// what they keep on that server's word. So the rule is the one for that,
-/// over every device listed before it: also one taken off the account since,
-/// which a later document could list again, but not one that was told to
-/// delete what it kept or that signed itself out.
-async fn may_move(
-    conn: &mut sqlx::PgConnection,
-    identity: &[u8],
-    asking: &[u8],
-) -> Result<bool, ServerError> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM listed_devices a
-             WHERE a.identity_key = $1 AND a.device_key = $2 AND NOT EXISTS (
-                 SELECT 1 FROM listed_devices d
-                 WHERE d.identity_key = $1 AND d.turn < a.turn AND NOT d.left_itself
-                   AND NOT EXISTS (SELECT 1 FROM removed_devices r
-                                   WHERE r.identity_key = $1 AND r.device_key = d.device_key)))",
-    )
-    .bind(identity)
-    .bind(asking)
-    .fetch_one(conn)
-    .await?)
-}
-
-/// Whether `device`, which showed its key, is on the account whose stored
-/// document is `document` and may name the server of `to` as its home.
-pub(crate) async fn device_may_move(
-    pool: &PgPool,
-    document: &identity::Document,
-    device: &PublicKey,
-    to: &address::Address,
-) -> Result<bool, ServerError> {
-    let mut conn = pool.acquire().await?;
-    let device = device.as_bytes().as_slice();
-    Ok(on_account(&mut conn, document, device).await?
-        && may_move(
-            &mut conn,
-            document.identity_key.as_bytes().as_slice(),
-            device,
-        )
-        .await?
-        && signin::move_allowed(
-            &mut conn,
-            document.identity_key.as_bytes().as_slice(),
-            device,
-            to,
-        )
-        .await?)
-}
-
-/// Refuses naming the server of `to` as the account's home unless the asking
-/// session's device `may_move_now` and its person showed a way in for that.
-async fn check_move(
-    conn: &mut sqlx::PgConnection,
-    name: &str,
-    headers: &HeaderMap,
-    to: &address::Address,
-) -> Result<(), Failure> {
-    let device = may_move_now(conn, name, headers).await?;
-    let identity: Vec<u8> =
-        sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
-            .bind(name)
-            .fetch_one(&mut *conn)
-            .await?;
-    if !signin::move_allowed(conn, &identity, &device, to).await? {
-        return Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            ErrorCode::NotPermitted,
-            "Moving your account needs your password or your recovery key. Update the app, then move it again.",
-        ));
-    }
-    Ok(())
-}
-
-/// The asking session's device, which showed its key and `may_move`; refused
-/// for any other, and while a new password waits.
-async fn may_move_now(
-    conn: &mut sqlx::PgConnection,
-    name: &str,
-    headers: &HeaderMap,
-) -> Result<Vec<u8>, Failure> {
-    signin::none_waits(conn, name, "move your account").await?;
-    let asking = proved_device(conn, name, headers)
-        .await?
-        .ok_or_else(|| not_a_proved_device("move it"))?;
-    let identity: Vec<u8> =
-        sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
-            .bind(name)
-            .fetch_one(&mut *conn)
-            .await?;
-    if !may_move(conn, &identity, &asking).await? {
-        return Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            ErrorCode::NotPermitted,
-            "Another device was on this account before this one, so this one can't move it. Move it from the one you've had longest, or change your keys first.",
-        ));
-    }
-    Ok(asking)
-}
-
 /// The refusal of what only a device of the account may ask.
 fn not_a_proved_device(what: &str) -> Failure {
     Failure::new(
@@ -2977,8 +2707,6 @@ pub struct AccountDevices {
     /// Of all these and the listed ones, those that the asking device may
     /// have delete what they kept (`remove_device`).
     pub erasable: Vec<String>,
-    /// Whether the asking device may move the account (`move_put`).
-    pub may_move: bool,
 }
 
 /// `GET /v1/account/devices` (session required).
@@ -3015,7 +2743,7 @@ pub async fn devices(
     .fetch_all(&app.pool)
     .await?;
     let mut conn = app.pool.acquire().await?;
-    let (mut can_erase, mut can_move) = (Vec::new(), false);
+    let mut can_erase = Vec::new();
     if let Some(asking) = proved_device(&mut conn, &name, &headers).await?
         && let Some(document) = account_document(&mut conn, &name).await?
     {
@@ -3025,14 +2753,12 @@ pub async fn devices(
         all.sort();
         all.dedup();
         can_erase = erasable(&mut conn, identity, &asking, &all).await?;
-        can_move = may_move(&mut conn, identity, &asking).await?;
     }
     Ok(Json(AccountDevices {
         signed_in: encoded(signed_in),
         removed: encoded(removed),
         signed_out: encoded(signed_out),
         erasable: encoded(can_erase),
-        may_move: can_move,
     }))
 }
 
@@ -3173,74 +2899,11 @@ pub async fn session_end(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Where an account's home is, by its document of this version.
-#[derive(Deserialize, Serialize, Debug)]
-pub struct Move {
-    pub address: String,
-    pub version: u64,
-}
-
-/// `PUT /v1/account/move`: the person moves their account to `address`, or
-/// keeps it here, as a device signed in to it says. The account's other
-/// devices take another address only once this is said, so another server is
-/// named only by a device that `may_move`.
-pub async fn move_put(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Json(body): Json<Move>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let address = address::Address::parse(&body.address).map_err(|_| Failure::malformed())?;
-    let version = i64::try_from(body.version).map_err(|_| Failure::malformed())?;
-    let mut tx = app.pool.begin().await?;
-    lock_account(&mut tx, &name, &headers).await?;
-    let own = format!("{name}@{}", app.config.domain);
-    if address.to_string() != own {
-        if *address.host() == app.config.domain {
-            return Err(Failure::bad_request(&format!(
-                "Your account here is {own}."
-            )));
-        }
-        check_move(&mut tx, &name, &headers, &address).await?;
-        note_removal(&mut tx, &name).await?;
-    }
-    announce(&mut *tx, &name, &address, version).await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Keeps that the account `name` is at `address`, by a document of
-/// `version`, as a device signed in to it says.
-async fn announce(
-    db: impl sqlx::PgExecutor<'_>,
-    name: &str,
-    address: &address::Address,
-    version: i64,
-) -> Result<(), ServerError> {
-    sqlx::query(
-        "INSERT INTO announced_moves (identity_key, address, version)
-         SELECT identity_key, $2, $3 FROM home_accounts WHERE name = $1
-         ON CONFLICT (identity_key) DO UPDATE
-           SET address = excluded.address, version = excluded.version",
-    )
-    .bind(name)
-    .bind(address.to_string())
-    .bind(version)
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
 /// What devices signed in to an account said of it here.
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
 pub struct AccountWord {
     /// Whether one of them removed the device asked about.
     pub removed: bool,
-    /// Where the person moved the account, or kept it.
-    pub moved_to: Option<String>,
-    /// The version of the document that did: an older word than a device's
-    /// own document says nothing of what came after.
-    pub version: Option<i64>,
     /// Whether the account was deleted here, so that it can't be made again.
     #[serde(default)]
     pub closed: bool,
@@ -3255,22 +2918,15 @@ pub async fn account_word(
     Path((identity, device)): Path<(String, String)>,
 ) -> Result<Json<AccountWord>, Failure> {
     let (identity, device) = (decode_b64(&identity)?, decode_b64(&device)?);
-    let (removed, moved_to, version, closed) = sqlx::query_as(
+    let (removed, closed) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM removed_devices WHERE identity_key = $1 AND device_key = $2),
-                m.address, m.version,
-                EXISTS (SELECT 1 FROM closed_identities WHERE key_hash = sha256($1))
-         FROM (SELECT 1) one LEFT JOIN announced_moves m ON m.identity_key = $1",
+                EXISTS (SELECT 1 FROM closed_identities WHERE key_hash = sha256($1))",
     )
     .bind(identity)
     .bind(device)
     .fetch_one(&app.pool)
     .await?;
-    Ok(Json(AccountWord {
-        removed,
-        moved_to,
-        version,
-        closed,
-    }))
+    Ok(Json(AccountWord { removed, closed }))
 }
 
 /// `POST /v1/account/sign-out`: ends the asking session. With the device's
@@ -3425,8 +3081,7 @@ fn nameable(name: &str) -> bool {
 
 /// `PUT /v1/account/identity`: stores a new version of the account's own
 /// identity document. It must verify and keep the stored identity key and
-/// recovery key (else 403), name this account or a server it moves to, as
-/// a device that `may_move` says (else 403), and be exactly one version
+/// recovery key (else 403), name this account, and be exactly one version
 /// above the stored document (else 409 with the stored one, for the device
 /// to apply its change to and send again).
 pub async fn identity_put(
@@ -3467,13 +3122,10 @@ pub async fn identity_put(
         Err(_) => return Err(Failure::malformed()),
     }
     let document = identity::verify_document(&presented).map_err(|_| Failure::malformed())?;
-    // A document may name another server: the identity moved its home
-    // there, and its devices here send the moved document so this server
-    // serves it. One naming this server names this account.
     let own = format!("{name}@{}", app.config.domain);
-    if *document.address.host() == app.config.domain && document.address.to_string() != own {
+    if document.address.to_string() != own {
         return Err(Failure::bad_request(&format!(
-            "The identity document must name {own}, or the server your account moved to."
+            "The identity document must name {own}."
         )));
     }
     if document.version != current.version + 1 {
@@ -3485,9 +3137,6 @@ pub async fn identity_put(
             current: B64.encode(&stored),
         };
         return Ok((StatusCode::CONFLICT, Json(conflict)).into_response());
-    }
-    if *document.address.host() != app.config.domain && document.address != current.address {
-        check_move(&mut tx, &name, &headers, &document.address).await?;
     }
     // A device names itself, and the account's others show that name. Those
     // listed before stay as they are.
@@ -3507,11 +3156,6 @@ pub async fn identity_put(
     crate::identity::update_stored_document(&mut tx, &document, &presented).await?;
     for listing in [&current, &document] {
         crate::identity::note_listed(&mut tx, listing).await?;
-    }
-    crate::identity::forget_other_move(&mut *tx, &document).await?;
-    if document.address.to_string() == own {
-        // Its devices that followed it elsewhere come back on this word.
-        announce(&mut *tx, &name, &document.address, document.version as i64).await?;
     }
     // A removal ends the removed devices' sessions here, and every other
     // session that names no device the document lists (none, or one

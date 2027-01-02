@@ -122,14 +122,12 @@ pub fn requests() -> Seeds {
             ),
         ),
         (
-            "locks and wakes",
+            "locks",
             bodies(
                 22,
                 &[
                     r#"{"id":"AAAA","share":"AAAA","auths":["AAAA"],"keep":"AAAA"}"#.into(),
                     r#"{"id":"AAAA","auth":"AAAA"}"#.into(),
-                    r#"{"wakes":[{"token":"AAAA","kind":"mention"}]}"#.into(),
-                    r#"{"gone":[0,99]}"#.into(),
                 ],
             ),
         ),

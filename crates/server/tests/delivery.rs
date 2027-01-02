@@ -5503,7 +5503,7 @@ async fn pays_next_hour(
 async fn suspended_until_it_waits(server: &TestServer) -> usize {
     for n in 0..20 {
         let name = format!("mallory{n}");
-        make_strangers_account(server, &Person::new(), &name).await;
+        make_home_account(server, &Person::new(), &name).await;
         moose_server::operator::suspend(&server.pool, &name)
             .await
             .unwrap();
@@ -8121,7 +8121,7 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
     }
 
     // Who is a member is told that the tokens of before ended.
-    make_strangers_account(&server, &member, "eve").await;
+    make_home_account(&server, &member, "eve").await;
     moose_server::operator::suspend(&server.pool, "eve")
         .await
         .unwrap();

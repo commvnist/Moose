@@ -413,6 +413,7 @@ impl Peer {
         double: Double,
         clock_ahead_ms: u64,
     ) -> Self {
+        account_for_engine(&server.pool, &engine).await;
         let (socket, _) =
             tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
                 .await

@@ -453,7 +453,7 @@ async fn a_ban_by_an_older_key_of_somebody_above_suspends_nobody() {
     assert_eq!(suspended, 0);
     // A stranger's account they may.
     let stranger = Person::new();
-    make_strangers_account(&scene.server, &stranger, "stranger").await;
+    make_home_account(&scene.server, &stranger, "stranger").await;
     change(theirs, mallory, ban(&stranger)).await.unwrap();
 }
 

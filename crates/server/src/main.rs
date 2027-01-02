@@ -295,7 +295,7 @@ async fn claim_link(config: &Config) -> std::process::ExitCode {
     }
 }
 
-/// `moosed accounts`: lists the accounts at home here, or with `suspend`,
+/// `moosed accounts`: lists the accounts here, or with `suspend`,
 /// `resume` or `delete` and a name changes one. Asks nothing: the installer
 /// does before it deletes.
 async fn accounts(config: &Config) -> std::process::ExitCode {
@@ -312,17 +312,16 @@ async fn accounts(config: &Config) -> std::process::ExitCode {
     };
     let name = name.map(|n| n.to_ascii_lowercase());
     let changed = match (what.as_deref(), &name, option.as_deref()) {
-        (None | Some("list"), None, None) => match operator::list(&pool, &config.domain).await {
+        (None | Some("list"), None, None) => match operator::list(&pool).await {
             Ok(accounts) => {
                 println!(
                     "{:<32} {:<10} {:<10} {:>8}  state",
                     "name", "made", "last used", "sign-ins"
                 );
                 for a in accounts {
-                    let state = match (a.suspended, a.moved) {
-                        (Some(day), _) => format!("suspended {day}"),
-                        (None, Some(host)) => format!("moved to {host}"),
-                        (None, None) => "active".into(),
+                    let state = match a.suspended {
+                        Some(day) => format!("suspended {day}"),
+                        None => "active".into(),
                     };
                     println!(
                         "{:<32} {:<10} {:<10} {:>8}  {state}",

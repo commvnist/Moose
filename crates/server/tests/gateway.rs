@@ -1889,7 +1889,7 @@ async fn devices_a_member_listed_first_still_join_with_their_owner() {
 /// `person`'s account here, with a session of their device, which showed that
 /// it holds its key (`proved`).
 async fn account_with_session(server: &TestServer, name: &str, person: &Person, proved: bool) {
-    make_strangers_account(server, person, name).await;
+    make_home_account(server, person, name).await;
     let device = person.device.public().to_vec();
     sqlx::query(
         "INSERT INTO account_sessions (token_hash, name, expires_at, device_key, proved_device)

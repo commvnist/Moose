@@ -266,8 +266,6 @@ pub struct App {
     pub signing_in: Arc<gateway::SigningIn>,
     /// Signed-in gateway sockets per identity, client network and site.
     pub sockets: gateway::SocketPlaces,
-    /// The documents kept of people new here.
-    pub newcomers: identity::Newcomers,
     /// Set once the server stops, so that what waits for that hears of it.
     pub stopping: tokio::sync::watch::Sender<bool>,
     /// Set once the hourly upkeep, which starts with the process, has run:
@@ -396,7 +394,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         allowances: Arc::default(),
         signing_in: Arc::default(),
         sockets: gateway::SocketPlaces::default(),
-        newcomers: identity::Newcomers::default(),
         stopping: tokio::sync::watch::channel(false).0,
         swept: tokio::sync::watch::channel(false).0,
         accounts,
@@ -464,8 +461,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/identity", put(account::identity_put))
         .route("/v1/account/session", put(account::session_put))
         .route("/v1/account/session/proof", put(account::session_prove))
-        .route("/v1/account/move", put(account::move_put))
-        .route("/v1/account/move/allow", post(signin::move_allow))
         .route("/v1/account/challenge", post(signin::challenge))
         .route("/v1/account/session/renew", post(signin::renew))
         .route(
@@ -584,15 +579,13 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(sealed::MAX_BODY_BYTES))
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
-        // Push: devices' subscriptions and tokens (account session), and
-        // wakes from other servers (the token is the capability).
+        // Push: devices' subscriptions and tokens (account session).
         .route("/v1/push/key", get(push::key))
         .route(
             "/v1/push/subscription",
             put(push::subscribe).delete(push::unsubscribe),
         )
         .route("/v1/push/tokens", post(push::token))
-        .route("/v1/push/wake", post(push::wake))
         .route("/v1/push/listen", get(push_line::listen))
         .route("/v1/push/heard", post(push_line::heard))
         // From LiveKit inside the deployment only; the proxy answers 404
@@ -874,7 +867,6 @@ pub async fn serve(
     });
     // Pushes to this server's accounts' devices.
     let pushing = tokio::spawn(push::run(app.clone()));
-    let waking = tokio::spawn(push::run_wakes(app.clone()));
     let missing = kept("waking devices that missed something", |app| {
         Box::pin(missed::run(app))
     });
@@ -925,7 +917,6 @@ pub async fn serve(
     watching.abort();
     troubled.abort();
     pushing.abort();
-    waking.abort();
     missing.abort();
     claims.abort();
     files.abort();

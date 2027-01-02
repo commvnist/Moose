@@ -1,4 +1,4 @@
-//! Work for many others (accounts, homes) sent by a few senders at once, so
+//! Work for many accounts sent by a few senders at once, so
 //! that none of them keeps the rest waiting: each takes its turn, holds few
 //! senders, and once slow shares a few with the other slow ones.
 
@@ -22,8 +22,7 @@ const EACH: usize = 2;
 /// something sooner or this long has passed.
 const SLOW: Duration = Duration::from_secs(2);
 const SLOW_FOR: Duration = Duration::from_secs(600);
-/// What may wait for one of them, as many devices as one message may wake
-/// at one home; more is dropped. Once this much waits for all of them, about
+/// What may wait for one of them; more is dropped. Once this much waits for all of them, about
 /// 10 MB, only a few for each are taken.
 const WAITING_EACH: usize = 10_000;
 pub const WAITING: usize = 50_000;
@@ -95,8 +94,8 @@ impl<K: Eq + Hash + Clone, T> Turns<K, T> {
         }
     }
 
-    /// The next to be sent something, with at most `most` of what waits.
-    fn next(&mut self, most: usize, now: Instant) -> Option<(Sending<K>, Vec<T>)> {
+    /// The next to be sent something, and what.
+    fn next(&mut self, now: Instant) -> Option<(Sending<K>, T)> {
         if !self.free(false) && !self.free(true) {
             return None;
         }
@@ -115,22 +114,18 @@ impl<K: Eq + Hash + Clone, T> Turns<K, T> {
             };
             let waited = waiting.len();
             waiting.retain(|(at, _)| now.saturating_duration_since(*at) < STALE);
-            let batch: Vec<T> = (0..most)
-                .map_while(|_| waiting.pop_front().map(|(_, what)| what))
-                .collect();
+            let what = waiting.pop_front().map(|(_, what)| what);
             self.queued -= waited - waiting.len();
             if waiting.is_empty() {
                 self.waiting.remove(&to);
             } else {
                 self.order.push_back(to.clone());
             }
-            if batch.is_empty() {
-                continue;
-            }
+            let Some(what) = what else { continue };
             self.held[usize::from(slow)] += 1;
             *self.running.entry(to.clone()).or_default() += 1;
             let since = now;
-            return Some((Sending { to, slow, since }, batch));
+            return Some((Sending { to, slow, since }, what));
         }
         None
     }
@@ -156,14 +151,12 @@ impl<K: Eq + Hash + Clone, T> Turns<K, T> {
     }
 }
 
-/// Sends what arrives on `jobs`, each for the one it names, by `send`, at
-/// most `most` at once to one, until `jobs` closes. `what` names it in
-/// logs.
+/// Sends what arrives on `jobs`, each for the one it names, by `send`,
+/// until `jobs` closes. `what` names it in logs.
 pub async fn run<K, T, F>(
     mut jobs: mpsc::Receiver<(K, T)>,
-    most: usize,
     what: &'static str,
-    send: impl Fn(K, Vec<T>) -> F,
+    send: impl Fn(K, T) -> F,
 ) where
     K: Eq + Hash + Clone + Send + 'static,
     T: Send + 'static,
@@ -195,8 +188,8 @@ pub async fn run<K, T, F>(
                 Err(e) => tracing::error!(error = %e, what, "a sender stopped"),
             },
         }
-        while let Some((to, batch)) = turns.next(most, Instant::now()) {
-            let sent = tokio::spawn(send(to.to.clone(), batch));
+        while let Some((to, job)) = turns.next(Instant::now()) {
+            let sent = tokio::spawn(send(to.to.clone(), job));
             sending.spawn(async move {
                 if let Err(e) = sent.await {
                     tracing::error!(error = %e, what, "sending failed");
@@ -222,7 +215,7 @@ mod tests {
         }
         // Everyone takes a turn before anyone's second, none holding more
         // than two senders.
-        let first: Vec<_> = std::iter::from_fn(|| turns.next(1, start)).collect();
+        let first: Vec<_> = std::iter::from_fn(|| turns.next(start)).collect();
         let who: Vec<i32> = first.iter().map(|(s, _)| s.to).collect();
         assert_eq!(who, (0..16).collect::<Vec<_>>());
         // They all prove slow: those next are served at once, and of the
@@ -231,14 +224,14 @@ mod tests {
         for (sent, _) in first {
             turns.done(sent, later);
         }
-        let next: Vec<_> = std::iter::from_fn(|| turns.next(1, later)).collect();
+        let next: Vec<_> = std::iter::from_fn(|| turns.next(later)).collect();
         assert_eq!(next.iter().filter(|(s, _)| s.to >= 16).count(), 16);
         assert_eq!(next.iter().filter(|(s, _)| s.to < 16).count(), FOR_SLOW);
         // What waited too long isn't sent any more.
         for (sent, _) in next {
             turns.done(sent, later);
         }
-        assert!(turns.next(1, start + STALE).is_none());
+        assert!(turns.next(start + STALE).is_none());
         assert!(turns.waiting.is_empty());
         assert_eq!(turns.queued, 0);
     }
@@ -254,7 +247,7 @@ mod tests {
         }
         let (mut now, mut sent) = (start, 0);
         loop {
-            let held: Vec<_> = std::iter::from_fn(|| turns.next(1, now)).collect();
+            let held: Vec<_> = std::iter::from_fn(|| turns.next(now)).collect();
             if held.is_empty() {
                 break;
             }
@@ -270,23 +263,9 @@ mod tests {
             turns.slow.insert(who, now);
             turns.add(who, (), now);
         }
-        let slow: Vec<_> = std::iter::from_fn(|| turns.next(1, now)).collect();
+        let slow: Vec<_> = std::iter::from_fn(|| turns.next(now)).collect();
         assert_eq!(slow.len(), SENDERS - FOR_QUICK);
         turns.add(5000, (), now);
-        assert_eq!(turns.next(1, now).map(|(s, _)| s.to), Some(5000));
-    }
-
-    /// One message for everyone wakes thousands of devices at one home.
-    #[test]
-    fn a_home_is_woken_for_everyone_in_a_large_community() {
-        let mut turns = Turns::new();
-        let now = Instant::now();
-        assert!((0..5000).all(|n| turns.add("home", n, now)));
-        let mut got = 0;
-        while let Some((sent, batch)) = turns.next(100, now) {
-            got += batch.len();
-            turns.done(sent, now);
-        }
-        assert_eq!(got, 5000);
+        assert_eq!(turns.next(now).map(|(s, _)| s.to), Some(5000));
     }
 }

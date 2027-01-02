@@ -1,12 +1,12 @@
-//! Home inboxes: friend requests, their answers and invitations to
-//! conversations, posted by anyone's app and fetched by the recipient's
-//! devices; the identities each user lets send more than requests; and
+//! Inboxes: friend requests, their answers and invitations to
+//! conversations, posted by the apps of people with an account here and
+//! fetched by the recipient's devices; the identities each user lets send more than requests; and
 //! each user's settings.
 //!
 //! JSON over HTTPS. Binary fields are unpadded base64url. The server
-//! checks who sent an item, that it is for the named account and recent;
-//! the recipient's app checks the sender's address against the sender's
-//! home before showing it.
+//! checks who sent an item, that they have an account here, and that it is
+//! for the named account and recent; the recipient's app checks the sender's
+//! address against their document here before showing it.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -185,6 +185,12 @@ pub async fn post(
         .map_err(Failure::limited)?;
     let known = app.community.member_identity(&sender).await;
     crate::account::not_shut_out(&app, &sender, known.as_ref()).await?;
+    if !crate::identity::holds_account(&app.pool, &sender).await? {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "You need an account on this server to write to someone here.",
+        ));
+    }
 
     let mut tx = app.pool.begin().await?;
     // One post per recipient at a time, so the counts below hold.
