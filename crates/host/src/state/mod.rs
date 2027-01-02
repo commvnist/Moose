@@ -293,6 +293,10 @@ pub struct State {
     /// What the next person at the keyboard is told, once.
     pub say: Option<String>,
     pub change: Option<Change>,
+    /// A restore may have left something: a database beside the server's own,
+    /// members' files that this one doesn't name, an unpacked export. Names the
+    /// backup, which isn't cleared away meanwhile.
+    pub restoring: Option<String>,
 }
 
 impl State {
@@ -304,6 +308,7 @@ impl State {
             tries: BTreeMap::new(),
             say: None,
             look: Look::default(),
+            restoring: None,
             ..self.clone()
         }
     }

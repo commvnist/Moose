@@ -87,6 +87,7 @@ fn install<'m>(
         to,
         databases: Some(switch::copied()),
         env: Some((env.clone(), env)),
+        answered: false,
     };
     if let Some(release) = release {
         store.write(|s| release::taken(s, release))?;
@@ -115,17 +116,18 @@ fn prepare(
     release: Option<&Release>,
 ) -> Done<(SetNumber, Version, Secret)> {
     let (ran, env) = change::ready(machine, store.state())?;
-    let (files, image, version) = match release {
+    let (files, image, version, back_to) = match release {
         Some(release) => {
             let version = release.version();
             talk.say(&format!("Getting Moose {version}"));
             releases.renew_age(release)?;
             let image = releases.image(release)?;
-            (Files::of_release(releases, release)?, image, version)
+            let files = Files::of_release(releases, release)?;
+            (files, image, version, release.back_to())
         }
         None => {
             let (image, version) = sets::take_build(machine)?;
-            (Files::of_build(releases)?, image, version)
+            (Files::of_build(releases)?, image, version, None)
         }
     };
     if let Some(newest) = store.state().newest_ran.filter(|newest| *newest > version) {
@@ -136,11 +138,6 @@ fn prepare(
             ),
         ));
     }
-    let texts = files.read_by_compose(machine, &ran)?;
-    // A version may bring settings, and let others go.
-    for odd in settings::check(&env, Some(&ran), &texts)? {
-        talk.wrong(&odd);
-    }
     switch::has_room(machine)?;
     let new = New {
         files: &files,
@@ -148,13 +145,32 @@ fn prepare(
         env_before: &env,
         image: &image,
         version,
+        back_to,
     };
-    let to = sets::make(machine, store.state(), &new)?;
-    sets::ensure_images(machine, store.state(), to)?;
-    change::try_settings(machine, to)?;
+    let to = set_of(machine, talk, store.state(), &new, &ran)?;
     talk.say("Backing up first");
     backup::take(machine, store, Depth::Through)?;
     Ok((to, version, env))
+}
+
+/// A set of another version, which can work with the settings as they are.
+/// `ran` are those of the set that runs.
+pub fn set_of(
+    machine: &Machine,
+    talk: &Talk,
+    state: &State,
+    new: &New,
+    ran: &Settings,
+) -> Done<SetNumber> {
+    let texts = new.files.read_by_compose(machine, ran)?;
+    // A version may bring settings, and let others go.
+    for odd in settings::check(new.env, Some(ran), &texts)? {
+        talk.wrong(&odd);
+    }
+    let to = sets::make(machine, state, new)?;
+    sets::ensure_images(machine, state, to)?;
+    change::try_settings(machine, to)?;
+    Ok(to)
 }
 
 // ---- At night ----
