@@ -543,7 +543,7 @@ pub async fn setting(pool: &PgPool, name: &str) -> Result<Option<Vec<u8>>, sqlx:
 }
 
 /// The numbers of the messages that this server lost, each time it was put back
-/// to an older backup (deploy/after-restore.sql): those after the first of two,
+/// to an older backup (db/after-restore.sql): those after the first of two,
 /// up to and with the second.
 pub async fn numbers_lost(pool: &PgPool) -> Result<Vec<(u64, u64)>, sqlx::Error> {
     let lost = setting(pool, "numbers_lost").await?;
