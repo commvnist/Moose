@@ -11,7 +11,6 @@ use moose_log::community::{Community, Hub};
 use moose_proto::v1 as pb;
 
 use crate::peer::{self, PeerHeader};
-use crate::webhooks::Posted;
 use crate::{
     account, calls, device_lock, doors, failover, gateway, identity, inbox, link, media, moves,
     network, push, sealed, servers, status,
@@ -36,11 +35,6 @@ pub fn bearer(value: &[u8]) -> Option<Vec<u8>> {
 
 pub fn blob_id(path: &str) -> Option<[u8; 16]> {
     media::blob_id(path)
-}
-
-/// Whether `body` reads as a webhook's post.
-pub fn posted(body: &[u8]) -> bool {
-    serde_json::from_slice::<Posted>(body).is_ok()
 }
 
 pub fn subscription(body: &[u8]) -> Option<push::Subscription> {

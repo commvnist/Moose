@@ -13,7 +13,7 @@ pub mod events;
 pub use community::{collecting, log_allowance, spaces, takeovers};
 pub mod db;
 pub mod delivery;
-pub use delivery::{expiry, sealed, senders, webhooks};
+pub use delivery::{expiry, sealed, senders};
 pub mod directory;
 pub use directory::{identity, inbox, profile};
 pub mod error;
@@ -285,8 +285,6 @@ pub struct App {
     pub peer_ip_limits: Limiter<String>,
     /// Other servers' requests per sending server, once verified.
     pub peer_limits: Limiter<moose_identity::address::Host>,
-    /// What incoming webhooks may be posted.
-    pub webhooks: webhooks::Limits,
 
     /// The documents kept of people new here.
     pub newcomers: identity::Newcomers,
@@ -434,7 +432,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
-        webhooks: webhooks::Limits::default(),
 
         newcomers: identity::Newcomers::default(),
         stopping: tokio::sync::watch::channel(false).0,
@@ -648,13 +645,6 @@ pub fn router(app: Arc<App>) -> Router {
         // From LiveKit inside the deployment only; the proxy answers 404
         // for it from outside, and only LiveKit's signature admits it.
         .route("/v1/livekit/webhook", post(calls::webhook))
-        // Incoming webhooks, from anywhere: the token in the path admits.
-        .route(
-            "/v1/hooks/{webhook}/{token}",
-            post(webhooks::post).layer(axum::extract::DefaultBodyLimit::max(
-                webhooks::MAX_BODY_BYTES + 1,
-            )),
-        )
         // Any other API path is a JSON 404, never the web app's page.
         .route("/v1/{*rest}", axum::routing::any(account::unknown_path))
         .with_state(app);
@@ -847,9 +837,6 @@ pub async fn serve(
                     expiring.places.seal_earlier(&expiring.pool),
                 )
                 .await;
-                if likely {
-                    step("expiring webhook posts", webhooks::expire(&expiring)).await;
-                }
                 if sure {
                     step("expiring inbox items", inbox::expire(&expiring.pool)).await;
                 }
@@ -890,11 +877,6 @@ pub async fn serve(
                 step(
                     "noting how far message numbers have gone",
                     moves::note_given(&expiring.pool),
-                )
-                .await;
-                step(
-                    "deleting posts of webhooks that are gone",
-                    webhooks::forget_removed(&expiring),
                 )
                 .await;
                 step(

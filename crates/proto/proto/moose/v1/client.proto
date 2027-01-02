@@ -573,9 +573,7 @@ message QueuedText {
   // As SendMessage.attach_secrets, one for each of its files; none
   // where all were uploaded signed in.
   repeated bytes attach_secrets = 15;
-  // A webhook post it relays (its webhook, and the post's id), or 0.
-  uint64 webhook = 40;
-  uint64 webhook_post = 41;
+  reserved 40, 41;
   // The messages a deletion deletes, the one it names first.
   repeated QueuedDeletion deletes = 60;
   // Who a deletion may tell the server its messages are from: nobody (0),

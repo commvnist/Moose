@@ -103,7 +103,6 @@ pub fn messages() -> Seeds {
         body: "in a thread".into(),
         thread: 9,
         thread_hash: vec![4; 32],
-        webhook: Some(pb::WebhookMark { webhook: 3 }),
         call: pb::CallNote::Missed as i32,
         ..Default::default()
     });

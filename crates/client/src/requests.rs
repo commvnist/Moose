@@ -358,7 +358,6 @@ impl Requests {
                     | Pending::PinLists { .. }
                     | Pending::Reports
                     | Pending::ReportMessage(_)
-                    | Pending::WebhookPosts
                     | Pending::Deletions { .. }
             )
         })

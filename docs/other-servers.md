@@ -358,9 +358,8 @@ lead nowhere: make new ones after the move.
 
 It stays there when the old server comes back: to return, choose "Keep
 copies" again and move it back by hand, a week later at the earliest. **The
-community's webhooks and bots don't follow a move,** and don't work again
-after it moved back; a community that rests on them is better off without
-copies. Before more than 15 minutes of maintenance, stop the copies until it
+community's bots don't follow a move,** and don't work again after it moved
+back; a community that rests on them is better off without copies. Before more than 15 minutes of maintenance, stop the copies until it
 is done.
 
 A member with "Manage community" can also move the community by hand to a

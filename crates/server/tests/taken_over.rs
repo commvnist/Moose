@@ -1217,44 +1217,32 @@ async fn a_copy_still_being_filled_takes_no_conversation_over() {
 }
 
 /// A server that took a community over keeps it under a number of its own.
-/// All that makes it a community goes on there: webhooks post, texts and
+/// All that makes it a community goes on there: texts and
 /// deletions go without their sender's name, and only voice channels hold
 /// calls.
 #[tokio::test]
-async fn a_community_taken_over_keeps_webhooks_sealed_sending_and_voice_channels() {
-    use base64::Engine as _;
-    use sha2::Digest as _;
+async fn a_community_taken_over_keeps_sealed_sending_and_voice_channels() {
     let mut s = Box::pin(Setting::of(pb::SpaceKind::Community)).await;
     let channel = s.channel;
     for app in [&mut s.alice, &mut s.bob, &mut s.carol] {
         app.engine.set_sealed_sending(true);
     }
-    let token = b"the webhook's token";
-    let webhook = Change::CreateWebhook(pb::CreateWebhook {
-        channel,
-        name: "CI".into(),
-        token_hash: sha2::Sha256::digest(token).to_vec(),
-        ..Default::default()
-    });
     let voice = Change::CreateChannel(pb::CreateChannel {
         name: "lounge".into(),
         kind: pb::ChannelKind::Voice as i32,
         ..Default::default()
     });
-    for change in [webhook, voice] {
-        assert!(s.alice.engine.change(change, clock()));
-    }
+    assert!(s.alice.engine.change(voice, clock()));
     let all = [&mut s.alice, &mut s.bob, &mut s.carol, &mut s.dave];
-    run("the webhook and the voice channel", all, async |apps| {
+    run("the voice channel", all, async |apps| {
         apps.iter().all(|a| {
             let c = a.engine.community().unwrap();
             // Beside the two it was founded with and the second one.
-            c.webhooks.len() == 1 && c.channels.len() == 4
+            c.channels.len() == 4
         })
     })
     .await;
     let c = s.alice.engine.community().unwrap();
-    let webhook = *c.webhooks.keys().next().unwrap();
     let voice = moose_core::community::ChannelKind::Voice;
     let voice = c.channels.iter().rfind(|(_, c)| c.kind == voice);
     let voice = *voice.unwrap().0;
@@ -1269,30 +1257,6 @@ async fn a_community_taken_over_keeps_webhooks_sealed_sending_and_voice_channels
     let (hub, space) = s.at_hub();
     assert_ne!(space, 0);
     let before = count(hub, space, NEWEST).await;
-
-    // A post is passed on by one app, and shown as the webhook's by all.
-    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
-    let url = format!("http://{}/v1/hooks/{webhook}/{key}", hub.addr);
-    let deadline = tokio::time::Instant::now() + PATIENCE;
-    loop {
-        // Until an app has asked for posts here, there is nobody to pass on.
-        let post = reqwest::Client::new().post(&url);
-        let post = post.header("content-type", "application/json");
-        let answer = post.body(r#"{"content":"build failed"}"#).send().await;
-        let status = answer.unwrap().status();
-        if status.is_success() {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "{status}");
-        for app in [&mut s.alice, &mut s.bob, &mut s.carol] {
-            app.turn().await;
-        }
-    }
-    let all = [&mut s.alice, &mut s.bob, &mut s.carol];
-    all_show(&["build failed"], all).await;
-    for app in [&s.alice, &s.bob, &s.carol] {
-        assert_eq!(app.told["build failed"].webhook, Some(webhook));
-    }
 
     // Who wrote what, and who deleted it, is not for the server to know.
     for app in [&mut s.alice, &mut s.bob, &mut s.carol] {
@@ -1312,13 +1276,12 @@ async fn a_community_taken_over_keeps_webhooks_sealed_sending_and_voice_channels
         "SELECT count(*) FROM messages
          WHERE space = $1 AND id > {before} AND NOT control AND sender_device <> ''"
     );
-    // The post's relayer is named: they answer for it.
     let named = count(hub, space, &named).await;
     let since =
         format!("SELECT count(*) FROM messages WHERE space = $1 AND id > {before} AND NOT control");
     let since = count(hub, space, &since).await;
     eprintln!("since the failover {since} rows, {named} of them with their sender");
-    assert!(named <= 1);
+    assert_eq!(named, 0);
     assert!(since > named);
 
     // A call is held in the voice channel and in no other.

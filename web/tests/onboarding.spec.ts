@@ -5745,8 +5745,8 @@ test("a community moves to a server keeping its copy, its members follow it, and
     await send(alice, "back where it began");
     for (const page of [bob, carol]) await expect(log(page).getByText("back where it began")).toBeVisible({ timeout: 60_000 });
     await alice.getByRole("button", { name: "Community settings" }).click();
-    await alice.getByRole("button", { name: "Webhooks" }).click();
-    await expect(alice.getByText("Its webhooks stayed behind and don't work any more.")).toBeVisible();
+    await alice.getByRole("button", { name: "Bots", exact: true }).click();
+    await expect(alice.getByText("Its bots stayed behind and don't work any more.")).toBeVisible();
     await alice.keyboard.press("Escape");
     await send(carol, "carol came along");
     await expect(log(alice).getByText("carol came along")).toBeVisible({ timeout: 60_000 });
@@ -12938,7 +12938,7 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
   }
 });
 
-test("an admin adds a bot by its card and a webhook; the bot answers a command and the webhook's post shows under its name", async ({ browser }) => {
+test("an admin adds a bot by its card, and the bot answers a command", async ({ browser }) => {
   // A server of its own that takes bots.
   const port = PORT + 16;
   const domain = "w.localhost";
@@ -12980,30 +12980,6 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     await page.getByRole("button", { name: "Add Weather" }).click();
     await expect(page.getByRole("list", { name: "Bots" })).toContainText("#general", { timeout: 30_000 });
 
-    // A webhook asked for offline waits for the connection; its form can
-    // still be put away, and the webhook is made once back online.
-    await page.getByRole("button", { name: "Webhooks", exact: true }).click();
-    // Playwright's Firefox and WebKit leave an open WebSocket connected.
-    if (CHROMIUM) await context.setOffline(true);
-    await page.getByRole("button", { name: "New webhook…" }).click();
-    await page.getByLabel("Webhook name").fill("Nightly");
-    await page.getByRole("button", { name: "Create webhook" }).click();
-    if (CHROMIUM) {
-      await expect(page.getByRole("button", { name: "Creating…" })).toBeVisible();
-      await page.getByRole("button", { name: "Cancel" }).click();
-    }
-    await expect(page.getByLabel("Webhook name")).toHaveCount(0);
-    await context.setOffline(false);
-    await expect(page.getByLabel("URL of Nightly")).toBeVisible({ timeout: 30_000 });
-
-    // And a webhook for #general, whose URL is shown once.
-    await page.getByRole("button", { name: "New webhook…" }).click();
-    await page.getByLabel("Webhook name").fill("Deploys");
-    await page.getByRole("button", { name: "Create webhook" }).click();
-    const url = page.getByLabel("URL of Deploys");
-    await expect(url).toBeVisible({ timeout: 30_000 });
-    const hook = (await url.inputValue()).replace(origin, `http://127.0.0.1:${port}`);
-    await screen(page, "webhooks");
     await page.getByRole("button", { name: "Close" }).click();
 
     // The channel shows which bots read it.
@@ -13027,59 +13003,10 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     await expect(answer).toBeVisible({ timeout: 30_000 });
     await expect(answer.locator(".badge")).toHaveText("Bot");
 
-    // A post to the webhook is encrypted by the owner's app and shown
-    // under the webhook's name.
-    const posted = await fetch(hook, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ content: "Deploy finished" }),
-    });
-    expect(posted.status).toBe(204);
-    const post = log(page).locator(".message", { hasText: "Deploy finished" });
-    await expect(post).toBeVisible({ timeout: 30_000 });
-    await expect(post).toContainText("Deploys");
-    await expect(post).toContainText("relayed by Gil");
-    await screen(page, "bot-and-webhook-messages");
-    // The member whose app relayed it can't edit it: the words aren't theirs.
-    await post.hover();
-    await expect(post.getByRole("button", { name: "Reply", exact: true })).toBeVisible();
-    await expect(post.getByRole("button", { name: "Edit message" })).toHaveCount(0);
-    await box.press("ArrowUp");
-    await expect(page.getByRole("textbox", { name: "Edit your message" })).toHaveCount(0);
-    // A reply to it, and a search that finds it, name the webhook, not
-    // the member whose app relayed it.
-    await post.hover();
-    await post.getByRole("button", { name: "Reply", exact: true }).click();
-    const replying = page.getByRole("status").filter({ hasText: "Replying to" });
-    await expect(replying).toContainText("Replying to Deploys");
-    // Escape takes back whom it answers and keeps the words.
-    await box.fill("Thanks");
-    await box.press("Escape");
-    await expect(replying).toHaveCount(0);
-    await expect(box).toHaveValue("Thanks");
-    await post.hover();
-    await post.getByRole("button", { name: "Reply", exact: true }).click();
-    await expect(replying).toContainText("Replying to Deploys");
-    // The Enter that ends a word being composed, as in Japanese, sends nothing.
-    await box.dispatchEvent("keydown", { key: "Enter", isComposing: true });
-    await expect(box).toHaveValue("Thanks");
-    await send(page, "Thanks");
-    const thanks = log(page).locator(".message", { hasText: "Thanks" });
-    await expect(thanks.locator(".replied")).toHaveText(/^Deploys/, { timeout: 30_000 });
-    await page.getByRole("button", { name: "Search messages" }).click();
-    const search = page.getByRole("dialog", { name: "Search Garden club" });
-    await search.getByRole("searchbox", { name: "Search messages" }).fill("deploy");
-    const match = search.getByRole("list", { name: "Matches" }).getByRole("listitem");
-    await expect(match.locator(".meta strong")).toHaveText("Deploys", { timeout: 30_000 });
-    await expect(match.locator(".meta")).toContainText("relayed by Gil");
-    await search.getByRole("button", { name: "Close" }).click();
-    await expect.poll(() => heard.some((e) => e.type === "message" && e.text === "Deploy finished"), { timeout: 30_000 }).toBe(true);
-
-    // The audit log records both.
+    // The audit log records it.
     await page.getByRole("button", { name: "Community settings" }).click();
     await page.getByRole("button", { name: "Audit log", exact: true }).click();
     await expect(page.getByRole("list", { name: "Audit log" })).toContainText("added the bot");
-    await expect(page.getByRole("list", { name: "Audit log" })).toContainText("made the webhook");
     await context.close();
   } finally {
     bot?.stdin?.end();

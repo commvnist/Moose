@@ -595,9 +595,7 @@ impl Engine {
         self.outbox.done_with(&mut self.out, channel, text);
     }
 
-    /// Drops a queued text that won't be sent, and tells the person why,
-    /// unless it relays a webhook post (which the person didn't write;
-    /// another relayer may send it).
+    /// Drops a queued text that won't be sent, and tells the person why.
     pub(crate) fn give_up_text(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
         let me = self.identity();
         self.outbox

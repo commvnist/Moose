@@ -67,10 +67,10 @@ who_is_out "devices: 0" "server: friend.example.net unopened"
 no_private "private mode with a server whose conversation nobody here has opened" "To go on without it: sudo .* private on --cut-off friend.example.net" on --yes
 check "it says what to do about it" "grep -q 'Nobody here has opened the conversation shared with friend.example.net since the update' '$WORK/outv' && grep -q 'Have them open Moose once' '$WORK/outv'"
 no_private "private mode without it, and without an answer" "answer typed at a terminal, or --yes" on --cut-off friend.example.net
-who_is_out "devices: 1" "elsewhere: 0" "webhooks: 2" "invites: 1" "server: friend.example.net ok"
+who_is_out "devices: 1" "elsewhere: 0" "invites: 1" "server: friend.example.net ok"
 no_private "private mode without an answer" "answer typed at a terminal, or --yes" on
-check "it says first who would be shut out" "grep -q 'Signed-in device that .*: 1\$' '$WORK/outv' && grep -q 'Webhooks that .*: 2\$' '$WORK/outv' && ! grep -q 'Members' '$WORK/outv'"
-who_is_out "devices: 1" "elsewhere: 2" "webhooks: 0" "something new: 5" "server: friend.example.net ok" "server: gone.example.net untold" "other"
+check "it says first who would be shut out" "grep -q 'Signed-in device that .*: 1\$' '$WORK/outv' && ! grep -q 'Members' '$WORK/outv'"
+who_is_out "devices: 1" "elsewhere: 2" "something new: 5" "server: friend.example.net ok" "server: gone.example.net untold" "other"
 no_private "private mode with a word from the server that this script doesn't know" "answer typed at a terminal, or --yes" on
 check "it says whose app hasn't used the link, wherever they are at home" "grep -q 'Members whose app hasn.t come through the link yet (some may be on the devices above): 2\$' '$WORK/outv' && ! grep -q 'other servers\|new: 5' '$WORK/outv'"
 check "a server that isn't given the link is named, and holds nothing up" "names_gone '$WORK/outv'"

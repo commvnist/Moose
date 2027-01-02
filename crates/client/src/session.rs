@@ -48,8 +48,6 @@ pub(crate) struct Session {
     /// starts anywhere else is serving another community, and nothing of
     /// it is taken.
     pinned_root: Option<moose_core::community::Hash>,
-    /// Whether this device relays webhook posts it may relay.
-    relays: bool,
     /// The server forms its groups the other way since: signing in goes on
     /// once what the groups held still need is known.
     before_switch: Option<Box<BeforeSwitch>>,
@@ -115,7 +113,6 @@ impl Default for Session {
             member: false,
             removed: false,
             pinned_root: None,
-            relays: true,
             before_switch: None,
             moving_tries: 0,
             hub_clears: false,
@@ -751,10 +748,6 @@ impl Session {
         self.reading.as_ref()
     }
 
-    pub(crate) fn relays_posts(&self) -> bool {
-        self.relays
-    }
-
     pub(crate) fn published(&self) -> bool {
         self.published
     }
@@ -864,10 +857,6 @@ impl Session {
 
     pub(crate) fn set_removed(&mut self, removed: bool) {
         self.removed = removed;
-    }
-
-    pub(crate) fn set_relays(&mut self, relays: bool) {
-        self.relays = relays;
     }
 
     pub(crate) fn set_published(&mut self, published: bool) {

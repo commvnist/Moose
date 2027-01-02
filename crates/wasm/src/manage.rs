@@ -204,9 +204,7 @@ pub fn offer(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// owner), `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
 /// "wait" | "approval"}`, `{kind: "setAutomod", rules}` (see [`automod`]),
 /// `{kind: "addBot", card, channels: [{channel, permissions}]}`, `{kind:
-/// "editBot", member, channels}`, `{kind: "removeBot", member}`, `{kind:
-/// "createWebhook", channel, name, token, relayBot?}`, `{kind:
-/// "rotateWebhook", webhook, token}`, `{kind: "deleteWebhook", webhook}`.
+/// "editBot", member, channels}`, `{kind: "removeBot", member}`.
 /// `createChannel` and `editChannel` take `slowmode`, seconds. Members are
 /// hex identity keys; permissions are numbers; a card is its code and a
 /// token base64url.
@@ -392,22 +390,6 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "removeBot" => Change::RemoveBot(pb::RemoveBot {
             bot: member(action)?,
         }),
-        "createWebhook" => Change::CreateWebhook(pb::CreateWebhook {
-            channel: number(action, "channel")?,
-            name: text(action, "name")?,
-            token_hash: token(action)?,
-            relay_bot: match optional_text(action, "relayBot") {
-                Some(bot) => key_hex(&bot).map_err(|()| bad("relayBot"))?,
-                None => vec![],
-            },
-        }),
-        "rotateWebhook" => Change::RotateWebhook(pb::RotateWebhook {
-            webhook: number(action, "webhook")?,
-            token_hash: token(action)?,
-        }),
-        "deleteWebhook" => Change::DeleteWebhook(pb::DeleteWebhook {
-            webhook: number(action, "webhook")?,
-        }),
         _ => return Err(bad("kind")),
     })
 }
@@ -433,15 +415,6 @@ fn grants(action: &Value) -> Result<Vec<pb::ChannelGrant>, JsError> {
         .collect()
 }
 
-/// The hash of `token` (base64url, the secret in the webhook's URL).
-fn token(action: &Value) -> Result<Vec<u8>, JsError> {
-    let token = crate::unb64(&text(action, "token")?).map_err(|_| bad("token"))?;
-    if token.len() < 16 {
-        return Err(bad("token"));
-    }
-    Ok(moose_core::community::hash_token(&token).to_vec())
-}
-
 /// A bot card's name and commands, from its code, before it is added:
 /// `{id, name, commands: [{name, description}]}`.
 pub fn card_preview(code: &str) -> Result<Value, JsError> {
@@ -459,9 +432,8 @@ pub fn card_preview(code: &str) -> Result<Value, JsError> {
     }))
 }
 
-/// The bots and webhooks: bots by member id, `{commands, grants: [{channel,
-/// permissions}], reads: [channel]}`; webhooks `[{id, channel, name,
-/// relayBot, tokenHash, maker}]`, `maker` who made its present URL.
+/// A bot, by member id: `{commands, grants: [{channel, permissions}],
+/// reads: [channel]}`; null where the member is none.
 pub fn bot_of(c: &Community, member: &PublicKey) -> Value {
     match c.bot(member) {
         Some(bot) => json!({
@@ -473,9 +445,8 @@ pub fn bot_of(c: &Community, member: &PublicKey) -> Value {
     }
 }
 
-/// `[{id, kind, invite, webhook, by, byName, takes, why, text}]`: `kind` is "invite" (`invite`
-/// is its id in [`invites`]), "webhook" (a deleted one that is there again),
-/// "webhookAddress" (its old address works again), "joining" (anybody may
+/// `[{id, kind, invite, by, byName, takes, why, text}]`: `kind` is "invite"
+/// (`invite` is its id in [`invites`]), "joining" (anybody may
 /// join) or "taken" (a member's being here, or a right, that whoever took it
 /// away may not take here); `by` is who had closed it, hex, and `text` says it
 /// all in words. `take_again` takes any of them away: of "taken" what `takes`
@@ -493,19 +464,16 @@ pub fn left_open(engine: &Engine) -> Vec<Value> {
 }
 
 fn one_left_open(l: &LeftOpen) -> Value {
-    let (kind, invite, webhook) = match l.way {
-        WayIn::Invite(hash) => ("invite", Some(crate::b64(&hash)), None),
-        WayIn::Webhook(id) => ("webhook", None, Some(id)),
-        WayIn::WebhookAddress(id) => ("webhookAddress", None, Some(id)),
-        WayIn::Joining => ("joining", None, None),
-        WayIn::Taken => ("taken", None, None),
-        WayIn::Given => ("given", None, None),
+    let (kind, invite) = match l.way {
+        WayIn::Invite(hash) => ("invite", Some(crate::b64(&hash))),
+        WayIn::Joining => ("joining", None),
+        WayIn::Taken => ("taken", None),
+        WayIn::Given => ("given", None),
     };
     let mut one = json!({
         "id": crate::b64(&l.id),
         "kind": kind,
         "invite": invite,
-        "webhook": webhook,
         "by": hex(&l.by),
         "byName": l.by_name,
         "takes": l.takes.as_ref().map(taken),
@@ -554,22 +522,6 @@ pub fn still_there(engine: &Engine) -> Vec<Value> {
         })
     })
     .collect()
-}
-
-pub fn webhooks(c: &Community) -> Vec<Value> {
-    c.webhooks
-        .iter()
-        .map(|(id, w)| {
-            json!({
-                "id": id,
-                "channel": w.channel,
-                "name": w.name,
-                "relayBot": w.relay_bot.as_ref().map(hex),
-                "tokenHash": crate::b64(&w.token_hash),
-                "maker": hex(&w.maker),
-            })
-        })
-        .collect()
 }
 
 /// Every invite the log holds, newest first: `[{id, maker, made,

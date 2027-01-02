@@ -210,39 +210,6 @@ impl Engine {
         self.settle_taken_over();
     }
 
-    /// Whether this device relays webhook posts (on by default); a device
-    /// that stops relaying leaves them to other members' apps or the
-    /// webhook's bot.
-    pub fn set_relaying(&mut self, on: bool, now_ms: u64) {
-        self.set_time(now_ms);
-        self.session.set_relays(on);
-        if on {
-            self.ask_posts();
-            self.pump();
-        }
-    }
-
-    /// The webhook a text's mark names, when `sender` may relay it and
-    /// `channel` is its channel at `at` (Unix seconds); a text with any other
-    /// mark is [`Message::webhook_gone`].
-    pub(crate) fn webhook_shown(
-        &self,
-        channel: Id,
-        sender: &PublicKey,
-        text: &pb::Text,
-        at: u64,
-    ) -> Option<Id> {
-        self.webhook_allowed(channel, sender, text.webhook.as_ref()?.webhook, at)
-    }
-
-    fn webhook_allowed(&self, channel: Id, sender: &PublicKey, webhook: Id, at: u64) -> Option<Id> {
-        self.replay
-            .community
-            .as_ref()?
-            .relayed(channel, sender, webhook, at)
-            .then_some(webhook)
-    }
-
     /// Asks for `channel`'s newest page, and further back while what came
     /// shows less than a page ([`Engine::read_back`]).
     pub(crate) fn ask_newest(&mut self, channel: Id) {
@@ -645,8 +612,6 @@ impl Engine {
                     hash: t.thread_hash.as_slice().try_into().ok()?,
                 }),
             };
-            message.webhook = self.webhook_shown(m.channel, &o.identity, t, m.server_time);
-            message.webhook_gone = t.webhook.is_some() && message.webhook.is_none();
             message.command.clone_from(&t.command);
             // Never later than what it is sealed with.
             if t.first_sent_at < o.sent_at {

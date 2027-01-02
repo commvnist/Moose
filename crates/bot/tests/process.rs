@@ -64,3 +64,42 @@ fn a_bot_whose_output_nobody_reads_ends_its_process() {
     assert_eq!(code, Some(1));
     drop(held);
 }
+
+#[test]
+fn a_post_that_cannot_go_says_why_and_ends_with_a_failure() {
+    let dir = std::env::temp_dir().join(format!("moose-bot-post-{}", std::process::id()));
+    let moose_bot = || Command::new(env!("CARGO_BIN_EXE_moose-bot"));
+    let post = |text: &str| {
+        let out = moose_bot()
+            .args(["post", "--server", "chat.example", "--channel", "general"])
+            .args([
+                "--gateway",
+                "ws://127.0.0.1:1/",
+                "--timeout",
+                "2",
+                "--state",
+            ])
+            .arg(&dir)
+            .arg(text)
+            .output()
+            .unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        (out.status.code(), said)
+    };
+    let (code, said) = post("disk full");
+    assert_eq!(code, Some(1));
+    assert!(said.contains("moose-bot init"), "{said}");
+    let made = moose_bot()
+        .args(["init", "--name", "Alarms", "--state"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let (empty, unreached) = (post("\n"), post("disk full"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(empty.0, Some(1));
+    assert!(empty.1.contains("nothing to post"), "{}", empty.1);
+    assert_eq!(unreached.0, Some(1));
+    assert!(unreached.1.contains("within 2 s"), "{}", unreached.1);
+    assert!(unreached.1.contains("Couldn't reach"), "{}", unreached.1);
+}

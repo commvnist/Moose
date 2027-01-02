@@ -31,7 +31,7 @@ commands:
   status          say how the server stands: database, calls, disk, counts
   in-call         exit 0 while somebody is in a call, 1 while nobody is, and
                   2 when the call server can't be asked
-  private-check   say how many devices, members, webhooks, invites and which
+  private-check   say how many devices, members, invites and which
                   servers wouldn't get in if only the server's door led here
   front           take connections for the web server and calls on one port;
                   with check, exit 0 while that runs

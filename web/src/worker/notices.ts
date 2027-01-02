@@ -18,7 +18,7 @@ import { WakeAsks } from "../shared/wakeAsks";
 import { blockedIn } from "./blocking";
 import { serverNow, type Keeper } from "./conn";
 import { hub } from "./hub";
-import { blocked, conversationTitle, formerly, formerOf, relayedAs, strict } from "./people";
+import { blocked, conversationTitle, formerly, formerOf, strict } from "./people";
 import { allConns, conns, history, placeOf, saved, sessionIn, store } from "./state";
 
 /// What the notices service asks of the worker around it: what is the
@@ -171,7 +171,7 @@ export class NoticesService {
     const community = view.community;
     const members = new Map((community?.members ?? []).map((x) => [x.id, x]));
     const who = members.get(m.sender) ?? formerOf(k, m.sender);
-    const sender = relayedAs(view, m) ?? (who ? shownName(formerly(who)) : "Someone");
+    const sender = who ? shownName(formerly(who)) : "Someone";
     let heading: string;
     if (conversation) {
       const name = conversationTitle(place) ?? sender;

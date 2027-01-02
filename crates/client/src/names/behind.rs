@@ -650,7 +650,7 @@ impl Names {
         text: &Queued,
     ) {
         use pb::content::Kind;
-        let by_itself = text.quiet || text.relay.is_some() || !text.deletes.is_empty();
+        let by_itself = text.quiet || !text.deletes.is_empty();
         let shows = match &text.content.kind {
             Some(Kind::Text(_)) => true,
             Some(Kind::Reaction(r)) => !r.remove,

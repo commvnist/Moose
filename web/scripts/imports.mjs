@@ -596,8 +596,6 @@ const PINS = {
     "ui/Scanner.tsx -> wasm": 1,
     "ui/listsHere.ts -> shared/protocol.ts": 1,
     "ui/listsHere.ts -> session.ts": 1,
-    "ui/webhookLinks.ts -> client.ts": 1,
-    "ui/webhookLinks.ts -> shared/protocol.ts": 1
   }
 };
 

@@ -840,15 +840,6 @@ pub struct Message {
     /// The automod rule the text matches, which hides it until someone
     /// chooses to show it.
     pub held: Option<String>,
-    /// The webhook whose post this relays, shown under the webhook's name
-    /// with "relayed by" its sender: only when the sender may relay that
-    /// webhook, and this is its channel.
-    pub webhook: Option<Id>,
-    /// Marked as a webhook's post, but not of one that is there and that the
-    /// sender may relay: the webhook was removed since, perhaps, or a server
-    /// made the post up. These aren't the sender's own words: shown as from a
-    /// webhook that was removed, relayed by them. `webhook` is `None`.
-    pub webhook_gone: bool,
     /// A command for a bot, which only that bot opens; `text` is empty.
     pub command: Option<pb::Command>,
     /// The call it stands for, if any; `text` says the same in words.
@@ -957,12 +948,6 @@ const PIN_PAGES: u8 = 5;
 const PIN_PAGE: u32 = 20;
 /// Deletions asked for at once: the server's most.
 const DELETIONS_PAGE: u32 = 100;
-const POST_LOST: &str = "A webhook's post that this device had passed on was lost as the server failed. Have it posted again.";
-/// How many webhook posts this device relays at once, and what each costs of
-/// that: more than several webhooks may send, and a bound for a server that
-/// makes posts up.
-const POSTS_AT_ONCE: u64 = 300;
-const POST_MS: u64 = 500;
 /// Message ids before the last deletion heard of that are asked for again:
 /// the processes of a server may store messages a moment out of order.
 const DELETIONS_OVERLAP: u64 = 1_000;
@@ -1018,8 +1003,6 @@ impl Message {
             last_reply_at: 0,
             last_reply: 0,
             held: None,
-            webhook: None,
-            webhook_gone: false,
             command: None,
             server_knows: false,
             by_moderator: false,
@@ -1281,8 +1264,6 @@ enum Pending {
         reached: usize,
         moderators: usize,
     },
-    /// Webhook posts this device may relay.
-    WebhookPosts,
     /// Deletions in a channel after message `after`; `stuck`: pages read
     /// from the first that held one this device couldn't open, 0 for none.
     /// `from`: those after this message, up to where
@@ -1375,9 +1356,6 @@ struct Queued {
     /// The thread it goes in: a text's own, sealed in it too, or for a
     /// reaction or edit its message's, so the thread's pages carry it.
     thread: Option<ThreadRef>,
-    /// The webhook post it relays: the webhook, and the post's id. Its
-    /// content carries the webhook's mark.
-    relay: Option<(Id, u64)>,
     /// When it was queued, Unix seconds; 0 where that isn't known.
     queued_at: u64,
     /// An earlier try may be stored: it went out and no answer came.
@@ -1429,48 +1407,6 @@ impl Queued {
             content,
             send_id: moose_core::keys::random_bytes(),
             thread,
-            relay: None,
-            queued_at: 0,
-            tried: false,
-            tried_at: 0,
-            signed: false,
-            deletes: Vec::new(),
-            edit: None,
-            edited_in: 0,
-            signing: Signing::Never,
-            pay: Pay::Control,
-            quiet: false,
-            lasting: Lasting::default(),
-            agreed: false,
-            secrets: Vec::new(),
-            set: Vec::new(),
-        }
-    }
-
-    /// A webhook post to relay. Its send id comes from the post, so every
-    /// try of it is one message; another device relaying the same post is
-    /// answered ALREADY_DONE, since the server deletes the post with the
-    /// first message. `since`: the stay at the hub that gave it, as one that
-    /// took over gives posts its own numbers.
-    fn relaying(post: &pb::WebhookPost, since: u64) -> Self {
-        let mut send_id = *b"webhook\0\0\0\0\0\0\0\0\0";
-        if since != 0 {
-            send_id[..8].copy_from_slice(&(since | 1 << 63).to_be_bytes());
-        }
-        send_id[8..].copy_from_slice(&post.id.to_be_bytes());
-        Self {
-            content: pb::Content {
-                kind: Some(pb::content::Kind::Text(pb::Text {
-                    body: post.content.clone(),
-                    webhook: Some(pb::WebhookMark {
-                        webhook: post.webhook,
-                    }),
-                    ..Default::default()
-                })),
-            },
-            send_id,
-            thread: None,
-            relay: Some((post.webhook, post.id)),
             queued_at: 0,
             tried: false,
             tried_at: 0,
@@ -1559,11 +1495,6 @@ impl Queued {
         }
     }
 
-    /// Whether it is a webhook's post, which the person didn't write.
-    fn is_post(&self) -> bool {
-        matches!(&self.content.kind, Some(pb::content::Kind::Text(t)) if t.webhook.is_some())
-    }
-
     /// The files a text carries.
     fn files(&self) -> &[pb::Attachment] {
         match &self.content.kind {
@@ -1580,8 +1511,6 @@ impl Queued {
             disappears_after: self.lasting.after,
             target_time: self.lasting.since,
             content: Some(self.content.clone()),
-            webhook: self.relay.map_or(0, |(w, _)| w),
-            webhook_post: self.relay.map_or(0, |(_, p)| p),
             queued_at: self.queued_at,
             tried: self.tried,
             tried_at: self.tried_at,
@@ -1616,7 +1545,6 @@ impl Queued {
             thread,
             signing,
             pay: Pay::first(signing),
-            relay: (q.webhook_post != 0).then_some((q.webhook, q.webhook_post)),
             queued_at: q.queued_at,
             tried: q.tried,
             tried_at: q.tried_at,
@@ -1701,7 +1629,6 @@ fn kept_for(request: &Request) -> Keep {
         | Request::GetHostState(_)
         | Request::AskHost(_)
         | Request::GetSendTokens(_)
-        | Request::GetWebhookPosts(_)
         | Request::PreviewInvite(_)
         | Request::ClaimKeyPackage(_)
         | Request::ClaimKeyPackages(_)
@@ -1782,9 +1709,6 @@ pub const MAX_ATTACHMENTS: usize = 10;
 pub const MAX_RELEASE_FILES: u32 = 1_000;
 /// Unfinished sets one person has in a community, as a server allows.
 const MAX_UNFINISHED_SETS: usize = 3;
-
-/// Webhook posts the server gives at once (GetWebhookPosts).
-const WEBHOOK_POSTS_PAGE: usize = 20;
 
 pub(crate) use groups::slot::Slot;
 

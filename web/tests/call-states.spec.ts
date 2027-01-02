@@ -31,7 +31,7 @@ const channel: Channel = {
 const community: View["community"] = {
   name: "", root: "", namesKey: null, channels: [channel], categories: [], members: [member(ME, "Ben"), member(ANA, "Ana")], roles: [], bans: [], invited: [],
   replicasOnHomes: false, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: false, revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null,
-  permissions: 0, webhooks: [],
+  permissions: 0,
 };
 
 const view: View = { me: ME, member: true, removed: false, reading: false, hubClears: true, serverAhead: 0, newestSent: 0, community };
