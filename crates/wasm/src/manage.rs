@@ -191,7 +191,7 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// `{kind: "addBot", card, channels: [{channel, permissions}]}`, `{kind:
 /// "editBot", member, channels}`, `{kind: "removeBot", member}`.
 /// `createChannel` and `editChannel` take `slowmode`, seconds. Members are
-/// hex identity keys; permissions are numbers; a card is its code and a
+/// account ids in hex; permissions are numbers; a card is its code and a
 /// token base64url.
 pub fn change_of(action: &Value) -> Result<Change, JsError> {
     let kind = text(action, "kind")?;
