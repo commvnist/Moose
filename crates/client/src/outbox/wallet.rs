@@ -563,6 +563,16 @@ impl Outbox {
             .min()
     }
 
+    /// The server gives `key` as its token key.
+    pub(crate) fn token_key_given(&mut self, key: [u8; 32]) {
+        if self.sealing.key.is_some_and(|k| k != key) {
+            // The server gave this device a new token key: its readers will
+            // see the change. Tokens under the old one are void.
+            self.sealing.clear_wallet();
+        }
+        self.sealing.key = Some(key);
+    }
+
     /// The tokens asked for came. Only those for this device's own hour
     /// and for rights as new as its log's are taken: a server could
     /// otherwise give one member tokens of another hour than everyone else,
@@ -585,12 +595,7 @@ impl Outbox {
                 waiting: self.not_paid(around, asked),
             };
         };
-        if self.sealing.key.is_some_and(|k| k != key) {
-            // The server gave this device a new token key: its readers will
-            // see the change. Tokens under the old one are void.
-            self.sealing.clear_wallet();
-        }
-        self.sealing.key = Some(key);
+        self.token_key_given(key);
         let came = |waiting| Came {
             carry: Some(key),
             waiting,

@@ -341,6 +341,10 @@ class Engine {
     this.keep = "queued";
     return made.ref;
   }
+  /// What answers a post says the same as a frame.
+  receive_sealed(_id: number, answer: Uint8Array) {
+    this.receive(answer);
+  }
   receive(data: Uint8Array) {
     const part = read<Part[]>(data).find((p) => p.space === this.space);
     if (!part) return;
@@ -444,7 +448,7 @@ const accountOf = (account: string) => ({
   ...{ id: "me", hex: "me", number: 0, head: "", madeAt: 1, bot: false },
   devices: [{ device: "device", label: "", addedAt: 1, letInBy: null, gone: null }],
   ways: { password: "public of an export key", recovery: "public of my key" },
-  ...{ waiting: null, owesRenewal: false, vaultId: "id of a vault key", kept: "", ahead: false },
+  ...{ waiting: null, byPassword: null, owesRenewal: false, vaultId: "id of a vault key", kept: "", ahead: false },
   ...(globalThis as { accounts?: Record<string, object> }).accounts?.[account],
 });
 /// Counts itself (`accountsRead`), where the worker's code can reach.

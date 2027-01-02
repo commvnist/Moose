@@ -211,6 +211,34 @@ fn removed_device_or_made_up_account_writes_nothing() {
     }
 }
 
+/// After a start the log may be read only up to some entry until the server
+/// has answered, while the group stands at a later one.
+#[test]
+fn a_text_by_somebody_the_log_doesnt_reach_yet_waits_for_it() {
+    let (mut r, them) = four();
+    let slot = r.channel;
+    let theirs = grouped(&mut r, slot, &[slot], &them);
+    let m = sealed(&r, &them[1], &theirs, slot, 9);
+    let (whole, who) = (r.log().clone(), them[1].identity());
+    let entries = r.e.replay.log.clone();
+    let before = (1..entries.len())
+        .map_while(|n| Community::replay(&entries[..n]).ok())
+        .take_while(|c| !c.is_member(&who));
+    r.e.set_community(Some(before.last().unwrap()));
+    r.e.events_mut().clear();
+    // Nor is it lost where the group is looked at before the log goes on.
+    for wait in [true, false] {
+        r.e.arrived(m.clone(), wait);
+        let ch = r.e.channels_mut().get_mut(&slot).unwrap();
+        assert!(!ch.seen_mut().contains(&9) && !ch.early().is_empty());
+        assert!(r.e.events().is_empty(), "{:?}", r.e.events());
+    }
+    r.e.set_community(Some(whole));
+    r.e.in_step(slot).unwrap();
+    let shown = |e: &&Event| matches!(e, Event::Message(m) if m.id == 9);
+    assert_eq!(r.e.events().iter().filter(shown).count(), 1);
+}
+
 /// A group's leaf says whose it is, and only the log lists it: a group whose
 /// leaf is a device taken off is no group to be in.
 #[test]

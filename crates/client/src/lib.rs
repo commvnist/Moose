@@ -25,6 +25,7 @@ use group_names::RETRY_MAX_MS as NAMES_RETRY_MAX_MS;
 mod groups;
 mod history;
 mod layout;
+mod line;
 use layout::{Layout, Seen};
 mod messages;
 mod names;
@@ -38,6 +39,7 @@ mod session;
 
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
+pub use line::{LineSaid, LineSeat};
 pub use messages::timer::{Lasting, ServerClock};
 pub use messages::{library, mentions, rich};
 use messages::{moderation, polls, timer};
@@ -980,6 +982,8 @@ enum Pending {
     /// Asked after tokens (at this time, Unix ms) that are long in coming:
     /// once it is answered, they aren't waited for.
     TokensOverdue(u64),
+    /// Passes and tokens for the line ([`line`]).
+    LineTokens,
     Head,
     Entries,
     Submit(Signed),

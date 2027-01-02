@@ -465,9 +465,12 @@ impl Restoring {
         let me = host.identity();
         let theirs = parted.onward.there();
         let keys = host.keys();
-        let change = if !theirs.lists_device(&me, &keys.device.public()) {
-            // Else the log takes nothing that this device signs.
-            keys.steps_for(theirs)
+        // First the steps that the log lacks of this account: it takes nothing of a
+        // device, a password or a recovery key that it doesn't know.
+        let steps = keys.steps_for(theirs);
+        let steps = steps.filter(|steps| !starting.tried.contains(&bytes_of(steps)));
+        let change = if steps.is_some() || !theirs.lists_device(&me, &keys.device.public()) {
+            steps
         } else if theirs.may_begin_anew(&me) {
             let mut next = None;
             while let Some(change) = parted.lacking.again.pop_front() {
@@ -518,9 +521,13 @@ impl Restoring {
         };
         let time = host.view().next_time(theirs);
         let way = { starting.approval.as_ref() }.and_then(|a| a.way(host.now_ms()));
-        if way.is_none() && theirs.needs_second(&me, &change, time) {
-            return self.stop_starting(host, NOT_APPROVED);
-        }
+        let needs = parted.onward.needs_second(&me, &change, time);
+        let theirs = parted.onward.there();
+        let way = match needs {
+            true if way.is_none() => return self.stop_starting(host, NOT_APPROVED),
+            true => way,
+            false => None,
+        };
         let entry = sign_approved(
             host.keys().signer(),
             way.map(|way| (way, &theirs.root_hash)),

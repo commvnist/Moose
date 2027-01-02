@@ -6,7 +6,7 @@ use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::content::Kind;
 use moose_proto::v1::member_status::State;
 use moose_proto::v1::response::Result as Answer;
-use moose_proto::v1::{self as pb, AccountStep, Signed, set_overwrite};
+use moose_proto::v1::{self as pb, Signed, set_overwrite};
 
 use super::engine::{change, message, steps, text, with};
 use super::messages::holding;

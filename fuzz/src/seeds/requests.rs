@@ -40,6 +40,7 @@ pub fn requests() -> Seeds {
             input: vec![1; 32],
             output: vec![2; 64],
         }],
+        ..Default::default()
     };
     let item = pb::InboxItem {
         id: vec![1; 16],
@@ -134,7 +135,9 @@ pub fn requests() -> Seeds {
                 ),
                 (
                     "Again",
-                    format!(r#"{{"record":"AAAA","made":{account},"open":true,{sign_in}}}"#),
+                    format!(
+                        r#"{{"name":"ada","record":"AAAA","made":{account},"open":true,{sign_in}}}"#
+                    ),
                 ),
                 ("NoticesSeen", r#"{"ids":[1,2],"signature":"AAAA"}"#.into()),
                 (

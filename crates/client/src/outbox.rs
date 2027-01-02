@@ -29,7 +29,7 @@ use crate::session::Session;
 use crate::{Outgoing, Queued};
 
 mod allowance;
-mod ended;
+pub(crate) mod ended;
 mod handed_back;
 pub(crate) mod passes;
 pub(crate) mod queues;

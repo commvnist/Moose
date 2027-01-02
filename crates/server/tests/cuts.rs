@@ -20,6 +20,7 @@ use common::*;
 use moose_client::{Engine, Event, Intent, Keep, Keys, Signing, rich};
 use moose_core::community::ChannelKind;
 use moose_core::permissions::Permissions;
+use moose_e2ee::encryption::HeldKey;
 
 const CODE: &[u8] = b"welcome";
 const NAMES: [&str; 5] = ["ann", "bob", "cat", "dan", "eve"];
@@ -77,6 +78,9 @@ struct App {
     person: Person,
     /// On a new device of a member, until the app is in on it.
     returning: bool,
+    /// The keys of the device before it, which every engine made until then
+    /// is given.
+    held: BTreeMap<u64, Vec<HeldKey>>,
     /// In the call's room, and LiveKit's keyring there: the key it sends by, and
     /// others' by slot.
     in_call: bool,
@@ -202,6 +206,7 @@ impl App {
             name,
             person,
             returning: false,
+            held: BTreeMap::new(),
             in_call: false,
             sends_by: None,
             opens: BTreeMap::new(),
@@ -232,7 +237,9 @@ impl App {
             true => Intent::SignIn,
             false => joining(),
         };
-        Engine::new(keys(&self.person), DOMAIN, intent).unwrap()
+        let mut engine = Engine::new(keys(&self.person), DOMAIN, intent).unwrap();
+        engine.inherit_keys(self.held.clone());
+        engine
     }
 
     /// Nothing of the connection or of what went on before stays.
@@ -427,7 +434,12 @@ impl World {
         let mut room = false;
         for event in events {
             match event {
-                Event::SignedIn { .. } => a.signed_in = true,
+                Event::SignedIn { member } => {
+                    a.signed_in = true;
+                    // Taken out meanwhile, which a new device has no log to
+                    // tell from: the app says so, and they use an invite.
+                    a.refused |= a.returning && !member;
+                }
                 Event::CallToken { .. } => (a.in_call, room) = (true, true),
                 Event::CallLeft { message, .. } => {
                     let step = self.step;
@@ -1026,6 +1038,7 @@ impl World {
         self.tell(app, "joins again");
         let a = &mut self.apps[app];
         a.returning = false;
+        a.held.clear();
         a.engine = a.anew();
         self.comes_anew(app);
     }
@@ -1053,9 +1066,8 @@ impl World {
         let (_, ready) = Client::try_login(&self.server, &a.person).await;
         ready.unwrap();
         a.returning = true;
-        let held = a.engine.epoch_keys();
+        a.held = a.engine.epoch_keys();
         a.engine = a.anew();
-        a.engine.inherit_keys(held);
         self.comes_anew(app);
     }
 

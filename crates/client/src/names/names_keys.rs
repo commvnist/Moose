@@ -113,7 +113,8 @@ impl Read {
         change: Change,
         step: Option<pb::NamesKeyStep>,
     ) -> Signed {
-        sign_on(self.log(), author, self.e.now().max(T0), change, step)
+        let at = self.e.now().max(T0);
+        sign_on(&mut self.log().clone(), author, at, change, step)
     }
 
     pub(crate) fn write(
@@ -202,7 +203,7 @@ impl Read {
 
     fn names(&self) -> BTreeSet<String> {
         let shown = self.e.shown_community().unwrap();
-        shown.channels.into_values().map(|c| c.name).collect()
+        shown.channels.values().map(|c| c.name.clone()).collect()
     }
 
     /// Forms the channel's group at log head `sequence` and sends what is

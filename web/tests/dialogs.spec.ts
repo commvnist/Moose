@@ -1132,6 +1132,40 @@ for (const [when, way] of Object.entries(WAYS)) {
   });
 }
 
+test("a new recovery key by the password alone is told of on every device, which offers to lock out the one that asked", async ({ page }) => {
+  const due = 1_900_000_000;
+  const newKey = { due, counts: false, by: "bb".repeat(32), device: "Old laptop", here: false };
+  const devices = threeDevices.devices.map((d) => (d.device === newKey.by ? { ...d, newKeyDue: due } : d));
+  await open(page, { home: { ...threeDevices, devices, newKey }, recoveryState: "held" }, { ...ofThree, goesWith: [newKey.by, "cc".repeat(32)] });
+  const notice = page.getByRole("region", { name: "New recovery key" });
+  await expect(notice).toContainText("A new recovery key will count from");
+  await expect(notice).toContainText('the device "Old laptop"');
+  await expect(notice.getByRole("button", { name: "Later" })).toBeVisible();
+  await pictured(page, "new-recovery-key");
+  await notice.getByRole("button", { name: "Lock it out…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Lock them out" });
+  await expect(dialog.getByText(/Asked for a new recovery key, which counts from/)).toHaveCount(1);
+  await dialog.getByLabel("Your password").fill("correct horse battery");
+  await dialog.getByLabel("New password", { exact: true }).fill("violet staple orbit seven");
+  await dialog.getByRole("button", { name: "Lock them out", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  const [{ ask }] = await renewals(page);
+  expect(ask.off.map((d) => d.slice(0, 2)).sort()).toEqual(["bb", "cc"]);
+
+  // Whoever lost the old key goes on without it, and hears from when the new one counts.
+  await page.workers()[0].evaluate((home) => postMessage({ type: "screen", change: { set: { home } } }), threeDevices as never);
+  await expect(notice).toHaveCount(0);
+  await (await settings(page)).getByRole("button", { name: "Replace recovery key…" }).click();
+  const saving = page.getByRole("dialog", { name: "New recovery key" });
+  await saving.getByRole("button", { name: "I've saved it" }).click();
+  await saving.getByLabel("Last group of your key").fill("cccc");
+  await saving.getByRole("button", { name: "Done" }).click();
+  await saving.getByLabel("Your password").fill("correct horse battery");
+  await saving.getByRole("button", { name: "Use the new key" }).click();
+  await expect(saving).toHaveCount(0);
+  expect((await renewals(page)).at(-1)!.ask.recovery).toEqual({ fresh: "AAAA-BBBB-CCCC" });
+});
+
 test("the recovery key in place of the password needs a new password", async ({ page }) => {
   await open(page, { home: threeDevices, recoveryState: "held" }, ofThree);
   await (await settings(page)).getByRole("button", { name: "Remove Old laptop" }).click();

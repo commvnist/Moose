@@ -134,6 +134,7 @@ pub fn messages() -> Seeds {
         room: vec![0; 300],
         token_key: vec![6; 32],
         tokens_ended: Some(3),
+        lines_ended: Some(2),
         ..Default::default()
     });
     let file = pb::LibraryFile {

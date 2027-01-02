@@ -103,6 +103,7 @@ pub fn items() -> Seeds {
             input: vec![1; 32],
             output: vec![2; 64],
         }],
+        ..Default::default()
     };
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
     let friend = Kind::FriendRequest(pb::FriendRequest {

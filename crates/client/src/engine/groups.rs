@@ -930,6 +930,16 @@ impl Engine {
             Pending::RestartLease { slot } => {
                 self.restart_claimed(slot, &pb::CommitLease::default())
             }
+            // Removed since it signed in, by an entry that was set aside until
+            // this was answered: no server gives it that one any more.
+            Pending::Groups
+                if code == ErrorCode::NotAMember
+                    && self.member()
+                    && self.replay.community.is_some()
+                    && !self.join_lost() =>
+            {
+                self.no_longer_member();
+            }
             // Entries wait meanwhile: asked again after a pause that
             // doubles with each refusal (a process behind another's head
             // refuses a sequence past its own).

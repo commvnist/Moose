@@ -61,6 +61,8 @@ export const ORDER = [
   "password-reset",
   "moved",
   "signed-out",
+  // Someone else may be making their own recovery key the account's.
+  "new-recovery-key",
   // Someone else may have a device that still knows the account's keys.
   "renewal",
   "warning",

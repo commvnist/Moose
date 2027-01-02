@@ -1,6 +1,6 @@
 //! Every request an app can make on its connection, and who may make it.
 //!
-//! This is the gate itself, not a description of it: `gateway.rs` refuses by
+//! This is the gate itself, not a description of it: `gateway/answers.rs` refuses by
 //! it before any handler runs, so a handler that forgets to ask can't be
 //! reached by somebody from outside. There is no catch-all: a request without
 //! a line here doesn't compile.
@@ -26,12 +26,16 @@ pub struct Rule {
     pub who: Who,
     /// Whether it is only about the account or the server, in space 0.
     pub of_account: bool,
+    /// Whether it can be made on a line (`gateway/line.rs`), which says no
+    /// account: what needs one, or a place in the community, can't.
+    pub on_line: bool,
 }
 
 const fn rule(who: Who) -> Rule {
     Rule {
         who,
         of_account: false,
+        on_line: false,
     }
 }
 
@@ -39,6 +43,13 @@ impl Rule {
     const fn of_account(self) -> Self {
         Self {
             of_account: true,
+            ..self
+        }
+    }
+
+    const fn on_line(self) -> Self {
+        Self {
+            on_line: true,
             ..self
         }
     }
@@ -51,53 +62,59 @@ const MEMBERS: Rule = rule(Who::Members);
 #[must_use]
 pub const fn of(request: &Request) -> Rule {
     match request {
-        // The connection's own (`gateway.rs`, before the handlers), which
+        // The connection's own (`gateway/signed.rs`, before the handlers), which
         // refuse there what they don't allow.
         Request::Auth(_) | Request::SetIdle(_) => ANYBODY,
+        // A line's own (`gateway/line.rs`), which answers them itself.
+        Request::OpenLine(_) | Request::OpenSpaces(_) => ANYBODY,
         // Not whoever was banned or suspended, which is checked there.
         Request::OpenSpace(_) => ANYBODY,
-        Request::SubmitCommitPart(_) => MEMBERS,
+        Request::SubmitCommitPart(_) => MEMBERS.on_line(),
 
         // Who isn't a member yet sees how long the log is, where they hold
         // an invite.
-        Request::GetHead(_) => ANYBODY,
-        Request::GetEntries(_) => MEMBERS,
-        Request::GiveLost(_) | Request::GetLost(_) => MEMBERS,
+        Request::GetHead(_) => ANYBODY.on_line(),
+        Request::GetEntries(_) => MEMBERS.on_line(),
+        Request::GiveLost(_) | Request::GetLost(_) => MEMBERS.on_line(),
         // Founding and joining come from outside. Each entry is judged by
         // the log's own rules (`moose_log`), for its author.
-        Request::SubmitEntry(_) => ANYBODY,
-        Request::Attest(_) => MEMBERS,
-        Request::GetAttestations(_) => MEMBERS,
+        Request::SubmitEntry(_) => ANYBODY.on_line(),
+        Request::Attest(_) => MEMBERS.on_line(),
+        Request::GetAttestations(_) => MEMBERS.on_line(),
         // Chains are for everybody who signed in, and steps prove themselves.
         Request::GetSteps(_) | Request::GiveSteps(_) => ANYBODY,
         // By the invite's code.
         Request::PreviewInvite(_) => ANYBODY,
 
         // By the device's place in the group.
-        Request::PublishKeyPackages(_) => MEMBERS,
-        Request::ClaimKeyPackage(_) | Request::ClaimKeyPackages(_) => MEMBERS,
-        Request::SubmitCommit(_) | Request::ClaimCommit(_) => MEMBERS,
-        Request::AddAnew(_) => MEMBERS,
-        Request::GetCommits(_) | Request::GetWelcome(_) | Request::GetSegments(_) => MEMBERS,
-        Request::GetGroups(_) => MEMBERS,
+        Request::PublishKeyPackages(_) => MEMBERS.on_line(),
+        Request::ClaimKeyPackage(_) | Request::ClaimKeyPackages(_) => MEMBERS.on_line(),
+        Request::SubmitCommit(_) | Request::ClaimCommit(_) => MEMBERS.on_line(),
+        Request::AddAnew(_) => MEMBERS.on_line(),
+        Request::GetCommits(_) | Request::GetWelcome(_) | Request::GetSegments(_) => {
+            MEMBERS.on_line()
+        }
+        Request::GetGroups(_) => MEMBERS.on_line(),
         // By who may read the channel's history.
-        Request::PutKeyLinks(_) => MEMBERS,
+        Request::PutKeyLinks(_) => MEMBERS.on_line(),
 
         // By who reads and who writes in the channel.
-        Request::SendMessage(_) => MEMBERS,
+        Request::SendMessage(_) => MEMBERS.on_line(),
         // In a conversation alone: the community is read by a pass
         // (`sealed::pass`), signed in by nobody.
-        Request::GetHistory(_) | Request::GetKeyLinks(_) => MEMBERS,
-        Request::GetSendTokens(_) => MEMBERS,
-        Request::CreateUpload(_) => MEMBERS,
+        Request::GetHistory(_) | Request::GetKeyLinks(_) => MEMBERS.on_line(),
+        // Members, but for those that are an account's, which the handler tells
+        // apart.
+        Request::GetSendTokens(_) => ANYBODY,
+        Request::CreateUpload(_) => MEMBERS.on_line(),
         // By who uploaded it, who may have left since.
-        Request::RemoveUpload(_) => ANYBODY,
+        Request::RemoveUpload(_) => ANYBODY.on_line(),
         // By who publishes in the library.
         Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => MEMBERS,
 
         // By who may enter the call.
-        Request::JoinVoice(_) | Request::SendCallKeys(_) => MEMBERS,
-        Request::GetVoice(_) => MEMBERS,
+        Request::JoinVoice(_) | Request::SendCallKeys(_) => MEMBERS.on_line(),
+        Request::GetVoice(_) => MEMBERS.on_line(),
 
         Request::GetPresence(_) => MEMBERS,
         Request::SetStatus(_) => MEMBERS,
