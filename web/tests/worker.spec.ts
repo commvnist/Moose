@@ -7363,8 +7363,6 @@ for (const [what, said, more, goes] of [
   ["another than the one it was made for, which the person takes", { identity: "another" }, { anyway: true }, "on"],
   ["one that nobody with the key named", { forged: true }, {}, "wasn't written with your recovery key"],
   ["one that nobody with the key named, which the person takes", { forged: true }, { anyway: true }, "on"],
-  ["one that nobody with the key named, which friends know", { forged: true }, { identity: "device" }, "on"],
-  ["another than the one friends know", { forged: true }, { identity: "other", anyway: true }, "another account than the one your friends know"],
   ["one nothing names, with another warning taken", null, { anyway: "another warning" }, "UNCONFIRMED"],
   ["one nothing names", null, {}, "UNCONFIRMED"],
   ["one nothing names, which the person takes", null, { anyway: true }, "on"],
@@ -7392,8 +7390,8 @@ for (const [what, said, more, goes] of [
           if (pathname === "/v1/account/vault" && init.method === "GET") return Response.json(given);
           return Response.json({ message: "closed" }, { status: 503 });
         };
-        const { identity, anyway } = more as { identity?: string; anyway?: string | true };
-        const signIn = (warned?: string) => g.inside.signInRecovery("ada", "key one", "correct horse battery staple", undefined, identity, warned);
+        const { anyway } = more as { anyway?: string | true };
+        const signIn = (warned?: string) => g.inside.signInRecovery("ada", "key one", "correct horse battery staple", undefined, warned);
         const why = await signIn(anyway === true ? undefined : anyway)
           .catch((e: any) => {
             if (anyway === true && e.code === "UNCONFIRMED") return signIn(e.message);
