@@ -10,8 +10,12 @@
 //! Limits: names 1 to 100 characters, topics up to 1,024, nicknames up to
 //! 32, 250 roles, 500 categories and channels together, 10,000 members (2
 //! in a direct conversation, 10 in a group; each refused with
-//! [`EntryError::Limit`]); entries up to 16 KiB (refused with
-//! [`EntryError::TooLarge`]).
+//! [`EntryError::Limit`]); entries up to 16 KiB, those that bring an
+//! account's steps up to 128 KiB (refused with [`EntryError::TooLarge`]).
+//!
+//! A member is an account, and which devices sign for it is for its chain of
+//! steps to say ([`moose_identity::chain`]). `Found`, `Join` and a bot's card
+//! bring the whole chain, `Account` what was added since.
 //!
 //! A log is a community or a conversation ([`pb::SpaceKind`], set by its
 //! founding entry). A conversation caps its members, and its owner may
@@ -21,8 +25,8 @@
 //!
 //! The log is never pruned, so the entries a client sends repeatedly by
 //! mistake are refused when they would change nothing: revoking a revoked
-//! invite, setting the same timeout, roles or nickname, and offering an
-//! identity document that is not newer.
+//! invite, setting the same timeout, roles or nickname, and an account's steps
+//! that are known.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -35,7 +39,8 @@ use sha2::{Digest, Sha256};
 use crate::names::{self, KeyId};
 use crate::permissions::{self, Evaluation, Overwrite, Permissions};
 use moose_crypto::keys::{KeyError, PublicKey, Purpose, Signer, SigningKey};
-use moose_identity::identity::{self, IdentityError, KnownIdentity, RecoveryKey};
+use moose_identity::chain::{AccountState, Offer, StepError, WayKind};
+use moose_identity::recovery::RecoveryKey;
 
 pub type Hash = [u8; 32];
 /// Roles, categories and channels are named by the sequence number of the
@@ -43,9 +48,11 @@ pub type Hash = [u8; 32];
 pub type Id = u64;
 pub const EVERYONE: Id = 0;
 
-/// Small enough that a sealed message (64 KiB) always has room for the
-/// head entry it gossips, whole.
+/// Small enough that a sealed message (64 KiB) always has room for an entry
+/// that it gossips, whole.
 pub const MAX_ENTRY_BYTES: usize = 16 * 1024;
+/// For those that bring an account's steps: `Found`, `Join` and `Account`.
+pub const MAX_STEPS_ENTRY_BYTES: usize = 128 * 1024;
 const MAX_NAME: usize = 100;
 const MAX_TOPIC: usize = 1024;
 const MAX_NICKNAME: usize = 32;
@@ -90,8 +97,10 @@ pub enum EntryError {
     OpensChannel,
     #[error("this would let people into a channel you can't see")]
     OpensHiddenChannel,
-    #[error("this identity document's version is higher than its changes lead")]
-    VersionLeaps,
+    #[error("the account's newest step is dated ahead of the entry")]
+    StepsAhead,
+    #[error("the account's steps part from those known here")]
+    StepsParted,
     #[error("the author's highest role is not above the target")]
     Hierarchy,
     #[error("no such {0}")]
@@ -100,8 +109,8 @@ pub enum EntryError {
     Invalid(&'static str),
     #[error("a limit was reached: {0}")]
     Limit(&'static str),
-    #[error("identity: {0}")]
-    Identity(IdentityError),
+    #[error("the account's steps: {0}")]
+    Steps(#[from] StepError),
     #[error("{0}")]
     Automod(#[from] crate::automod::RuleError),
 }
@@ -112,13 +121,7 @@ impl EntryError {
     /// back where a server lacks it, and takes a plain refusal for a server
     /// hiding changes: it is told to try again later instead.
     pub fn is_later_rule(&self) -> bool {
-        matches!(self, Self::OpensHiddenChannel | Self::VersionLeaps)
-    }
-}
-
-impl From<IdentityError> for EntryError {
-    fn from(e: IdentityError) -> Self {
-        EntryError::Identity(e)
+        matches!(self, Self::OpensHiddenChannel)
     }
 }
 
@@ -213,9 +216,9 @@ pub struct Gone {
     /// When the time-out they had ends: they don't join again before
     /// ([`Community::check_new`]), unless a ban was lifted since.
     pub timeout_until: u64,
-    /// The unrevoked devices their document listed: what they sent stays
-    /// theirs.
-    pub devices: BTreeSet<PublicKey>,
+    /// Their account as it was known then: what its devices sent stays
+    /// theirs, and a device taken off it doesn't bring them back.
+    pub account: Arc<AccountState>,
     /// The sequence of the entry by which others removed them; 0 where they
     /// left.
     pub removed_at: u64,
@@ -232,7 +235,8 @@ pub struct Member {
     /// before, it orders members by when they joined.
     pub joined_sequence: u64,
     pub timeout_until: u64,
-    pub identity: KnownIdentity,
+    /// The newest of their account that this log holds.
+    pub account: Arc<AccountState>,
     /// Approved under [`Verification::Approval`]: by a moderator, or by
     /// being a member when the level was raised to it.
     pub approved: bool,
@@ -277,11 +281,6 @@ pub enum Effect {
         member: PublicKey,
         banned: bool,
     },
-    IdentityRotated {
-        old: PublicKey,
-        new: PublicKey,
-    },
-    IdentityDisputed(PublicKey),
     MessageDeleted {
         channel: Id,
         message_id: Vec<u8>,
@@ -355,8 +354,7 @@ pub struct Community {
     pub automod: Vec<pb::AutomodRule>,
     pub owner: PublicKey,
     /// The member the owner offers the community to: it is theirs once they
-    /// sign a `TakeOver`. Gone when either of them changes keys, is disputed
-    /// or goes.
+    /// sign a `TakeOver`. Gone when either of them goes.
     pub offered_to: Option<PublicKey>,
     /// The sequence of the last entry that made an offer or took one back:
     /// the next [`pb::HandOver`] names it.
@@ -374,48 +372,32 @@ pub struct Community {
     /// Ban reasons sealed under the names key, beside `bans`.
     pub sealed_ban_reasons: BTreeMap<PublicKey, Vec<u8>>,
     pub invites: BTreeMap<Hash, Invite>,
-    /// Every key of every identity found disputed here, with the sequence
-    /// of the entry that disputed it. Such a key may join again only by an
-    /// invite created after that entry (someone vouched for it since), and
-    /// none may be rotated to.
-    pub disputed: BTreeMap<PublicKey, u64>,
-    /// Every identity key rotated away from here. Its holder may have been
-    /// a thief, so none of them may join again or be rotated to.
-    pub retired: BTreeSet<PublicKey>,
-    /// The key each of those was changed to, and the way back.
-    renamed: keys::Renamed,
     /// Bots removed since they were last added: none of them may join as a
     /// person; only another `AddBot` brings one back.
     pub removed_bots: BTreeSet<PublicKey>,
-    /// Every key that has been a member's here, a member's now included.
+    /// Every account that has been a member here, the members now included.
     pub been_members: BTreeSet<PublicKey>,
-    /// The entry that first had each identity list each device (by device,
-    /// then identity), kept once it goes: whose a device is that two members
-    /// list ([`Community::lists_before`]).
-    listings: Arc<BTreeMap<(PublicKey, PublicKey), u64>>,
-    /// Every key that was a member's and is no longer: its holder went, or
-    /// changed to another key.
+    /// Whose each device is, of the members'. None is two members': as a
+    /// device agrees to each account that lists it, only its holder could
+    /// make that so.
+    listed: Arc<BTreeMap<PublicKey, PublicKey>>,
+    /// Every account that was a member's and is no longer.
     pub gone: BTreeMap<PublicKey, Gone>,
     /// The sequence of the newest entry that may narrow what someone may
     /// send or read (a kick, ban, timeout, role or overwrite change, a
-    /// channel's edit or deletion, a community setting, a key change or a
-    /// device's removal), 0
+    /// channel's edit or deletion, a community setting or a device's
+    /// removal), 0
     /// before any: send tokens name it and go stale once a newer one lands
     /// ([`moose_crypto::tokens`]).
     pub rights: u64,
-    /// The sequence of the newest entry that took a device off a member's
-    /// list without moving [`Self::rights`], 0 before any: a list that names
-    /// [`identity::MAX_REVOKED`] removed devices drops one for each new one,
-    /// so their number stays as it is.
-    pub removed_unsaid: u64,
     /// The new beginnings after the server was put back to an older state
     /// ([`beginning`]).
     begun: Arc<Vec<Begun>>,
 }
 
 /// Whether an entry of this kind may narrow what someone may send or read
-/// (see [`Community::rights`]); an `UpdateIdentity` does only when it
-/// removes a device, which `apply` checks.
+/// (see [`Community::rights`]); an `Account` does only when it takes off a
+/// device, which `apply` checks.
 fn narrows_rights(change: &PbChange) -> bool {
     matches!(
         change,
@@ -432,7 +414,6 @@ fn narrows_rights(change: &PbChange) -> bool {
             | PbChange::DeleteChannel(_)
             | PbChange::EditCategory(_)
             | PbChange::DeleteCategory(_)
-            | PbChange::RotateIdentity(_)
             | PbChange::SetCommunity(_)
             | PbChange::TakeOver(_)
     ) || matches!(change, PbChange::NewBeginning(c) if c.owner_since.is_some())
@@ -468,14 +449,11 @@ impl Community {
         }
         check_text(&found.name, 1, MAX_NAME, "name")?;
         let kind = pb::SpaceKind::try_from(found.kind).map_err(|_| EntryError::Malformed)?;
-        let document = found.owner_document.as_ref().ok_or(EntryError::Malformed)?;
-        let identity = KnownIdentity::first_seen(document)?;
-        if identity.current_key() != author {
-            return Err(EntryError::Invalid(
-                "the owner's document is for another identity",
-            ));
+        let account = brought(&author, None, &found.steps, entry.created_at)?;
+        if account.is_bot() {
+            return Err(EntryError::Invalid("a bot founds no community"));
         }
-        if identity.document().device(&key(&entry.device)?).is_err() {
+        if account.device(&key(&entry.device)?).is_none() {
             return Err(EntryError::UnlistedDevice);
         }
         let hash = entry_hash(signed);
@@ -503,7 +481,7 @@ impl Community {
                 joined_at: entry.created_at,
                 joined_sequence: 0,
                 timeout_until: 0,
-                identity,
+                account,
                 approved: true,
                 bot: None,
             },
@@ -542,18 +520,14 @@ impl Community {
             bans: BTreeMap::new(),
             sealed_ban_reasons: BTreeMap::new(),
             invites: BTreeMap::new(),
-            disputed: BTreeMap::new(),
-            retired: BTreeSet::new(),
-            renamed: keys::Renamed::default(),
             removed_bots: BTreeSet::new(),
             been_members: BTreeSet::from([author]),
-            listings: Arc::default(),
+            listed: Arc::default(),
             gone: BTreeMap::new(),
             rights: 0,
-            removed_unsaid: 0,
             begun: Arc::default(),
         };
-        community.note_listings(&author, 0);
+        community.relist(&author, None);
         let applied = Applied {
             sequence: 0,
             hash,
@@ -594,39 +568,29 @@ impl Community {
         if entry.created_at < self.head_time {
             return Err(EntryError::TimeWentBackwards);
         }
-        self.check_signer(&entry, &author)?;
+        let brings = self.check_signer(&entry, &author)?;
         let change = entry.change.ok_or(EntryError::Malformed)?;
         let context = Context {
             author,
             device: key(&entry.device)?,
             sequence: entry.sequence,
             time: entry.created_at,
+            brings,
         };
-        let before = self.devices_before(&change);
+        let before = match &change {
+            PbChange::Account(c) => self.members.get(&key(&c.account)?),
+            _ => None,
+        };
+        let before = before.map(|member| member.account.clone());
         let narrows = narrows_rights(&change);
         let was_member = self.is_member(&author);
         let effect = self.change(&context, change)?;
-        match &effect {
-            Effect::MemberJoined(m)
-            | Effect::MemberChanged(m)
-            | Effect::IdentityRotated { new: m, .. } => {
-                self.note_listings(m, entry.sequence);
-            }
-            _ => {}
-        }
-        if let Some((who, revoked, listed)) = before {
-            // Counted as every release does, since servers and apps compare
-            // this number.
-            let more_revoked = self.revoked_count(&who) > revoked;
-            if more_revoked {
-                self.rights = entry.sequence;
-            }
-            // A document keeps so many revoked keys and no more.
-            let gone = !listed.is_subset(&self.listed_devices(&who));
-            if gone && !more_revoked {
-                self.removed_unsaid = entry.sequence;
-            }
-            self.names_key_due |= more_revoked || gone;
+        if let Some(before) = before
+            && let Some(member) = self.members.get(before.account())
+            && !(before.devices().keys()).all(|device| member.account.device(device).is_some())
+        {
+            self.rights = entry.sequence;
+            self.names_key_due = true;
         }
         if narrows {
             self.rights = entry.sequence;
@@ -742,8 +706,8 @@ impl Community {
 
     // -- Queries -----------------------------------------------------------
 
-    pub fn is_member(&self, identity: &PublicKey) -> bool {
-        self.members.contains_key(identity)
+    pub fn is_member(&self, account: &PublicKey) -> bool {
+        self.members.contains_key(account)
     }
 
     /// Whether messages sent under a timer may be here still at `now` (Unix
@@ -765,11 +729,9 @@ impl Community {
             && (self.kind != pb::SpaceKind::Group || self.acts_as_owner(author))
     }
 
-    /// Whether this key holds the owner's powers. A disputed owner keeps
-    /// the owner's place, so the community still has one, but cannot act
-    /// as owner: whoever else holds its recovery key must gain nothing.
-    pub fn acts_as_owner(&self, identity: &PublicKey) -> bool {
-        *identity == self.owner && !self.disputed.contains_key(identity)
+    /// Whether this account holds the owner's powers.
+    pub fn acts_as_owner(&self, account: &PublicKey) -> bool {
+        *account == self.owner
     }
 
     /// The automod rule matching a text a member sent in a channel, if
@@ -823,16 +785,33 @@ struct Context {
     device: PublicKey,
     sequence: u64,
     time: u64,
+    /// The account that the entry brings ([`Community::brings`]).
+    brings: Option<Arc<AccountState>>,
 }
 
-/// The identity document `change` brings into a log that runs already.
-fn document_in(change: Option<&PbChange>) -> Option<&Signed> {
-    match change? {
-        PbChange::Join(c) => c.identity_document.as_ref(),
-        PbChange::UpdateIdentity(c) => c.document.as_ref(),
-        PbChange::RotateIdentity(c) => c.new_document.as_ref(),
-        _ => None,
+/// The account of `author` that `steps`, a whole chain, begin or bring up to
+/// date, where `held` is what is known of it; in an entry made at `at`.
+fn brought(
+    author: &PublicKey,
+    held: Option<&Arc<AccountState>>,
+    steps: &[Signed],
+    at: u64,
+) -> Result<Arc<AccountState>, EntryError> {
+    let account = match held {
+        None => Arc::new(AccountState::replay(steps)?),
+        Some(held) => match held.offer(steps)? {
+            Offer::Known => held.clone(),
+            Offer::Newer(account) | Offer::Replaces(account) => Arc::new(account),
+            Offer::Parted => return Err(EntryError::StepsParted),
+        },
+    };
+    if account.account() != author {
+        return Err(EntryError::Invalid("the steps are another account's"));
     }
+    if account.ahead_of(at) {
+        return Err(EntryError::StepsAhead);
+    }
+    Ok(account)
 }
 
 mod apply;
@@ -841,7 +820,6 @@ mod benchmark;
 mod entry;
 mod fresh;
 mod hidden;
-mod keys;
 mod later_fields;
 mod lengths;
 mod members;
@@ -850,6 +828,7 @@ mod parted;
 mod places;
 mod roles;
 mod shadow;
+use apply::{check_text, level_of};
 pub use beginning::{Begun, Word};
 pub use benchmark::*;
 pub use entry::*;

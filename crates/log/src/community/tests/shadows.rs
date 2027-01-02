@@ -695,11 +695,11 @@ fn whoever_is_let_in_is_who_would_not_be_without_what_broke_the_rules() {
     assert!(broke > 100, "{broke}");
 }
 
-/// Alice, who left with a new key, is still named, and what was set for her
+/// Alice, who left on another device, is still named, and what was set for her
 /// is still hers.
 #[test]
-fn whoever_let_them_in_is_named_by_the_key_they_have_now() {
-    let [owner, alice, dana] = [(); 3].map(|()| Person::new());
+fn whoever_let_them_in_is_named_whichever_device_they_have_now() {
+    let [owner, mut alice, dana] = [(); 3].map(|()| Person::new());
     let mut log = Log::found(&owner);
     log.admit(&owner, &alice);
     log.admit(&owner, &dana);
@@ -732,19 +732,13 @@ fn whoever_let_them_in_is_named_by_the_key_they_have_now() {
         let who = Subject::Member(who.id());
         step(&mut log, alice.signer(), overwrite(to, who, VIEW, NONE));
     }
-    let key = SigningKey::generate();
-    let statement = sign_rotation(&alice.recovery, alice.id(), key.public(), log.time);
-    let document = alice.document_by(&key, 1);
-    let (open, by) = step(&mut log, alice.signer_as(&key), rotate(statement, document));
-    assert_eq!(open, let_in(&[key.public(), dana.id()]));
-    assert_eq!(by, BTreeMap::from([(plans, key.public())]));
-    let (open, by) = step(
-        &mut log,
-        alice.signer_as(&key),
-        PbChange::Leave(pb::Leave {}),
-    );
+    alice.come_back();
+    let (open, by) = step(&mut log, alice.signer(), steps(&alice, 1));
+    assert_eq!(open, let_in(&[alice.id(), dana.id()]));
+    assert_eq!(by, BTreeMap::from([(plans, alice.id())]));
+    let (open, by) = step(&mut log, alice.signer(), PbChange::Leave(pb::Leave {}));
     assert_eq!(open, let_in(&[dana.id()]));
-    assert_eq!(by, BTreeMap::from([(plans, key.public())]));
+    assert_eq!(by, BTreeMap::from([(plans, alice.id())]));
     let who = Subject::Member(dana.id());
     let (open, _) = step(&mut log, owner.signer(), overwrite(to, who, NONE, NONE));
     assert!(open.is_empty());
@@ -850,13 +844,10 @@ fn an_invite_made_while_timed_out_lets_people_in() {
     let joined = Some(Joined::ByTimedOut);
     let by = alice.id();
     assert_eq!(opened, Some(OpenedBy { by, joined }));
-    // Dana's key changes, and she is still who joined so.
-    let key = SigningKey::generate();
-    let statement = sign_rotation(&dana.recovery, dana.id(), key.public(), log.time);
-    let signed = log.next(
-        dana.signer_as(&key),
-        rotate(statement, dana.document_by(&key, 1)),
-    );
+    // Dana goes on with another device, and is still who joined so.
+    let mut dana = dana.clone();
+    dana.come_back();
+    let signed = log.next(dana.signer(), steps(&dana, 1));
     follows.apply(&mut log.state, &signed).unwrap();
     let open = follows.open(&log.state);
     let named = follows.0.as_ref().unwrap().opened_by(&log.state, &open);
@@ -866,7 +857,7 @@ fn an_invite_made_while_timed_out_lets_people_in() {
         code_hash: invite_code_hash(b"during").to_vec(),
     });
     let left = [
-        (dana.signer_as(&key), PbChange::Leave(pb::Leave {})),
+        (dana.signer(), PbChange::Leave(pb::Leave {})),
         (owner.signer(), revoked),
     ];
     for (who, change) in left {
@@ -888,37 +879,6 @@ fn whoever_comes_by_the_invite_of_someone_banned_is_let_in() {
     log.by(&owner, ban(&alice));
     let open = after(&mut log, vec![(dana.signer(), joins(&dana))], hall);
     assert_eq!(open.people, [dana.id()].into());
-}
-
-/// A dispute opens nothing to those let in, and takes out who is disputed.
-#[test]
-fn a_dispute_lets_nobody_in() {
-    let (mut log, [owner, alice, dana], plans) = plans();
-    log.admit(&owner, &dana);
-    let to = Target::Channel(plans);
-    let everyone = Subject::Role(EVERYONE);
-    let hers = Subject::Member(alice.id());
-    log.by(&owner, overwrite(to, hers, NONE, NONE));
-    let mut follows = Follows::default();
-    let signed = log.next(alice.signer(), overwrite(to, everyone, VIEW, NONE));
-    follows.apply(&mut log.state, &signed).unwrap();
-    let let_in = |follows: &Follows, state: &Community| {
-        let open = follows.open(state).remove(&plans);
-        open.unwrap_or_default().people
-    };
-    assert_eq!(let_in(&follows, &log.state), [alice.id(), dana.id()].into());
-    let disputed = Effect::IdentityDisputed(dana.id());
-    log.state.members.remove(&dana.id());
-    let entry = pb::CommunityEntry {
-        sequence: log.state.head_sequence + 1,
-        author: owner.id().to_vec(),
-        change: Some(PbChange::RotateIdentity(pb::RotateIdentity::default())),
-        ..Default::default()
-    };
-    let shadow = follows.0.as_mut().unwrap();
-    shadow.follow(None, &log.state, &entry, &disputed);
-    assert!(!shadow.state.members.contains_key(&dana.id()));
-    assert_eq!(let_in(&follows, &log.state), [alice.id()].into());
 }
 
 /// Entries that each break the rules, as many as `count`: none takes long

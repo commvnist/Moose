@@ -431,17 +431,6 @@ impl Shadow {
             Effect::MemberRemoved { member, .. } => {
                 self.state.members.remove(member);
             }
-            Effect::IdentityDisputed(who) => {
-                if after.members.contains_key(who) {
-                    // The owner stays, with no role.
-                    if let Some(member) = self.state.members.get_mut(who) {
-                        member.roles.clear();
-                    }
-                } else {
-                    self.state.members.remove(who);
-                }
-            }
-            Effect::IdentityRotated { old, new } => self.rekey(*old, *new, after),
             _ => {}
         }
         let maker = match (before, &entry.change) {
@@ -470,7 +459,6 @@ impl Shadow {
             self.take_new(after, entry.sequence, change);
         }
         self.state.owner = after.owner;
-        self.state.disputed.clone_from(&after.disputed);
         self.order_roles(after);
         self.drop_gone_roles(after);
         if let (Some(before), Some((here, there)), Some(change)) = (before, &shut, &entry.change) {
@@ -655,44 +643,6 @@ impl Shadow {
             if !denies || !state.members.values().any(|m| m.roles.contains(&id)) {
                 state.drop_role(id);
             }
-        }
-    }
-
-    /// Someone's identity key changed.
-    fn rekey(&mut self, old: PublicKey, new: PublicKey, after: &Community) {
-        if let Some(member) = after.members.get(&new) {
-            let known = member.identity.clone();
-            self.state.rekey(old, new, known, after.head_time);
-        }
-        let now = |who: &mut PublicKey| {
-            if *who == old {
-                *who = new;
-            }
-        };
-        let left_out = std::mem::take(&mut self.left_out).into_iter();
-        let renamed = left_out.map(|(mut fact, (sequence, mut by))| {
-            match &mut fact {
-                Fact::Member(who)
-                | Fact::Holds(who, _)
-                | Fact::Granted(who, _)
-                | Fact::Set(_, Subject::Member(who)) => now(who),
-                _ => {}
-            }
-            now(&mut by);
-            (fact, (sequence, by))
-        });
-        self.left_out = renamed.collect();
-        let held = std::mem::take(&mut self.held).into_iter();
-        let renamed = held.map(|((id, mut who), (sequence, mut by))| {
-            if let Who::Person(who) = &mut who {
-                now(who);
-            }
-            now(&mut by);
-            ((id, who), (sequence, by))
-        });
-        self.held = renamed.collect();
-        if let Some(why) = self.joined.remove(&old) {
-            self.joined.insert(new, why);
         }
     }
 

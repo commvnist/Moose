@@ -40,7 +40,7 @@ impl Head {
 }
 
 /// The devices entitled to a group at one log head, each with its
-/// identity, and which identities may also read history.
+/// account, and which accounts may also read history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Readers {
     pub head: Head,
@@ -64,7 +64,7 @@ impl Readers {
     }
 
     /// Whether these readers differ from `earlier` in the devices entitled
-    /// or the identities allowed history: whether the entries between the
+    /// or the accounts allowed history: whether the entries between the
     /// two heads change who can view the channel. A client replaying its
     /// log keeps, per channel, the sequence of the newest entry for which
     /// this holds; that is the `newest` that [`Group::open_live`] and
@@ -74,19 +74,17 @@ impl Readers {
     }
 
     /// The devices of the members who may view `channel`, as `community`
-    /// replays at its head. `documents` gives each identity's current
-    /// unrevoked device keys (from the newest identity document this
-    /// device holds); identities it does not know contribute the devices
-    /// of the document they joined with.
+    /// replays at its head. `newest` gives an account's devices by the
+    /// newest chain this device holds of it, where that isn't the log's.
     pub fn of_channel(
         community: &Community,
         channel: Id,
-        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        newest: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
     ) -> Self {
         Self::of_channel_noting(
             community,
             channel,
-            documents,
+            newest,
             &mut OpenPermissions::default(),
             |_, _| {},
         )
@@ -98,7 +96,7 @@ impl Readers {
     fn of_channel_noting(
         community: &Community,
         channel: Id,
-        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        newest: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
         open: &mut OpenPermissions,
         mut note: impl FnMut(PublicKey, Access),
     ) -> Self {
@@ -108,21 +106,21 @@ impl Readers {
             .is_some_and(|c| community.overwrites_of(c).is_empty());
         let mut devices = Vec::new();
         let mut history = Vec::new();
-        for &identity in community.members.keys() {
-            let permissions = if untouched && community.same_in_untouched_channels(&identity) {
+        for &account in community.members.keys() {
+            let permissions = if untouched && community.same_in_untouched_channels(&account) {
                 *open
                     .0
-                    .entry(identity)
-                    .or_insert_with(|| community.channel_permissions(&identity, channel, 0))
+                    .entry(account)
+                    .or_insert_with(|| community.channel_permissions(&account, channel, 0))
             } else {
-                community.channel_permissions(&identity, channel, 0)
+                community.channel_permissions(&account, channel, 0)
             };
-            let access = match member_devices(community, identity, documents) {
+            let access = match member_devices(community, account, newest) {
                 Some(keys) if permissions.contains(Permissions::VIEW_CHANNEL) => {
-                    devices.extend(keys.into_iter().map(|device| (device, identity)));
+                    devices.extend(keys.into_iter().map(|device| (device, account)));
                     let history_too = permissions.contains(Permissions::READ_MESSAGE_HISTORY);
                     if history_too {
-                        history.push(identity);
+                        history.push(account);
                     }
                     Access {
                         views: true,
@@ -131,15 +129,15 @@ impl Readers {
                 }
                 _ => Access::default(),
             };
-            note(identity, access);
+            note(account, access);
         }
         // Built in bulk, unless two members list one device.
         let listed = devices.len();
         let mut owners: BTreeMap<_, _> = devices.iter().copied().collect();
         if owners.len() < listed {
             owners.clear();
-            for (device, identity) in devices {
-                place(&mut owners, community, device, identity);
+            for (device, account) in devices {
+                owners.entry(device).or_insert(account);
             }
         }
         Self {
@@ -151,12 +149,12 @@ impl Readers {
 
     /// The devices of the members who may join `channel`'s call at `now`
     /// (View Channel and Connect), as `community` replays at its head:
-    /// who may have a frame key in it. `documents` is as for
+    /// who may have a frame key in it. `newest` is as for
     /// [`Readers::of_channel`]; history is never shared in a call.
     pub fn of_call(
         community: &Community,
         channel: Id,
-        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        newest: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
         now: u64,
     ) -> Self {
         let mut readers = Self {
@@ -165,35 +163,35 @@ impl Readers {
             history: BTreeSet::new(),
         };
         let needed = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
-        for identity in community.members.keys() {
+        for account in community.members.keys() {
             if community
-                .channel_permissions(identity, channel, now)
+                .channel_permissions(account, channel, now)
                 .contains(needed)
             {
-                readers.add_member(community, channel, *identity, documents);
+                readers.add_member(community, channel, *account, newest);
             }
         }
         readers.history.clear();
         readers
     }
 
-    /// Adds one identity's devices, and its history right, if it may view
+    /// Adds one account's devices, and its history right, if it may view
     /// the channel.
     /// Returns whether it may view the channel and read its history.
     fn add_member(
         &mut self,
         community: &Community,
         channel: Id,
-        identity: PublicKey,
-        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        account: PublicKey,
+        newest: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
     ) -> Access {
-        match member_part(community, channel, identity, documents) {
+        match member_part(community, channel, account, newest) {
             Some((keys, history)) => {
                 for device in keys {
-                    place(&mut self.devices, community, device, identity);
+                    self.devices.entry(device).or_insert(account);
                 }
                 if history {
-                    self.history.insert(identity);
+                    self.history.insert(account);
                 }
                 Access {
                     views: true,
@@ -205,61 +203,39 @@ impl Readers {
     }
 }
 
-/// Puts `device` among a channel's readers as `identity`'s, unless it is
-/// there as that of someone who listed it before.
-fn place(
-    devices: &mut BTreeMap<PublicKey, PublicKey>,
-    community: &Community,
-    device: PublicKey,
-    identity: PublicKey,
-) {
-    let owner = devices.entry(device).or_insert(identity);
-    if community.lists_before(device, identity, *owner) {
-        *owner = identity;
-    }
-}
-
 /// Members' permissions in a channel no overwrite touches, which are the
 /// same in every such channel of one state.
 #[derive(Default)]
 struct OpenPermissions(BTreeMap<PublicKey, Permissions>);
 
-/// One identity's devices in `channel`'s readers and whether it may read
+/// One account's devices in `channel`'s readers and whether it may read
 /// history, or None if it may not view the channel.
 fn member_part(
     community: &Community,
     channel: Id,
-    identity: PublicKey,
-    documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+    account: PublicKey,
+    newest: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
 ) -> Option<(Vec<PublicKey>, bool)> {
-    let permissions = community.channel_permissions(&identity, channel, 0);
+    let permissions = community.channel_permissions(&account, channel, 0);
     if !permissions.contains(Permissions::VIEW_CHANNEL) {
         return None;
     }
-    let keys = member_devices(community, identity, documents)?;
+    let keys = member_devices(community, account, newest)?;
     Some((
         keys,
         permissions.contains(Permissions::READ_MESSAGE_HISTORY),
     ))
 }
 
-/// A member's devices: `documents`' keys for it, else those of the
-/// document the log holds; None for an identity that isn't a member.
+/// A member's devices: `newest`'s keys for them, else those of the chain the
+/// log holds; None for who isn't a member.
 fn member_devices(
     community: &Community,
-    identity: PublicKey,
-    documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+    account: PublicKey,
+    newest: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
 ) -> Option<Vec<PublicKey>> {
-    let member = community.members.get(&identity)?;
-    Some(documents(&identity).unwrap_or_else(|| {
-        let document = member.identity.document();
-        document
-            .devices
-            .iter()
-            .filter(|d| !document.revoked.contains(&d.device_key))
-            .map(|d| d.device_key)
-            .collect()
-    }))
+    let member = community.members.get(&account)?;
+    Some(newest(&account).unwrap_or_else(|| member.account.devices().keys().copied().collect()))
 }
 
 /// The MLS group id of the channel's group that starts at channel epoch
@@ -294,7 +270,7 @@ pub fn parse_group_id(id: &[u8]) -> Option<(Id, u64)> {
 pub struct ReaderTracker {
     pub readers: BTreeMap<Id, Readers>,
     pub newest_change: BTreeMap<Id, u64>,
-    /// Per identity, what its part in each channel's readers was last
+    /// Per account, what its part in each channel's readers was last
     /// worked out from, so a change to one member touches only the
     /// channels where its part changes.
     seen: BTreeMap<PublicKey, Seen>,
@@ -330,7 +306,7 @@ struct Alike {
 /// When a tracker that skips reader work starts it.
 #[derive(Clone, Debug)]
 struct Wait {
-    identity: PublicKey,
+    account: PublicKey,
     device: PublicKey,
     from: u64,
 }
@@ -342,7 +318,7 @@ struct Access {
     history: bool,
 }
 
-/// One identity's part in the readers, as last worked out.
+/// One account's part in the readers, as last worked out.
 #[derive(Clone, Debug, Default)]
 struct Seen {
     /// Every device key any channel's readers ever gave it: a superset of
@@ -356,7 +332,7 @@ struct Seen {
 #[derive(Clone, Debug, Default)]
 struct ReadersChange {
     sequence: u64,
-    /// (device, identity) pairs.
+    /// (device, account) pairs.
     added: Vec<(PublicKey, PublicKey)>,
     removed: Vec<(PublicKey, PublicKey)>,
     history_added: Vec<PublicKey>,
@@ -431,8 +407,8 @@ impl ReadersChange {
         for (device, owner) in &self.removed {
             readers.devices.insert(*device, *owner);
         }
-        for identity in &self.history_added {
-            readers.history.remove(identity);
+        for account in &self.history_added {
+            readers.history.remove(account);
         }
         readers.history.extend(self.history_removed.iter().copied());
     }
@@ -450,7 +426,7 @@ impl ReaderTracker {
     }
 
     /// This tracker, skipping all reader work until the log lists `device`
-    /// among `identity`'s devices, as a member, at sequence `from` or later;
+    /// among `account`'s devices, as a member, at sequence `from` or later;
     /// it then works out every channel's readers whole at that entry.
     ///
     /// Readers before that entry are not known ([`ReaderTracker::readers_at`]
@@ -459,11 +435,11 @@ impl ReaderTracker {
     /// every group it holds: a commit or welcome that `device` judges names
     /// a head no older than the one its group stands at, or than the entry
     /// that made `device` a reader; and the entry that lists `device` changes
-    /// the readers of every channel `identity` views, so a channel `device`
+    /// the readers of every channel `account` views, so a channel `device`
     /// reads changed there.
-    pub fn waiting_for(mut self, identity: PublicKey, device: PublicKey, from: u64) -> Self {
+    pub fn waiting_for(mut self, account: PublicKey, device: PublicKey, from: u64) -> Self {
         self.wait = Some(Wait {
-            identity,
+            account,
             device,
             from,
         });
@@ -527,11 +503,11 @@ impl ReaderTracker {
         &mut self,
         after: &Community,
         members: &[PublicKey],
-        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        newest: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
     ) -> Option<BTreeSet<PublicKey>> {
         let (mut devices, mut relisted) = (BTreeSet::new(), BTreeSet::new());
         for &m in members {
-            let mut now = member_devices(after, m, documents).unwrap_or_default();
+            let mut now = member_devices(after, m, newest).unwrap_or_default();
             now.sort_unstable();
             now.dedup();
             let was = self.lists.remove(&m).unwrap_or_default();
@@ -563,13 +539,13 @@ impl ReaderTracker {
     fn recompute_all(
         &mut self,
         after: &Community,
-        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        newest: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
     ) -> Vec<Id> {
         self.lists.clear();
         self.listed_by.clear();
         let members: Vec<PublicKey> = after.members.keys().copied().collect();
-        self.note_lists(after, &members, documents);
-        self.recompute(after, documents, |_, _| true)
+        self.note_lists(after, &members, newest);
+        self.recompute(after, newest, |_, _| true)
     }
 
     /// Takes in the state after one more entry and what it did (for the
@@ -580,7 +556,7 @@ impl ReaderTracker {
         &mut self,
         after: &Community,
         effect: &Effect,
-        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        newest: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
     ) -> Vec<Id> {
         self.readers.retain(|id, _| after.channels.contains_key(id));
         self.newest_change
@@ -589,24 +565,23 @@ impl ReaderTracker {
         self.alike = Alike::default();
         if let Some(wait) = &self.wait {
             let listed = after.head_sequence >= wait.from
-                && member_devices(after, wait.identity, documents)
+                && member_devices(after, wait.account, newest)
                     .is_some_and(|keys| keys.contains(&wait.device));
             if !listed {
                 return Vec::new();
             }
             self.wait = None;
-            return self.recompute_all(after, documents);
+            return self.recompute_all(after, newest);
         }
         let members: Vec<PublicKey> = match effect {
             Effect::None | Effect::MessageDeleted { .. } => vec![],
-            Effect::MemberJoined(m) | Effect::IdentityDisputed(m) | Effect::MemberChanged(m) => {
+            Effect::MemberJoined(m) | Effect::MemberChanged(m) => {
                 vec![*m]
             }
             Effect::MemberRemoved { member, .. } => vec![*member],
-            Effect::IdentityRotated { old, new } => vec![*old, *new],
-            Effect::AccessChanged => return self.recompute_all(after, documents),
+            Effect::AccessChanged => return self.recompute_all(after, newest),
             Effect::ChannelsChanged(channels) => {
-                let changed = self.recompute(after, documents, |id, tracked| {
+                let changed = self.recompute(after, newest, |id, tracked| {
                     !tracked || channels.contains(&id)
                 });
                 for readers in self.readers.values_mut() {
@@ -617,13 +592,13 @@ impl ReaderTracker {
         };
         // Whose a device is that others list too depends on them all: a
         // tracker begun later must come out the same.
-        let Some(relisted) = self.note_lists(after, &members, documents) else {
+        let Some(relisted) = self.note_lists(after, &members, newest) else {
             for m in members.iter().filter(|m| !after.is_member(m)) {
                 self.seen.entry(*m).or_default().access.clear();
             }
-            return self.recompute(after, documents, |_, _| true);
+            return self.recompute(after, newest, |_, _| true);
         };
-        let mut changed = self.recompute(after, documents, |_, tracked| !tracked);
+        let mut changed = self.recompute(after, newest, |_, tracked| !tracked);
         for readers in self.readers.values_mut() {
             readers.head = Head::of(after);
         }
@@ -736,7 +711,7 @@ impl ReaderTracker {
     fn recompute(
         &mut self,
         after: &Community,
-        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        newest: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
         whole: impl Fn(Id, bool) -> bool,
     ) -> Vec<Id> {
         let mut changed = Vec::new();
@@ -783,7 +758,7 @@ impl ReaderTracker {
             } else {
                 shared.push((overwrites, channel));
                 let seen = &mut self.seen;
-                Readers::of_channel_noting(after, channel, documents, &mut open, |m, access| {
+                Readers::of_channel_noting(after, channel, newest, &mut open, |m, access| {
                     let entry = seen.entry(m).or_default();
                     if access.views {
                         entry.access.insert(channel, access);

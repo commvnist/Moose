@@ -2,21 +2,18 @@
 //! a server was put back to an older state and went on from there.
 //!
 //! What is compared is how things stand in both, not which changes made them
-//! so: a change may have been undone, or be about somebody whose key is
-//! another by now, there or here. People are
-//! compared by every key they ever had, in either. What the other record has
+//! so: a change may have been undone. What the other record has
 //! that this one never knew, as somebody who joined there since, lacks
 //! nothing.
 
 use std::collections::BTreeSet;
 
 use super::onward::is_open;
-use super::places::{Place, Rights, newest_subject};
+use super::places::{Place, Rights};
 use super::*;
 
 /// One thing taken away or decided here, since the two part, that isn't so in
-/// the other record. By it a thing is known again as that record goes on:
-/// people by the key they had where the two part, or else here.
+/// the other record. By it a thing is known again as that record goes on.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Lacked {
     /// Somebody who is out here is in there.
@@ -26,12 +23,8 @@ pub enum Lacked {
     /// Out of both, and banned here alone.
     BannedOut(PublicKey),
     TimedOut(PublicKey),
-    /// They changed their keys here, and count there by others: the ones from
-    /// before (`true`), or ones this record doesn't know.
-    Keys(PublicKey, bool),
-    /// They replaced their recovery key here, and another counts there.
-    Recovery(PublicKey),
-    /// Devices they removed here count there.
+    /// Devices they removed here count there, or a password or recovery key
+    /// that they replaced.
     Devices(PublicKey),
     /// They have roles there that were taken here.
     Roles(PublicKey),
@@ -81,142 +74,90 @@ impl Community {
         lacks
     }
 
-    /// Whether the one who has `key`, in this record or `other`, is a member
-    /// here, by whichever key.
-    pub fn has_person(&self, key: &PublicKey, other: &Self) -> bool {
-        self.key_here(key, other).is_some()
-    }
-
-    /// The key by which whoever has `key`, in this record or `other`, is a
-    /// member here.
-    pub fn key_here(&self, key: &PublicKey, other: &Self) -> Option<PublicKey> {
-        let mut keys = self.keys_of(key, other).into_iter();
-        keys.find(|key| self.members.contains_key(key))
-    }
-
-    /// Whether they ever were.
-    pub fn knew_person(&self, key: &PublicKey, other: &Self) -> bool {
-        let mut keys = self.keys_of(key, other).into_iter();
-        keys.any(|key| self.been_members.contains(&key) || self.bans.contains_key(&key))
+    /// Whether `who` is a member here or ever was, or is banned.
+    pub fn knew_person(&self, who: &PublicKey) -> bool {
+        self.been_members.contains(who) || self.bans.contains_key(who)
     }
 
     fn people_lacked_by(&self, theirs: &Self, base: &Self, now: u64, lacks: &mut Vec<Lack>) {
         let mut banned = BTreeSet::new();
-        for (there, member) in &theirs.members {
-            let keys = self.keys_of(there, theirs);
-            let was = keys.iter().find(|key| base.members.contains_key(key));
-            let named = was.or_else(|| keys.iter().find(|k| self.been_members.contains(k)));
-            let named = *named.unwrap_or(there);
-            let to = there.to_vec();
-            let Some(here) = keys.iter().find(|key| self.members.contains_key(key)) else {
-                let banned_here = keys.iter().find(|key| {
-                    self.bans.contains_key(key) && !keys.iter().any(|k| base.bans.contains_key(k))
-                });
-                let removed = |key: &PublicKey| {
-                    let gone = self.gone.get(key);
-                    gone.is_some_and(|gone| gone.removed_at > base.head_sequence)
-                        || self.disputed.contains_key(key)
-                };
-                let out_since = was.is_some() || banned_here.is_some() || keys.iter().any(removed);
-                if !out_since {
+        for (who, member) in &theirs.members {
+            let of = |what, again| Lack {
+                what,
+                there: Some(*who),
+                again,
+            };
+            let Some(ours) = self.members.get(who) else {
+                let banned_here = self.bans.contains_key(who) && !base.bans.contains_key(who);
+                let gone = self.gone.get(who);
+                let removed = gone.is_some_and(|gone| gone.removed_at > base.head_sequence);
+                if !base.is_member(who) && !banned_here && !removed {
                     // Whom this record never knew, or who was out before.
                     continue;
                 }
-                let (what, again) = if let Some(key) = banned_here {
-                    banned.extend(keys.iter().copied());
-                    let ban = PbChange::Ban(self.ban_of(key, *there));
-                    (Lacked::Banned(named), ban)
+                let (what, again) = if banned_here {
+                    banned.insert(*who);
+                    (Lacked::Banned(*who), PbChange::Ban(self.ban_of(who)))
                 } else {
                     let kick = pb::Kick {
-                        member: to.clone(),
+                        member: who.to_vec(),
                         ..Default::default()
                     };
-                    let what = match member.bot.is_some() || keys.iter().any(removed) {
-                        true => Lacked::Removed(named),
-                        false => Lacked::Left(named),
+                    let what = match member.bot.is_some() || removed {
+                        true => Lacked::Removed(*who),
+                        false => Lacked::Left(*who),
                     };
                     (what, PbChange::Kick(kick))
                 };
                 let again = match &member.bot {
-                    Some(_) => PbChange::RemoveBot(pb::RemoveBot { bot: to }),
+                    Some(_) => PbChange::RemoveBot(pb::RemoveBot { bot: who.to_vec() }),
                     None => again,
                 };
-                lacks.push(Lack {
-                    what,
-                    there: Some(*there),
-                    again: Some(again),
-                });
+                lacks.push(of(what, Some(again)));
                 continue;
             };
-            let of = |what, again| Lack {
-                what,
-                there: Some(*there),
-                again,
-            };
-            let ours = &self.members[here];
             if ours.timeout_until > now && ours.timeout_until > member.timeout_until {
                 let again = PbChange::Timeout(pb::Timeout {
-                    member: to,
+                    member: who.to_vec(),
                     until: ours.timeout_until,
                     ..Default::default()
                 });
-                lacks.push(of(Lacked::TimedOut(named), Some(again)));
+                lacks.push(of(Lacked::TimedOut(*who), Some(again)));
             }
-            let changed = { keys.iter() }
-                .any(|key| self.retired.contains(key) && !base.retired.contains(key));
-            if changed && here != there {
-                let before = self.retired.contains(there);
-                lacks.push(of(Lacked::Keys(named, before), None));
-                continue;
+            let listed = |device: &PublicKey| ours.account.device(device).is_some();
+            let was = |device: &PublicKey| ours.account.was_device(device);
+            // Their chain here takes the one there further, or its place.
+            let goes_on = member.account.offer_all(&ours.account);
+            let goes_on = matches!(goes_on, Ok(Offer::Newer(_) | Offer::Replaces(_)));
+            let renewed = goes_on && ours.account.secrets() != member.account.secrets();
+            let mut there = member.account.devices().keys();
+            if renewed || there.any(|d| !listed(d) && (goes_on || was(d))) {
+                let again = goes_on.then(|| PbChange::Account(ours.account.to_proto(0)));
+                lacks.push(of(Lacked::Devices(*who), again));
             }
-            let recovery = |member: &Member| member.identity.recovery();
-            let replaced = was.is_none_or(|key| recovery(&base.members[key]) != recovery(ours));
-            if replaced && recovery(ours) != recovery(member) {
-                lacks.push(of(Lacked::Recovery(named), None));
-            }
-            let (ours, there) = (ours.identity.document(), member.identity.document());
-            let before = was.map(|key| base.members[key].identity.document());
-            let lists =
-                |document: &identity::Document, key: &PublicKey| document.device(key).is_ok();
-            let back = there
-                .devices
-                .iter()
-                .map(|device| &device.device_key)
-                .any(|key| {
-                    lists(there, key)
-                        && !lists(ours, key)
-                        && (ours.revoked.contains(key)
-                            || before.is_some_and(|before| lists(before, key)))
-                });
-            if back {
-                lacks.push(of(Lacked::Devices(named), None));
-            }
-            if let (Some(ours), Some(bot)) = (&self.members[here].bot, &member.bot) {
-                self.grants_lacked(ours, bot, base, (named, &of), lacks);
+            if let (Some(ours), Some(bot)) = (&ours.bot, &member.bot) {
+                self.grants_lacked(ours, bot, base, (*who, &of), lacks);
             }
         }
         // Out of both, but free to come back there.
-        for key in self.bans.keys() {
-            let keys = self.keys_of(key, theirs);
-            let known = |c: &Self| keys.iter().any(|key| c.bans.contains_key(key));
-            if banned.contains(key) || known(base) || known(theirs) {
+        for who in self.bans.keys() {
+            let known = |c: &Self| c.bans.contains_key(who);
+            if banned.contains(who) || known(base) || known(theirs) {
                 continue;
             }
-            banned.extend(keys.iter().copied());
-            let there = theirs.renamed_to(key);
             lacks.push(Lack {
-                what: Lacked::BannedOut(*key),
+                what: Lacked::BannedOut(*who),
                 there: None,
-                again: Some(PbChange::Ban(self.ban_of(key, there))),
+                again: Some(PbChange::Ban(self.ban_of(who))),
             });
         }
     }
 
-    fn ban_of(&self, key: &PublicKey, there: PublicKey) -> pb::Ban {
+    fn ban_of(&self, key: &PublicKey) -> pb::Ban {
         let sealed = self.sealed_ban_reasons.get(key).cloned();
         pb::Ban {
             suspend: false,
-            member: there.to_vec(),
+            member: key.to_vec(),
             reason: self.bans.get(key).cloned().unwrap_or_default(),
             sealed_reason: sealed.unwrap_or_default(),
         }
@@ -271,17 +212,6 @@ impl Community {
             again,
         };
         let mut rights = Rights::between(base, self);
-        // Of those whose key is another here.
-        for (key, member) in &base.members {
-            let here = self.key_here(key, theirs).filter(|here| here != key);
-            if let Some(here) = here {
-                let now = &self.members[&here].roles;
-                let less: BTreeSet<Id> = member.roles.difference(now).copied().collect();
-                if !less.is_empty() {
-                    rights.members.insert(*key, less);
-                }
-            }
-        }
         rights.settle(theirs);
         let gone = |id: &&Id| !self.roles.contains_key(id) && theirs.roles.contains_key(id);
         let mut deleted = BTreeSet::new();
@@ -290,9 +220,8 @@ impl Community {
             let now = theirs.roles[id].permissions;
             let less = rights.roles.get(id).copied().unwrap_or(Permissions::NONE);
             let had = |who: &PublicKey| {
-                let keys = theirs.keys_of(who, base);
-                let had = keys.iter().filter_map(|key| base.members.get(key));
-                had.flat_map(|member| &member.roles).any(|role| role == id)
+                let had = base.members.get(who);
+                had.is_some_and(|member| member.roles.contains(id))
             };
             let mut holders = { theirs.members.iter() }
                 .filter(|(_, member)| member.roles.contains(id))
@@ -321,9 +250,8 @@ impl Community {
                 member: there.to_vec(),
                 roles: left.copied().collect(),
             });
-            let named = self.named_at(there, theirs, base);
             lacks.push(Lack {
-                what: Lacked::Roles(named),
+                what: Lacked::Roles(*there),
                 there: Some(*there),
                 again: Some(again),
             });
@@ -365,14 +293,10 @@ impl Community {
                 Subject::Member(who) => Some(*who),
                 Subject::Role(_) => None,
             };
-            let subject = match subject {
-                Subject::Member(who) => Subject::Member(self.named_at(who, theirs, base)),
-                role => *role,
-            };
             lacks.push(Lack {
                 what: match place {
-                    Place::Channel(id) => Lacked::InChannel(*id, subject),
-                    Place::Category(id) => Lacked::InCategory(*id, subject),
+                    Place::Channel(id) => Lacked::InChannel(*id, *subject),
+                    Place::Category(id) => Lacked::InCategory(*id, *subject),
                 },
                 there,
                 again: Some(again),
@@ -387,8 +311,7 @@ impl Community {
         if order(self) != order(base) && order(theirs) != order(self) {
             lacks.push(nobody(Lacked::RoleOrder, None));
         }
-        let same = |a: &PublicKey, b: &PublicKey| self.keys_of(a, theirs).contains(b);
-        if !same(&base.owner, &self.owner) && !same(&theirs.owner, &self.owner) {
+        if base.owner != self.owner && theirs.owner != self.owner {
             lacks.push(Lack {
                 what: Lacked::Owner,
                 there: Some(theirs.owner),
@@ -419,8 +342,7 @@ impl Community {
         let Some(invite) = self.invites.get(hash).filter(|invite| !invite.revoked) else {
             return true;
         };
-        let missing =
-            |key: &PublicKey| !base.has_person(key, self) && !theirs.has_person(key, self);
+        let missing = |who: &PublicKey| !base.is_member(who) && !theirs.is_member(who);
         !is_open(invite, now) && !self.members.keys().any(missing)
     }
 
@@ -515,21 +437,6 @@ impl Community {
                     ..Default::default()
                 },
             );
-        }
-    }
-
-    /// The key that whoever is a member by `key` had in `base`, or that one.
-    fn named_at(&self, key: &PublicKey, theirs: &Self, base: &Self) -> PublicKey {
-        let keys = self.keys_of(key, theirs);
-        let was = keys.iter().find(|key| base.members.contains_key(key));
-        *was.unwrap_or(key)
-    }
-
-    /// The key whoever had `key` changed it to here.
-    fn renamed_to(&self, key: &PublicKey) -> PublicKey {
-        match newest_subject(self, Subject::Member(*key)) {
-            Subject::Member(key) => key,
-            Subject::Role(_) => *key,
         }
     }
 }

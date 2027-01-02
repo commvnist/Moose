@@ -4,6 +4,7 @@
 //! device of the bot can sign, so an admin adds exactly the keys the bot holds.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
@@ -11,7 +12,7 @@ use moose_proto::v1::{self as pb, Signed};
 use super::{ChannelKind, Community, Context, Effect, EntryError, Id, Member, check_text, key};
 use crate::permissions::Permissions;
 use moose_crypto::keys::{PublicKey, Purpose, SigningKey};
-use moose_identity::identity::KnownIdentity;
+use moose_identity::chain::AccountState;
 
 /// The most bots one community holds.
 pub const MAX_BOTS: usize = 50;
@@ -43,26 +44,24 @@ pub struct Bot {
     pub added_by: PublicKey,
 }
 
-/// A card opened: the bot's identity as its document first shows it, and
-/// what the card says.
+/// A card opened: the bot's account, and what the card says.
 pub struct Card {
-    pub identity: KnownIdentity,
+    pub account: AccountState,
     pub name: String,
     pub command_key: [u8; 32],
     pub commands: BTreeMap<String, String>,
 }
 
-/// Opens a bot card: signed by a device its document lists, with a
+/// Opens a bot card: signed by a device its chain lists, with a
 /// valid name, command key and commands.
 pub fn open_card(signed: &Signed) -> Result<Card, EntryError> {
     let card = pb::BotCard::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
-    let document = card
-        .identity_document
-        .as_ref()
-        .ok_or(EntryError::Malformed)?;
-    let identity = KnownIdentity::first_seen(document)?;
+    let account = AccountState::replay(&card.steps)?;
+    if !account.is_bot() {
+        return Err(EntryError::Invalid("the card is a person's"));
+    }
     let device = key(&card.device)?;
-    if identity.document().device(&device).is_err() {
+    if account.device(&device).is_none() {
         return Err(EntryError::UnlistedDevice);
     }
     device
@@ -97,7 +96,7 @@ pub fn open_card(signed: &Signed) -> Result<Card, EntryError> {
         }
     }
     Ok(Card {
-        identity,
+        account,
         name: card.name,
         command_key,
         commands,
@@ -112,16 +111,17 @@ pub fn valid_command_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// Signs a bot card with the key of the bot's device, which `document` lists.
+/// Signs a bot card with the key of the bot's device, which `steps`, its
+/// account's whole chain, list.
 pub fn sign_card(
     device: &SigningKey,
-    document: Signed,
+    steps: Vec<Signed>,
     name: &str,
     command_key: [u8; 32],
     commands: &[(String, String)],
 ) -> Signed {
     let card = pb::BotCard {
-        identity_document: Some(document),
+        steps,
         name: name.to_owned(),
         command_key: command_key.to_vec(),
         commands: commands
@@ -179,8 +179,7 @@ impl Community {
         !self.is_bot(member)
     }
 
-    /// The entry kinds a bot may sign: leaving, and its own identity
-    /// document's updates. Anything else from a bot is refused.
+    /// The entry kinds a bot may sign: leaving, and its own account's steps. Anything else from a bot is refused.
     pub(super) fn check_bot_author(
         &self,
         author: &PublicKey,
@@ -192,15 +191,7 @@ impl Community {
         }
         match change {
             C::Leave(_) => Ok(()),
-            C::UpdateIdentity(u) => {
-                let document = u.document.as_ref().ok_or(EntryError::Malformed)?;
-                let subject = moose_identity::identity::verify_document(document)?.identity_key;
-                if subject == *author {
-                    Ok(())
-                } else {
-                    Err(EntryError::NotPermitted)
-                }
-            }
+            C::Account(c) if c.account == author.as_bytes() => Ok(()),
             _ => Err(EntryError::NotPermitted),
         }
     }
@@ -242,6 +233,17 @@ impl Community {
         Ok(out)
     }
 
+    /// Refuses a card signed by a device that `account`, the newest known of the
+    /// bot's, lists no more.
+    fn signed_card(account: &AccountState, signed: &Signed) -> Result<(), EntryError> {
+        let card = pb::BotCard::decode(signed.body.as_slice());
+        let device = key(&card.map_err(|_| EntryError::Malformed)?.device)?;
+        match account.device(&device) {
+            Some(_) => Ok(()),
+            None => Err(EntryError::UnlistedDevice),
+        }
+    }
+
     fn require_bot_admin(&self, author: &PublicKey) -> Result<(), EntryError> {
         if self.is_conversation() {
             return Err(EntryError::Invalid("bots belong in communities only"));
@@ -251,17 +253,24 @@ impl Community {
 
     pub(super) fn add_bot(&mut self, cx: &Context, c: pb::AddBot) -> Result<Effect, EntryError> {
         self.require_bot_admin(&cx.author)?;
-        let card = open_card(c.card.as_ref().ok_or(EntryError::Malformed)?)?;
-        let bot = card.identity.current_key();
+        let signed = c.card.as_ref().ok_or(EntryError::Malformed)?;
+        let card = open_card(signed)?;
+        let bot = *card.account.account();
         if self.members.contains_key(&bot) {
             return Err(EntryError::Invalid("already a member"));
         }
         if self.bans.contains_key(&bot) {
             return Err(EntryError::Invalid("banned"));
         }
-        if self.retired.contains(&bot) || self.disputed.contains_key(&bot) {
-            return Err(EntryError::Invalid("this key was rotated away from"));
-        }
+        // Of one that was here before, the newest that is known counts.
+        let steps = card.account.signed();
+        let account = match self.account(&bot) {
+            Some(known) => super::brought(&bot, Some(known), &steps, cx.time)?,
+            None if card.account.ahead_of(cx.time) => return Err(EntryError::StepsAhead),
+            None => Arc::new(card.account),
+        };
+        self.check_devices(&account)?;
+        Self::signed_card(&account, signed)?;
         if self.members.len() >= self.member_limit() {
             return Err(EntryError::Limit("members"));
         }
@@ -280,7 +289,7 @@ impl Community {
                 joined_at: cx.time,
                 joined_sequence: cx.sequence,
                 timeout_until: 0,
-                identity: card.identity,
+                account,
                 // An admin chose it: no verification level holds it back.
                 approved: true,
                 bot: Some(Bot {
@@ -292,6 +301,7 @@ impl Community {
                 }),
             },
         );
+        self.relist(&bot, None);
         Ok(Effect::MemberJoined(bot))
     }
 
@@ -316,9 +326,10 @@ impl Community {
         let card = match &c.card {
             Some(signed) => {
                 let card = open_card(signed)?;
-                if card.identity.current_key() != bot {
-                    return Err(EntryError::Invalid("the card is for another identity"));
+                if *card.account.account() != bot {
+                    return Err(EntryError::Invalid("the card is another account's"));
                 }
+                Self::signed_card(&self.members[&bot].account, signed)?;
                 Some(card)
             }
             None => None,
@@ -358,7 +369,7 @@ impl Community {
         Ok(self.drop_member(bot, false, cx.time))
     }
 
-    /// Takes a member out, remembering a bot's identity so it cannot join
+    /// Takes a member out, remembering a bot's account so it cannot join
     /// as a person.
     pub(super) fn drop_member(&mut self, member: PublicKey, banned: bool, time: u64) -> Effect {
         if let Some(m) = self.remove_member(&member, time)

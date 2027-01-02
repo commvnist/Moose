@@ -4,6 +4,7 @@
 use super::super::beginning::{KNOWN_IN_ONE, beginnings};
 use super::*;
 use crate::community::{MAX_ENTRY_BYTES, Word};
+use moose_identity::testing::adding;
 
 /// A community whose server was put back: `here` is the log as somebody knows
 /// it, `there` the one that went on.
@@ -515,36 +516,44 @@ fn many_lost_entries_take_several_statements() {
     }
 }
 
-/// The owner made new keys on one side or the other.
+/// The owner lost every device and came back on another, which one of the two
+/// logs doesn't know.
 #[test]
-fn an_owner_who_changed_keys_is_the_owner_on_both_sides() {
-    let moves = |log: &mut Log, who: &Person| {
-        let new = SigningKey::generate();
-        let statement = sign_rotation(&who.recovery, who.id(), new.public(), log.time);
-        let moved = rotate(statement, who.document_by(&new, 2));
-        log.try_key(who.signer_as(&new), moved).unwrap();
-        Person {
-            key: new,
-            ..who.clone()
-        }
-    };
+fn an_owner_on_a_new_device_is_the_owner_on_both_sides() {
     let mut put = Put::back();
-    let owner = moves(&mut put.there, &put.owner);
+    let mut owner = put.owner.clone();
+    owner.come_back();
+    put.there.by(&owner, steps(&owner, 1));
     for change in put.says() {
         put.there.by(&owner, change);
     }
     assert!(matches!(put.word(), Word::Counts(_)), "{:?}", put.word());
 
+    // Not where it came in by ways that they replaced in what was lost.
+    let mut renewed = put.owner.clone();
+    renewed.renew(&[]);
+    let mut here = put.here.clone();
+    here.by(&put.owner, steps(&renewed, 1));
+    let said = beginnings(put.parted, &here.entries[put.both..]);
+    let mut there = put.there.clone();
+    for change in said {
+        there.by(&owner, PbChange::NewBeginning(change));
+    }
+    let word = here.state.word_on(&there.state, &there.entries[put.both..]);
+    assert_eq!(word, Word::NotTheOwner(owner.id()));
+
     // Mallory gives themself the owner's place by a recovery key of their own.
     let mut put = Put::back();
-    let fake = Person {
-        recovery: RecoveryKey::generate(),
-        ..put.owner.clone()
-    };
-    let new = SigningKey::generate();
-    let statement = sign_rotation(&fake.recovery, fake.id(), new.public(), put.there.time);
-    let moved = rotate(statement, fake.document_by(&new, 2));
-    assert!(put.there.try_key(fake.signer_as(&new), moved).is_err());
+    let fake = SigningKey::generate();
+    let owners = &put.owner;
+    let step = owners.draft(&fake, Some(&put.mallory.password), |draft| {
+        adding(draft, &fake, "phone", &put.mallory.secrets)
+    });
+    let refused = put
+        .there
+        .try_key(owners.by(&fake), account(owners, vec![step]));
+    let no_way = EntryError::Steps(StepError::UnknownWay);
+    assert_eq!(refused.unwrap_err(), no_way);
 }
 
 #[test]
@@ -591,20 +600,13 @@ fn a_device_that_the_owner_took_off_begins_nothing_anew() {
     let mut put = Put::back();
     put.here.entries.truncate(put.both);
     put.here.state = Community::replay(&put.here.entries).unwrap();
-    let phone = Person {
-        device: SigningKey::generate(),
-        ..put.owner.clone()
-    };
-    let devices = [put.owner.device.public(), phone.device.public()];
-    let listing = |version, revoked: &[PublicKey]| {
-        PbChange::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(
-                put.owner
-                    .document_listing(&put.owner.key, version, &devices, revoked),
-            ),
-        })
-    };
-    let (both, without) = (listing(2, &[]), listing(3, &devices[..1]));
+    let (laptop, key) = (put.owner.device.public(), SigningKey::generate());
+    let mut owner = put.owner.clone();
+    owner.let_in(&key);
+    let mut phone = on(&owner, &key);
+    let both = steps(&phone, 1);
+    phone.remove(&laptop);
+    let without = steps(&phone, 1);
     put.here.by(&phone, both.clone());
     put.here.by(&phone, without.clone());
     put.here.by(&phone, ban(&put.mallory));

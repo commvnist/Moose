@@ -23,10 +23,9 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use moose_crypto::keys::PublicKey;
-use moose_identity::identity::verify_document;
 use moose_proto::v1::{self as pb, Signed, SpaceKind, community_entry::Change as PbChange};
 
-use super::{Community, Context, Effect, EntryError, Hash, entry_hash, key_replaced, open_entry};
+use super::{Community, Context, Effect, EntryError, Hash, entry_hash, open_entry};
 
 /// The most entries one statement names.
 pub const KNOWN_IN_ONE: usize = 400;
@@ -194,13 +193,13 @@ impl Community {
 
     /// Whether whoever signed `begun`, in another log that goes on with `since`
     /// from where it parts from this one or from before, owns this log's newest
-    /// state: by the key they have here, by one they moved to in there, or as
-    /// its owner handed it to them. Each of those takes the recovery key that
-    /// this log knows them by. And none counts by a device that they took off
-    /// their account by what this log knows.
+    /// state, or has it as its owner handed it to them, which takes the recovery
+    /// key that this log knows the owner by. Neither counts by a device that
+    /// they took off their account by what this log knows.
     fn was_owners(&self, theirs: &Self, begun: &Begun, parted: u64, since: &[Signed]) -> bool {
         let who = &begun.by;
-        if !self.signs_for(who, theirs, begun) {
+        let there = theirs.members.get(who).map(|there| &*there.account);
+        if !self.takes_device(who, &begun.device, there) {
             return false;
         }
         if self.may_begin_anew(who) {
@@ -220,48 +219,8 @@ impl Community {
         if self.offered_to == Some(*who) && (said.peek().is_some() || since.iter().any(takes)) {
             return true;
         }
-        if { said.chain(self.owner_since(who, since)) }
+        { said.chain(self.owner_since(who, since)) }
             .any(|shows| self.handed_to(who, &shows, None, begun.at))
-        {
-            return true;
-        }
-        let (mut at, mut moves) = (*who, Vec::new());
-        for signed in since.iter().rev() {
-            let Ok((entry, _)) = open_entry(signed) else {
-                continue;
-            };
-            let Some(PbChange::RotateIdentity(moved)) = entry.change else {
-                continue;
-            };
-            let to = moved.new_document.as_ref().map(verify_document);
-            if to.is_some_and(|to| to.is_ok_and(|to| to.identity_key == at))
-                && let Some(from) = key_replaced(&moved)
-            {
-                at = from;
-                moves.push(moved);
-            }
-        }
-        moves.reverse();
-        let member = self.member_behind(who, &moves);
-        member.is_some_and(|member| {
-            self.may_begin_anew(&member) && self.signs_for(&member, theirs, begun)
-        })
-    }
-
-    /// Whether the device that signed `begun` in the log `theirs` is still one
-    /// of `member`'s by what this log knows: a server that went back to before
-    /// they took it off lists it again.
-    fn signs_for(&self, member: &PublicKey, theirs: &Self, begun: &Begun) -> bool {
-        let Some(known) = self.members.get(member) else {
-            return true;
-        };
-        let known = known.identity.document();
-        if known.revoked.contains(&begun.device) {
-            return false;
-        }
-        let there = theirs.members.get(&begun.by);
-        self.lists_device(member, &begun.device)
-            || there.is_some_and(|there| there.identity.document().version > known.version)
     }
 
     /// What the owner said of this state in `theirs`, a log that parts from

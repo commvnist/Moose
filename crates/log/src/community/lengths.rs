@@ -52,7 +52,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
         C::Found(pb::Found {
             everyone: _,
             name: _,
-            owner_document: _,
+            steps: _,
             kind: _,
             names_key_id,
             sealed_name,
@@ -152,7 +152,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
         }
         C::Join(pb::Join {
             invite_code,
-            identity_document: _,
+            steps: _,
             code_proof: _,
             code_hash,
         }) => {
@@ -170,13 +170,8 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             nickname: _,
             sealed_nickname,
         }) => sealed(sealed_nickname, Field::Nickname),
-        C::RotateIdentity(pb::RotateIdentity {
-            statement,
-            new_document: _,
-        })
-        | C::ChangeRecovery(pb::ChangeRecovery { statement }) => statements(statement),
-        // Nothing of any length that replay takes: ids, keys, a document,
-        // a card or lists it checks item by item; or a kind no log takes.
+        // Nothing of any length that replay takes: ids, keys, an account's
+        // steps, a card or lists it checks item by item; or a kind no log takes.
         C::SetMemberRoles(_)
         | C::DeleteCategory(_)
         | C::DeleteChannel(_)
@@ -190,7 +185,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
         | C::Unban(_)
         | C::Timeout(_)
         | C::DeleteMessage(_)
-        | C::UpdateIdentity(_)
+        | C::Account(_)
         | C::HubMove(_)
         | C::ReplicaSet(_)
         | C::LostBranch(_)

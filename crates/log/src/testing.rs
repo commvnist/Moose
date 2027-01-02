@@ -1,93 +1,14 @@
-//! Test fixtures shared by the log and end-to-end encryption tests: a person
-//! with an identity, a device and a recovery key, a log under construction, and the
-//! changes those tests write into it.
+//! Test fixtures shared by the log and end-to-end encryption tests: a log under
+//! construction, and the changes those tests write into it.
 
-use moose_crypto::keys::{PublicKey, Signer, SigningKey};
-use moose_identity::address::Address;
-use moose_identity::identity::{
-    DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
-};
+use moose_crypto::keys::{PublicKey, Signer};
+pub use moose_identity::testing::Person;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change as PbChange};
 
 use crate::community::{
     Applied, Community, EntryError, Id, invite_code_hash, open_entry, sign_entry, sign_entry_with,
 };
-
-pub struct Person {
-    pub key: SigningKey,
-    /// The device that signs for them, which each of their documents lists.
-    pub device: SigningKey,
-    pub recovery: RecoveryKey,
-}
-
-impl Clone for Person {
-    fn clone(&self) -> Self {
-        Self {
-            key: SigningKey::from_seed(&self.key.to_seed()),
-            device: SigningKey::from_seed(&self.device.to_seed()),
-            recovery: RecoveryKey::parse(&self.recovery.to_display()).unwrap(),
-        }
-    }
-}
-
-impl Person {
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
-        Self {
-            key: SigningKey::generate(),
-            device: SigningKey::generate(),
-            recovery: RecoveryKey::generate(),
-        }
-    }
-
-    pub fn id(&self) -> PublicKey {
-        self.key.public()
-    }
-
-    /// This person's device, signing for them.
-    pub fn signer(&self) -> Signer<'_> {
-        self.signer_as(&self.key)
-    }
-
-    /// This person's device, signing for the account whose key is `key`, such
-    /// as the one they moved to.
-    pub fn signer_as(&self, key: &SigningKey) -> Signer<'_> {
-        Signer {
-            account: key.public(),
-            device: &self.device,
-        }
-    }
-
-    pub fn document_by(&self, key: &SigningKey, version: u64) -> Signed {
-        self.document_listing(key, version, &[self.device.public()], &[])
-    }
-
-    pub fn document_listing(
-        &self,
-        key: &SigningKey,
-        version: u64,
-        devices: &[PublicKey],
-        revoked: &[PublicKey],
-    ) -> Signed {
-        let certificate = |d: &PublicKey| issue_device_certificate(key, *d, "", 1);
-        sign_document(
-            key,
-            &DocumentContent {
-                recovery: self.recovery.public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "Someone".into(),
-                devices: devices.iter().map(certificate).collect(),
-                revoked: revoked.to_vec(),
-                version,
-            },
-        )
-    }
-
-    pub fn document(&self) -> Signed {
-        self.document_by(&self.key, 1)
-    }
-}
 
 /// A log under construction and the state it replays to.
 #[derive(Clone)]
@@ -108,7 +29,7 @@ impl Log {
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Friends".into(),
-            owner_document: Some(owner.document()),
+            steps: owner.state.signed(),
             kind: kind as i32,
         });
         let first = sign_entry(owner.signer(), 0, None, 1000, change);
@@ -174,7 +95,7 @@ pub fn invite_for(code: &[u8], invitee: &Person) -> PbChange {
 pub fn join(person: &Person, code: &[u8]) -> PbChange {
     PbChange::Join(pb::Join {
         invite_code: code.to_vec(),
-        identity_document: Some(person.document()),
+        steps: person.state.signed(),
         ..Default::default()
     })
 }
@@ -210,15 +131,13 @@ pub fn ban(member: &Person) -> PbChange {
     })
 }
 
-pub fn rotate(statement: Signed, new_document: Signed) -> PbChange {
-    PbChange::RotateIdentity(pb::RotateIdentity {
-        statement: Some(statement),
-        new_document: Some(new_document),
-    })
+/// What was added to somebody's account after its first `skip` steps.
+pub fn steps(person: &Person, skip: usize) -> PbChange {
+    PbChange::Account(person.state.to_proto(skip))
 }
 
 pub fn offer(log: &Log, owner: &Person, to: PublicKey) -> PbChange {
-    PbChange::SetCommunity(log.state.offer(&owner.recovery, &to).unwrap())
+    PbChange::SetCommunity(log.state.offer(&owner.recovery, &to, log.time).unwrap())
 }
 
 pub fn take_over(from: &Person) -> PbChange {

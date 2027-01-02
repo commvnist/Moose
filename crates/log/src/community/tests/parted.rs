@@ -60,24 +60,36 @@ impl Base {
         let now = here.time.max(there.time);
         here.state.lacked_by(&there.state, &self.log.state, now)
     }
+
+    /// What stands in `there`, the server's record, that `here` has to judge.
+    fn stands(&self, here: &Log, there: &Log) -> Vec<Stands> {
+        stands(&self.log, here, there)
+    }
+}
+
+/// What stands in `there`, which parts from `here` after `base`, beside what
+/// it lacks.
+pub(super) fn stands(base: &Log, here: &Log, there: &Log) -> Vec<Stands> {
+    let now = here.time.max(there.time);
+    let (since, ours) = (after_fork(here, base), here.state.clone());
+    let mut onward = Onward::new(base.state.clone(), ours, &since);
+    for signed in after_fork(there, base) {
+        onward.take(&signed).unwrap();
+    }
+    let lacks = here.state.lacked_by(&there.state, &base.state, now);
+    onward.stands(&lacks, now)
 }
 
 fn set(change: pb::SetCommunity) -> PbChange {
     PbChange::SetCommunity(change)
 }
 
-/// `who` changes their keys to those of `new`, whose recovery key they keep.
-fn moves(log: &mut Log, who: &Person, new: &SigningKey) -> Person {
-    let statement = sign_rotation(&who.recovery, who.id(), new.public(), log.time);
-    log.try_key(
-        who.signer_as(new),
-        rotate(statement, who.document_by(new, 2)),
-    )
-    .unwrap();
-    Person {
-        key: SigningKey::from_seed(&new.to_seed()),
-        ..who.clone()
-    }
+/// `who` loses every device and comes back on a new one.
+fn moves(log: &mut Log, who: &Person) -> Person {
+    let (mut now, held) = (who.clone(), who.state.steps().len());
+    now.come_back();
+    log.by(&now, steps(&now, held));
+    now
 }
 
 /// Each thing that can be taken away or decided: it is named where the server
@@ -194,10 +206,10 @@ fn whatever_was_taken_away_is_named_and_done_again() {
     assert_eq!(what, [(&Lacked::Channel(room), false)]);
 }
 
-/// Who was removed or banned here is known there by whichever key they have
-/// by then, and removed by that.
+/// Who was removed or banned here is known there whichever device they have by
+/// then.
 #[test]
-fn who_was_removed_is_found_there_after_changing_keys() {
+fn who_was_removed_is_found_there_on_a_new_device() {
     for (how, twice) in [
         ("kick", false),
         ("kick", true),
@@ -221,9 +233,9 @@ fn who_was_removed_is_found_there_after_changing_keys() {
                 Lacked::Left(named)
             }
         };
-        let mut now = moves(&mut there, &b.cleo, &SigningKey::generate());
+        let mut now = moves(&mut there, &b.cleo);
         if twice {
-            now = moves(&mut there, &now, &SigningKey::generate());
+            now = moves(&mut there, &now);
         }
         let lacks = b.lacks(&here, &there);
         let [lack] = &lacks[..] else {
@@ -241,12 +253,13 @@ fn who_was_removed_is_found_there_after_changing_keys() {
     }
 }
 
-/// Removed here by a key of after the backup: there they have the one before.
+/// They had a new device here as they were removed: there they have the one
+/// before.
 #[test]
-fn who_changed_keys_and_was_removed_then_is_found_by_the_old_one() {
+fn who_changed_devices_and_was_removed_then_is_found() {
     let b = Base::new();
     let (mut here, there) = (b.log.clone(), b.log.clone());
-    let new = moves(&mut here, &b.cleo, &SigningKey::generate());
+    let new = moves(&mut here, &b.cleo);
     here.by(&b.owner, kick(&new));
     let lacks = b.lacks(&here, &there);
     let [lack] = &lacks[..] else {
@@ -258,63 +271,68 @@ fn who_changed_keys_and_was_removed_then_is_found_by_the_old_one() {
 
 /// Whoever holds what somebody replaced has no place there unnoticed.
 #[test]
-fn keys_replaced_here_that_count_there_are_named() {
+fn ways_replaced_here_that_count_there_are_named_and_replaced_again() {
     let b = Base::new();
-    let named = b.cleo.id();
-    // The key itself: the old one counts, or somebody made another of it.
+    let who = b.cleo.id();
     let (mut here, mut there) = (b.log.clone(), b.log.clone());
-    moves(&mut here, &b.cleo, &SigningKey::generate());
-    let what = |lacks: Vec<Lack>| -> Vec<Lacked> { lacks.into_iter().map(|l| l.what).collect() };
-    assert_eq!(what(b.lacks(&here, &there)), [Lacked::Keys(named, true)]);
-    let thief = moves(&mut there, &b.cleo, &SigningKey::generate());
-    let lacks = b.lacks(&here, &there);
-    assert_eq!(lacks[0].there, Some(thief.id()));
-    assert_eq!(what(lacks), [Lacked::Keys(named, false)]);
-
-    // The recovery key.
-    let (mut here, mut there) = (b.log.clone(), b.log.clone());
-    let changes = |log: &Log, next: &RecoveryKey| {
-        let statement = sign_recovery_change(&b.cleo.recovery, named, next.public(), log.time);
-        PbChange::ChangeRecovery(pb::ChangeRecovery {
-            statement: Some(statement),
-        })
-    };
-    let change = changes(&here, &RecoveryKey::generate());
-    here.by(&b.cleo, change.clone());
-    assert_eq!(what(b.lacks(&here, &there)), [Lacked::Recovery(named)]);
-    // Nor by one that moves the key with it, which the new one would refuse.
-    let mut stolen = there.clone();
-    moves(&mut stolen, &b.cleo, &SigningKey::generate());
-    assert_eq!(what(b.lacks(&here, &stolen)), [Lacked::Recovery(named)]);
-    there.by(&b.cleo, change);
+    // A device more is nothing that was taken away.
+    let mut cleo = b.cleo.clone();
+    cleo.add_device();
+    here.by(&cleo, steps(&cleo, 1));
     assert_eq!(b.lacks(&here, &there), []);
+    // The devices stay, and the recovery key from before counts there.
+    let way = cleo.recovery.signing_key();
+    cleo.renew_by(&way, |draft| {
+        draft.recovery(&RecoveryKey::generate().signing_key())
+    });
+    here.by(&cleo, steps(&cleo, 2));
+    let lacks = b.lacks(&here, &there);
+    let [lack] = &lacks[..] else {
+        panic!("{lacks:?}");
+    };
+    assert_eq!((&lack.what, lack.there), (&Lacked::Devices(who), Some(who)));
+    let mut stolen = there.clone();
+    there.by(&b.owner, lack.again.clone().unwrap());
+    assert_eq!(b.lacks(&here, &there), []);
+    let account = |log: &Log| log.state.members[&who].account.clone();
+    assert_eq!(account(&there), account(&here));
+
+    // Somebody used it there meanwhile: neither chain takes the other's place,
+    // and a person has to see to it.
+    let thief = moves(&mut stolen, &b.cleo);
+    assert_eq!(b.lacks(&here, &stolen), []);
+    let stands = b.stands(&here, &stolen);
+    assert_eq!(stands.len(), 1, "{stands:?}");
+    assert_eq!(stands[0].what, Undue::Devices(who));
+    assert!(!stands[0].by_right());
+    assert!(!here.state.lists_device(&who, &thief.device.public()));
 }
 
-/// A device removed here counts there.
+/// A device removed here counts there, until the removal is brought there too.
 #[test]
 fn a_device_removed_here_that_counts_there_is_named() {
     let b = Base::new();
-    let who = Person::new();
-    let device = who.device.public();
-    let document = |version, revoked: &[PublicKey]| {
-        who.document_listing(&who.key, version, &[device], revoked)
-    };
+    let mut who = Person::new();
+    let phone = who.add_device();
     let mut base = b.log.clone();
-    base.by(
-        &who,
-        PbChange::Join(pb::Join {
-            identity_document: Some(document(1, &[])),
-            ..Default::default()
-        }),
-    );
-    let (mut here, there) = (base.clone(), base.clone());
-    let removes = PbChange::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(document(2, &[device])),
-    });
-    here.by(&who, removes);
-    let lacks = here.state.lacked_by(&there.state, &base.state, here.time);
-    assert_eq!(lacks.len(), 1, "{lacks:?}");
-    assert_eq!(lacks[0].what, Lacked::Devices(who.id()));
+    base.by(&who, join(&who, b""));
+    let (mut here, mut there) = (base.clone(), base.clone());
+    who.remove(&phone.public());
+    here.by(&who, steps(&who, 2));
+    let lacks = |there: &Log| {
+        let now = here.time.max(there.time);
+        here.state.lacked_by(&there.state, &base.state, now)
+    };
+    let found = lacks(&there);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].what, Lacked::Devices(who.id()));
+    assert_eq!(found[0].there, Some(who.id()));
+    there.by(&b.owner, found[0].again.clone().unwrap());
+    assert!(!there.state.lists_device(&who.id(), &phone.public()));
+    assert_eq!(lacks(&there), []);
+    // The other way about nothing was taken.
+    let nothing = there.state.lacked_by(&here.state, &base.state, here.time);
+    assert_eq!(nothing, []);
 }
 
 /// Doing it again takes nothing that was given there since, and what was

@@ -1,11 +1,7 @@
 use super::*;
-use moose_identity::address::Address;
-use moose_identity::identity::{
-    DocumentContent, RecoveryKey, issue_device_certificate, sign_document, sign_recovery_change,
-    sign_rotation,
-};
 use moose_proto::encoding::{WireType, encode_key, encode_varint};
 
+mod accounts;
 mod beginning;
 mod parted;
 mod shadows;
@@ -29,6 +25,22 @@ fn set_roles(member: &Person, roles: &[Id]) -> PbChange {
         member: member.id().to_vec(),
         roles: roles.to_vec(),
     })
+}
+
+/// `steps` of `who`'s account, brought by anybody.
+fn account(who: &Person, steps: Vec<Signed>) -> PbChange {
+    PbChange::Account(pb::Account {
+        account: who.id().to_vec(),
+        steps,
+    })
+}
+
+/// `person` as they sign by `device`.
+fn on(person: &Person, device: &SigningKey) -> Person {
+    Person {
+        device: SigningKey::from_seed(&device.to_seed()),
+        ..person.clone()
+    }
 }
 
 fn category(name: &str) -> PbChange {
@@ -140,7 +152,7 @@ fn only_the_first_entry_founds_a_community() {
     let mut log = Log::found(&owner);
     let again = PbChange::Found(pb::Found {
         name: "Again".into(),
-        owner_document: Some(owner.document()),
+        steps: owner.state.signed(),
         ..Default::default()
     });
     assert_eq!(
@@ -157,7 +169,7 @@ fn only_the_first_entry_founds_a_community() {
     let other = Person::new();
     let foreign = PbChange::Found(pb::Found {
         name: "Mine".into(),
-        owner_document: Some(other.document()),
+        steps: other.state.signed(),
         ..Default::default()
     });
     let first = sign_entry(owner.signer(), 0, None, 1, foreign);
@@ -456,29 +468,27 @@ fn joining_without_an_invite_needs_an_open_community() {
 }
 
 #[test]
-fn a_join_must_carry_the_joiners_own_document() {
+fn a_join_must_carry_the_joiners_own_chain() {
     let owner = Person::new();
     let (alice, bob) = (Person::new(), Person::new());
     let mut log = Log::found(&owner);
     log.by(&owner, invite(b"code", 0, 0));
-    let wrong = PbChange::Join(pb::Join {
-        invite_code: b"code".to_vec(),
-        identity_document: Some(bob.document()),
-        ..Default::default()
-    });
-    assert_eq!(
-        log.try_by(&alice, wrong.clone()).unwrap_err(),
-        EntryError::UnlistedDevice
-    );
-    // Nor by a device that the document lists, which isn't hers.
-    let with_his = Person {
-        device: SigningKey::from_seed(&bob.device.to_seed()),
-        ..alice
+    let joins = |steps| {
+        PbChange::Join(pb::Join {
+            invite_code: b"code".to_vec(),
+            steps,
+            ..Default::default()
+        })
     };
-    assert!(matches!(
-        log.try_by(&with_his, wrong).unwrap_err(),
-        EntryError::UnlistedDevice | EntryError::Invalid(_)
-    ));
+    let wrong = joins(bob.state.signed());
+    let others = EntryError::Invalid("the steps are another account's");
+    assert_eq!(log.try_by(&alice, wrong.clone()).unwrap_err(), others);
+    // Nor by a device that the chain lists, which isn't hers.
+    let by_his = log.try_key(alice.by(&bob.device), wrong).unwrap_err();
+    assert_eq!(by_his, others);
+    let none = log.try_by(&alice, joins(Vec::new())).unwrap_err();
+    assert_eq!(none, EntryError::Malformed);
+    log.by(&alice, joins(alice.state.signed()));
 }
 
 #[test]
@@ -784,191 +794,6 @@ fn a_new_deletion_names_a_message_there_can_be() {
     }
 }
 
-// -- Identities -----------------------------------------------------------
-
-#[test]
-fn a_rotation_moves_the_member_their_roles_overwrites_and_ownership() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    let staff = log.by(&owner, role("Staff", Permissions::NONE)).sequence;
-    log.by(&owner, set_roles(&alice, &[staff]));
-    let room = log.by(&owner, channel("room", 0)).sequence;
-    log.by(
-        &owner,
-        overwrite(
-            pb::set_overwrite::Target::Channel(room),
-            Subject::Member(alice.id()),
-            Permissions::MANAGE_MESSAGES,
-            Permissions::NONE,
-        ),
-    );
-
-    // Alice lost her key: she posts the rotation with her new one.
-    let new_key = SigningKey::generate();
-    let statement = sign_rotation(&alice.recovery, alice.id(), new_key.public(), log.time);
-    let effect = log
-        .try_key(
-            alice.signer_as(&new_key),
-            rotate(statement, alice.document_by(&new_key, 1)),
-        )
-        .unwrap()
-        .effect;
-    assert_eq!(
-        effect,
-        Effect::IdentityRotated {
-            old: alice.id(),
-            new: new_key.public()
-        }
-    );
-    assert!(!log.state.is_member(&alice.id()));
-    assert_eq!(
-        log.state.members[&new_key.public()].roles,
-        BTreeSet::from([staff])
-    );
-    assert!(
-        log.state
-            .channel_permissions(&new_key.public(), room, 0)
-            .contains(Permissions::MANAGE_MESSAGES)
-    );
-
-    let new_owner = SigningKey::generate();
-    let statement = sign_rotation(&owner.recovery, owner.id(), new_owner.public(), log.time);
-    log.by(&owner, rotate(statement, owner.document_by(&new_owner, 1)));
-    assert_eq!(log.state.owner, new_owner.public());
-    assert_eq!(
-        Community::replay(&log.entries).unwrap().owner,
-        new_owner.public()
-    );
-}
-
-#[test]
-fn a_rotation_not_signed_by_the_recovery_key_is_refused() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    let thief = SigningKey::generate();
-    let forged = sign_rotation(
-        &RecoveryKey::generate(),
-        alice.id(),
-        thief.public(),
-        log.time,
-    );
-    let err = log
-        .try_key(
-            alice.signer_as(&thief),
-            rotate(forged, alice.document_by(&thief, 1)),
-        )
-        .unwrap_err();
-    assert_eq!(err, EntryError::Identity(IdentityError::NotRecoveryKey));
-    assert!(log.state.is_member(&alice.id()));
-}
-
-#[test]
-fn two_rotations_from_one_key_dispute_the_identity_until_someone_invites_it_again() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    log.by(&owner, invite(b"before", 0, 0));
-    let mine = SigningKey::generate();
-    let statement = sign_rotation(&alice.recovery, alice.id(), mine.public(), log.time);
-    log.try_key(
-        alice.signer_as(&mine),
-        rotate(statement, alice.document_by(&mine, 1)),
-    )
-    .unwrap();
-
-    // Someone else holding Alice's recovery key rotates the same old key.
-    let theirs = SigningKey::generate();
-    let statement = sign_rotation(&alice.recovery, alice.id(), theirs.public(), log.time);
-    let effect = log
-        .try_key(
-            alice.signer_as(&theirs),
-            rotate(statement, alice.document_by(&theirs, 1)),
-        )
-        .unwrap()
-        .effect;
-    assert_eq!(effect, Effect::IdentityDisputed(mine.public()));
-    assert!(!log.state.is_member(&mine.public()));
-    for key in [alice.id(), mine.public(), theirs.public()] {
-        assert!(log.state.disputed.contains_key(&key));
-    }
-
-    let rejoin = |code: &[u8]| {
-        PbChange::Join(pb::Join {
-            invite_code: code.to_vec(),
-            identity_document: Some(alice.document_by(&theirs, 2)),
-            ..Default::default()
-        })
-    };
-    // An invite made before the dispute vouches for nobody involved in it.
-    assert_eq!(
-        log.try_key(alice.signer_as(&theirs), rejoin(b"before"))
-            .unwrap_err(),
-        EntryError::Identity(IdentityError::Disputed)
-    );
-    let open = PbChange::SetCommunity(pb::SetCommunity {
-        join_policy: Some(pb::JoinPolicy::Open as i32),
-        ..Default::default()
-    });
-    log.by(&owner, open);
-    assert_eq!(
-        log.try_key(alice.signer_as(&theirs), rejoin(b""))
-            .unwrap_err(),
-        EntryError::Identity(IdentityError::Disputed)
-    );
-    log.by(&owner, invite(b"after", 0, 0));
-    log.try_key(alice.signer_as(&theirs), rejoin(b"after"))
-        .unwrap();
-}
-
-#[test]
-fn a_replaced_recovery_key_naming_another_successor_disputes_the_identity() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    let staff = log.by(&owner, role("Staff", Permissions::NONE)).sequence;
-    log.by(&owner, set_roles(&owner, &[staff]));
-
-    let change = |p: &Person, successor: &RecoveryKey, now| {
-        PbChange::ChangeRecovery(pb::ChangeRecovery {
-            statement: Some(sign_recovery_change(
-                &p.recovery,
-                p.id(),
-                successor.public(),
-                now,
-            )),
-        })
-    };
-    let next = RecoveryKey::generate();
-    log.by(&alice, change(&alice, &next, log.time));
-    assert_eq!(
-        log.state.members[&alice.id()]
-            .identity
-            .recovery()
-            .sign_key
-            .to_vec(),
-        next.public().sign_key
-    );
-    let other = RecoveryKey::generate();
-    assert_eq!(
-        log.by(&owner, change(&alice, &other, log.time)).effect,
-        Effect::IdentityDisputed(alice.id())
-    );
-    assert!(!log.state.is_member(&alice.id()));
-
-    // A disputed owner stays owner, without roles, and is marked.
-    log.by(&owner, change(&owner, &next, log.time));
-    log.by(&owner, change(&owner, &other, log.time));
-    assert_eq!(log.state.owner, owner.id());
-    assert!(log.state.members[&owner.id()].roles.is_empty());
-    assert!(log.state.members[&owner.id()].identity.is_disputed());
-}
-
 // -- Gossip ----------------------------------------------------------------
 
 #[test]
@@ -1038,24 +863,6 @@ fn an_attestation_verifies_only_for_a_member_of_the_same_community() {
     );
 }
 
-#[test]
-fn a_rotation_is_posted_by_a_member_or_by_its_new_key() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    let new_key = SigningKey::generate();
-    let statement = sign_rotation(&alice.recovery, alice.id(), new_key.public(), log.time);
-    let stranger = Person::new();
-    let change = rotate(statement, alice.document_by(&new_key, 1));
-    assert_eq!(
-        log.try_key(stranger.signer(), change.clone()).unwrap_err(),
-        EntryError::NotAMember
-    );
-    log.by(&owner, change);
-    assert!(log.state.is_member(&new_key.public()));
-}
-
 // -- Review round 1 --------------------------------------------------------
 
 #[test]
@@ -1088,90 +895,6 @@ fn a_role_manager_cannot_give_themselves_a_lower_role_holding_more() {
         !log.state
             .base_permissions(&alice.id())
             .contains(Permissions::ADMINISTRATOR)
-    );
-}
-
-#[test]
-fn a_key_rotated_away_from_cannot_join_again() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    let new_key = SigningKey::generate();
-    let statement = sign_rotation(&alice.recovery, alice.id(), new_key.public(), log.time);
-    log.try_key(
-        alice.signer_as(&new_key),
-        rotate(statement, alice.document_by(&new_key, 1)),
-    )
-    .unwrap();
-
-    // Whoever still holds the old key tries to come back.
-    log.by(&owner, invite(b"open", 0, 0));
-    assert_eq!(
-        log.try_by(&alice, join(&alice, b"open")).unwrap_err(),
-        EntryError::Invalid("this key was rotated away from")
-    );
-    assert!(log.state.retired.contains(&alice.id()));
-}
-
-/// No key somebody banned ever had here brings them back: the one they are
-/// banned by is banned, and those before it are given up for good, also once
-/// the ban is lifted.
-#[test]
-fn a_ban_keeps_out_every_key_somebody_had() {
-    let (owner, alice) = (Person::new(), Person::new());
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    let mut later = alice.clone();
-    later.key = SigningKey::generate();
-    let statement = sign_rotation(&alice.recovery, alice.id(), later.id(), log.time);
-    log.by(&later, rotate(statement, later.document()));
-    log.by(&owner, ban(&later));
-    log.by(&owner, invite(b"open", 0, 0));
-    let back = |log: &mut Log, who: &Person| log.try_by(who, join(who, b"open")).map(|_| ());
-    let given_up = Err(EntryError::Invalid("this key was rotated away from"));
-    assert_eq!(back(&mut log, &later), Err(EntryError::Invalid("banned")));
-    assert_eq!(back(&mut log, &alice), given_up);
-    // Nor does changing to a third key.
-    let third = SigningKey::generate();
-    let statement = sign_rotation(&alice.recovery, later.id(), third.public(), log.time);
-    let change = rotate(statement, alice.document_by(&third, 1));
-    assert!(log.try_key(alice.signer_as(&third), change).is_err());
-    let member = later.id().to_vec();
-    log.by(&owner, PbChange::Unban(pb::Unban { member }));
-    assert_eq!(back(&mut log, &alice), given_up);
-    assert_eq!(back(&mut log, &later), Ok(()));
-}
-
-#[test]
-fn a_disputed_owner_keeps_the_owners_place_but_none_of_its_powers() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    let change = |successor: &RecoveryKey, now| {
-        PbChange::ChangeRecovery(pb::ChangeRecovery {
-            statement: Some(sign_recovery_change(
-                &owner.recovery,
-                owner.id(),
-                successor.public(),
-                now,
-            )),
-        })
-    };
-    log.by(&owner, change(&RecoveryKey::generate(), log.time));
-    assert!(!log.state.names_key_due);
-    log.by(&owner, change(&RecoveryKey::generate(), log.time));
-    assert!(log.state.names_key_due);
-    assert_eq!(log.state.owner, owner.id());
-    assert!(!log.state.acts_as_owner(&owner.id()));
-    assert_eq!(
-        log.state.base_permissions(&owner.id()),
-        log.state.roles[&EVERYONE].permissions
-    );
-    assert_eq!(
-        log.try_by(&owner, kick(&alice)).unwrap_err(),
-        EntryError::NotPermitted
     );
 }
 
@@ -1393,131 +1116,6 @@ fn no_accepted_entry_grants_more_than_its_author_holds_or_reaches_above_them() {
 }
 
 #[test]
-fn a_disputed_owner_stands_above_nobody() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    let mods = log.by(&owner, role("Mods", Permissions::NONE)).sequence;
-    let everyone = log.state.roles[&EVERYONE].permissions;
-    log.by(
-        &owner,
-        PbChange::EditRole(pb::EditRole {
-            role: EVERYONE,
-            permissions: Some(
-                everyone
-                    .union(Permissions::KICK_MEMBERS)
-                    .union(Permissions::MANAGE_ROLES)
-                    .0,
-            ),
-            ..Default::default()
-        }),
-    );
-    let change = |successor: &RecoveryKey, now| {
-        PbChange::ChangeRecovery(pb::ChangeRecovery {
-            statement: Some(sign_recovery_change(
-                &owner.recovery,
-                owner.id(),
-                successor.public(),
-                now,
-            )),
-        })
-    };
-    log.by(&owner, change(&RecoveryKey::generate(), log.time));
-    log.by(&owner, change(&RecoveryKey::generate(), log.time));
-    // @everyone may kick and manage roles, but the owner's place no longer
-    // ranks above anyone.
-    assert_eq!(
-        log.try_by(&owner, kick(&alice)).unwrap_err(),
-        EntryError::Hierarchy
-    );
-    assert_eq!(
-        log.try_by(&owner, PbChange::DeleteRole(pb::DeleteRole { role: mods }))
-            .unwrap_err(),
-        EntryError::Hierarchy
-    );
-    assert!(log.state.is_member(&alice.id()));
-    assert!(log.state.roles.contains_key(&mods));
-}
-
-#[test]
-fn a_key_rotated_away_from_cannot_be_rotated_back_to() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    let new_key = SigningKey::generate();
-    let away = sign_rotation(&alice.recovery, alice.id(), new_key.public(), log.time);
-    log.try_key(
-        alice.signer_as(&new_key),
-        rotate(away, alice.document_by(&new_key, 1)),
-    )
-    .unwrap();
-    let back = sign_rotation(&alice.recovery, new_key.public(), alice.id(), log.time);
-    assert_eq!(
-        log.try_key(
-            alice.signer_as(&new_key),
-            rotate(back, alice.document_by(&alice.key, 2))
-        )
-        .unwrap_err(),
-        EntryError::Invalid("the new key is already in use here")
-    );
-    assert!(log.state.is_member(&new_key.public()));
-}
-
-#[test]
-fn a_join_carrying_the_largest_identity_document_fits_an_entry_and_a_larger_one_is_refused() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    let document = |revoked: usize| {
-        sign_document(
-            &alice.key,
-            &DocumentContent {
-                recovery: alice.recovery.public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "x".repeat(64),
-                devices: vec![issue_device_certificate(
-                    &alice.key,
-                    alice.device.public(),
-                    "",
-                    1,
-                )],
-                revoked: (0..revoked)
-                    .map(|_| SigningKey::generate().public())
-                    .collect(),
-                version: 1,
-            },
-        )
-    };
-    let largest = (0..400)
-        .map(document)
-        .take_while(|d| d.body.len() <= identity::MAX_DOCUMENT_BYTES)
-        .last()
-        .unwrap();
-    assert!(largest.body.len() > identity::MAX_DOCUMENT_BYTES - 40);
-    let code = b"alice";
-    log.by(&owner, invite(code, 0, 0));
-    let join_with = |doc: Signed| {
-        PbChange::Join(pb::Join {
-            invite_code: code.to_vec(),
-            identity_document: Some(doc),
-            ..Default::default()
-        })
-    };
-    let over = document(largest_revoked(&largest) + 1);
-    assert_eq!(
-        log.try_by(&alice, join_with(over)).unwrap_err(),
-        EntryError::Identity(IdentityError::TooLarge)
-    );
-    log.by(&alice, join_with(largest));
-}
-
-fn largest_revoked(document: &Signed) -> usize {
-    identity::verify_document(document).unwrap().revoked.len()
-}
-
-#[test]
 fn a_conversation_holds_at_most_its_kinds_members() {
     for (kind, limit) in [(pb::SpaceKind::Direct, 2), (pb::SpaceKind::Group, 10)] {
         let owner = Person::new();
@@ -1537,7 +1135,7 @@ fn a_conversation_holds_at_most_its_kinds_members() {
 }
 
 #[test]
-fn an_invite_naming_an_identity_admits_only_that_identity() {
+fn an_invite_naming_a_person_admits_only_that_person() {
     let owner = Person::new();
     let (bob, eve) = (Person::new(), Person::new());
     let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
@@ -1671,31 +1269,43 @@ fn an_offer_of_the_community_ends_with_what_it_rested_on() {
     came_back.by(&bob, join(&bob, b"again"));
     assert!(!accepts(came_back));
 
-    // The offer names the key replaced.
-    let new = SigningKey::generate();
-    let statement = sign_rotation(&owner.recovery, owner.id(), new.public(), log.time);
-    let mut rekeyed = log.clone();
-    rekeyed
-        .try_key(
-            owner.signer_as(&new),
-            rotate(statement, owner.document_by(&new, 1)),
-        )
-        .unwrap();
-    assert_eq!(rekeyed.state.offered_to, None);
-    // And another successor disputes them: they offer nothing then.
-    let other = SigningKey::generate();
-    let statement = sign_rotation(&owner.recovery, owner.id(), other.public(), log.time);
-    let mut disputed = rekeyed.clone();
-    let again = offer(&disputed, &owner, bob.id());
-    disputed.try_key(owner.signer_as(&new), again).unwrap();
-    disputed
-        .try_key(
-            owner.signer_as(&other),
-            rotate(statement, owner.document_by(&other, 1)),
-        )
-        .unwrap();
-    assert_eq!(disputed.state.owner, new.public());
-    assert_eq!(disputed.state.offered_to, None);
+    let mut gone = log.clone();
+    gone.by(&owner, kick(&bob));
+    assert_eq!(gone.state.offered_to, None);
+    // One made by a recovery key that the owner has replaced since is none,
+    // nor is one by a key that still waits for its day.
+    let (old, new) = (owner.clone(), RecoveryKey::generate());
+    for way in [
+        old.recovery.signing_key(),
+        SigningKey::from_seed(&owner.password.to_seed()),
+    ] {
+        let mut log = log.clone();
+        log.by(&owner, take_back());
+        let early = offer(&log, &old, bob.id());
+        let waits = owner.state.which_way(&way.public(), 1) == Some(WayKind::Password);
+        let mut later = owner.clone();
+        later.at = log.time;
+        let step = later.renew_by(&way, |draft| draft.recovery(&new.signing_key()));
+        let mut open = log.clone();
+        open.by(&owner, early.clone());
+        open.by(&owner, account(&later, vec![step.clone()]));
+        // One that is open ends with the key that signed it.
+        assert_eq!(open.state.offered_to, waits.then(|| bob.id()));
+        log.by(&owner, account(&later, vec![step]));
+        later.recovery = RecoveryKey::parse(&new.to_display()).unwrap();
+        let counts = |log: &Log, who: &Person| {
+            log.state
+                .offer(&who.recovery, &bob.id(), log.time)
+                .is_some()
+        };
+        assert_eq!((counts(&log, &old), counts(&log, &later)), (waits, !waits));
+        let entry = log.next(later.signer(), early.clone());
+        assert_eq!(log.state.check_new(&entry).is_ok(), waits);
+        log.time += moose_identity::chain::WAIT;
+        assert_eq!((counts(&log, &old), counts(&log, &later)), (false, true));
+        let late = log.next(later.signer(), early);
+        assert!(log.state.check_new(&late).is_err());
+    }
 }
 
 #[test]
@@ -1710,30 +1320,14 @@ fn only_the_owner_offers_the_community_and_only_to_someone_who_could_act_as_its_
         .by(&owner, role("Admins", Permissions::ADMINISTRATOR))
         .sequence;
     log.by(&owner, set_roles(&admin, &[admins]));
-    // One invited again after a dispute would own it without its powers.
-    let (mine, theirs) = (SigningKey::generate(), SigningKey::generate());
-    for key in [&mine, &theirs] {
-        let statement = sign_rotation(&bob.recovery, bob.id(), key.public(), log.time);
-        log.try_key(
-            bob.signer_as(key),
-            rotate(statement, bob.document_by(key, 1)),
-        )
-        .unwrap();
-    }
-    log.by(&owner, invite(b"after", 0, 0));
-    let again = PbChange::Join(pb::Join {
-        invite_code: b"after".to_vec(),
-        identity_document: Some(bob.document_by(&mine, 2)),
-        ..Default::default()
-    });
-    log.try_key(bob.signer_as(&mine), again).unwrap();
+    log.by(&owner, time_out(&bob, log.time + 1000));
 
     let stranger = Person::new().id();
     let to_admin = offer(&log, &owner, admin.id());
     let to = |who| offer(&log, &owner, who);
     let refused = [
         (admin.signer(), to_admin.clone()),
-        (owner.signer(), to(mine.public())),
+        (owner.signer(), to(bob.id())),
         (owner.signer(), to(bot.person.id())),
         (owner.signer(), to(owner.id())),
         (owner.signer(), to(stranger)),
@@ -1751,25 +1345,34 @@ fn only_the_owner_offers_the_community_and_only_to_someone_who_could_act_as_its_
     log.state.check_new(&entry).unwrap();
 }
 
-/// Else a key change, which gives the owner everything else back, wouldn't
-/// give them their community.
+/// A device and the password alone don't do it: else what the recovery key
+/// gives the owner back would lack their community.
 #[test]
 fn whoever_only_got_at_the_owners_sign_in_gives_the_community_to_nobody() {
     let (owner, thief) = (Person::new(), Person::new());
     let mut log = Log::found(&owner);
     log.admit(&owner, &thief);
-    let real = log.state.offer(&owner.recovery, &thief.id()).unwrap();
-    assert!(log.state.offer(&thief.recovery, &thief.id()).is_none());
+    let offers = |who: &Person| log.state.offer(&who.recovery, &thief.id(), log.time);
+    let real = offers(&owner).unwrap();
+    assert!(offers(&thief).is_none());
     let mut unsigned = real.clone();
     unsigned.offer_order = None;
     let body = real.offer_order.as_ref().unwrap().body.clone();
-    let mut by_identity = real.clone();
-    by_identity.offer_order = Some(owner.key.sign(Purpose::HandOver, body));
+    let signed_by = |key: &SigningKey| pb::SetCommunity {
+        offer_order: Some(key.sign(Purpose::HandOver, body.clone())),
+        ..real.clone()
+    };
+    let (by_device, by_password) = (signed_by(&owner.device), signed_by(&owner.password));
     // One made and taken back serves no more.
     let mut used = log.clone();
     used.by(&owner, PbChange::SetCommunity(real.clone()));
     used.by(&owner, take_back());
-    for (mut log, offer) in [(log.clone(), unsigned), (log, by_identity), (used, real)] {
+    for (mut log, offer) in [
+        (log.clone(), unsigned),
+        (log.clone(), by_device),
+        (log, by_password),
+        (used, real),
+    ] {
         let entry = log.next(owner.signer(), PbChange::SetCommunity(offer));
         assert!(log.state.check_new(&entry).is_err());
         let mut state = log.state.clone();
@@ -1815,67 +1418,6 @@ fn the_replay_benchmark_runs_on_a_small_log() {
     assert_eq!((result.entries, result.members), (402, 5));
 }
 
-#[test]
-fn a_member_s_new_recovery_key_and_a_rotation_it_signs_are_followed_from_their_documents() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    // The log pins Alice's first recovery key; her next document names a
-    // new one and carries the change her first key signed.
-    let second = RecoveryKey::generate();
-    let changed = moose_identity::identity::change_recovery(
-        &alice.key,
-        &alice.document(),
-        &alice.recovery,
-        &second,
-        log.time,
-    )
-    .unwrap();
-    log.by(
-        &alice,
-        PbChange::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(changed.clone()),
-        }),
-    );
-    // Later she loses her key: the rotation is signed by the new recovery
-    // key, which a log that missed the update learns from the document.
-    let mut missed = Log::found(&owner);
-    missed.admit(&owner, &alice);
-    let (new_key, laptop) = (SigningKey::generate(), SigningKey::generate());
-    let certificate = moose_identity::identity::issue_device_certificate(
-        &new_key,
-        laptop.public(),
-        "Laptop",
-        missed.time,
-    );
-    let (statement, next) = moose_identity::identity::rotate_identity(
-        &second,
-        &changed,
-        &new_key,
-        &certificate,
-        missed.time,
-    )
-    .unwrap();
-    let by = Signer {
-        account: new_key.public(),
-        device: &laptop,
-    };
-    for log in [&mut log, &mut missed] {
-        let effect = log
-            .try_key(by, rotate(statement.clone(), next.clone()))
-            .unwrap()
-            .effect;
-        assert_eq!(
-            effect,
-            Effect::IdentityRotated {
-                old: alice.id(),
-                new: new_key.public()
-            }
-        );
-    }
-}
-
 fn proven_invite(code: &[u8]) -> PbChange {
     PbChange::CreateInvite(pb::CreateInvite {
         code_hash: invite_code_hash(code).to_vec(),
@@ -1893,7 +1435,7 @@ fn proven_join(log: &Log, person: &Person, code: &[u8]) -> PbChange {
             &log.state.head_hash,
         ),
         code_hash: invite_code_hash(code).to_vec(),
-        identity_document: Some(person.document()),
+        steps: person.state.signed(),
         ..Default::default()
     })
 }
@@ -1957,7 +1499,7 @@ fn a_join_proves_an_invites_code_and_no_reader_of_the_log_can_join_with_it() {
     let PbChange::Join(mut copied) = alices else {
         unreachable!()
     };
-    copied.identity_document = Some(mallory.document());
+    copied.steps = mallory.state.signed();
     assert_eq!(
         log.clone()
             .try_by(&mallory, PbChange::Join(copied))
@@ -2002,7 +1544,7 @@ fn a_proof_made_for_one_joiner_admits_no_one_else_at_the_same_place() {
     let PbChange::Join(mut taken) = proven_join(&log, &alice, &code) else {
         unreachable!()
     };
-    taken.identity_document = Some(mallory.document());
+    taken.steps = mallory.state.signed();
     assert_eq!(
         log.clone()
             .try_by(&mallory, PbChange::Join(taken))
@@ -2306,7 +1848,7 @@ struct BotKeys {
 impl BotKeys {
     fn new() -> Self {
         Self {
-            person: Person::new(),
+            person: Person::bot(1),
             command: [7; 32],
         }
     }
@@ -2314,7 +1856,7 @@ impl BotKeys {
     fn card(&self) -> Signed {
         sign_card(
             &self.person.device,
-            self.person.document(),
+            self.person.state.signed(),
             "Weather",
             self.command,
             &[("weather".into(), "Today's forecast".into())],
@@ -2540,7 +2082,7 @@ fn a_card_not_signed_by_its_bot_is_refused() {
     let forger = Person::new();
     let forged = sign_card(
         &forger.device,
-        bot.person.document(),
+        bot.person.state.signed(),
         "Weather",
         [7; 32],
         &[],
@@ -2559,8 +2101,8 @@ fn a_card_not_signed_by_its_bot_is_refused() {
 }
 
 #[test]
-fn a_bot_signs_only_its_own_leaving_and_document() {
-    let (owner, bot, mut log, ops, _) = with_bot();
+fn a_bot_signs_only_its_own_leaving_and_steps() {
+    let (mut owner, mut bot, mut log, ops, _) = with_bot();
     assert_eq!(
         log.try_by(&bot.person, invite(b"code", 0, 0)).unwrap_err(),
         EntryError::NotPermitted
@@ -2569,25 +2111,14 @@ fn a_bot_signs_only_its_own_leaving_and_document() {
         log.try_by(&bot.person, channel("mine", 0)).unwrap_err(),
         EntryError::NotPermitted
     );
-    // Any person may carry another member's newer document; a bot may not.
-    let owner_newer = owner.document_by(&owner.key, 2);
+    // Any person may bring another member's steps; a bot may not.
+    owner.rename("Ada");
     assert_eq!(
-        log.try_by(
-            &bot.person,
-            PbChange::UpdateIdentity(pb::UpdateIdentity {
-                document: Some(owner_newer),
-            }),
-        )
-        .unwrap_err(),
+        log.try_by(&bot.person, steps(&owner, 1)).unwrap_err(),
         EntryError::NotPermitted
     );
-    let newer = bot.person.document_by(&bot.person.key, 2);
-    log.by(
-        &bot.person,
-        PbChange::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(newer),
-        }),
-    );
+    bot.person.rename("Rain");
+    log.by(&bot.person, steps(&bot.person, 1));
     assert!(
         log.state
             .bot(&bot.person.id())
@@ -2684,7 +2215,7 @@ fn an_old_logs_webhook_entries_replay_as_nothing_and_no_new_one_is_taken() {
 #[test]
 fn the_rights_sequence_moves_only_with_entries_that_may_narrow_sending() {
     let owner = Person::new();
-    let alice = Person::new();
+    let mut alice = Person::new();
     let bob = Person::new();
     let mut log = Log::found(&owner);
     log.admit(&owner, &alice);
@@ -2693,76 +2224,16 @@ fn the_rights_sequence_moves_only_with_entries_that_may_narrow_sending() {
     assert_eq!(log.state.rights, 0);
     let kicked = log.by(&owner, kick(&bob)).sequence;
     assert_eq!(log.state.rights, kicked);
-    // A document that only adds to what it lists widens nothing...
-    let update = |document: Signed| {
-        PbChange::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(document),
-        })
-    };
-    let document = |revoked: Vec<PublicKey>, version: u64| {
-        alice.document_listing(&alice.key, version, &[alice.device.public()], &revoked)
-    };
-    log.by(&alice, update(document(vec![], 2)));
+    // Steps that take nothing away leave it where it is...
+    let phone = alice.add_device();
+    alice.rename("Alice");
+    alice.renew(&[]);
+    log.by(&alice, steps(&alice, 1));
     assert_eq!(log.state.rights, kicked);
-    // ...and one that removes a device moves it.
-    let removed = log
-        .by(
-            &alice,
-            update(document(vec![SigningKey::generate().public()], 3)),
-        )
-        .sequence;
+    // ...and one that takes a device off moves it, whoever brings it.
+    alice.remove(&phone.public());
+    let removed = log.by(&owner, steps(&alice, 4)).sequence;
     assert_eq!(log.state.rights, removed);
-    assert_eq!(log.state.removed_unsaid, 0);
-}
-
-#[test]
-fn a_removal_that_the_number_of_removed_devices_hides_is_noted_and_no_other_change_is() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    let devices = [(); 2].map(|()| SigningKey::generate().public());
-    let mut document = DocumentContent {
-        recovery: alice.recovery.public(),
-        address: Address::parse("someone@home.example").unwrap(),
-        display_name: "Alice".into(),
-        devices: [devices[0], devices[1], alice.device.public()]
-            .map(|d| issue_device_certificate(&alice.key, d, "Laptop", 1))
-            .to_vec(),
-        revoked: (0..identity::MAX_REVOKED)
-            .map(|_| SigningKey::generate().public())
-            .collect(),
-        version: 2,
-    };
-    let write = |log: &mut Log, document: &DocumentContent| {
-        let document = Some(sign_document(&alice.key, document));
-        let change = PbChange::UpdateIdentity(pb::UpdateIdentity { document });
-        log.by(&alice, change).sequence
-    };
-    let rights = write(&mut log, &document);
-    assert_eq!((log.state.rights, log.state.removed_unsaid), (rights, 0));
-    // Another name, and a shorter list of those removed long ago.
-    document.version = 3;
-    document.display_name = "Alice B".into();
-    write(&mut log, &document);
-    document.version = 4;
-    document
-        .revoked
-        .drain(..identity::MAX_REVOKED - identity::REVOKED_KEPT);
-    write(&mut log, &document);
-    assert_eq!((log.state.rights, log.state.removed_unsaid), (rights, 0));
-    // One removed as another made room for it.
-    document.version = 5;
-    document.revoked.remove(0);
-    identity::revoke_device(&mut document, &devices[0]);
-    let removed = write(&mut log, &document);
-    assert_eq!(log.state.removed_unsaid, removed);
-    // One dropped without a word.
-    document.version = 6;
-    document.devices.clear();
-    let dropped = write(&mut log, &document);
-    assert_eq!(log.state.removed_unsaid, dropped);
-    assert_eq!(log.state.rights, rights);
 }
 
 /// Each field takes the longest value it may seal and not a byte more, and
@@ -2982,7 +2453,7 @@ fn a_founding_says_what_everyone_may_and_one_that_doesnt_keeps_the_rights_of_bef
     let founded = Permissions::EVERYONE_FOUNDED;
     let found = PbChange::Found(pb::Found {
         name: "New".into(),
-        owner_document: Some(owner.document()),
+        steps: owner.state.signed(),
         // Bits nobody knows are left out.
         everyone: Some(founded.0 | 1 << 63),
         ..Default::default()
@@ -2990,155 +2461,6 @@ fn a_founding_says_what_everyone_may_and_one_that_doesnt_keeps_the_rights_of_bef
     let (new, _) = Community::found(&sign_entry(owner.signer(), 0, None, 1000, found)).unwrap();
     assert_eq!(everyone(&new), founded);
     assert!(!founded.contains(Permissions::CREATE_INVITE));
-}
-
-#[test]
-fn a_rotation_naming_a_member_or_ban_is_refused_though_old_logs_holding_one_replay() {
-    let (owner, alice, bob, carol) = (Person::new(), Person::new(), Person::new(), Person::new());
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    log.admit(&owner, &bob);
-    log.admit(&owner, &carol);
-    log.by(&owner, ban(&bob));
-    let next = RecoveryKey::generate();
-    log.by(
-        &alice,
-        PbChange::ChangeRecovery(pb::ChangeRecovery {
-            statement: Some(sign_recovery_change(
-                &alice.recovery,
-                alice.id(),
-                next.public(),
-                log.time,
-            )),
-        }),
-    );
-    // Signed with the recovery key Alice replaced, so it only disputes
-    // her identity, naming someone else's key as hers.
-    fn naming(log: &mut Log, alice: &Person, named: PublicKey) -> Signed {
-        let statement = sign_rotation(&alice.recovery, alice.id(), named, log.time);
-        log.next(alice.signer(), rotate(statement, alice.document()))
-    }
-    let refused = Err(EntryError::Invalid("the new key is already in use here"));
-    for named in [owner.id(), carol.id(), bob.id()] {
-        let entry = naming(&mut log, &alice, named);
-        assert_eq!(log.state.check_new(&entry), refused);
-        // Given back for its author, or by a member, it is refused too;
-        // the owner may give back a log an older server took it into.
-        assert_eq!(log.state.check_vouched(&entry, &alice.id()), refused);
-        assert_eq!(log.state.check_vouched(&entry, &carol.id()), refused);
-        assert_eq!(log.state.check_vouched(&entry, &owner.id()), Ok(()));
-    }
-    // A key nobody here holds still disputes the identity.
-    let fresh = naming(&mut log, &alice, SigningKey::generate().public());
-    assert_eq!(log.state.check_new(&fresh), Ok(()));
-
-    // A server from before this rule took one naming the owner: every
-    // version replays that log to the same state.
-    let taken = naming(&mut log, &alice, owner.id());
-    let mut older = log.clone();
-    older.state.apply(&taken).unwrap();
-    older.entries.push(taken);
-    let replayed = Community::replay(&older.entries).unwrap();
-    assert_eq!(replayed.head_hash, older.state.head_hash);
-    assert_eq!(replayed.disputed, older.state.disputed);
-}
-
-#[test]
-fn a_dispute_names_no_key_once_used_here_though_old_logs_holding_one_replay() {
-    let (owner, alice, bob) = (Person::new(), Person::new(), Person::new());
-    let (carol, dave, erin) = (Person::new(), Person::new(), Person::new());
-    let frank = Person::new();
-    let mut log = Log::found(&owner);
-    for person in [&alice, &bob, &carol, &dave, &erin, &frank] {
-        log.admit(&owner, person);
-    }
-    let replace_recovery = |log: &mut Log, p: &Person| {
-        let statement = sign_recovery_change(
-            &p.recovery,
-            p.id(),
-            RecoveryKey::generate().public(),
-            log.time,
-        );
-        log.by(
-            p,
-            PbChange::ChangeRecovery(pb::ChangeRecovery {
-                statement: Some(statement),
-            }),
-        );
-    };
-    // Bob left; Dave changed keys, so his first one is retired; Erin's
-    // dispute named a key nobody held, which is now disputed.
-    log.by(&bob, PbChange::Leave(pb::Leave {}));
-    let daves = SigningKey::generate();
-    let statement = sign_rotation(&dave.recovery, dave.id(), daves.public(), log.time);
-    log.try_key(
-        dave.signer_as(&daves),
-        rotate(statement, dave.document_by(&daves, 1)),
-    )
-    .unwrap();
-    replace_recovery(&mut log, &erin);
-    let unheld = SigningKey::generate().public();
-    let statement = sign_rotation(&erin.recovery, erin.id(), unheld, log.time);
-    assert_eq!(
-        log.by(&erin, rotate(statement, erin.document())).effect,
-        Effect::IdentityDisputed(erin.id())
-    );
-    assert!(log.state.disputed.contains_key(&unheld));
-    // Frank changed keys, then left; a bot was added, then removed.
-    let franks = SigningKey::generate();
-    let statement = sign_rotation(&frank.recovery, frank.id(), franks.public(), log.time);
-    log.try_key(
-        frank.signer_as(&franks),
-        rotate(statement, frank.document_by(&franks, 1)),
-    )
-    .unwrap();
-    log.try_key(frank.signer_as(&franks), PbChange::Leave(pb::Leave {}))
-        .unwrap();
-    let bot = BotKeys::new();
-    log.by(&owner, add_bot(&bot, Vec::new()));
-    log.by(&owner, remove_bot(&bot));
-
-    // Alice's own dispute, by the recovery key she replaced.
-    replace_recovery(&mut log, &alice);
-    fn naming(log: &mut Log, alice: &Person, named: PublicKey) -> Signed {
-        let statement = sign_rotation(&alice.recovery, alice.id(), named, log.time);
-        log.next(alice.signer(), rotate(statement, alice.document()))
-    }
-    let refused = Err(EntryError::Invalid(
-        "a dispute names no key that was ever used here",
-    ));
-    for named in [
-        bob.id(),
-        dave.id(),
-        unheld,
-        franks.public(),
-        bot.person.id(),
-    ] {
-        let entry = naming(&mut log, &alice, named);
-        assert_eq!(log.state.check_new(&entry), refused, "{named:?}");
-        assert_eq!(log.state.check_vouched(&entry, &carol.id()), refused);
-        assert_eq!(log.state.check_vouched(&entry, &owner.id()), Ok(()));
-    }
-    let fresh = naming(&mut log, &alice, SigningKey::generate().public());
-    assert_eq!(log.state.check_new(&fresh), Ok(()));
-    // A change of keys that applies may still take a key someone left with.
-    let statement = sign_rotation(&carol.recovery, carol.id(), bob.id(), log.time);
-    let honest = log.next(
-        carol.signer_as(&bob.key),
-        rotate(statement, carol.document_by(&bob.key, 1)),
-    );
-    assert_eq!(log.state.check_new(&honest), Ok(()));
-
-    // A server from before this rule took one naming Bob: every version
-    // replays that log to the same state, and Bob's key is disputed.
-    let taken = naming(&mut log, &alice, bob.id());
-    let mut older = log.clone();
-    older.state.apply(&taken).unwrap();
-    older.entries.push(taken);
-    let replayed = Community::replay(&older.entries).unwrap();
-    assert_eq!(replayed.head_hash, older.state.head_hash);
-    assert_eq!(replayed.disputed, older.state.disputed);
-    assert!(replayed.disputed.contains_key(&bob.id()));
 }
 
 #[test]
@@ -3847,6 +3169,7 @@ fn measure_hidden_channels_with_10_000_members() {
             device: owner.device.public(),
             sequence,
             time: state.head_time,
+            brings: None,
         };
         state.change(&by, change).unwrap();
         sequence
@@ -3935,56 +3258,6 @@ fn measure_hidden_channels_with_10_000_members() {
     }
 }
 
-/// Whoever holds an identity key can sign any version: one that none could
-/// follow would keep every later change of that person out.
-#[test]
-fn a_document_no_changes_lead_to_is_refused_when_made_though_logs_that_took_one_replay() {
-    let [owner, bob, carol] = std::array::from_fn(|_| Person::new());
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &bob);
-    log.by(&owner, invite(b"carols", 0, 0));
-    let update = |version| {
-        PbChange::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(bob.document_by(&bob.key, version)),
-        })
-    };
-    let joining = |version| {
-        PbChange::Join(pb::Join {
-            invite_code: b"carols".to_vec(),
-            identity_document: Some(carol.document_by(&carol.key, version)),
-            ..Default::default()
-        })
-    };
-    let next = Person::new();
-    let rotating = |version| {
-        let statement = sign_rotation(&bob.recovery, bob.id(), next.id(), 2_000);
-        rotate(statement, bob.document_by(&next.key, version))
-    };
-    let cases = [
-        (bob.signer(), update(1_000_000), update(u64::MAX)),
-        (carol.signer(), joining(1_000_000), joining(u64::MAX)),
-        (
-            bob.signer_as(&next.key),
-            rotating(1_000_000),
-            rotating(u64::MAX),
-        ),
-    ];
-    for (author, near, far) in cases {
-        let near = log.next(author, near);
-        assert_eq!(log.state.check_new(&near), Ok(()));
-        let far = log.next(author, far);
-        assert_eq!(log.state.check_new(&far), Err(EntryError::VersionLeaps));
-        let passed_on = log.state.check_vouched(&far, &owner.id());
-        assert_eq!(passed_on, Err(EntryError::VersionLeaps));
-        assert!(EntryError::VersionLeaps.is_later_rule());
-        let mut older = log.clone();
-        older.state.apply(&far).unwrap();
-        older.entries.push(far);
-        let replayed = Community::replay(&older.entries).unwrap();
-        assert_eq!(replayed.head_hash, older.state.head_hash);
-    }
-}
-
 fn set_timer(seconds: u32) -> PbChange {
     PbChange::SetCommunity(pb::SetCommunity {
         message_timer_seconds: Some(seconds),
@@ -4068,72 +3341,6 @@ fn messages_sent_under_a_timer_may_be_here_until_its_length_after_it_ended() {
     assert!(!log.state.has_timed_messages(last));
     log.by(&owner, set_timer(0));
     assert!(!log.state.has_timed_messages(last));
-}
-
-/// A record from before somebody changed their keys knows them by the
-/// changes since, and by nobody else's or a made-up one.
-#[test]
-fn whoever_changed_their_keys_since_is_told_by_what_their_recovery_key_signed() {
-    let (owner, alice, eve) = (Person::new(), Person::new(), Person::new());
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    log.admit(&owner, &eve);
-    let keys: Vec<SigningKey> = (0..3).map(|_| SigningKey::generate()).collect();
-    let change = |by: &RecoveryKey, of: &Person, old: PublicKey, new: &SigningKey| {
-        let PbChange::RotateIdentity(change) = rotate(
-            sign_rotation(by, old, new.public(), log.time),
-            of.document_by(new, 1),
-        ) else {
-            unreachable!()
-        };
-        change
-    };
-    let first = change(&alice.recovery, &alice, alice.id(), &keys[0]);
-    let second = change(&alice.recovery, &alice, keys[0].public(), &keys[1]);
-    let both = [first.clone(), second.clone()];
-    let behind = |c: &Community, key: &SigningKey, changes: &[pb::RotateIdentity]| {
-        c.member_behind(&key.public(), changes)
-    };
-    let c = &log.state;
-    assert_eq!(behind(c, &keys[0], &both[..1]), Some(alice.id()));
-    assert_eq!(behind(c, &keys[1], &both), Some(alice.id()));
-    // Not whoever the last isn't to, nor with one missing in between.
-    assert_eq!(behind(c, &keys[0], &both), None);
-    assert_eq!(behind(c, &keys[2], &both), None);
-    assert_eq!(behind(c, &keys[1], &both[1..]), None);
-    assert_eq!(behind(c, &keys[1], &[]), None);
-    // A thief of her old key has no recovery key of hers; Eve has only her own.
-    let stolen = RecoveryKey::from_seed(alice.key.to_seed());
-    let thiefs = change(&stolen, &alice, alice.id(), &keys[2]);
-    assert_eq!(behind(c, &keys[2], &[thiefs]), None);
-    let eves = change(&eve.recovery, &eve, alice.id(), &keys[2]);
-    assert_eq!(behind(c, &keys[2], &[eves]), None);
-    // Somebody banned gets in under no key.
-    let mut banned = log.clone();
-    banned.by(&owner, ban(&eve));
-    let own = change(&eve.recovery, &eve, eve.id(), &keys[2]);
-    assert_eq!(
-        behind(&log.state, &keys[2], std::slice::from_ref(&own)),
-        Some(eve.id())
-    );
-    assert_eq!(behind(&banned.state, &keys[2], &[own]), None);
-
-    // A record that holds the first already, and one whose holder took
-    // another key instead: the one it doesn't hold counts for nothing.
-    let mut after = log.clone();
-    after
-        .try_key(alice.signer_as(&keys[0]), PbChange::RotateIdentity(first))
-        .unwrap();
-    assert_eq!(
-        behind(&after.state, &keys[1], &both),
-        Some(keys[0].public())
-    );
-    assert_eq!(
-        behind(&after.state, &keys[1], &both[1..]),
-        Some(keys[0].public())
-    );
-    let other = change(&alice.recovery, &alice, alice.id(), &keys[2]);
-    assert_eq!(behind(&after.state, &keys[2], &[other]), None);
 }
 
 // -- Libraries and tags ------------------------------------------------------

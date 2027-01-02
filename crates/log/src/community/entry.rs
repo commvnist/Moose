@@ -86,10 +86,13 @@ pub fn message_number(message_id: &[u8]) -> Option<i64> {
 /// says, only a community tells ([`Community::apply`],
 /// [`Community::lists_device`]).
 pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryError> {
-    if signed.body.len() > MAX_ENTRY_BYTES {
+    if signed.body.len() > MAX_STEPS_ENTRY_BYTES {
         return Err(EntryError::TooLarge);
     }
     let entry = decode_entry(&signed.body).ok_or(EntryError::Malformed)?;
+    if signed.body.len() > most_bytes(entry.change.as_ref()) {
+        return Err(EntryError::TooLarge);
+    }
     let author = key(&entry.author)?;
     key(&entry.device)?
         .verify(Purpose::CommunityEntry, signed)
@@ -98,6 +101,16 @@ pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryE
             _ => EntryError::BadSignature,
         })?;
     Ok((entry, author))
+}
+
+/// How long the body of an entry may be that makes `change`.
+pub fn most_bytes(change: Option<&PbChange>) -> usize {
+    match change {
+        Some(PbChange::Found(_) | PbChange::Join(_) | PbChange::Account(_)) => {
+            MAX_STEPS_ENTRY_BYTES
+        }
+        _ => MAX_ENTRY_BYTES,
+    }
 }
 
 /// The entry `body` holds. A field that releases before it skip and that
@@ -165,13 +178,6 @@ pub struct Attested {
     /// The device that signed it. Whether it is the member's is a matter of
     /// when it is asked ([`Community::lists_device`]).
     pub device: PublicKey,
-}
-
-/// The key a move to a new one replaces, as its statement says.
-pub fn key_replaced(change: &pb::RotateIdentity) -> Option<PublicKey> {
-    let statement = change.statement.as_ref()?;
-    let named = pb::RotationStatement::decode(statement.body.as_slice()).ok()?;
-    PublicKey::from_bytes(&named.old_identity_key).ok()
 }
 
 /// Verifies an attestation by a member of `community`, signed by the device

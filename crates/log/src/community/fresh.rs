@@ -107,7 +107,7 @@ impl Community {
                     }
                     if !to.is_empty() && !self.may_own(&key(to)?, entry.created_at) {
                         return Err(EntryError::Invalid(
-                            "only a member who isn't a bot, timed out or disputed can own the community",
+                            "only a member who isn't a bot or timed out can own the community",
                         ));
                     }
                     if !self.offer_stands(&author, to, c.offer_order.as_ref(), entry.created_at) {
@@ -146,7 +146,6 @@ impl Community {
             _ => {}
         }
         self.check_timeout(&author, entry.created_at, entry.change.as_ref())?;
-        Self::check_versions(entry.change.as_ref(), entry.created_at)?;
         self.check_standing(&author, &author, entry.change.as_ref())
     }
 
@@ -191,9 +190,7 @@ impl Community {
         let theirs = match change {
             Some(
                 PbChange::Leave(_)
-                | PbChange::UpdateIdentity(_)
-                | PbChange::RotateIdentity(_)
-                | PbChange::ChangeRecovery(_)
+                | PbChange::Account(_)
                 // Judged by the permissions in its channel.
                 | PbChange::DeleteMessage(_),
             )
@@ -224,7 +221,6 @@ impl Community {
     pub fn check_vouched(&self, signed: &Signed, voucher: &PublicKey) -> Result<(), EntryError> {
         let (entry, author) = open_entry(signed)?;
         let change = entry.change.as_ref();
-        Self::check_versions(change, entry.created_at)?;
         self.check_timeout(&author, entry.created_at, change)
             .or_else(|e| {
                 // Whoever may lift the time-out may let through what it holds
@@ -238,12 +234,6 @@ impl Community {
         self.check_standing(&author, &author, change).or_else(|e| {
             if *voucher == author {
                 return Err(e);
-            }
-            // A change of identity key naming a key in use here was taken
-            // only by a server from before that rule; the owner may give
-            // back a log holding one.
-            if matches!(change, Some(PbChange::RotateIdentity(_))) && self.acts_as_owner(voucher) {
-                return Ok(());
             }
             // Seeing the channel isn't enough to let others in: whoever
             // vouches for that could have done it.
@@ -277,10 +267,7 @@ impl Community {
     /// in the replay would part it from those that hold it.
     ///
     /// Nobody comes in by the invite of someone banned, unless who decides on
-    /// bans vouches for it. A change of identity key names no other member's
-    /// key, or a banned one, unless the owner vouches: the replay keeps one
-    /// signed by a replaced recovery key as a dispute, which would mark that
-    /// key disputed and take its holder's powers. Moving a channel between
+    /// bans vouches for it. Moving a channel between
     /// categories, or setting it to follow its category, changes who can see it
     /// as setting its overwrites does, and needs the same: Manage Roles, a
     /// place above each role and member it touches, and what it changes held.
@@ -293,45 +280,6 @@ impl Community {
         change: Option<&PbChange>,
     ) -> Result<(), EntryError> {
         match change {
-            Some(PbChange::RotateIdentity(c)) => {
-                let statement = c.statement.as_ref().ok_or(EntryError::Malformed)?;
-                let named = pb::RotationStatement::decode(statement.body.as_slice())
-                    .map_err(|_| EntryError::Malformed)?;
-                let new = key(&named.new_identity_key)?;
-                let Ok(subject) = self.member_with_key(&key(&named.old_identity_key)?) else {
-                    return Ok(());
-                };
-                if new == subject {
-                    return Ok(());
-                }
-                if self.members.contains_key(&new) || self.bans.contains_key(&new) {
-                    return Err(EntryError::Invalid("the new key is already in use here"));
-                }
-                // A dispute marks the key it names disputed, which keeps its
-                // holder from joining by any invite made before it: it names
-                // no key a member, a bot or a rotation away (retired) ever
-                // held here, and none disputed already.
-                let Some(document) = c.new_document.as_ref() else {
-                    return Ok(());
-                };
-                let Ok(seen) = identity::verify_document(document) else {
-                    return Ok(());
-                };
-                let mut known = self.members[&subject].identity.clone();
-                known.follow_recovery_changes(&seen);
-                let disputes = matches!(
-                    known.offer_rotation(statement),
-                    Ok(identity::Change::Disputed)
-                );
-                if disputes
-                    && (self.been_members.contains(&new) || self.disputed.contains_key(&new))
-                {
-                    return Err(EntryError::Invalid(
-                        "a dispute names no key that was ever used here",
-                    ));
-                }
-                Ok(())
-            }
             Some(PbChange::Join(c)) => {
                 let ended = invite_named(c)?
                     .and_then(|hash| self.invites.get(&hash))
@@ -373,16 +321,6 @@ impl Community {
         }
     }
 
-    /// Refuses an identity document of a version after which there may be no
-    /// next one ([`identity::version_leaps`]), in an entry made at `at`.
-    pub(super) fn check_versions(change: Option<&PbChange>, at: u64) -> Result<(), EntryError> {
-        // One that doesn't verify is the replay's to refuse.
-        match document_in(change).map(identity::verify_document) {
-            Some(Ok(d)) if identity::version_leaps(d.version, at) => Err(EntryError::VersionLeaps),
-            _ => Ok(()),
-        }
-    }
-
     /// Whether `author` may make `change` next, at `time`, and isn't timed
     /// out.
     pub fn takes_from(&self, author: &PublicKey, change: &PbChange, time: u64) -> bool {
@@ -404,6 +342,7 @@ impl Community {
             device: *author,
             sequence: self.head_sequence + 1,
             time,
+            brings: self.brings(author, change, time)?,
         };
         after.change(&context, change.clone())?;
         Ok(after)

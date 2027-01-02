@@ -688,21 +688,16 @@ impl Community {
                 if self.bans.contains_key(&author) {
                     return Err(EntryError::Invalid("banned"));
                 }
-                if self.retired.contains(&author) {
-                    return Err(EntryError::Invalid("this key was rotated away from"));
-                }
                 if self.removed_bots.contains(&author) {
                     return Err(EntryError::Invalid("a removed bot can't join as a person"));
                 }
                 if self.members.len() >= self.member_limit() {
                     return Err(EntryError::Limit("members"));
                 }
-                let document = c.identity_document.as_ref().ok_or(EntryError::Malformed)?;
-                let identity = KnownIdentity::first_seen(document)?;
-                if identity.current_key() != author {
-                    return Err(EntryError::Invalid("the document is for another identity"));
+                let account = cx.brings.clone().ok_or(EntryError::Malformed)?;
+                if account.is_bot() {
+                    return Err(EntryError::Invalid("a bot can't join as a person"));
                 }
-                let disputed_at = self.disputed.get(&author).copied();
                 let invite = if let Some(hash) = invite_named(&c)? {
                     let invite = self
                         .invites
@@ -740,17 +735,11 @@ impl Community {
                     {
                         return Err(EntryError::Invalid("the invite is no longer valid"));
                     }
-                    if disputed_at.is_some_and(|at| invite.created <= at) {
-                        return Err(EntryError::Identity(IdentityError::Disputed));
-                    }
                     if invite.invitee.is_some_and(|invitee| invitee != author) {
                         return Err(EntryError::Invalid("the invite is for someone else"));
                     }
                     Some(hash)
                 } else {
-                    if disputed_at.is_some() {
-                        return Err(EntryError::Identity(IdentityError::Disputed));
-                    }
                     if self.join_policy != JoinPolicy::Open {
                         return Err(EntryError::Invalid("this community needs an invite"));
                     }
@@ -770,11 +759,12 @@ impl Community {
                         joined_at: cx.time,
                         joined_sequence: cx.sequence,
                         timeout_until: 0,
-                        identity,
+                        account,
                         approved: false,
                         bot: None,
                     },
                 );
+                self.relist(&author, None);
                 Ok(Effect::MemberJoined(author))
             }
             PbChange::Leave(_) => {
@@ -893,77 +883,21 @@ impl Community {
                     message_id: c.message_id,
                 })
             }
-            PbChange::RotateIdentity(c) => {
-                let statement = c.statement.as_ref().ok_or(EntryError::Malformed)?;
-                let document = c.new_document.as_ref().ok_or(EntryError::Malformed)?;
-                let named = pb::RotationStatement::decode(statement.body.as_slice())
-                    .map_err(|_| EntryError::Malformed)?;
-                // Whoever lost their old key posts with the new one.
-                if author.as_bytes().as_slice() != named.new_identity_key.as_slice() {
-                    self.require_member(&author)?;
-                }
-                let subject = self.member_with_key(&key(&named.old_identity_key)?)?;
-                let mut known = self.members[&subject].identity.clone();
-                // A recovery-key change made before the rotation is carried
-                // by the new document; the rotation is signed by its key.
-                known.follow_recovery_changes(&identity::verify_document(document)?);
-                match known.offer_rotation(statement)? {
-                    identity::Change::Rotated { old, new } => {
-                        if self.members.contains_key(&new)
-                            || self.bans.contains_key(&new)
-                            || self.disputed.contains_key(&new)
-                            || self.retired.contains(&new)
-                        {
-                            return Err(EntryError::Invalid("the new key is already in use here"));
-                        }
-                        known.offer_document(document)?;
-                        self.rekey(old, new, known, cx.time);
-                        Ok(Effect::IdentityRotated { old, new })
-                    }
-                    identity::Change::Disputed => {
-                        // The conflicting key is the other holder's.
-                        self.disputed
-                            .insert(key(&named.new_identity_key)?, cx.sequence);
-                        Ok(self.remove_disputed(subject, known, cx))
-                    }
-                    _ => Err(EntryError::Invalid("the rotation changes nothing")),
-                }
-            }
-            PbChange::ChangeRecovery(c) => {
+            PbChange::Account(c) => {
                 self.require_member(&author)?;
-                let statement = c.statement.as_ref().ok_or(EntryError::Malformed)?;
-                let named = pb::RecoveryChange::decode(statement.body.as_slice())
-                    .map_err(|_| EntryError::Malformed)?;
-                let subject = self.member_with_key(&key(&named.identity_key)?)?;
-                let mut known = self.members[&subject].identity.clone();
-                match known.offer_recovery_change(statement)? {
-                    identity::Change::RecoveryChanged => {
-                        self.members
-                            .get_mut(&subject)
-                            .expect("found above")
-                            .identity = known;
-                        Ok(Effect::None)
-                    }
-                    identity::Change::Disputed => Ok(self.remove_disputed(subject, known, cx)),
-                    _ => Err(EntryError::Invalid("the recovery change changes nothing")),
+                let who = key(&c.account)?;
+                let account = cx.brings.clone().ok_or(EntryError::Malformed)?;
+                let member = self.members.get_mut(&who);
+                let member = member.ok_or(EntryError::NotFound("member"))?;
+                let was = std::mem::replace(&mut member.account, account);
+                // The recovery key that signed an offer signs for it no more.
+                let recovery = |account: &AccountState| account.way(WayKind::Recovery, cx.time);
+                if who == self.owner && recovery(&was) != recovery(&self.members[&who].account) {
+                    self.offered_to = None;
+                    self.offer_changed = cx.sequence;
                 }
-            }
-            PbChange::UpdateIdentity(c) => {
-                self.require_member(&author)?;
-                let document = c.document.as_ref().ok_or(EntryError::Malformed)?;
-                let subject = identity::verify_document(document)?.identity_key;
-                let member = self
-                    .members
-                    .get_mut(&subject)
-                    .ok_or(EntryError::NotFound("member"))?;
-                let mut known = member.identity.clone();
-                match known.offer_document(document)? {
-                    identity::Change::Updated => {
-                        member.identity = known;
-                        Ok(Effect::MemberChanged(subject))
-                    }
-                    _ => Err(EntryError::Invalid("the document changes nothing")),
-                }
+                self.relist(&who, Some(&was));
+                Ok(Effect::MemberChanged(who))
             }
             PbChange::HubMove(_) | PbChange::LostBranch(_) | PbChange::ReplicaSet(_) => Err(
                 EntryError::Invalid("a log stays on its server, which keeps no copies elsewhere"),
