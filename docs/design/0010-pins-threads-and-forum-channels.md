@@ -41,7 +41,7 @@ Quality targets: a thread or pin list opens with one request (two when pinned me
 
 ### Context
 
-Thread replies, forum posts and pin lists are ordinary sealed messages of the channel's MLS group, so keyrings and history sharing carry them unchanged. The server keeps two clear indexes beside each message (its thread's root id, and whether it is a pin list) to filter history; readers place and trust messages only by what is sealed.
+Thread replies, forum posts and pin lists are ordinary sealed messages of the channel's MLS group, so key links and history sharing carry them unchanged. The server keeps two clear indexes beside each message (its thread's root id, and whether it is a pin list) to filter history; readers place and trust messages only by what is sealed.
 
 ### Contracts
 

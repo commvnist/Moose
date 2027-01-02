@@ -8,6 +8,8 @@ decision-makers: Nick (project owner; chose this option and signed permission ch
 
 > **Accounts are chains of steps since 0.19.0.** A message counts as somebody's only from a device that the steps of their account list, as the log has them. No certificate goes along with a message. Where this record says certificate or identity key, read that.
 
+> **Key links in the place of keyrings since 0.19.0.** No member is asked for older keys (decision 4): each commit leaves at the server, for each channel, the key before it sealed under the key after it, and a new device goes back along these alone. What is said below of how sure a key is and how many are held stays. The cost: whoever has one present key and the server's tables opens the channel's whole past, a member without "read message history" together with the operator among them, and nobody notices. See design 0001, *Key links*.
+
 ## Context and Problem Statement
 
 Communities have text channels whose readers are decided by roles and permissions (owner's request, 2026-12-09). The stack record (0001) encrypts all messages with MLS. Plain MLS lets a member read only messages sent while they were in the group, so someone who joins a channel, or a user who adds a new device, sees an empty channel. Community chat is expected to show its past to new members who are allowed to read it.

@@ -873,7 +873,7 @@ sudo moose start
 
 | What they see | Why | What helps |
 |---|---|---|
-| Older messages in a channel don't open | Read Message History is off there. Messages written while a device was away can stay unreadable on it, if people joined or the channel's access was changed meanwhile, or the app was closed before it had used the keys it was sent. What was written while devices were apart in the encryption comes back by itself for those who were there, once somebody who has the key opens the app | Turn Read Message History on: other members' devices then give the keys back |
+| Older messages in a channel don't open | Read Message History is off there. Messages written while a device was away can stay unreadable on it, if people joined or the channel's access was changed meanwhile, or the app was closed before it had used the keys it was sent. What was written while devices were apart in the encryption comes back by itself for those who were there, once somebody who has the key opens the app | Turn Read Message History on: the app then gets the keys by itself |
 | Names of channels or people can't be read | The device lacks the key to them. A message from someone who has it brings it | If nobody had it for three days, any member who may change their own nickname can press **Start names anew…**. Whoever manages the community then gives new names. |
 | "This device is also on the device list of …" | That member's app was changed, and claims a device that isn't theirs. Others' apps may not let the real owner's device in | Remove the member it names |
 | Names stay unreadable for many, or statuses don't show, again and again | A member with a changed app can hold them up for some minutes at a time, or for one hour more where nobody has the key any longer. It opens no messages to them | If the community's audit log shows one member making new keys for the names again and again, remove them. Not every such trick leaves a trace there |
@@ -1612,7 +1612,7 @@ need turning off, run `sudo moose set MOOSE_GROUP_MODE=per-channel`;
 apps then give each channel a group of its own again. Switch while your
 members are online. Where Read Message History is off, a device that is away
 during the switch can't read what was written after somebody last joined or
-left while it was away, and nobody can give it those keys later.
+left while it was away, unless Read Message History is turned on later.
 
 ### Bots
 
