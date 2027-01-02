@@ -1,5 +1,5 @@
-// What the worker does with messages that can't be opened, and with texts the
-// server takes only from a sender it knows.
+// What the worker does with messages that can't be opened, and with with what
+// can only go with the person's name.
 
 import type { WhoSendsRequest } from "../shared/protocol";
 import { noteUnopened, type Unopened } from "../shared/unopened";
@@ -27,6 +27,7 @@ function gone(seen: ByChannel | undefined, channel: number, ids: readonly number
 interface Engine {
   act(action: string, now: number): void;
   send_signed(channel: number, now: number): void;
+  wait_unsigned(channel: number, now: number): void;
   keep_for_signed(channel: number, now: number): string;
 }
 
@@ -44,8 +45,9 @@ export function whoSends(
     screen.unopened = gone(screen.unopened, channel, request.messages);
     return null;
   }
-  if (request.send) {
-    engine.send_signed(channel, Date.now());
+  if (request.answer !== "keep") {
+    if (request.answer === "send") engine.send_signed(channel, Date.now());
+    else engine.wait_unsigned(channel, Date.now());
     return null;
   }
   const held = new Set<string>(JSON.parse(engine.keep_for_signed(channel, Date.now())));

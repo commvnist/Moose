@@ -32,6 +32,15 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// The person agrees that what can only go with their name does.
+fn agree_to_sign(engine: &mut Engine, now: u64) {
+    for (channel, _) in engine.text_channels() {
+        if engine.asks_to_sign(channel).is_some() {
+            engine.send_signed(channel, now);
+        }
+    }
+}
+
 /// The same numbers for the same seed.
 struct Dice(u64);
 
@@ -650,7 +659,9 @@ impl World {
 
     fn tick(&mut self, app: usize) {
         let now = self.clock();
-        self.apps[app].engine.tick(now);
+        let engine = &mut self.apps[app].engine;
+        engine.tick(now);
+        agree_to_sign(engine, now);
         self.after(app);
     }
 
@@ -962,7 +973,7 @@ impl World {
                     m.channel,
                     &[(id, m.reference)],
                     None,
-                    Signing::IfNeeded,
+                    Signing::Never,
                     now,
                 );
                 self.after(app);

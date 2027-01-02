@@ -105,6 +105,7 @@ fn an_hour_of_tokens_is_small_on_the_wire() {
             pb::IssuedTokens {
                 evaluated: issued.evaluated,
                 proof: issued.proof,
+                ..Default::default()
             }
         };
         answered_bytes(&Reply::SendTokens(pb::SendTokens {

@@ -138,7 +138,7 @@ No new crates or npm packages: X25519 sealing, HKDF and Ed25519 are already in `
 Design [0022](0022-library-and-forum-improvements.md) gives moderators more:
 
 - **Messages that can't be opened.** Once 10 of the last 10 minutes can't be, whoever has Manage Messages is told and can remove them. Nobody can tell who sent them.
-- **Sending limits.** A member may send 600 texts an hour in a community and a new one 200, counted by the server.
+- **Sending limits.** A member may send 300 texts an hour in a channel and 2,400 in a community, a new one 100 and 1,200, counted by the server.
 - **Closing a forum post,** kept by the apps.
 - **Libraries.** Only who a channel lets publish can. Somebody else's version or item can be reported; Manage Messages deletes a version, and an item that has none.
 

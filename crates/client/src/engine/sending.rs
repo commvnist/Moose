@@ -364,7 +364,8 @@ impl Engine {
     /// one. `thread` is the message's thread. Waits its turn in the
     /// channel's queue as a text does; answered by the deletion as an
     /// [`Event::Message`], or [`Event::DeletionRefused`]. `signing` is
-    /// whether the server may learn by it that they are this member's.
+    /// whether the server knows already that they are this member's: where
+    /// not, and it can only go signed in, it waits ([`Engine::asks_to_sign`]).
     pub fn delete_message(
         &mut self,
         channel: Id,
@@ -705,7 +706,7 @@ impl Engine {
     /// Knows again what attaches the upload `blob`, which an earlier run had
     /// from [`Event::UploadReady`]: for sending or removing it.
     pub fn attaches_with(&mut self, blob: &[u8], secret: Vec<u8>) {
-        self.outbox.uploaded(blob, secret);
+        self.outbox.uploaded(blob, secret, false);
     }
 
     /// Gives up an upload not yet sent with a message.

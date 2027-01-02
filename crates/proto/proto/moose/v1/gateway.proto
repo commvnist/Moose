@@ -1147,16 +1147,20 @@ message Response {
 // read its history; PIN: may send in `channel` and manage its messages;
 // REPORT, channel 0: a member, also one timed out). A bot gets READ,
 // READ_OLDER, PUBLISH and UPLOAD_LARGE alone. At most 256 batches
-// of at most 64 inputs, 2048 inputs in all. The first 4 tokens a member gets
-// for each channel and class in an hour are free, and the first 24 of READ and
-// of READ_OLDER; the rest are charged to the hourly
-// allowances signed-in requests spend (4 KiB each to the store allowance;
+// of at most 64 inputs, 2048 inputs in all. SEND and
+// SEND_FILES are counted for the person, whichever device asks, in the hour the
+// tokens are for: 300 in one channel and 2,400 in all, both together, with what
+// they sent signed in; 100 and 1,200 for who is new. Of the rest the first 8
+// that a person gets for each channel and class in an hour are free, 16 of
+// UPLOAD and of PIN, 24 of READ and of READ_OLDER and none of MENTION; what comes beyond is
+// charged to the hourly allowances that signed-in requests spend (4 KiB each to
+// the store allowance, SEND and SEND_FILES always;
 // UPLOAD 1 MiB each to the media allowance, more as the space for files
-// fills; MENTION and MENTION_ALL to 30 an hour, both together; PIN to 60 an
-// hour; WAKE_HERE to 1200 an hour; READ and READ_OLDER to 200 an hour, both
-// together). Of REPORT there are
-// 10 in an hour and no more, and those again, up to 30, where `rights` or
-// `ended` rose and ended the ones before.
+// fills; MENTION and MENTION_ALL to 40 an hour, 12 for who is new, both
+// together; PIN to 60 an hour; WAKE_HERE to 1200 an hour; READ and READ_OLDER
+// to 200 an hour, both together). Of REPORT there are 10 in an hour and no more, and those again, up
+// to 30, where `rights` or `ended` rose and ended the ones before. A batch is
+// given whole or not at all.
 // READ and READ_OLDER tokens aren't spent: each is a pass, shown with every
 // request until it ends or was used for 1 GiB. One given for `channel` is good
 // for each channel that is in the same group now, as all of a group's channels
@@ -1165,7 +1169,7 @@ message Response {
 // A server from before 0.14 answers MALFORMED to a request that asks for
 // either of those two, whatever else it asks for.
 // PUBLISH and UPLOAD_LARGE are for a library channel, for who may send and
-// attach files there: 4 of PUBLISH are free and then 20 an hour, and
+// attach files there: 8 of PUBLISH are free and then 20 an hour, and
 // UPLOAD_LARGE is charged 64 MiB each to the hourly allowance of library files.
 //
 // Those of classes from 13 on are the account's, for no space and no channel:
@@ -1231,10 +1235,13 @@ message IssuedPlaces {
   IssuedTokens tokens = 2;
 }
 
-// Empty where the member isn't entitled to the batch.
+// Empty where the member isn't entitled to the batch, or had all that one
+// person gets for now.
 message IssuedTokens {
   repeated bytes evaluated = 1;
   bytes proof = 2;
+  // Of an empty one: seconds until they get more, 0 where that isn't why.
+  uint32 wait_seconds = 3;
 }
 
 message SendToken {

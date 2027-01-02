@@ -10,14 +10,12 @@ import { Popover } from "./ui/Popover";
 import { ask } from "./ui/ask";
 
 /// What deleting does, and what it can't: someone may have the message
-/// already. `reports`: where messages can be reported. `tells`: the server
-/// learns by it who wrote the message.
-const forEveryone = (reports: boolean, tells: boolean) => ({
+/// already. `reports`: where messages can be reported.
+const forEveryone = (reports: boolean) => ({
   title: "Delete this message for everyone?",
   about:
     "You can't undo this. It goes from the server, and from every app once that connects. People may already have read it or kept a copy." +
-    (reports ? " If someone reported it, the moderators keep it until they are done." : "") +
-    (tells ? " Deleting it now tells the server that you wrote it, which it may not know." : ""),
+    (reports ? " If someone reported it, the moderators keep it until they are done." : ""),
   act: "Delete",
 });
 
@@ -32,10 +30,8 @@ const fromHere = {
 export async function takeBack(client: Client, m: ChatMessage, where: string, hide: boolean) {
   const conversation = where.includes("/") ? where : undefined;
   const community = conversation ? undefined : where;
-  const agreed =
-    !hide && !conversation && (await client.request<boolean>({ op: "deletingTells", community: where, channel: m.channel, id: m.id }));
-  if (!(await ask(hide ? fromHere : forEveryone(!conversation, agreed)))) return;
-  await client.request({ op: "deleteMessage", channel: m.channel, community, conversation, id: m.id, hide, agreed });
+  if (!(await ask(hide ? fromHere : forEveryone(!conversation)))) return;
+  await client.request({ op: "deleteMessage", channel: m.channel, community, conversation, id: m.id, hide });
 }
 
 /// The tool that deletes a message; one's own asks how.
@@ -119,7 +115,7 @@ export function DeletedRow({
     >
       <div className="body">
         <p className="muted" id={`message-${k}-said`}>
-          {waiting ? "Waiting to delete. It goes for everyone once you're online." : disappeared ? DISAPPEARED : "Message deleted"}
+          {waiting ? "Waiting to delete. Others still have it until then." : disappeared ? DISAPPEARED : "Message deleted"}
         </p>
         {replies && (
           <button type="button" tabIndex={-1} className="link replies" onClick={() => onThread(id)}>

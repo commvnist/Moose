@@ -451,6 +451,7 @@ fn cases() -> Vec<Case> {
         (
             || Pending::Upload {
                 handle: 1,
+                agreed: false,
                 sealed: None,
             },
             Some(Reply::UploadReady(Default::default())),

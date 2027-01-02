@@ -105,6 +105,7 @@ const PINNED = {
     [343, "singular StartingOver starting_over"],
     [350, "singular Account account"],
     [351, "repeated SealedName sealed_names"],
+    [353, "singular uint64 tokens_hour"],
   ],
   "DeletedByAuthor": [
     [1, "singular uint64 channel"],

@@ -328,13 +328,15 @@ impl Engine {
         // names it ([`Engine::send_next`] holds it back).
         let over = self.outbox.over_limit(channel, next, self.out.clock.now_ms)
             && !matches!(next, Outgoing::Text(text) if self.says_nothing(channel, text));
-        self.waits_for_person(channel, next) || self.waits_before_signing(channel, next) || over
+        let asks = self.waits_before_signing(channel, next)
+            && !matches!(next, Outgoing::Text(text) if self.says_nothing(channel, text));
+        self.waits_for_person(channel, next) || asks || over
     }
 
-    /// Whether `next` would tell the server who wrote it only because the
-    /// server asks, and so waits for [`Engine::send_signed`], or for the log
+    /// Whether `next` could only go in a way that tells the server who wrote it,
+    /// and so waits for [`Engine::send_signed`], for tokens, or for the log
     /// to explain that. Not what has left already: its answer decides.
-    fn waits_before_signing(&self, channel: Id, next: &Outgoing) -> bool {
+    pub(super) fn waits_before_signing(&self, channel: Id, next: &Outgoing) -> bool {
         let Outgoing::Text(text) = next else {
             return false;
         };
@@ -344,9 +346,7 @@ impl Engine {
                 && self.outbox.with_server(&self.out, channel)
         };
         let around = self.outbox_around();
-        self.outbox.asks_before_signing(&around, channel, text)
-            && !self.says_nothing(channel, text)
-            && !left()
+        self.outbox.asks_before_signing(&around, channel, text) && !left()
     }
 
     /// The `send_id`s of the texts in `channel` that wait for the person to
@@ -368,7 +368,34 @@ impl Engine {
         held.collect()
     }
 
-    /// The other answer: nothing that waits in `channel` goes. The `send_id`s
+    /// What is asked about what waits in `channel`, if anything does: texts
+    /// ([`Engine::held_for_signed`]) and files, for which
+    /// [`Engine::send_signed`], [`Engine::wait_unsigned`] and
+    /// [`Engine::keep_for_signed`] take the answers.
+    pub fn asks_to_sign(&self, channel: Id) -> Option<Question> {
+        let held = self.held_for_signed(channel);
+        let mut texts = self.outbox.in_channel(channel).filter_map(|o| match o {
+            Outgoing::Text(text) if held.contains(&text.send_id) => Some(text.held_back),
+            _ => None,
+        });
+        let files = self.outbox.asks_for_files(channel);
+        if files == Some(Question::Asks) || texts.any(|waits| !waits) {
+            return Some(Question::Asks);
+        }
+        (files.is_some() || !held.is_empty()).then_some(Question::Waits)
+    }
+
+    /// An answer to [`Engine::asks_to_sign`]: what waits in `channel` goes on
+    /// waiting, and goes by itself once it can go without the person's name.
+    pub fn wait_unsigned(&mut self, channel: Id, now_ms: u64) {
+        self.set_time(now_ms);
+        let held = self.held_for_signed(channel);
+        self.outbox.hold_back(channel, &held);
+        self.outbox.files_told(channel, Word::Waits);
+        self.out.tell(Event::CommunityChanged);
+    }
+
+    /// Another answer: no text that waits in `channel` goes. The `send_id`s
     /// of the new messages among it are given, for the app to take back into
     /// a field; the rest, edits and reactions, is given up and said so.
     pub fn keep_for_signed(&mut self, channel: Id, now_ms: u64) -> Vec<[u8; 16]> {
@@ -393,7 +420,7 @@ impl Engine {
             self.unsent(
                 channel,
                 &text,
-                "Not sent: this server wanted to see who wrote it.",
+                "Not sent: this server takes it only with your name now.",
             );
         }
         if messages.is_empty() {
@@ -413,16 +440,17 @@ impl Engine {
         }
     }
 
-    /// The person's answer to [`Engine::held_for_signed`]: what waits in
+    /// The person's answer to [`Engine::asks_to_sign`]: what waits in
     /// `channel` goes, signed in. To keep one instead,
     /// [`Engine::forget_queued`].
     pub fn send_signed(&mut self, channel: Id, now_ms: u64) {
         self.set_time(now_ms);
         self.news();
         let held = self.held_for_signed(channel);
-        if held.is_empty() {
+        if held.is_empty() && self.outbox.asks_for_files(channel).is_none() {
             return;
         }
+        self.outbox.files_told(channel, Word::Agreed);
         (self.outbox).agreed_to_sign(&mut self.out, channel, &held);
         self.out.tell(Event::CommunityChanged);
         self.sync_channel(channel);

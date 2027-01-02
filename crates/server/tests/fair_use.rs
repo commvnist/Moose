@@ -26,12 +26,11 @@ async fn text_channel(client: &mut Client, owner: &Person) -> u64 {
 
 /// Somebody who joins now, signed in.
 async fn newcomer(server: &TestServer, owner: &Person, client: &mut Client) -> (Person, Client) {
-    change(client, owner.signer(), invite(b"welcome")).await;
+    let code: [u8; 16] = moose_server::random_bytes();
+    change(client, owner.signer(), invite(&code)).await;
     let person = Person::new();
     let (mut theirs, _) = Client::login(server, &person).await;
-    let entry = theirs
-        .entry(person.signer(), join(&person, b"welcome"))
-        .await;
+    let entry = theirs.entry(person.signer(), join(&person, &code)).await;
     theirs.submit(entry).await.unwrap();
     (person, theirs)
 }
@@ -77,11 +76,20 @@ async fn issued(client: &mut Client, class: Class, channel: u64, count: usize) -
     fetch(client, class, channel, count).await.1.len()
 }
 
-/// Takes all of a new member's allowance of SEND tokens but `left` units:
-/// the four free ones of the hour and the rest of 200.
+/// A new member's units of an hour in one channel.
+const NEW_IN_CHANNEL: usize = 100;
+
+/// Takes all but `left` of them as SEND tokens.
 async fn spend_new_allowance(client: &mut Client, channel: u64, left: usize) {
-    for count in [64, 64, 64, 12 - left].into_iter().filter(|n| *n > 0) {
+    for count in [64, NEW_IN_CHANNEL - 64 - left] {
         assert_eq!(issued(client, Class::Send, channel, count).await, count);
+    }
+}
+
+/// Has a test that counts within an hour run in one, not over its turn.
+async fn well_within_an_hour() {
+    while 3600 - now() % 3600 < 30 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -155,15 +163,16 @@ fn waits_for_allowance(refused: &pb::Error, most_ms: u32) {
     assert_eq!(refused.slow_mode_seconds, 0);
 }
 
-/// Nothing is left of either allowance of texts of `member` in `space`.
+/// Nothing is left of what `member` may write in an hour in `space`.
 async fn drain(server: &TestServer, space: u64, member: &PublicKey) {
     sqlx::query(
-        "INSERT INTO allowances (member, space, what, full_at)
-         SELECT $1, $2, what, now() + interval '1 hour' FROM unnest(ARRAY[1, 2]::smallint[]) what
-         ON CONFLICT (member, space, what) DO UPDATE SET full_at = EXCLUDED.full_at",
+        "INSERT INTO free_tokens (member, space, period, given) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (member, space) DO UPDATE SET given = EXCLUDED.given",
     )
     .bind(moose_server::counted_as(member.as_bytes()))
     .bind(space as i64)
+    .bind(moose_core::tokens::period(now()) as i64)
+    .bind(vec![0, i64::from(Class::Send.to_u32()), 2400])
     .execute(&server.app.pool)
     .await
     .unwrap();
@@ -172,34 +181,125 @@ async fn drain(server: &TestServer, space: u64, member: &PublicKey) {
 // -- Tests ------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_601st_unit_of_an_hour_waits_and_is_then_taken() {
-    let (server, owner, mut client) = founded().await;
+async fn the_301st_unit_of_an_hour_in_a_channel_waits_for_the_next() {
+    well_within_an_hour().await;
+    let (_server, owner, mut client) = founded().await;
     let channel = text_channel(&mut client, &owner).await;
+    // In the same group, with 300 of its own.
+    let other = text_channel(&mut client, &owner).await;
     let epoch = start_group(&mut client, &owner, channel).await;
-    let started = std::time::Instant::now();
-    // 600 units, 15 in each.
-    for _ in 0..40 {
+    // 300 units, 15 in each.
+    for _ in 0..20 {
         send(&mut client, of(channel, epoch, 15 * 4096))
             .await
             .unwrap();
     }
-    // A unit comes back every 6 seconds, which a slow machine may see.
-    let mut more = 0;
-    let refused = loop {
-        match send(&mut client, of(channel, epoch, 1)).await {
-            Ok(_) => more += 1,
-            Err(e) => break e,
-        }
-        assert!(more <= started.elapsed().as_secs() / 6 + 1, "{more} more");
+    let refused = send(&mut client, of(channel, epoch, 1)).await.unwrap_err();
+    waits_for_allowance(&refused, 3_600_000);
+    send(&mut client, of(other, epoch, 1)).await.unwrap();
+}
+
+/// How many SEND tokens `client` gets for `channel` of a few more than 300 asked
+/// for at once, in batches by which any number up to that can come.
+async fn all_that_come(client: &mut Client, channel: u64) -> usize {
+    let batches = [64, 64, 64, 64, 64, 32, 16, 8, 4, 2, 1];
+    given(client, &batches.map(|n| (Class::Send, channel, n))).await
+}
+
+/// 300 in a channel and 2,400 in all are a person's, not a device's, and an
+/// entry that ends everybody's tokens gives nobody more.
+#[tokio::test]
+async fn a_person_gets_300_in_a_channel_and_2400_in_all_over_two_devices_and_after_a_ban() {
+    well_within_an_hour().await;
+    let (server, mut owner, mut client) = founded().await;
+    let channel = text_channel(&mut client, &owner).await;
+    let on_phone = owner.another_device();
+    client.give_steps(owner.account()).await.unwrap();
+    change(&mut client, owner.signer(), owner.steps()).await;
+    let (mut laptop, _) = Client::login(&server, &owner).await;
+    let (mut phone, _) = Client::login(&server, &on_phone).await;
+
+    // More at once than there is gives none, and takes none.
+    let over = [(); 5].map(|()| (Class::Send, channel, 64));
+    assert_eq!(given(&mut laptop, &over).await, 256);
+    assert_eq!(all_that_come(&mut phone, channel).await, 44);
+    assert_eq!(issued(&mut laptop, Class::Send, channel, 1).await, 0);
+
+    // Somebody is thrown out: what was given is void, and counts.
+    let (member, _) = newcomer(&server, &owner, &mut client).await;
+    let ban = Change::Ban(pb::Ban {
+        member: member.id().to_vec(),
+        ..Default::default()
+    });
+    change(&mut client, owner.signer(), ban).await;
+    for device in [&mut laptop, &mut phone] {
+        assert_eq!(issued(device, Class::Send, channel, 1).await, 0);
+    }
+
+    let mut all = 300;
+    for n in 0..8 {
+        let another = text_channel(&mut client, &owner).await;
+        let device = if n % 2 == 0 { &mut laptop } else { &mut phone };
+        all += all_that_come(device, another).await;
+    }
+    assert_eq!(all, 2_400);
+}
+
+/// How many tokens came in all for the batches asked for in one request. Of
+/// those that didn't come, the server says when they do.
+async fn given(client: &mut Client, batches: &[(Class, u64, usize)]) -> usize {
+    let batches = batches
+        .iter()
+        .map(|&(class, channel, count)| pb::TokenBatch {
+            class: class.to_u32(),
+            channel,
+            blinded: Blinded::new(count).blinded,
+        });
+    let asked = Request::GetSendTokens(pb::GetSendTokens {
+        batches: batches.collect(),
+        places: vec![],
+    });
+    let Ok(Reply::SendTokens(answer)) = client.request(asked).await else {
+        panic!("no tokens");
     };
-    waits_for_allowance(&refused, 6_000);
-    tokio::time::sleep(Duration::from_millis(refused.wait_ms.into())).await;
-    send(&mut client, of(channel, epoch, 1)).await.unwrap();
-    drop(server);
+    for refused in answer.batches.iter().filter(|b| b.evaluated.is_empty()) {
+        assert!((1..=3600).contains(&refused.wait_seconds), "{refused:?}");
+    }
+    answer.batches.iter().map(|b| b.evaluated.len()).sum()
+}
+
+/// What every app fetches by itself comes whole for two devices of a new
+/// member, and again after an entry that ends tokens.
+#[tokio::test]
+async fn a_new_members_second_device_gets_all_that_every_app_fetches() {
+    well_within_an_hour().await;
+    let (server, owner, mut client) = founded().await;
+    let channel = text_channel(&mut client, &owner).await;
+    let (_alice, mut theirs) = newcomer(&server, &owner, &mut client).await;
+    let fixed = [
+        (Class::Send, channel, 8),
+        (Class::SendFiles, channel, 1),
+        (Class::Control, channel, 1),
+        (Class::Mention, 0, 3),
+        (Class::Upload, 0, 8),
+        (Class::Read, channel, 1),
+    ];
+    for fetch in 0..4 {
+        if fetch == 2 {
+            let (member, _) = newcomer(&server, &owner, &mut client).await;
+            let ban = Change::Ban(pb::Ban {
+                member: member.id().to_vec(),
+                ..Default::default()
+            });
+            change(&mut client, owner.signer(), ban).await;
+        }
+        assert_eq!(given(&mut theirs, &fixed).await, 22, "fetch {fetch}");
+    }
 }
 
 #[tokio::test]
 async fn sealed_and_signed_texts_share_one_allowance() {
+    well_within_an_hour().await;
     let (server, owner, mut client) = founded().await;
     let channel = text_channel(&mut client, &owner).await;
     let (_alice, mut theirs) = newcomer(&server, &owner, &mut client).await;
@@ -209,12 +309,13 @@ async fn sealed_and_signed_texts_share_one_allowance() {
         .await
         .unwrap();
     let refused = send(&mut theirs, of(channel, epoch, 1)).await.unwrap_err();
-    waits_for_allowance(&refused, 18_000);
+    waits_for_allowance(&refused, 3_600_000);
     assert_eq!(issued(&mut theirs, Class::Send, channel, 1).await, 0);
 }
 
 #[tokio::test]
-async fn a_new_member_has_200_and_a_role_lifts_it() {
+async fn a_new_member_has_100_in_a_channel_and_a_role_lifts_it() {
+    well_within_an_hour().await;
     let (server, owner, mut client) = founded().await;
     let channel = text_channel(&mut client, &owner).await;
     let (alice, mut theirs) = newcomer(&server, &owner, &mut client).await;
@@ -237,6 +338,7 @@ async fn a_new_member_has_200_and_a_role_lifts_it() {
 /// A joiner dates their own entry, so it counts from when it was stored too.
 #[tokio::test]
 async fn a_backdated_join_is_still_new() {
+    well_within_an_hour().await;
     let pool = fresh_database().await;
     let then = now() - 2 * 24 * 3600;
     let (owner, alice) = (Person::at(then), Person::at(then));
@@ -286,9 +388,7 @@ async fn a_backdated_join_is_still_new() {
     .unwrap();
     let server = server.restart().await;
     let (mut theirs, _) = Client::login(&server, &alice).await;
-    for _ in 0..4 {
-        assert_eq!(issued(&mut theirs, Class::Send, channel, 64).await, 64);
-    }
+    assert_eq!(issued(&mut theirs, Class::Send, channel, 64).await, 64);
 }
 
 #[tokio::test]
@@ -326,26 +426,26 @@ async fn a_headline_pays_five_tokens_and_with_one_is_refused() {
 }
 
 #[tokio::test]
-async fn a_new_member_gets_five_mention_tokens() {
+async fn a_new_member_gets_twelve_mention_tokens() {
     let (server, owner, mut client) = founded().await;
     let channel = text_channel(&mut client, &owner).await;
     let (_alice, mut theirs) = newcomer(&server, &owner, &mut client).await;
-    // Four free of each period, then five.
-    assert_eq!(issued(&mut theirs, Class::Mention, 0, 4).await, 4);
     // More than that at once is no way to more.
     assert_eq!(issued(&mut theirs, Class::Mention, 0, 64).await, 0);
-    assert_eq!(issued(&mut theirs, Class::Mention, 0, 5).await, 5);
+    assert_eq!(issued(&mut theirs, Class::Mention, 0, 12).await, 12);
     assert_eq!(issued(&mut theirs, Class::Mention, 0, 1).await, 0);
 
-    // The owner has thirty, which both kinds of mention come from.
-    assert_eq!(issued(&mut client, Class::Mention, 0, 4).await, 4);
-    assert_eq!(issued(&mut client, Class::MentionAll, channel, 4).await, 4);
-    assert_eq!(issued(&mut client, Class::Mention, 0, 30).await, 30);
+    // The owner has forty, which both kinds of mention come from but for the
+    // first eight for everyone in a channel.
+    assert_eq!(issued(&mut client, Class::MentionAll, channel, 8).await, 8);
+    assert_eq!(issued(&mut client, Class::MentionAll, channel, 1).await, 1);
+    assert_eq!(issued(&mut client, Class::Mention, 0, 39).await, 39);
     assert_eq!(issued(&mut client, Class::MentionAll, channel, 1).await, 0);
 }
 
 #[tokio::test]
 async fn bots_deletions_and_conversations_cost_nothing() {
+    well_within_an_hour().await;
     let (server, owner, mut client) = founded_with(|c| c.bots = true).await;
     let channel = text_channel(&mut client, &owner).await;
     let bot = Person::bot();
@@ -379,7 +479,7 @@ async fn bots_deletions_and_conversations_cost_nothing() {
     let id = send(&mut client, mine).await.unwrap();
     drain(&server, 0, &owner.id()).await;
     let refused = send(&mut client, of(channel, epoch, 32)).await.unwrap_err();
-    waits_for_allowance(&refused, 18_000);
+    waits_for_allowance(&refused, 3_600_000);
     let control = pb::SendMessage {
         control: true,
         ..of(channel, epoch, 32)
@@ -395,7 +495,7 @@ async fn bots_deletions_and_conversations_cost_nothing() {
     send(&mut client, deletion()).await.unwrap();
     // One that takes nothing back is stored as a text is, and counts.
     let refused = send(&mut client, deletion()).await.unwrap_err();
-    waits_for_allowance(&refused, 18_000);
+    waits_for_allowance(&refused, 3_600_000);
 
     // A conversation has no such limit.
     make_home_account(&server, &owner, "owner").await;

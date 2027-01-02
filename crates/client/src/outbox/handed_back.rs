@@ -138,7 +138,7 @@ impl Outbox {
         why: impl Into<String>,
     ) {
         if !text.deletes.is_empty() {
-            return Self::undeleted(out, channel, text, why, false);
+            return Self::undeleted(out, channel, text, why);
         }
         // An edit of a message deleted since: its words went with it.
         if text.content.kind.is_none() || self.deletion_waits(channel, text) {
@@ -160,13 +160,7 @@ impl Outbox {
 
     /// Says that `deletion` didn't go through, and gives back the edit it
     /// kept from going out.
-    pub(crate) fn undeleted(
-        out: &mut Out,
-        channel: Id,
-        deletion: &Queued,
-        why: impl Into<String>,
-        ask: bool,
-    ) {
+    fn undeleted(out: &mut Out, channel: Id, deletion: &Queued, why: impl Into<String>) {
         if let Some(edit) = &deletion.edit {
             let edit = UnsentEdit {
                 channel,
@@ -184,7 +178,6 @@ impl Outbox {
             channel,
             id: deletion.deletes[0].0,
             message: why.into(),
-            ask,
         });
     }
 

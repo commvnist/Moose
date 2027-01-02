@@ -683,7 +683,6 @@ impl Engine {
                                 channel,
                                 id,
                                 message: e.message,
-                                ask: false,
                             });
                             self.submit_next();
                             return Ok(());

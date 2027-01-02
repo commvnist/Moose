@@ -154,7 +154,8 @@ is stored apart from it, and only for some:
 
 - **Not stored:** messages in direct and group conversations, and texts in a
   community, those of a library too, also those the app sent signed in, as it
-  does in slow mode or after very many messages.
+  does in slow mode, or where you agreed to it because the server gave it no way
+  to send without your name.
 - **Not stored either:** who pinned a message. The app sends a channel's list of
   pinned messages with an anonymous token.
 - **Stored as long as the message:** what bots write, and messages from an app
@@ -163,8 +164,9 @@ is stored apart from it, and only for some:
 Somebody who controls the server while it happens can still guess who pinned.
 Only who may manage the channel's messages can, and the members' log names
 them. An app gets two tokens for pins an hour for each channel where its person
-may pin, whether or not they do. It asks for more, by name, only as they pin a
-third time. And a list comes from a network address, as all else does.
+may pin, whether or not they do. It asks for more, by name, at one of five
+moments in the hour once both are used, or as they pin a third time before
+that. And a list comes from a network address, as all else does.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
@@ -173,6 +175,21 @@ third time. And a list comes from a network address, as all else does.
 | `messages` | `send_id`, `delete_tag`, `deletes`, `deleted_hash`, `expires_at` | Random numbers and hashes by which a message sent twice is stored once and its sender can delete it. Whether it deletes others, though not which, a hash of what a deleted one held, and when it disappears. | With the message. |
 | `messages` | `control`, `pins`, `headline`, `release`, `adds_files` | What kind it is: one that apps send each other about keys, a list of pinned messages, one that changes how a post or item is listed, or a release of files, and whether it adds files to one. | With the message. |
 | `deleted_sends` | `space`, `mark`, `message`, `server_time`, `deleted_at` | That a message was deleted, when it was sent and when it was deleted. Not who sent or deleted it. | 180 days, or with the space. |
+
+To send without your name an app first needs tokens, and it asks for those with
+your name. So that this doesn't tell who is about to write, or where, every app
+asks for the same: as it starts, in the first five minutes of each hour and in
+the five minutes after somebody lost a right, for every channel. What still
+shows:
+
+- **Who writes much in a channel.** Who used up what an app holds for one gets
+  more at once, for that channel. Who used more than half of it gets more at the
+  next of five moments in the hour.
+- **That somebody writes just after a right was taken away.** Their app asks
+  before the others do. It asks for five other channels too, drawn at random, so
+  it doesn't show in which.
+- **Who sends by name.** In slow mode every text does. Else the app asks you
+  first, and you can have it wait.
 
 ## Reading
 
@@ -399,7 +416,7 @@ nobody more.
 |---|---|---|---|
 | `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads, a library's files or people joining by their invites, and when it will be whole again. Not what they did, though of a library's files it means that they asked to upload some, in whichever library. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining a day. |
 | `sent_sums` | `mark`, `period`, `goes`, `megabytes` | How many whole megabytes of files someone sent in conversations hosted here, lately. `mark` is made as `allowances.member` is; `goes` is about when, for files that disappear. No file, message or conversation. | It counts no more: 30 to 60 days, or when what it counts goes. |
-| `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens and passes somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send, pin, report, publish and read without a name, so this tells where they may, not that they did. Of reports one is fetched each hour; more means that somebody reported more than once, or that tokens ended and were fetched anew. Tokens for a library's files are never free and aren't listed. Also how many passes for a connection that names nobody. | The hour is over. |
+| `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens and passes somebody, named by the same hash, was given this hour, for which channels and of which kind, and for how much text they sent signed in. Every app asks for the same amounts at the same kind of moments, so those tell where somebody may write, not that they did. Who got more than that for a channel wrote much there. Of reports one is fetched each time; one more means that somebody reported more than once, that tokens ended, or that an app was started anew. Tokens for a library's files aren't listed. Also how many passes for a connection that names nobody. | The hour is over. |
 | `places_given` | `member`, `week`, `asked` | That somebody who may publish in a library, named by the same hash, was given their places for a week, and a hash of what they asked with. Every such app asks each week, whether it publishes or not. | The week after is over. |
 | `slow_turns` | `mark`, `space`, `channel`, `wrote_at`, `ends_at` | That somebody wrote in a channel with slow mode, when, and when they may again. Not which message, though while it is kept the time can point at one. `mark` is a hash of the member and the channel under the same key, so the database alone doesn't tell who. | The channel's interval is over: 6 hours at most. |
 | `spent_tokens` | `hash`, `period` | That a sending token was used, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |

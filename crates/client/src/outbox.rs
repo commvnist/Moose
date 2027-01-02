@@ -150,6 +150,12 @@ impl Outbox {
             .collect()
     }
 
+    /// This device got the tokens of the hour of `now` already.
+    #[cfg(test)]
+    pub(crate) fn fetched_in(&mut self, now: u64) {
+        self.sealing.fetched_in = moose_core::tokens::period(now);
+    }
+
     /// What slow mode may still count at `now`, by the server's clock.
     pub(crate) fn save(&self, state: &mut pb::ClientState, now: u64) {
         state.last_sent = self
@@ -158,6 +164,7 @@ impl Outbox {
             .filter(|&(_, at)| at.saturating_add(MAX_SLOWMODE_SECONDS.into()) > now)
             .map(|(&channel, &at)| pb::LastSent { channel, at })
             .collect();
+        state.tokens_hour = self.sealing.fetched_in;
     }
 
     pub(crate) fn restored(state: &pb::ClientState) -> Self {
@@ -184,6 +191,10 @@ impl Outbox {
         Self {
             queues,
             last_sent,
+            sealing: wallet::Sealing {
+                fetched_in: state.tokens_hour,
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -311,7 +322,7 @@ mod tests {
     use moose_core::community::{ChannelKind, benchmark_log};
     use moose_e2ee::encryption::{GroupMode, ReaderTracker};
 
-    use super::sealed::{DeletionPlan, Pay, Signing, TextPlan};
+    use super::sealed::{DeletionPlan, Pay, Paying, TextPlan};
     use super::*;
     use crate::history::Replay;
     use crate::layout::Layout;
@@ -372,9 +383,14 @@ mod tests {
         let mut outbox = Outbox::default();
         outbox.set_sealed_sending(true);
 
+        let text = Paying {
+            count: 1,
+            ..Default::default()
+        };
+
         // With no slow mode a text waits for the tokens it then fetches.
         let lent = around(&session, &layout, &replay, (me, device), secrets, out.clock);
-        let plan = outbox.text_plan(&lent, &mut out, channel, false, 1);
+        let plan = outbox.text_plan(&lent, &mut out, channel, &text);
         assert_eq!(plan, TextPlan::Wait);
         let fetches = |out: &Out| {
             let asked = out.requests.pending_requests();
@@ -389,22 +405,22 @@ mod tests {
             .unwrap()
             .slowmode_seconds = 60;
         let lent = around(&session, &layout, &replay, (me, device), secrets, out.clock);
-        let plan = outbox.text_plan(&lent, &mut out, channel, false, 1);
+        let plan = outbox.text_plan(&lent, &mut out, channel, &text);
         assert_eq!(plan, TextPlan::Signed);
-        let mut deletion = |mut pay, signing| {
-            let plan = outbox.deletion_plan(&lent, &mut out, channel, &mut pay, signing);
+        let mut deletion = |mut pay, named| {
+            let plan = outbox.deletion_plan(&lent, &mut out, channel, &mut pay, named);
             (plan, pay)
         };
         assert!(matches!(
-            deletion(Pay::Control, Signing::Never),
+            deletion(Pay::Control, false),
             (DeletionPlan::Wait, Pay::Control)
         ));
         assert!(matches!(
-            deletion(Pay::Send, Signing::Never),
-            (DeletionPlan::Ask, Pay::Signed)
+            deletion(Pay::Send, false),
+            (DeletionPlan::Ask(None), Pay::Signed)
         ));
         assert!(matches!(
-            deletion(Pay::Send, Signing::IfNeeded),
+            deletion(Pay::Send, true),
             (DeletionPlan::Signed, Pay::Signed)
         ));
         assert_eq!(fetches(&out), 1, "one fetch at a time");
