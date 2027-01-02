@@ -19,7 +19,7 @@ mod rest;
 mod tests;
 
 pub use disk::{Disk, Names};
-pub use rest::{Keyboard, Page, There, encrypted, opened};
+pub use rest::{Keyboard, PASTE, Page, There, encrypted, opened};
 
 use crate::{
     fault::{Done, Fault, Kind},
@@ -103,6 +103,7 @@ impl<T> End<T> {
 struct Died;
 struct BecameAnother(PathBuf, Vec<String>);
 
+#[derive(Clone)]
 pub struct World {
     pub disk: Disk,
     pub docker: Dockers,
@@ -236,6 +237,16 @@ impl MadeUp {
             breaks: None,
             dead: false,
         })))
+    }
+
+    /// Another machine, just as this one is now: for a test that needs many that
+    /// took long to get there.
+    pub fn another(&self) -> MadeUp {
+        let world = World {
+            stop: Stop::default(),
+            ..self.with(|w| w.clone())
+        };
+        MadeUp(Arc::new(Mutex::new(world)))
     }
 
     pub fn machine(&self) -> Machine {

@@ -12,12 +12,13 @@
 //! - [`state`]: what is known of the server, and the journal of a change under
 //!   way, in two places with a checksum each; the two locks.
 //! - [`pipe`]: what flows from one program into the next, counted and summed.
+//! - [`key`], [`backup`], [`keep`], [`copies`]: the key that opens backups,
+//!   making one, which ones stay, and copies on another machine.
 //! - [`words`], [`output`], [`log`]: what a person types, and what they are told.
 //!
 //! Still to come, each as a module of its own: `release` (signature, download,
 //! waiting days), `sets`, `switch`, `run`, `tick` and `settings` (running and
-//! changing), `key`, `backup`, `keep` and `copies` (backups), `restore` and
-//! `export`, `told` and `doctor`.
+//! changing), `restore` and `export`, `told` and `doctor`.
 //!
 //! Rules for all of it: no shell starts a program, only a list of arguments; no
 //! secret is in an argument, in the log or in a [`fault::Fault`]; a file with a
@@ -26,8 +27,12 @@
 
 #![deny(unsafe_code)]
 
+pub mod backup;
 pub mod commands;
+pub mod copies;
 pub mod fault;
+pub mod keep;
+pub mod key;
 pub mod log;
 pub mod machine;
 pub mod output;
