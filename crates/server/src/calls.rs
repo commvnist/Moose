@@ -17,7 +17,6 @@ use hmac::{Hmac, Mac};
 use moose_crypto::keys::PublicKey;
 use moose_log::community::Id;
 use moose_log::permissions::Permissions;
-use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
