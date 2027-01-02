@@ -26,7 +26,7 @@ use crate::sealed::Paid;
 
 /// The header a pass is shown in: a `TokenPayment` of one READ token,
 /// base64url.
-pub(super) const HEADER: &str = "moose-pass";
+pub(crate) const HEADER: &str = "moose-pass";
 /// The bytes one is good for. The file that goes past it is still given whole.
 const BYTES: i64 = 1 << 30;
 /// How many a member may have at once, and then in an hour, beyond the free
@@ -39,7 +39,7 @@ pub(crate) fn allowance() -> Allowance {
 }
 
 /// The pass that `headers` show, if it is good now for files of `community`.
-pub(super) async fn shown(
+pub(crate) async fn shown(
     app: &App,
     community: &CommunityService,
     headers: &HeaderMap,
@@ -71,7 +71,7 @@ pub(super) async fn shown(
 
 /// Counts `bytes` to `pass`, one of the community's. Returns false, and counts
 /// nothing, for one that is used up.
-pub(super) async fn charge(pool: &PgPool, pass: &Paid, bytes: u64) -> Result<bool, sqlx::Error> {
+pub(crate) async fn charge(pool: &PgPool, pass: &Paid, bytes: u64) -> Result<bool, sqlx::Error> {
     let (hash, period) = pass.only();
     let counted = sqlx::query(
         "INSERT INTO read_passes AS p (hash, period, used) VALUES ($1, $2, $3)
