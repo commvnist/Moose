@@ -1055,7 +1055,7 @@ impl World {
             }
             Request::PutKeyLinks(p) => {
                 p.links.into_iter().for_each(|link| self.links(link));
-                Reply::Ok(pb::Empty {})
+                Reply::KeyLinksPut(Default::default())
             }
             Request::AddAnew(a) => {
                 let left = self.server.anew.entry(n);

@@ -14,5 +14,9 @@ CREATE TABLE key_links (
     PRIMARY KEY (space, channel, to_epoch, giver)
 );
 
+-- The channel's last epoch in a run, once that is over or the server counts on
+-- from further up (db.rs, `MOVE_STEPS`): links are of steps that were alone.
+ALTER TABLE group_segments ADD COLUMN last_epoch BIGINT;
+
 -- Nobody is asked for keys any more, so nobody has to say who answers.
 DROP TABLE keyring_answers;

@@ -95,6 +95,7 @@ fn inherited_keys(keys: &Value) -> Result<Vec<HeldKey>, JsError> {
                     unchecked: k["unchecked"]
                         .as_bool()
                         .ok_or_else(|| missing("unchecked"))?,
+                    by_link: k["by_link"].as_u64().unwrap_or(0),
                 })
             })
             .collect(),
@@ -2246,6 +2247,7 @@ impl Session {
                             "key": b64(&k.key),
                             "vouched_by": vouched_by,
                             "unchecked": k.unchecked,
+                            "by_link": k.by_link,
                         })
                     })
                     .collect();
@@ -3886,6 +3888,7 @@ mod tests {
                     key: [8; 32],
                     vouched_by: vec![voucher],
                     unchecked: false,
+                    by_link: 0,
                 },
                 HeldKey::unchecked(6, [9; 32]),
             ]

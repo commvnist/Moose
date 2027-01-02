@@ -45,6 +45,10 @@ const WALKED_ON: u64 = 256;
 /// this, and twice as long each time, so many times (ms).
 const WALKED_AGAIN_MS: u64 = 15 * 60 * 1000;
 const MAX_DOUBLINGS: u32 = 5;
+/// The most pages that a walk goes past with nothing found, to see whether a
+/// link that leads over many steps leads past another: of the server's ten
+/// thousand links each.
+const MAX_PAGES_BETWEEN: u32 = 100;
 
 /// Where no link led on from, how often, and when last (ms).
 #[derive(Clone, Copy, Default)]
@@ -60,6 +64,18 @@ impl Ended {
     }
 }
 
+/// A walk that goes on over further pages, as not all links are there yet of
+/// the steps that one of those before leads over.
+struct Between {
+    /// Where the walk began, where it goes on, and above what.
+    top: u64,
+    next: u64,
+    above: u64,
+    /// Those links.
+    over: Vec<pb::KeyLink>,
+    pages: u32,
+}
+
 /// One channel's links.
 #[derive(Default)]
 pub(crate) struct Links {
@@ -71,6 +87,7 @@ pub(crate) struct Links {
     again_at: Option<u64>,
     /// The walk under way is such a one: from which of those.
     anew: Option<u64>,
+    between: Option<Between>,
     /// The steps of pin lists that lack their key.
     of_pins: BTreeSet<u64>,
     /// The steps whose link is to be looked at, and when (ms). Those one is put
@@ -78,6 +95,8 @@ pub(crate) struct Links {
     due: BTreeMap<u64, u64>,
     /// The steps whose link the server is asked to take.
     putting: BTreeSet<u64>,
+    /// How often in a row it didn't take all of them.
+    not_taken: u32,
     /// The steps whose link isn't put there, whoever lacks it.
     withheld: BTreeSet<u64>,
     /// The steps this device was there for, from the first to the last of each
@@ -143,6 +162,16 @@ impl Links {
         there && !self.withheld.contains(&to)
     }
 
+    /// The last step before `at` that this device puts a link for.
+    fn mends_before(&self, at: u64) -> Option<u64> {
+        let runs = self.taken.iter().filter(|(from, _)| *from < at);
+        let last = |&(from, last): &(u64, u64)| {
+            let mut steps = (from..=last.min(at - 1)).rev();
+            steps.find(|to| !self.withheld.contains(to))
+        };
+        runs.filter_map(last).max()
+    }
+
     fn plan(&mut self, to: u64, at: u64) {
         self.due.entry(to).or_insert(at);
     }
@@ -163,21 +192,21 @@ struct LookedAt {
 /// Goes down from `through` while links are lacking, over `links`, which are
 /// all there are of the steps from `lowest` on. The link a run of the channel
 /// begins with says nothing of those before it, so a good one ends the look
-/// only elsewhere. Adds those to put there to `put`, as many as go at once.
+/// only elsewhere. Steps that this device puts none for are passed over. Adds those to put there to `put`, as many as go at once.
 fn look(
     group: &Group,
     (space, channel): (u64, Id),
     (through, lowest): (u64, u64),
     links: &[pb::KeyLink],
-    mends: impl Fn(u64) -> bool,
+    mending: &Links,
     put: &mut Vec<pb::KeyLink>,
 ) -> LookedAt {
-    let begins = group.segment_start(channel);
+    let begins = group.first_step(channel);
     let mut at = through;
     loop {
         let standing = || links.iter().filter(|l| l.to_epoch == at).count();
         let next = match group.judge_links(space, channel, at, links) {
-            _ if !mends(at) => None,
+            _ if !mending.mends(at) => mending.mends_before(at),
             LinkFound::Unknown => None,
             LinkFound::Good { from } => (begins == Some(at)).then_some(from),
             LinkFound::Lacking(link) => {
@@ -257,6 +286,16 @@ impl Groups {
         if links.walks {
             return None;
         }
+        if let Some(between) = &links.between {
+            links.walks = true;
+            let (through, above) = (between.next, between.above);
+            let pending = Pending::LinksWalked {
+                channel,
+                through,
+                above,
+            };
+            return Some((pending, asks(channel, through, above)));
+        }
         let mut next = holes.iter().rev().filter(|(from, _)| due(from) <= now);
         let (&from, &first) = next.next()?;
         // The key there may be a false one that a link led to, past the way that
@@ -294,14 +333,34 @@ impl Groups {
         let Some(group) = slot.and_then(|s| s.group.as_mut()) else {
             return false;
         };
-        let lowest = lowest(came, above);
-        let found = group.walk(around.session.space(), channel, &came.links, lowest);
+        let (mut links, lowest) = given(came, channel, (through, above));
+        let (top, pages) = match ch.links.between.take() {
+            Some(between) => {
+                links.extend(between.over);
+                (between.top, between.pages + 1)
+            }
+            None => (through, 0),
+        };
+        let found = group.walk(around.session.space(), channel, &links, lowest);
         ch.missing.keys_found(&found);
+        // Those that lead further down than the page does wait for the next.
+        links.retain(|l| l.from_epoch + 1 < lowest && group.has_key_for(channel, l.to_epoch));
+        if came.more && !links.is_empty() && lowest > above + 1 && pages < MAX_PAGES_BETWEEN {
+            ch.links.anew = anew;
+            ch.links.between = Some(Between {
+                top,
+                next: lowest - 1,
+                above,
+                over: links,
+                pages,
+            });
+            return !found.is_empty();
+        }
         let holes = ch.links.holes(&ch.missing, group, channel);
         let ends = |from: &u64| {
             // The link of the last step given may lead past where they end.
-            let goes_on = came.more && *from == lowest && *from < through;
-            (lowest.min(through)..=through).contains(from) && !goes_on || anew == Some(*from)
+            let goes_on = came.more && *from == lowest && *from < top;
+            (lowest..=top).contains(from) && !goes_on || anew == Some(*from)
         };
         for from in holes.into_keys().filter(ends) {
             let ended = ch.links.ended.entry(from).or_default();
@@ -315,7 +374,8 @@ impl Groups {
     pub(crate) fn not_walked(&mut self, channel: Id, through: u64, now: u64) {
         let links = &mut self.channels.entry(channel).or_default().groups.links;
         links.walks = false;
-        let from = links.anew.take().unwrap_or(through);
+        let top = links.between.take().map_or(through, |between| between.top);
+        let from = links.anew.take().unwrap_or(top);
         let ended = links.ended.entry(from).or_default();
         ended.times += 1;
         ended.at = now;
@@ -353,7 +413,7 @@ impl Groups {
             let found = group.judge_links(space, channel, to, links.unwrap_or_default());
             let looks = match found {
                 LinkFound::Unknown => false,
-                _ if group.segment_start(channel) == Some(to) => true,
+                _ if group.first_step(channel) == Some(to) => true,
                 found => links.is_some() && matches!(found, LinkFound::Lacking(_)),
             };
             if looks {
@@ -375,8 +435,7 @@ impl Groups {
         };
         let head = group.head().map_or(0, |h| h.sequence);
         for &channel in channels {
-            let (Some(start), Some(to)) =
-                (group.segment_start(channel), group.channel_epoch(channel))
+            let (Some(start), Some(to)) = (group.first_step(channel), group.channel_epoch(channel))
             else {
                 continue;
             };
@@ -455,12 +514,12 @@ impl Groups {
             return None;
         };
         let (of, now) = ((around.session.space(), channel), around.clock.now_ms);
-        let lowest = lowest(came, through.saturating_sub(LOOKED_AT_ONCE));
+        let above = through.saturating_sub(LOOKED_AT_ONCE);
+        let (stand, lowest) = given(came, channel, (through, above));
         let (mut from, mut put) = (Some(through), Vec::new());
         // And all others that are due of those given.
         while let Some(at) = from.filter(|_| (put.len() as u64) < LOOKED_AT_ONCE) {
-            let mends = |to| links.mends(to);
-            let found = look(group, of, (at, lowest), &came.links, mends, &mut put);
+            let found = look(group, of, (at, lowest), &stand, links, &mut put);
             links.due.retain(|to, _| !(found.down_to..=at).contains(to));
             if let Some(next) = found.next {
                 links.due.insert(next, now);
@@ -478,18 +537,26 @@ impl Groups {
         Some(Request::PutKeyLinks(pb::PutKeyLinks { links: put }))
     }
 
-    /// The server took the links of `channel` it was given, or never will, and
-    /// so they are `done`; or it didn't, and they are looked at again later.
-    pub(crate) fn links_were_put(&mut self, channel: Id, done: bool, now: u64) {
+    /// The server answered the links of `channel` it was given: those of the
+    /// steps that are `done` it took, or never will. The others are looked at
+    /// again later, and later each time.
+    pub(crate) fn links_were_put(&mut self, channel: Id, done: impl Fn(u64) -> bool, now: u64) {
         let links = &mut self.channels.entry(channel).or_default().groups.links;
         links.looks = false;
-        for to in std::mem::take(&mut links.putting) {
-            if done {
-                links.due.remove(&to);
-            } else {
-                links.due.insert(to, now + MENDED_WITHIN_MS);
-            }
+        let again = now + (MENDED_WITHIN_MS << links.not_taken.min(MAX_DOUBLINGS));
+        let (done, left): (Vec<u64>, _) =
+            (std::mem::take(&mut links.putting).into_iter()).partition(|to| done(*to));
+        links.not_taken = if left.is_empty() {
+            0
+        } else {
+            links.not_taken + 1
+        };
+        for to in done {
+            links.due.remove(&to);
         }
+        links
+            .due
+            .extend(left.into_iter().map(|to: u64| (to, again)));
     }
 
     /// The server gave no links to look at: they are looked at later, or
@@ -530,9 +597,20 @@ fn asks(channel: Id, through: u64, above: u64) -> Request {
     })
 }
 
-/// From which step on `came` holds all that stand, of those asked for after
-/// `above`. The server gives a step whole.
-fn lowest(came: &pb::KeyLinks, above: u64) -> u64 {
-    let given = came.links.iter().map(|l| l.to_epoch).min();
-    given.filter(|_| came.more).unwrap_or(above + 1)
+/// The links of `channel` that `came` has of the steps asked for, which are
+/// those after `above` up to `through`; and from which step on they are all that
+/// stand, which is never past `through`. The server gives a step whole.
+fn given(
+    came: &pb::KeyLinks,
+    channel: Id,
+    (through, above): (u64, u64),
+) -> (Vec<pb::KeyLink>, u64) {
+    let asked =
+        |l: &&pb::KeyLink| l.channel == channel && l.to_epoch > above && l.to_epoch <= through;
+    let links: Vec<pb::KeyLink> = came.links.iter().filter(asked).cloned().collect();
+    let lowest = match came.more {
+        true => links.iter().map(|l| l.to_epoch).min().unwrap_or(through),
+        false => above.saturating_add(1),
+    };
+    (links, lowest.min(through))
 }

@@ -1167,7 +1167,7 @@ fn after_however_many_false_links_a_told_key_is_tried_and_held() {
         let name = n.bob_group.name();
         n.bob_group.walk(0, name, &[link], 0);
     }
-    assert_eq!(held_keys(&n.bob_group, old).len(), MAX_WITH_NEXT);
+    assert_eq!(held_keys(&n.bob_group, old).len(), MAX_HELD);
     assert!(n.bob_group.open_history(&n.before, old, |_| true).is_err());
     let carol = n.carol.identity();
     let opened = n
@@ -1942,13 +1942,93 @@ fn links_over_many_steps_leave_room_for_the_right_way() {
             assert!(!group.has_key_for(7, 5) && group.has_key_for(7, 8));
             // Also where a server says they were.
             group.walk(0, 7, &jumps, 0);
-            assert_eq!(held_keys(&group, 5).len(), MAX_HELD);
+            assert_eq!(held_keys(&group, 5).len(), jumps.len());
             group.walk(0, 7, below, 0);
         }
         for at in 0..30 {
             assert!(held_keys(&group, at).contains(&key(at)), "step {at}");
         }
     }
+}
+
+/// The group began anew many times, and at each start stand as many false
+/// links as there is place for, all to one step: those of one start keep out
+/// none of another's, and a link that leads to the right key over them finds it.
+/// Past the most that are held, a step that so many lead to gets no more.
+#[test]
+fn false_links_from_many_starts_keep_out_no_right_one() {
+    for (starts, right_first) in [(50, true), (50, false), (700, true)] {
+        let (device, hash) = (Person::new().device(), [0; 32]);
+        let head = Head { sequence: 1, hash };
+        let mut group = device.create_group(7, 0, head).unwrap();
+        group.uncarry(7).unwrap();
+        let now = 1_000;
+        group.carry(7, now, 0, Vec::new());
+        let (_, own) = group.key_now(7).unwrap();
+        let made = |kind: u8, a: u64, b: u64| {
+            let mut key = [kind; 32];
+            key[..8].copy_from_slice(&a.to_be_bytes());
+            key[8..16].copy_from_slice(&b.to_be_bytes());
+            key
+        };
+        let key = |at: u64| if at == now { own } else { made(1, at, 0) };
+        let link = |from: u64, to: u64, key: [u8; 32], under: [u8; 32]| {
+            let (space, channel) = (0, 7);
+            let step = Step {
+                space,
+                channel,
+                from,
+                to,
+            };
+            links::seal(step, &key, &under)
+        };
+        // Nobody can follow the step right before the last start.
+        let steps = (1..now).filter(|to| *to != now - 1);
+        let mut all: Vec<_> = steps
+            .map(|to| link(to - 1, to, key(to - 1), key(to)))
+            .collect();
+        all.push(link(now - 2, now, key(now - 2), own));
+        for start in now - 1 - starts..now - 1 {
+            let falses =
+                (0..MAX_HELD as u64).map(|n| link(5, start, made(2, start, n), key(start)));
+            all.extend(falses);
+        }
+        if !right_first {
+            all.reverse();
+        }
+        let began = std::time::Instant::now();
+        group.walk(0, 7, &all, 0);
+        println!(
+            "{starts} starts: {} links in {:?}",
+            all.len(),
+            began.elapsed()
+        );
+        for at in (0..now - 1).chain([now]) {
+            assert!(held_keys(&group, at).contains(&key(at)), "step {at}");
+        }
+        let falses = held_keys(&group, 5).len() - 1;
+        let most = MAX_JUMPED - 1;
+        assert_eq!(falses, most.min(MAX_HELD * starts as usize));
+    }
+}
+
+/// Who came into none of the last runs offers what they surely have, also where
+/// a link led them to a key of the run that nobody could follow.
+#[test]
+fn a_run_begun_after_one_nobody_followed_links_to_the_last_sure_key() {
+    let (device, hash) = (Person::new().device(), [0; 32]);
+    let head = Head { sequence: 1, hash };
+    let mut group = device.create_group(7, 0, head).unwrap();
+    group.uncarry(7).unwrap();
+    let keys = vec![
+        HeldKey::confirmed(7, [7; 32]),
+        HeldKey::linked(8, [8; 32], 9),
+    ];
+    group.carry(7, 9, 0, keys);
+    let LinkFound::Lacking(link) = group.judge_links(0, 7, 9, &[]) else {
+        panic!("none is offered");
+    };
+    assert_eq!((link.from_epoch, link.to_epoch), (7, 9));
 }
 
 #[test]
@@ -5752,6 +5832,7 @@ fn a_key_that_opens_another_members_text_takes_an_unconfirmed_place_in_a_full_ep
             key: [i as u8; 32],
             vouched_by: vec![*m],
             unchecked: false,
+            by_link: 0,
         });
     }
     // Its own text opening with it proves nothing.

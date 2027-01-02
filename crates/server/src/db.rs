@@ -387,6 +387,12 @@ DECLARE
     further CONSTANT BIGINT := greatest(1,
         floor(extract(epoch FROM now() - TIMESTAMPTZ '2026-01-01 00:00:00+00') / 60)::bigint) << 20;
 BEGIN
+    -- Where each channel really was: no key is of the steps between.
+    UPDATE group_segments s SET last_epoch = s.channel_start + g.epoch - s.group_start
+        FROM groups g
+        WHERE g.space = s.space AND g.channel = s.group_name AND g.epoch >= s.group_start
+            AND g.epoch BETWEEN 1 AND 1::bigint << 62
+            AND s.ended_at_head IS NULL AND s.last_epoch IS NULL;
     UPDATE groups SET epoch = epoch + further
         WHERE epoch BETWEEN 1 AND 1::bigint << 62;
     UPDATE server_settings

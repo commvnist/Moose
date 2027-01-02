@@ -1491,6 +1491,7 @@ fn a_key_one_member_vouched_for_stays_where_an_earlier_version_reads_it() {
         key: [7; 32],
         vouched_by: vec![SigningKey::generate().public()],
         unchecked: false,
+        by_link: 0,
     };
     e.inherit_keys(BTreeMap::from([(
         3,
@@ -1518,6 +1519,7 @@ fn inherited_keys_of_a_channel_with_no_group_survive_a_restore_as_vouched_for() 
             key: [8; 32],
             vouched_by: vec![SigningKey::generate().public()],
             unchecked: false,
+            by_link: 0,
         },
         HeldKey::unchecked(6, [9; 32]),
     ];
@@ -2189,6 +2191,7 @@ fn a_text_that_cannot_be_opened_yet_is_not_given_up() {
         key: [1; 32],
         vouched_by: vec![SigningKey::generate().public()],
         unchecked: false,
+        by_link: 0,
     };
     group.carry(channel, 5, 50, vec![offered]);
     *e.slots_mut().entry(channel).or_default().group_mut() = Some(group);

@@ -152,6 +152,7 @@ pub(crate) fn saved_keys(keys: &[HeldKey]) -> (Vec<pb::EpochKey>, Vec<pb::HeldKe
                 key: k.key.to_vec(),
                 vouched_by: k.vouched_by.iter().map(|v| v.as_bytes().to_vec()).collect(),
                 unchecked: k.unchecked,
+                by_link: k.by_link,
             });
         }
     }
@@ -350,6 +351,7 @@ impl Groups {
                         .map(|v| PublicKey::from_bytes(v).ok())
                         .collect::<Option<_>>()?,
                     unchecked: k.unchecked,
+                    by_link: k.by_link,
                 })
             });
             first.chain(more).collect::<Vec<_>>()

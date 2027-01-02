@@ -5,8 +5,9 @@
 //! The server opens none of them, so it can't tell a good one from a bad one.
 //! What it sees to is that one person alone can't fill a step: [`PLACES`] are
 //! there for each, one for each account, and [`KEPT_PLACES`] more for who may
-//! manage the channel, whose links are given out first. Nor can one lead past
-//! the steps of more than one group ([`leads`]). Nor does it let a commit
+//! manage the channel, whose links are given out first. Nor are there any but of
+//! steps that were ([`Runs`]), or one could fill thousands below where the
+//! server counts on after a backup. Nor does it let a commit
 //! fail for its links: those that lead nowhere are left out, and whoever holds
 //! the keys puts others there.
 //!
@@ -89,23 +90,74 @@ fn fits(link: &pb::KeyLink) -> bool {
 }
 
 /// A run of a channel in one group: the channel's epoch and the group's that
-/// it starts at, and where the run before it did.
+/// it starts at, and the channel's last one there.
 #[derive(Clone, Copy)]
-struct Segment {
-    channel_start: u64,
+struct Run {
+    start: u64,
     group: u64,
     group_start: u64,
-    before: Option<u64>,
+    last: u64,
 }
 
-/// Whether `link` leads where one may: to the step right before, or from the
-/// first of a run, which starts at `start`, into the run before it, which
-/// started at `before`: its last steps may have had no key. One that led further
-/// would only lead past the right ones.
-fn leads(link: &pb::KeyLink, start: Option<(u64, Option<u64>)>) -> bool {
-    let at_start = start.filter(|(start, _)| *start == link.to_epoch);
-    let into_last = at_start.and_then(|(_, before)| Some(before? <= link.from_epoch));
-    fits(link) && (link.from_epoch + 1 == link.to_epoch || into_last == Some(true))
+/// A channel's runs, the first first.
+#[derive(Default)]
+struct Runs(Vec<Run>);
+
+impl Runs {
+    /// The run that holds step `to`, if that was one: between two runs there may
+    /// be some that never were, as a server put back to a backup counts on from
+    /// further up.
+    fn at(&self, to: u64) -> Option<&Run> {
+        let after = self.0.partition_point(|run| run.start <= to);
+        let run = self.0.get(after.checked_sub(1)?)?;
+        (to <= run.last).then_some(run)
+    }
+
+    /// Whether `link` leads where one may: from a step that was, and to the one
+    /// right before, of which who began a run has a key of their own; or from the
+    /// first of a run to any before it: who began that may have been in none of
+    /// the last ones.
+    fn lead(&self, link: &pb::KeyLink) -> bool {
+        let may = |to: &Run| {
+            link.from_epoch + 1 == link.to_epoch
+                || to.start == link.to_epoch && self.at(link.from_epoch).is_some()
+        };
+        fits(link) && self.at(link.to_epoch).is_some_and(may)
+    }
+}
+
+/// The runs of each of `channels`.
+async fn runs(
+    tx: &mut sqlx::PgConnection,
+    space: i64,
+    channels: &[i64],
+) -> Result<BTreeMap<u64, Runs>, sqlx::Error> {
+    // One that wasn't noted ended right before the next, and the one that goes
+    // on is where its group is.
+    let rows: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT s.channel, s.channel_start, s.group_name, s.group_start,
+                coalesce(s.last_epoch,
+                    lead(s.channel_start) OVER (PARTITION BY s.channel ORDER BY s.channel_start) - 1,
+                    s.channel_start + greatest(coalesce(g.epoch, 0) - s.group_start, 0))
+         FROM group_segments s
+         LEFT JOIN groups g ON g.space = s.space AND g.channel = s.group_name
+         WHERE s.space = $1 AND s.channel = ANY($2)
+         ORDER BY s.channel, s.channel_start",
+    )
+    .bind(space)
+    .bind(channels)
+    .fetch_all(tx)
+    .await?;
+    let mut of = BTreeMap::<u64, Runs>::new();
+    for (channel, start, group, group_start, last) in rows {
+        of.entry(u(channel)).or_default().0.push(Run {
+            start: u(start),
+            group: u(group),
+            group_start: u(group_start),
+            last: u(last),
+        });
+    }
+    Ok(of)
 }
 
 /// The links that stand for the steps of a group's commits.
@@ -135,42 +187,25 @@ impl Delivery {
         if links.is_empty() {
             return Ok(());
         }
-        let channels: Vec<i64> = community.group(group).map_or_else(Vec::new, |g| {
-            g.channels.iter().map(|&channel| i(channel)).collect()
-        });
-        let space = sp(community);
-        let current: Vec<(i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
-            "SELECT DISTINCT ON (channel) channel, channel_start, group_name, group_start,
-                    lag(channel_start) OVER (PARTITION BY channel ORDER BY channel_start)
-             FROM group_segments WHERE space = $1 AND channel = ANY($2)
-             ORDER BY channel, channel_start DESC",
-        )
-        .bind(space)
-        .bind(&channels)
-        .fetch_all(&mut *tx)
-        .await?;
-        let current: BTreeMap<u64, Segment> = current
-            .into_iter()
-            .map(|(channel, channel_start, group, group_start, before)| {
-                let segment = Segment {
-                    channel_start: u(channel_start),
-                    group: u(group),
-                    group_start: u(group_start),
-                    before: before.map(u),
-                };
-                (u(channel), segment)
-            })
+        let Some(view) = community.group(group) else {
+            return Ok(());
+        };
+        let carried = links.iter().map(|link| link.channel);
+        let channels: BTreeSet<i64> = carried
+            .filter(|channel| view.channels.contains(channel))
+            .map(i)
             .collect();
+        let channels: Vec<i64> = channels.into_iter().collect();
+        let space = sp(community);
+        let runs = runs(&mut *tx, space, &channels).await?;
         let mut of = BTreeSet::new();
         let of_it = |link: &&pb::KeyLink| {
-            let Some(s) = current.get(&link.channel).filter(|s| s.group == group) else {
+            let Some(runs) = runs.get(&link.channel) else {
                 return false;
             };
-            let Some(since) = epoch.checked_sub(s.group_start) else {
-                return false;
-            };
-            link.to_epoch == s.channel_start + since
-                && leads(link, Some((s.channel_start, s.before)))
+            let now = runs.0.last().filter(|run| run.group == group);
+            let now = now.and_then(|run| Some(run.start + epoch.checked_sub(run.group_start)?));
+            now == Some(link.to_epoch) && runs.lead(link)
         };
         let kept: Vec<&pb::KeyLink> = links
             .iter()
@@ -181,13 +216,14 @@ impl Delivery {
         self.insert(space, session, &kept, manages, tx).await
     }
 
-    /// Keeps the links a device puts where none that stands is good.
+    /// Keeps the links a device puts where none that stands is good, and says
+    /// which lead where none may.
     pub async fn put_links(
         &self,
         community: &CommunityService,
         session: &Session,
         put: &pb::PutKeyLinks,
-    ) -> Result<(), Failure> {
+    ) -> Result<pb::KeyLinksPut, Failure> {
         let Some(channel) = put.links.first().map(|link| link.channel) else {
             return Err(ApiError::malformed().into());
         };
@@ -201,36 +237,12 @@ impl Delivery {
         let space = sp(community);
         let manages = managed(community, session, &put.links).await;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        let segments: Vec<(i64, i64, i64)> = sqlx::query_as(
-            "SELECT channel_start, group_name, group_start FROM group_segments
-             WHERE space = $1 AND channel = $2 ORDER BY channel_start",
-        )
-        .bind(space)
-        .bind(i(channel))
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(ServerError::from)?;
-        let (Some(&first), Some(&(start, group, group_start))) =
-            (segments.first(), segments.last())
-        else {
-            return Ok(());
-        };
-        let epoch: Option<i64> =
-            sqlx::query_scalar("SELECT epoch FROM groups WHERE space = $1 AND channel = $2")
-                .bind(space)
-                .bind(group)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(ServerError::from)?;
-        let now = u(start) + u(epoch.unwrap_or(0)).saturating_sub(u(group_start));
-        let starts: Vec<u64> = segments.iter().map(|(start, ..)| u(*start)).collect();
-        let leads = |link: &&pb::KeyLink| {
-            let run = starts.partition_point(|start| *start <= link.to_epoch);
-            let before = run.checked_sub(2).map(|before| starts[before]);
-            let start = run.checked_sub(1).map(|run| (starts[run], before));
-            link.from_epoch >= u(first.0) && link.to_epoch <= now && leads(link, start)
-        };
-        let kept: Vec<&pb::KeyLink> = put.links.iter().filter(leads).collect();
+        let runs = runs(&mut tx, space, &[i(channel)])
+            .await
+            .map_err(ServerError::from)?;
+        let runs = runs.into_values().next().unwrap_or_default();
+        let (kept, misled): (Vec<&pb::KeyLink>, Vec<_>) =
+            put.links.iter().partition(|link| runs.lead(link));
         self.charge(&mut tx, session, bytes(&put.links)).await?;
         // Or several at once would each find the last place free.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -241,7 +253,9 @@ impl Delivery {
         self.insert(space, session, &kept, &manages, &mut tx)
             .await?;
         tx.commit().await.map_err(ServerError::from)?;
-        Ok(())
+        Ok(pb::KeyLinksPut {
+            misled: misled.into_iter().map(|link| link.to_epoch).collect(),
+        })
     }
 
     /// Gives each of `links` a place, if there is one: in a channel that the
@@ -443,27 +457,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_link_leads_no_further_than_into_the_run_before() {
+    fn a_link_leads_from_and_to_steps_that_were() {
         let link = |from_epoch, to_epoch| pb::KeyLink {
             channel: 1,
             from_epoch,
             to_epoch,
             sealed: vec![0; SEALED_BYTES],
         };
-        // A run from 20 after one from 10, the third.
-        let run = Some((20, Some(10)));
+        let run = |start, last| Run {
+            start,
+            group: 1,
+            group_start: 0,
+            last,
+        };
+        // The second is one that nobody could follow, and after the third the
+        // server counted on from further up.
+        let runs = Runs(vec![run(3, 9), run(10, 10), run(11, 14), run(1_000, 1_002)]);
         for (from, to, may) in [
-            (19, 20, true),
-            (12, 20, true),
-            (10, 20, true),
-            (9, 20, false),
-            (22, 23, true),
-            (19, 23, false),
-            (20, 20, false),
+            (3, 4, true),
+            (2, 3, true),
+            (1, 3, false),
+            (9, 10, true),
+            (10, 11, true),
+            (9, 11, true),
+            (3, 11, true),
+            (1, 11, false),
+            (11, 13, false),
+            (14, 15, false),
+            (998, 999, false),
+            (999, 1_000, true),
+            (15, 1_000, false),
+            (14, 1_000, true),
+            (8, 1_000, true),
+            (14, 1_001, false),
+            (1_000, 1_001, true),
+            (1_002, 1_003, false),
+            (1_000, 1_000, false),
         ] {
-            assert_eq!(leads(&link(from, to), run), may, "{from} to {to}");
+            assert_eq!(runs.lead(&link(from, to)), may, "{from} to {to}");
         }
-        assert!(!leads(&link(3, 20), Some((20, None))));
+        assert!(!Runs::default().lead(&link(3, 4)));
     }
 
     #[test]

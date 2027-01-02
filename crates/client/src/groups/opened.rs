@@ -246,10 +246,9 @@ impl Openings {
         seen.is_some_and(|&(from, to)| from <= head && to.is_none_or(|to| head < to))
     }
 
-    /// Finds anew which channels are open, and to whom besides `me`: nobody
-    /// is kept from their own words.
-    fn look(&mut self, c: &Community, me: &PublicKey) {
-        self.open.clear();
+    /// Notes which channels somebody besides `me` sees from now on, or no more,
+    /// who was let in against the rules.
+    fn see(&mut self, c: &Community, me: &PublicKey) {
         let next = c.head_sequence;
         let Some(shadow) = &self.shadow else {
             self.seen
@@ -270,6 +269,16 @@ impl Openings {
         for channel in seen {
             self.seen.entry(channel).or_insert((next, None)).1 = None;
         }
+    }
+
+    /// Finds anew which channels are open, and to whom besides `me`: nobody
+    /// is kept from their own words.
+    fn look(&mut self, c: &Community, me: &PublicKey) {
+        self.open.clear();
+        self.see(c, me);
+        let Some(shadow) = &self.shadow else {
+            return;
+        };
         let accepted = self.accepted.iter();
         let accepted = accepted.map(|(&channel, a)| (channel, a.let_in.clone()));
         let mut open = shadow.let_in(c, &accepted.collect());
@@ -389,8 +398,14 @@ impl Groups {
             openings.shadow = None;
             openings.judges_from = entry.sequence + 1;
         }
+        // What is open is nothing to tell of before the whole log is there, but
+        // what is over by then counts for the group's steps of that time.
+        if !openings.started() {
+            openings.see(c, &me);
+            return Vec::new();
+        }
         // What was known before is looked at once it is replayed.
-        if openings.replays && !later || !openings.started() {
+        if openings.replays && !later {
             return Vec::new();
         }
         let waited: Vec<Id> = openings.open.keys().copied().collect();
@@ -1132,6 +1147,37 @@ pub(crate) mod tests {
             assert_eq!(none, [ivan.id()].into());
         }
         assert_eq!(new.opening(channel), None);
+    }
+
+    /// A phone that comes on for the first time takes the whole log, and then the
+    /// changes of the group that were made while the channel stood open.
+    #[test]
+    fn what_was_over_before_a_device_had_the_log_counts_for_the_steps_of_then() {
+        let (mut r, by, mallory) = private();
+        let channel = r.channel;
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        let from = r.log().head_sequence;
+        r.write(&by, sight(channel, member(&mallory), false), None);
+        let to = r.log().head_sequence;
+        r.write(&by, sight(channel, member(&by), true), None);
+        let mut new = crate::engine::tests::engine();
+        for entry in r.e.log().to_vec() {
+            new.take_entry(&entry);
+        }
+        let log = new.community().unwrap().clone();
+        assert_eq!(log.head_sequence, r.log().head_sequence);
+        assert!(!new.groups().openings.started());
+        let seen = |e: &Engine| [from - 1, from, to].map(|at| was_open(e, channel, at));
+        fn was_open(e: &Engine, channel: Id, at: u64) -> bool {
+            e.groups().openings.was_open(channel, at)
+        }
+        assert_eq!(seen(&new), [false, true, false]);
+        let me = new.identity();
+        new.groups_mut().openings.start(Some(&log), &me);
+        assert_eq!(seen(&new), [false, true, false]);
+        assert_eq!(new.opening(channel), None);
+        let again = Engine::restore(&new.snapshot(), "chat.example").unwrap();
+        assert_eq!(seen(&again), [false, true, false]);
     }
 
     /// As the app is with [`HOLDS_OPENED`] off.

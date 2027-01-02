@@ -207,6 +207,7 @@ mod tests {
             key: [1; 32],
             vouched_by: vec![e.identity()],
             unchecked: false,
+            by_link: 0,
         };
         group.adopt_channel_keys(7, vec![offered]);
         let mut missing = MissingKeys::default();

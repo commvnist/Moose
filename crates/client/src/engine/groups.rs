@@ -798,9 +798,10 @@ impl Engine {
                 }
                 self.keep(Keep::Soon);
             }
-            (Pending::LinksPut { channel }, Reply::Ok(_)) => {
+            (Pending::LinksPut { channel }, Reply::KeyLinksPut(put)) => {
                 let now = self.out.clock.now_ms;
-                self.groups.links_were_put(channel, true, now);
+                let taken = |to| !put.misled.contains(&to);
+                self.groups.links_were_put(channel, taken, now);
                 self.keep(Keep::Soon);
             }
             _ => return Err(ClientError::Malformed),
@@ -850,7 +851,7 @@ impl Engine {
             Pending::LinksPut { channel } => {
                 let now = self.out.clock.now_ms;
                 let for_good = refuses_for_good(code);
-                self.groups.links_were_put(channel, for_good, now);
+                self.groups.links_were_put(channel, |_| for_good, now);
             }
             Pending::Claim { slot, device } => {
                 self.found_unclaimable(device, code == ErrorCode::NotFound);

@@ -1937,6 +1937,23 @@ impl Delivery {
             c.commit.len() + c.welcome.len() + c.tree.len() + links::bytes(&c.links),
         )
         .await?;
+        if replaces || head == 0 {
+            // Where it really was, whatever `group_state` counts on from.
+            sqlx::query(
+                "UPDATE group_segments s SET last_epoch = s.channel_start + g.epoch - s.group_start
+                 FROM groups g
+                 WHERE g.space = $1 AND g.channel = $2 AND s.space = $1 AND s.group_name = $2
+                     AND s.ended_at_head IS NULL AND s.last_epoch IS NULL
+                     AND g.epoch >= s.group_start AND (g.epoch <> $3 OR $4)",
+            )
+            .bind(sp(community))
+            .bind(i(group))
+            .bind(i(epoch))
+            .bind(replaces)
+            .execute(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        }
         let stamp: String = sqlx::query_scalar(
             "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($5, $1, $2, $3, $4)
              ON CONFLICT (space, channel) DO UPDATE SET epoch = EXCLUDED.epoch,
@@ -2096,13 +2113,15 @@ impl Delivery {
                     // until the replacing commit's head.
                     let ended = if old_group == group { head } else { placed };
                     sqlx::query(
-                        "UPDATE group_segments SET ended_at_head = $4
+                        "UPDATE group_segments SET ended_at_head = $4,
+                             last_epoch = coalesce(last_epoch, $5)
                          WHERE space = $1 AND channel = $2 AND channel_start = $3",
                     )
                     .bind(space)
                     .bind(i(channel))
                     .bind(i(channel_start))
                     .bind(i(ended))
+                    .bind(i(last))
                     .execute(&mut *tx)
                     .await
                     .map_err(ServerError::from)?;

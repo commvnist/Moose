@@ -950,11 +950,18 @@ message KeyLinks {
 // Puts links where none that stands opens the key it should: at most 64, of one
 // channel whose history the device may read. Each epoch has room for four, one
 // from each account, and for two more from who may manage the channel, which
-// are given out first; one there is no room for, or that leads nowhere, is left
-// out. It leads to the epoch right before, or, where the channel's run in a
-// group begins, to one of the run before.
+// are given out first; one there is no room for is left out, and so is one that
+// leads nowhere, which the answer says (KeyLinksPut). It leads to the epoch right
+// before, or, where the channel's run in a group begins, to any earlier one,
+// and only from and to epochs that were: a server put back to a backup counts on
+// from further up, and between are none.
 message PutKeyLinks {
   repeated KeyLink links = 1;
+}
+
+message KeyLinksPut {
+  // The to_epoch of those left out as they lead from or to where none may.
+  repeated uint64 misled = 1;
 }
 
 // Sent to a channel's readers when a log entry changed who may read it:
@@ -1119,6 +1126,7 @@ message Response {
     Profiles profiles = 170;
     TagsSet tags_set = 171;
     KeyLinks key_links = 180;
+    KeyLinksPut key_links_put = 181;
   }
   reserved 80;
 }

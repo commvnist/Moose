@@ -80,9 +80,15 @@ fn shows(r: &mut Read, links: &[pb::KeyLink]) {
 
 /// The server takes the links put there.
 fn takes(r: &mut Read) {
+    takes_all_but(r, &[]);
+}
+
+/// But those of the steps `misled`.
+fn takes_all_but(r: &mut Read, misled: &[u64]) {
+    let misled = misled.to_vec();
     r.answer(
         |p| matches!(p, Pending::LinksPut { .. }),
-        Reply::Ok(Default::default()),
+        Reply::KeyLinksPut(pb::KeyLinksPut { misled }),
     );
 }
 
@@ -216,14 +222,23 @@ fn false_link_is_mended() {
 
 #[test]
 fn a_good_link_is_left_alone_and_one_put_meanwhile_is_enough() {
-    let (mut r, channel, [then, now], ..) = behind(9, 8);
-    let group = r.e.slots_mut().get_mut(&channel).unwrap();
-    let group = group.group_mut().as_mut().unwrap();
-    // The run begins before.
+    let (mut r, channel, [then, _], ..) = behind(9, 8);
+    let readers = r.e.current_readers(channel).unwrap();
+    let slot = r.e.slots_mut().get_mut(&channel).unwrap();
+    let mut group = slot.group_mut().take().unwrap();
+    // The run begins two steps before.
+    while group.epoch() < group.start() + 2 {
+        let device = r.e.device();
+        let commit = device.reconcile(&mut group, &readers, &|_| None, true);
+        commit.unwrap().unwrap();
+        group.merge_own_commit(device).unwrap();
+    }
     group.uncarry(channel).unwrap();
-    group.carry(channel, 8, group.epoch() - 1, Vec::new());
     let kept = HeldKey::confirmed(8, then);
-    group.adopt_channel_keys(channel, vec![kept]);
+    group.carry(channel, 7, group.epoch() - 2, vec![kept]);
+    let slot = r.e.slots_mut().get_mut(&channel).unwrap();
+    *slot.group_mut() = Some(group);
+    let now = key_now(&r, channel);
     let good = [link(channel, (8, 9), then, now)];
     r.e.check_links(channel, Some(&good));
     assert_eq!(looks_after(&mut r, MENDED_WITHIN_MS), NOTHING);
@@ -436,7 +451,7 @@ fn a_link_is_put_again_until_the_server_has_it() {
     shows(&mut r, &[]);
     assert_eq!(asked(&mut r), put);
     // Nor where it had too many to take just then.
-    r.e.groups.links_were_put(channel, false, r.e.now_ms());
+    r.e.groups.links_were_put(channel, |_| false, r.e.now_ms());
     r.e.clear_inflight_requests();
     assert_eq!(looks_after(&mut r, 0), NOTHING);
     assert_eq!(looks_after(&mut r, MENDED_WITHIN_MS), look);
@@ -495,4 +510,82 @@ fn a_false_key_that_a_link_led_to_does_not_end_the_walk_for_good() {
     gives(&mut r, channel, [given, vec![lacking]].concat());
     let group = r.e.slots()[&channel].group().as_ref().unwrap();
     assert!(group.has_key_for(channel, 3));
+}
+
+/// Below where the group begins anew stand links of steps that never were, more
+/// than fit on a page, or on two: the one that leads over them waits until all
+/// of them have come, and leads on then.
+#[test]
+fn a_link_that_leads_over_many_pages_is_followed_once_they_have_come() {
+    let (mut r, channel, [then, now], ..) = behind(1_000, 8);
+    assert_eq!(asked(&mut r), ["GetKeyLinks 1 1000 above 0"]);
+    let junk = |to: u64| link(channel, (to - 1, to), [1; 32], [2; 32]);
+    let mut page: Vec<_> = (700..1_000).map(junk).collect();
+    page.push(link(channel, (8, 1_000), then, now));
+    for next in [700, 400] {
+        let links = std::mem::take(&mut page);
+        let came = Reply::KeyLinks(pb::KeyLinks { links, more: true });
+        r.answer(|p| matches!(p, Pending::LinksWalked { .. }), came);
+        let asks = format!("GetKeyLinks 1 {} above 0", next - 1);
+        assert_eq!(asked(&mut r), [asks]);
+        let group = r.e.slots()[&channel].group().as_ref().unwrap();
+        assert!(!group.has_key_for(channel, 8));
+        page = (next - 300..next).map(junk).collect();
+    }
+    gives(&mut r, channel, page);
+    assert_eq!(asked(&mut r), ["GetHistory 1 [900]"]);
+}
+
+/// A server answers what wasn't asked.
+#[test]
+fn links_of_other_steps_than_asked_for_are_nothing() {
+    let mut r = Read::joined();
+    let channel = r.channel;
+    alone(&mut r, 9);
+    r.e.check_links(channel, None);
+    assert_eq!(looks_after(&mut r, MENDED_WITHIN_MS).len(), 1);
+    let came = pb::KeyLinks {
+        links: vec![link(channel, (20, 21), [1; 32], [2; 32])],
+        more: true,
+    };
+    r.answer(
+        |p| matches!(p, Pending::LinksLookedAt { .. }),
+        Reply::KeyLinks(came),
+    );
+    assert_eq!(asked(&mut r), ["PutKeyLinks [(8, 9)]"]);
+}
+
+/// A link that the server says leads where none may isn't forgotten: it is
+/// looked at again, later each time.
+#[test]
+fn a_link_the_server_leaves_out_is_looked_at_again() {
+    let mut r = Read::joined();
+    let channel = r.channel;
+    alone(&mut r, 9);
+    r.e.check_links(channel, None);
+    assert_eq!(looks_after(&mut r, MENDED_WITHIN_MS).len(), 1);
+    for wait in [1, 2, 4] {
+        shows(&mut r, &[]);
+        assert_eq!(asked(&mut r), ["PutKeyLinks [(8, 9)]"]);
+        takes_all_but(&mut r, &[9]);
+        assert_eq!(looks_after(&mut r, wait * MENDED_WITHIN_MS - 1), NOTHING);
+        assert_eq!(looks_after(&mut r, 1).len(), 1);
+    }
+}
+
+/// A device that was away for some steps puts those it was there for before.
+#[test]
+fn a_look_goes_past_the_steps_this_device_was_not_there_for() {
+    let (mut r, channel, [_, now], ..) = behind(1_000, 8);
+    let old = |at: u8| HeldKey::confirmed(at.into(), [at; 32]);
+    let group = r.e.slots_mut().get_mut(&channel).unwrap();
+    let group = group.group_mut().as_mut().unwrap();
+    group.adopt_channel_keys(channel, (3..=8).map(old).collect());
+    r.e.groups.keys_mut(channel).groups_mut().took(4..=5);
+    r.e.check_links(channel, None);
+    looks_after(&mut r, MENDED_WITHIN_MS);
+    shows(&mut r, &[link(channel, (8, 1_000), [8; 32], now)]);
+    looks_after(&mut r, 0);
+    shows(&mut r, &[]);
+    assert_eq!(asked(&mut r), ["PutKeyLinks [(4, 5), (3, 4)]"]);
 }

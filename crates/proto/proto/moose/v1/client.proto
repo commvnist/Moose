@@ -378,6 +378,8 @@ message HeldKey {
   // doubt since the group went on where it shouldn't have: the member whose
   // message first opens with it vouches for it.
   bool unchecked = 4;
+  // The epoch of the link that led to it; 0: none did.
+  uint64 by_link = 5;
 }
 
 message StoreEntry {

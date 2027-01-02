@@ -151,6 +151,14 @@ const SHARED = {
     owner: "media",
     others: { delivery: "a deleted space or channel takes its unfinished sets" },
   },
+  group_segments: {
+    owner: "delivery",
+    others: { db: "a restored database notes where each channel was before its steps move on" },
+  },
+  groups: {
+    owner: "delivery",
+    others: { db: "a restored database moves the steps of its groups on" },
+  },
   key_packages: {
     owner: "delivery",
     others: {
@@ -173,6 +181,10 @@ const SHARED = {
       account: "operator deletion clears statuses",
       community: "space deletion and member removal cascade",
     },
+  },
+  messages: {
+    owner: "delivery",
+    others: { db: "a restored database keeps the last number that may have been given" },
   },
   reports: {
     owner: "reports",
@@ -471,7 +483,8 @@ function sqlShape(verb, rest) {
 
 function writesIn(sql, file, line, add, dynamicTables = DYNAMIC_TABLES, usedDynamic = null) {
   const clean = stripSqlComments(sql);
-  for (const statement of clean.split(";")) {
+  // The first statement of a DO block follows its BEGIN.
+  for (const statement of clean.split(/;|\bBEGIN\b/i)) {
     const trimmed = statement.trim();
     if (!trimmed) continue;
     let hits = [];

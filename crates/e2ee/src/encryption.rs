@@ -1554,6 +1554,8 @@ struct Held {
     /// the member whose message first opens with it then vouches for it, and
     /// it stays so until another's does.
     unchecked: bool,
+    /// [`HeldKey::by_link`].
+    by_link: u64,
 }
 
 impl Held {
@@ -1567,21 +1569,29 @@ impl Held {
             key: Zeroizing::new(key),
             vouched_by: Vec::new(),
             unchecked: false,
+            by_link: 0,
         }
     }
 
     fn is_confirmed(&self) -> bool {
         self.vouched_by.is_empty() && !self.unchecked
     }
+
+    /// Whether a link led to it, held at `epoch`, over several steps, and
+    /// nothing shows yet that it is right.
+    fn jumped(&self, epoch: u64) -> bool {
+        self.unchecked && self.vouched_by.is_empty() && self.by_link > epoch + 1
+    }
 }
 
-/// The most keys held for one epoch: the right key, and a few that members
-/// vouched for, at most one unconfirmed key per member, or that links led to
-/// over several steps. As many as the links that stand for one step.
+/// The most keys held for one epoch of those that are sure or that members
+/// told, at most one unconfirmed key per member; and as many more that links
+/// led to from each one step, as no more stand there. So whatever a step's
+/// links lead to, those of another and what members tell have room.
 const MAX_HELD: usize = 6;
-/// With those that links led to from the step right after: as many again, so
-/// that whatever was held before, there is room for each of these.
-const MAX_WITH_NEXT: usize = 2 * MAX_HELD;
+/// The most keys of a channel that links led to over several steps, which
+/// takes hundreds of runs of it that each began with false ones.
+const MAX_JUMPED: usize = 4096;
 
 impl Carried {
     /// The key sealed under at `epoch`, and kept when the channel moves.
@@ -1593,9 +1603,11 @@ impl Carried {
     }
 
     /// Holds `k` as kept elsewhere: a key held already is confirmed if `k`
-    /// is. An unconfirmed key is held only while fewer than [`MAX_WITH_NEXT`]
-    /// are and no other unconfirmed key the same member vouches for is; a
-    /// confirmed one, when so many are, takes an unconfirmed key's place.
+    /// is. An unchecked key is held only while fewer than [`MAX_HELD`] are that
+    /// links from the same step led to. One that a member told only while fewer
+    /// of those and of confirmed ones are, and no other that the same member
+    /// vouches for is; a confirmed one, when so many are, takes the place of one
+    /// that was told.
     fn keep(&mut self, k: HeldKey) {
         let confirmed = k.is_confirmed();
         let held = self.keys.entry(k.epoch).or_default();
@@ -1603,20 +1615,28 @@ impl Carried {
             key: Zeroizing::new(k.key),
             vouched_by: k.vouched_by,
             unchecked: k.unchecked,
+            by_link: k.by_link,
         };
+        let beside = |h: &&Held| match new.unchecked {
+            true => h.unchecked && h.by_link == new.by_link,
+            false => !h.unchecked,
+        };
+        let has_room = held.iter().filter(beside).count() < MAX_HELD;
         if let Some(h) = held.iter_mut().find(|h| h.key == new.key) {
             if confirmed {
                 *h = new;
+            } else if h.jumped(k.epoch) && new.unchecked && !new.jumped(k.epoch) {
+                h.by_link = new.by_link;
             }
         } else if !confirmed {
             let by_same = |h: &Held| !h.is_own() && h.vouched_by == new.vouched_by;
             let crowded = !new.is_own() && held.iter().any(by_same);
-            if held.len() < MAX_WITH_NEXT && !crowded {
+            if has_room && !crowded {
                 held.push(new);
             }
-        } else if held.len() < MAX_WITH_NEXT {
+        } else if has_room {
             held.push(new);
-        } else if let Some(last) = held.iter().rposition(|h| !h.is_confirmed()) {
+        } else if let Some(last) = held.iter().rposition(|h| !h.is_own()) {
             held[last] = new;
         }
         held.sort_by_key(|h| !h.is_confirmed());
@@ -1642,6 +1662,7 @@ impl Carried {
                     key: *h.key,
                     vouched_by: h.vouched_by.clone(),
                     unchecked: h.unchecked,
+                    by_link: h.by_link,
                 })
             })
             .collect()
@@ -1681,8 +1702,8 @@ impl Carried {
     /// Holds `key`, which member `from` told and which opened a message of
     /// `epoch` signed by `signer`, if there is room: at most one unconfirmed
     /// key a member, so that one's never crowd out another's. Another member's
-    /// message confirms it at once, and it then takes an unconfirmed key's
-    /// place. Whether it is held now and wasn't before.
+    /// message confirms it at once, and it then takes the place of another that
+    /// was told. Whether it is held now and wasn't before.
     fn hold_told(
         &mut self,
         epoch: u64,
@@ -1695,8 +1716,8 @@ impl Carried {
             self.opened_with(epoch, index, signer, true, true);
             return false;
         }
-        let full = held.len() >= MAX_HELD;
-        let goes = held.iter().rposition(|h| !h.is_confirmed());
+        let full = held.iter().filter(|h| !h.unchecked).count() >= MAX_HELD;
+        let goes = held.iter().rposition(|h| !h.is_own());
         let confirmed = from != *signer;
         let theirs = held.iter().any(|h| h.vouched_by == [from]);
         if full && (!confirmed || goes.is_none()) || !confirmed && theirs {
@@ -1710,6 +1731,7 @@ impl Carried {
             key: Zeroizing::new(*key),
             vouched_by: if confirmed { vec![] } else { vec![from] },
             unchecked: false,
+            by_link: 0,
         });
         held.sort_by_key(|h| !h.is_confirmed());
         true
@@ -1726,9 +1748,28 @@ impl Carried {
     /// say, and its key: the one right before, or where a segment starts at
     /// `to` the last it surely has a key of, as a restored server goes on
     /// further up. A key right before that isn't sure may be this device's own,
-    /// as [`Group::take_left`] gives them, or have come by a link.
-    fn before(&self, to: u64) -> Option<Before<'_>> {
+    /// as [`Group::take_left`] gives them, or have come by a link; where a
+    /// segment starts that one leads nowhere if nobody could follow the one
+    /// before, so the last sure key goes first. So it does where the one right
+    /// before is `alone`, the step at which whoever began the group was in it
+    /// by themselves: nobody else has that key.
+    fn before(&self, to: u64, alone: Option<u64>) -> Option<Before<'_>> {
         let last = to.checked_sub(1)?;
+        let sure_below = |to: u64| {
+            let mut below = self.keys.range(..to).rev();
+            below.find_map(|(&epoch, _)| {
+                let key = self.sure_key(epoch)?;
+                Some(Before {
+                    epoch,
+                    key,
+                    sure: true,
+                })
+            })
+        };
+        let after_alone = alone == Some(last);
+        if let Some(before) = after_alone.then(|| sure_below(last)).flatten() {
+            return Some(before);
+        }
         if let Some(key) = self.sure_key(last) {
             return Some(Before {
                 epoch: last,
@@ -1737,25 +1778,31 @@ impl Carried {
             });
         }
         let mut held = self.keys.get(&last).into_iter().flatten();
-        if let Some(h) = held.find(|h| h.vouched_by.is_empty()) {
+        let unsure = held.find(|h| h.vouched_by.is_empty());
+        let starts = to == self.channel_start;
+        if let Some(h) = unsure.filter(|h| !starts || h.by_link == 0) {
             return Some(Before {
                 epoch: last,
                 key: &h.key,
                 sure: false,
             });
         }
-        if to != self.channel_start {
-            return None;
+        starts.then(|| sure_below(to)).flatten()
+    }
+
+    /// Lets go of a key that a link led to over several steps, of the newest
+    /// epoch from `from` up to the one before `until` that has such: its epoch.
+    fn drop_jumped(&mut self, from: u64, until: u64) -> Option<u64> {
+        let mut steps = self.keys.range_mut(from.min(until)..until).rev();
+        let (epoch, at, held) = steps.find_map(|(&epoch, held)| {
+            let at = held.iter().rposition(|h| h.jumped(epoch))?;
+            Some((epoch, at, held))
+        })?;
+        held.remove(at);
+        if held.is_empty() {
+            self.keys.remove(&epoch);
         }
-        let below = self.keys.range(..to).rev();
-        below
-            .filter_map(|(&epoch, _)| Some((epoch, self.sure_key(epoch)?)))
-            .next()
-            .map(|(epoch, key)| Before {
-                epoch,
-                key,
-                sure: true,
-            })
+        Some(epoch)
     }
 
     /// The channel's epoch at group epoch `epoch`; `None` before the
@@ -1788,6 +1835,8 @@ pub struct HeldKey {
     /// Opened from a link, which says nothing of who made it: not confirmed
     /// until messages signed by two members open with it.
     pub unchecked: bool,
+    /// The epoch of the link that led to it; 0: none did.
+    pub by_link: u64,
 }
 
 impl HeldKey {
@@ -1800,6 +1849,7 @@ impl HeldKey {
             key,
             vouched_by: Vec::new(),
             unchecked: false,
+            by_link: 0,
         }
     }
 
@@ -1808,6 +1858,14 @@ impl HeldKey {
         Self {
             unchecked: true,
             ..Self::confirmed(epoch, key)
+        }
+    }
+
+    /// `key` for `epoch`, to which a link from the step `by_link` led.
+    fn linked(epoch: u64, key: [u8; 32], by_link: u64) -> Self {
+        Self {
+            by_link,
+            ..Self::unchecked(epoch, key)
         }
     }
 
@@ -1956,6 +2014,16 @@ impl Group {
     /// The channel epoch `channel`'s segment here starts at.
     pub fn segment_start(&self, channel: Id) -> Option<u64> {
         self.channels.get(&channel).map(|c| c.channel_start)
+    }
+
+    /// The first step of `channel`'s run here that others share, from which a
+    /// link leads into the run before: the one after the start where that is the
+    /// group's own, at which whoever began it was alone.
+    pub fn first_step(&self, channel: Id) -> Option<u64> {
+        let carried = self.channels.get(&channel)?;
+        let start = carried.channel_start;
+        let alone = carried.epoch_at(self.start) == Some(start) && self.epoch() > self.start;
+        start.checked_add(alone.into())
     }
 
     /// Whether a key another member told became one this group holds since
@@ -2186,7 +2254,7 @@ impl Group {
         let (key, epoch) = (Zeroizing::new(key), self.epoch() + 1);
         let link = |(&channel, carried): (&Id, &Carried)| {
             let to = carried.epoch_at(epoch)?;
-            let before = carried.before(to)?;
+            let before = carried.before(to, carried.epoch_at(self.start))?;
             let under = Zeroizing::new(channel_key(&key, channel));
             let of = Step {
                 space,
@@ -2210,7 +2278,8 @@ impl Group {
         links: &[pb::KeyLink],
     ) -> LinkFound {
         let carried = self.channels.get(&channel);
-        let keys = carried.and_then(|c| Some((c.before(to)?, c.sure_key(to)?)));
+        let keys =
+            carried.and_then(|c| Some((c.before(to, c.epoch_at(self.start))?, c.sure_key(to)?)));
         let Some((before, under)) = keys else {
             return LinkFound::Unknown;
         };
@@ -2245,9 +2314,9 @@ impl Group {
     ///
     /// Where a run of the channel in a group begins, a link may lead over steps
     /// that had no key, and so, if somebody made it to mislead, past the way
-    /// that is right. It fills no more than its own room, and is taken only
-    /// where `links` are all there are from the step after the one it leads to:
-    /// `whole_from` is the first of which they are.
+    /// that is right. Those of one step have their own room, and one is taken
+    /// only where the caller has had all there are from the step after the one
+    /// it leads to: `whole_from` is the first of which it has.
     pub fn walk(
         &mut self,
         space: u64,
@@ -2262,6 +2331,13 @@ impl Group {
         };
         let mut links: Vec<&pb::KeyLink> = links.iter().filter(|l| l.channel == channel).collect();
         links.sort_by_key(|link| std::cmp::Reverse(link.to_epoch));
+        let jumped = |(&epoch, held): (&u64, &Vec<Held>)| {
+            let those = held.iter().filter(move |h| h.jumped(epoch));
+            those.count()
+        };
+        let mut jumps: usize = carried.keys.iter().map(jumped).sum();
+        // Above it none is left to let go of.
+        let mut all_gone = u64::MAX;
         for link in links {
             // Only the past: this device derives the others.
             if now.is_none_or(|now| link.from_epoch >= now) || link.from_epoch >= link.to_epoch {
@@ -2269,7 +2345,8 @@ impl Group {
             }
             let count = |c: &Carried| c.keys.get(&link.from_epoch).map_or(0, Vec::len);
             let (next, before) = (link.from_epoch + 1, count(carried));
-            if next < link.to_epoch && (next < whole_from || before >= MAX_HELD) {
+            let jumps_over = next < link.to_epoch;
+            if jumps_over && next < whole_from {
                 continue;
             }
             let held = carried.keys.get(&link.to_epoch).into_iter().flatten();
@@ -2277,9 +2354,26 @@ impl Group {
             let Some(key) = opened else {
                 continue;
             };
-            carried.keep(HeldKey::unchecked(link.from_epoch, *key));
+            // None more for a step that so many lead to; for another the newest
+            // goes, whose own links were tried already.
+            if jumps_over && jumps >= MAX_JUMPED {
+                if before > 2 * MAX_HELD {
+                    continue;
+                }
+                let Some(gone) = carried.drop_jumped(link.to_epoch + 1, all_gone) else {
+                    all_gone = link.to_epoch + 1;
+                    continue;
+                };
+                all_gone = gone + 1;
+                jumps -= 1;
+                if !carried.keys.contains_key(&gone) {
+                    found.remove(&gone);
+                }
+            }
+            carried.keep(HeldKey::linked(link.from_epoch, *key, link.to_epoch));
             if count(carried) > before {
                 found.insert(link.from_epoch);
+                jumps += usize::from(jumps_over);
             }
         }
         found

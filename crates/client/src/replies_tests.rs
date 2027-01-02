@@ -430,7 +430,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             || Pending::LinksPut { channel: 1 },
-            Some(Reply::Ok(Default::default())),
+            Some(Reply::KeyLinksPut(Default::default())),
             false,
         ),
         (

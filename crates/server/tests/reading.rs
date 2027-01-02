@@ -498,16 +498,19 @@ async fn a_step_has_places_kept_for_who_manages_the_channel() {
     .fetch_one(&scene.server.pool)
     .await
     .unwrap();
-    // Two runs in it, the second from step 5.
-    for start in [0_i64, 5] {
+    // Three runs in it, of which the first two are over: from step 7 on the
+    // server counts on from further up than the last one was.
+    for (start, last) in [(0_i64, Some(4_i64)), (5, Some(5)), (7, None)] {
         sqlx::query(
-            "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start)
-             VALUES ($1, $2, $3, $4, $3)",
+            "INSERT INTO group_segments
+                 (space, channel, channel_start, group_name, group_start, last_epoch)
+             VALUES ($1, $2, $3, $4, $3, $5)",
         )
         .bind(space)
         .bind(channel as i64)
         .bind(start)
         .bind(group)
+        .bind(last)
         .execute(&scene.server.pool)
         .await
         .unwrap();
@@ -522,7 +525,10 @@ async fn a_step_has_places_kept_for_who_manages_the_channel() {
     }
     let put = async |client: &mut Client, links: Vec<pb::KeyLink>| {
         let put = Request::PutKeyLinks(pb::PutKeyLinks { links });
-        client.request(put).await.unwrap();
+        match client.request(put).await {
+            Ok(Reply::KeyLinksPut(put)) => put.misled,
+            other => panic!("unexpected {other:?}"),
+        }
     };
     let falses = others
         .iter_mut()
@@ -536,18 +542,22 @@ async fn a_step_has_places_kept_for_who_manages_the_channel() {
     put(&mut scene.client, vec![link(channel, 5, 1)]).await;
     assert_eq!(at(5).await, Ok(([vec![(5, 1)], four].concat(), false)));
 
-    // One that jumps leads from the first step of a run into the one before.
+    // One that jumps leads from the first step of a run, and none from or to a
+    // step that never was.
     let jump = |from_epoch, to| pb::KeyLink {
         from_epoch,
         ..link(channel, to, 3)
     };
-    put(
-        &mut scene.client,
-        vec![jump(1, 4), jump(4, 7), link(channel, 7, 2)],
-    )
-    .await;
-    assert_eq!(at(4).await, Ok((vec![], false)));
-    assert_eq!(at(7).await, Ok((vec![(7, 2)], false)));
+    let given = vec![jump(1, 4), jump(5, 6), jump(3, 7), jump(7, 8)];
+    assert_eq!(put(&mut scene.client, given).await, [4, 6]);
+    for (to, stand) in [
+        (4, vec![]),
+        (6, vec![]),
+        (7, vec![(7, 3)]),
+        (8, vec![(8, 3)]),
+    ] {
+        assert_eq!(at(to).await, Ok((stand, false)));
+    }
 }
 
 // -- When one ends ----------------------------------------------------------

@@ -308,7 +308,7 @@ messages by them.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `groups` | `space`, `channel`, `epoch`, `head_sequence`, `start_epoch` | How often each group changed, and which log entry it has followed. | With the space. |
-| `group_segments` | `space`, `channel`, `channel_start`, `group_name`, `group_start`, `ended_at_head` | Which channels shared a group, and so had the same readers. | With the channel or the space. |
+| `group_segments` | `space`, `channel`, `channel_start`, `group_name`, `group_start`, `ended_at_head`, `last_epoch` | Which channels shared a group, and so had the same readers. | With the channel or the space. |
 | `group_commits` | `space`, `channel`, `epoch`, `commit`, `welcome`, `tree`, `head_sequence`, `created_at` | Each change, when it came, and which devices are in the group after it. The new keys in it are sealed to them. | 30 days, or with the space. |
 | `key_links` | `space`, `channel`, `from_epoch`, `to_epoch`, `sealed` | For each change of a group, the key its channel had before, sealed under the key it had after. See [below](#what-one-key-opens). | With the channel or the space. |
 | `key_links` | `giver`, `kept_place` | A mark of the person whose device gave it, so that one person can't take all places, and whether it has one of the two that are kept for whoever may manage the channel. The mark is different for each change, and only a key in the server's memory, a new one every week, ties it to them. | With the link. |

@@ -159,6 +159,7 @@ const PINNED = {
     [2, "singular bytes key"],
     [3, "repeated bytes vouched_by"],
     [4, "singular bool unchecked"],
+    [5, "singular uint64 by_link"],
   ],
   "LastSent": [
     [1, "singular uint64 channel"],

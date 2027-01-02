@@ -12766,6 +12766,87 @@ async fn members_talk_again_once_the_server_went_back_to_before_one_joined() {
     }
 }
 
+/// Also where somebody then begins the group anew so that nobody can follow, and
+/// the others do it again.
+#[tokio::test]
+async fn new_device_reads_past_a_restore() {
+    tokio::join!(
+        reads_past_a_restore(true, false),
+        reads_past_a_restore(false, false),
+        reads_past_a_restore(true, true),
+    );
+}
+
+/// After a restore the steps of the group go on from far above. A new device
+/// reads what was said before by the links alone, and nobody can put any where
+/// no step was.
+async fn reads_past_a_restore(shared: bool, begun_by_nobody: bool) {
+    let (server, owner, mut a, mut b, general) = match shared {
+        true => with_bob().await,
+        false => with_bob_per_channel().await,
+    };
+    a.send(general, "before").await;
+    alongside(&mut a, b.text(general, "before")).await;
+    back_up(&server).await;
+    let server = put_back(server, true).await;
+    let (mut a, mut b) = (back(&server, a).await, back(&server, b).await);
+    together(&mut [&mut a, &mut b], 12).await;
+    let start: i64 = sqlx::query_scalar("SELECT max(channel_start) FROM group_segments")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(start > 1 << 20, "{start}");
+    let below = (start as u64 - 65..start as u64 - 1).map(|to| pb::KeyLink {
+        channel: general,
+        from_epoch: to - 1,
+        to_epoch: to,
+        sealed: vec![1; 72],
+    });
+    let (mut raw, _) = Client::login(&server, &owner).await;
+    let put = pb::PutKeyLinks {
+        links: below.collect(),
+    };
+    let Ok(Reply::KeyLinksPut(put)) = raw.request(Request::PutKeyLinks(put)).await else {
+        panic!("no answer");
+    };
+    assert_eq!(put.misled.len(), 64);
+
+    if begun_by_nobody {
+        let entries = raw.entries().await.unwrap();
+        let community = Community::replay(&entries).unwrap();
+        let readers = moose_e2ee::encryption::Readers::of_channel(&community, general, &|_| None);
+        let epoch = group_epoch(&mut raw, general).await;
+        let alone = device(&owner);
+        let mut begun = alone.create_group(general, epoch, readers.head).unwrap();
+        let commit = alone.reconcile(&mut begun, &readers, &|_| None, true);
+        let submit = pb::SubmitCommit {
+            channel: general,
+            epoch,
+            commit: commit.unwrap().unwrap().commit,
+            head_sequence: readers.head.sequence,
+            ..Default::default()
+        };
+        let begun = raw.request(Request::SubmitCommit(submit)).await;
+        assert!(matches!(begun, Ok(Reply::CommitAccepted(_))), "{begun:?}");
+    }
+    alongside(&mut b, a.send(general, "after")).await;
+    alongside(&mut a, b.text(general, "after")).await;
+    together(&mut [&mut a, &mut b], 2).await;
+    let carol = Person::new();
+    let engine = Engine::new(keys_for(&carol, &carol.device), DOMAIN, joining()).unwrap();
+    // Nobody is asked for keys.
+    let keyless = Double {
+        drop_control: true,
+        ..Double::default()
+    };
+    let mut c = Peer::connect_engine(&server, engine, keyless).await;
+    let reads = async {
+        c.ready(general).await;
+        c.text(general, "before").await;
+    };
+    alongside(&mut a, alongside(&mut b, reads)).await;
+}
+
 /// A restore puts every device out at once. One holds the claim to start
 /// the group again, and is never heard of. In a group small enough that the
 /// server bounds each member's changes, nobody waits for it.

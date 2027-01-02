@@ -441,7 +441,7 @@ pub(super) async fn handle(
             },
         },
         Request::PutKeyLinks(p) => match app.delivery.put_links(community, session, &p).await {
-            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+            Ok(put) => to.reply(id, Reply::KeyLinksPut(put)),
             Err(f) => to.failure(id, f),
         },
         Request::GetAttestations(_) => match community.attestations().await {
