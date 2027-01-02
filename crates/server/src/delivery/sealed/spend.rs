@@ -14,10 +14,10 @@ use crate::error::{ApiError, ServerError};
 /// clocks are slow, unless tokens are to end and can't yet ([`ended`]).
 const HOUR_BEFORE_SECONDS: u64 = 5 * 60;
 
-fn stale() -> ApiError {
+pub(super) fn stale() -> ApiError {
     ApiError::new(
         ErrorCode::StaleToken,
-        "Who may send here changed. The app will fetch new tokens and send again.",
+        "Who may read or send here changed. The app will ask for new tokens and try again.",
     )
 }
 

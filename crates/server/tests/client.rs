@@ -233,6 +233,8 @@ struct Double {
     hold_commits_of: Option<u64>,
     /// How many pages of messages were asked for.
     history_asked: usize,
+    /// The channel of each posted, and what its pass is for.
+    read_by: Vec<(u64, pb::TokenPayment)>,
     /// So many of those about segments fail without reaching the server.
     refuse_segments: usize,
     /// The requests held back.
@@ -472,13 +474,26 @@ impl Peer {
     /// Posts sealed requests to the server's `/v1/sealed`, with no session,
     /// and gives the engine each answer.
     async fn post_sealed(&mut self, sealed: Vec<(u64, Vec<u8>)>) {
-        for (id, frame) in sealed {
-            if self.double.unposted > 0 {
-                self.double.unposted -= 1;
-                self.engine.sealed_unposted(id, self.clock());
-                continue;
+        for (id, mut frame) in sealed {
+            let mut decoded = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+            assert_eq!(decoded.request_id, 0, "a count tells whose it is");
+            if let Some(Request::GetHistory(h)) = &mut decoded.request {
+                self.double.history_asked += 1;
+                self.double
+                    .read_by
+                    .extend(h.pass.clone().map(|p| (h.channel, p)));
+                if self.double.no_thread_index {
+                    (h.thread, h.pins, h.ids) = (0, false, vec![]);
+                    frame = decoded.encode_to_vec();
+                }
+            } else {
+                if self.double.unposted > 0 {
+                    self.double.unposted -= 1;
+                    self.engine.sealed_unposted(id, self.clock());
+                    continue;
+                }
+                self.double.sealed_posts += 1;
             }
-            self.double.sealed_posts += 1;
             if self.double.sealed_not_found {
                 self.engine.sealed_not_served(id, self.clock());
                 continue;
@@ -493,8 +508,9 @@ impl Peer {
                 .await
                 .unwrap();
             note_sealed(self.addr, &answer);
+            let answer = self.double.incoming(&answer).unwrap();
             let now = self.clock();
-            self.engine.receive(&answer, now).unwrap();
+            self.engine.receive_sealed(id, &answer, now).unwrap();
         }
     }
 
@@ -2625,6 +2641,35 @@ async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_con
     };
     let got = alongside(&mut owner_peer, carol_peer.text(general, "old")).await;
     assert!(got.history);
+}
+
+/// The server is shown the same pass for each channel of a group, asked for
+/// by the group's first, and never one by a name or on the connection.
+#[tokio::test]
+async fn an_app_reads_every_channel_of_a_group_by_one_pass() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let (mut raw, _) = Client::login(&server, &owner).await;
+    let mut channels = vec![general];
+    for name in ["second", "third"] {
+        let entry = raw.entry(owner.signer(), create_channel(name)).await;
+        channels.push(raw.submit(entry).await.unwrap().sequence);
+    }
+    let last = channels[2];
+    alongside(&mut owner_peer, bob_peer.at_head(last)).await;
+    for &channel in &channels {
+        bob_peer.engine.load_messages(channel, vec![1]);
+    }
+    let asked = |peer: &Peer| peer.double.read_by.iter().any(|(c, _)| *c == last);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !asked(&bob_peer) {
+        assert!(tokio::time::Instant::now() < deadline, "nothing was read");
+        let moment = Duration::from_millis(200);
+        alongside(&mut owner_peer, bob_peer.run_for(moment)).await;
+    }
+    for (channel, pass) in &bob_peer.double.read_by {
+        assert!(channels.contains(channel));
+        assert_eq!((pass.channel, pass.older), (general, true));
+    }
 }
 
 #[tokio::test]
@@ -10984,6 +11029,11 @@ async fn gateway_without_history(server: &TestServer) -> String {
     let gateway = format!("ws://{}/v1/gateway", server.addr);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            // What is posted isn't answered either.
+            let mut first = [0];
+            if stream.peek(&mut first).await.is_err() || first != *b"G" {
+                continue;
+            }
             let client = tokio_tungstenite::accept_async(stream).await.unwrap();
             let (hub, _) = tokio_tungstenite::connect_async(gateway.as_str())
                 .await
@@ -14545,6 +14595,11 @@ async fn a_new_device_hears_of_the_deletion_of_an_older_message_it_fetches() {
         .until(|e| matches!(e, Event::DeletionKept { id, .. } if *id == text.id))
         .await;
     owner_peer.engine.set_sealed_sending(false);
+    // Further back than an app asks for deletions once more.
+    sqlx::query("SELECT setval('messages_id_seq', nextval('messages_id_seq') + 2000)")
+        .execute(&server.pool)
+        .await
+        .unwrap();
     for n in 0..60 {
         owner_peer.send(general, &format!("busy {n}")).await;
     }

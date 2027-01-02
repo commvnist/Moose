@@ -19,7 +19,8 @@ use sqlx::PgPool;
 use crate::error::ServerError;
 
 pub(crate) use issue::issue;
-pub use issue::{FREE_PER_PERIOD, MAX_BATCHES};
+pub use issue::{FREE_PASSES_PER_PERIOD, FREE_PER_PERIOD, MAX_BATCHES, MAX_TOKENS};
+pub use pass::{BYTES as PASS_BYTES, RECENT_SECONDS};
 pub use post::{MAX_BODY_BYTES, post};
 pub(crate) use spend::{Paid, check, check_mentions, signed_in_only, uploader_of};
 
@@ -28,14 +29,23 @@ pub(crate) use spend::{Paid, check, check_mentions, signed_in_only, uploader_of}
 /// sent it.
 const PER_SECOND: f64 = 10.0;
 const BURST: f64 = 200.0;
+/// The same for requests that read, as many people behind one address read
+/// far more than they write, and all at once as a server comes back. Each pass
+/// has a limit of its own ([`pass`]).
+const READS_PER_SECOND: f64 = 200.0;
+const READS_BURST: f64 = 4000.0;
 
 /// The server's token key.
 pub struct Tokens {
     pool: PgPool,
     key: Arc<TokenKey>,
     public: [u8; 32],
-    /// Sealed requests per client network.
+    /// Sealed requests per client network, but for those that read.
     pub limits: crate::limits::ClientLimiter,
+    /// Those that read, per client network.
+    pub reading: crate::limits::ClientLimiter,
+    /// And by the pass they show, known by its hash.
+    by_pass: crate::limits::Limiter<Vec<u8>>,
 }
 
 impl Tokens {
@@ -61,6 +71,8 @@ impl Tokens {
             key: Arc::new(key),
             public,
             limits: crate::limits::ClientLimiter::new(PER_SECOND, BURST),
+            reading: crate::limits::ClientLimiter::new(READS_PER_SECOND, READS_BURST),
+            by_pass: crate::limits::Limiter::new(pass::PER_SECOND, pass::BURST),
         })
     }
 }

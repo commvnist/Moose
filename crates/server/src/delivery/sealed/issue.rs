@@ -13,10 +13,15 @@ use crate::delivery::ended;
 use crate::error::{ApiError, ServerError};
 
 /// Batches one `GetSendTokens` may ask for.
-pub const MAX_BATCHES: usize = 8;
+pub const MAX_BATCHES: usize = 256;
+/// Tokens it may ask for in all of them.
+pub const MAX_TOKENS: usize = 2048;
 /// Tokens a member gets free for each channel and class in a period; the
 /// rest are charged to the allowances signed-in requests spend.
 pub const FREE_PER_PERIOD: u32 = 4;
+/// The same of passes: each entry that narrows what somebody may do ends
+/// everybody's, and every app asks for all of its groups' anew.
+pub const FREE_PASSES_PER_PERIOD: u32 = 24;
 /// The free tokens a member was given in one period, held until the
 /// transaction ends.
 struct Free(Vec<i64>);
@@ -48,6 +53,11 @@ impl Free {
     /// them as given.
     fn take(&mut self, class: Class, channel: u64, count: u32) -> u32 {
         let of = [channel as i64, i64::from(class.to_u32())];
+        let free = if class.is_pass() {
+            FREE_PASSES_PER_PERIOD
+        } else {
+            FREE_PER_PERIOD
+        };
         let at = match self.0.chunks_exact(3).position(|g| g[..2] == of) {
             Some(at) => at * 3 + 2,
             None => {
@@ -55,7 +65,7 @@ impl Free {
                 self.0.len() - 1
             }
         };
-        let take = count.min(FREE_PER_PERIOD.saturating_sub(self.0[at] as u32));
+        let take = count.min(free.saturating_sub(self.0[at] as u32));
         self.0[at] += i64::from(take);
         take
     }
@@ -85,7 +95,7 @@ fn charged_in(class: Class) -> u8 {
         Class::Mention | Class::MentionAll => 1,
         Class::Send | Class::SendFiles => 2,
         Class::Control => 3,
-        Class::Read => 4,
+        Class::Read | Class::ReadOlder => 4,
     }
 }
 
@@ -128,7 +138,7 @@ async fn pay(
                 Class::Send | Class::SendFiles => {
                     crate::delivery::charge_texts(&mut tx, space, member, new, charged).await?
                 }
-                Class::Read => {
+                Class::Read | Class::ReadOlder => {
                     let passes = super::pass::allowance();
                     passes.take(&mut tx, member, charged.into()).await?.is_ok()
                 }
@@ -155,8 +165,8 @@ async fn entitled(
     now: u64,
 ) -> bool {
     // A bot sends signed in, so its texts count against its own
-    // allowance; it has no sender to hide.
-    if community.is_bot(&session.identity).await {
+    // allowance; it has no sender to hide. It reads as everybody does.
+    if !class.is_pass() && community.is_bot(&session.identity).await {
         return false;
     }
     // Where slow mode is on texts go signed in, and no token pays for one.
@@ -194,12 +204,17 @@ async fn entitled(
                     .await
                 && community.may_attach_somewhere(&session.identity, now).await
         }
-        // Each file's secret says that they could read its message.
-        Class::Read => {
+        // In a conversation, for files alone: each one's secret says that they
+        // could read its message.
+        Class::Read if community.is_conversation() => {
             channel == 0
                 && community
                     .is_member_device_of(&session.identity, &session.device)
                     .await
+        }
+        Class::Read => community.is_reader(channel, &session.device),
+        Class::ReadOlder => {
+            !community.is_conversation() && community.reads_older(channel, &session.device)
         }
         // The message's own token says that they may send in its channel.
         Class::Mention => {
@@ -244,6 +259,7 @@ pub(crate) async fn issue(
         || g.batches
             .iter()
             .any(|b| b.blinded.is_empty() || b.blinded.len() > token::MAX_BATCH)
+        || g.batches.iter().map(|b| b.blinded.len()).sum::<usize>() > MAX_TOKENS
     {
         return Err(ApiError::malformed().into());
     }
@@ -252,7 +268,7 @@ pub(crate) async fn issue(
         let Some(class) = Class::from_u32(b.class) else {
             return Err(ApiError::malformed().into());
         };
-        if class.is_for_space() != (b.channel == 0) {
+        if class.is_for_space(space) != (b.channel == 0) {
             return Err(ApiError::malformed().into());
         }
         asked.push(class);

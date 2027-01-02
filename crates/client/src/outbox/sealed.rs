@@ -8,7 +8,7 @@
 //! narrows rights, and tops a channel up when it runs out. A text then goes
 //! as a request with no session, which the app posts to the server's
 //! `/v1/sealed` ([`Engine::take_sealed`]) and whose answer it feeds back as
-//! any frame ([`Engine::receive`]). Files are uploaded the same way, each
+//! any frame ([`Engine::receive_sealed`]). Files are uploaded the same way, each
 //! known to the server by a secret only this device holds, and a text that
 //! mentions people shows one more token, for waking them. Anything the
 //! server takes only signed in (pins, slow mode), and any text or file the
@@ -156,7 +156,7 @@ impl Outbox {
 
     /// Sealed requests for the app to post, each its request id and an
     /// encoded `ClientFrame`: POST each to `https://{server}/v1/sealed`
-    /// and pass the answer's body to [`Engine::receive`], or call
+    /// and pass the answer's body to [`Engine::receive_sealed`], or call
     /// [`Engine::sealed_unposted`] when it couldn't be posted.
     pub(crate) fn take_sealed(&mut self) -> Vec<(u64, Vec<u8>)> {
         self.sealing.out.drain(..).collect()
@@ -170,6 +170,7 @@ impl Outbox {
             Request::SendMessage(m) => m.send_id.clone(),
             Request::CreateUpload(c) => c.read_hash.clone(),
             Request::RemoveUpload(r) => r.blob.clone(),
+            // Whatever is read, as it says the same of the way there.
             _ => Vec::new(),
         };
         let tries = self.sealing.tries.entry(key).or_insert(0);
@@ -539,27 +540,32 @@ impl Outbox {
         }
     }
 
-    /// Routes a request to the sealed outbox if it is one; gives it back
-    /// otherwise.
-    pub(crate) fn route_sealed(&mut self, space: u64, id: u64, request: &Request) -> bool {
-        let sealed = match request {
+    /// Whether `request` is posted without a session.
+    pub(crate) fn is_sealed(request: &Request) -> bool {
+        match request {
             Request::SendMessage(m) => m.payment.is_some(),
             Request::CreateUpload(c) => c.payment.is_some(),
             Request::RemoveUpload(r) => !r.attach_secret.is_empty(),
+            Request::GetHistory(h) => h.pass.is_some(),
             _ => false,
-        };
-        if sealed {
-            self.sealing.out.push_back((
-                id,
-                pb::ClientFrame {
-                    request_id: id,
-                    space,
-                    request: Some(request.clone()),
-                }
-                .encode_to_vec(),
-            ));
         }
-        sealed
+    }
+
+    /// Hands the app `request` to post, which this device knows by `id`. The
+    /// server is told no number: a count would tell which requests come from
+    /// one device.
+    pub(crate) fn post(&mut self, space: u64, id: u64, request: Request) {
+        let frame = pb::ClientFrame {
+            request_id: 0,
+            space,
+            request: Some(request),
+        };
+        self.sealing.out.push_back((id, frame.encode_to_vec()));
+    }
+
+    /// Something was read, so what couldn't be posted before says nothing now.
+    pub(crate) fn read_answered(&mut self) {
+        self.sealing.tries.remove(&[][..]);
     }
 
     /// Clears what a connection held: fetches and posts in flight, and a
@@ -571,6 +577,7 @@ impl Outbox {
         self.sealing.fetching = None;
         self.sealing.left.clear();
         self.sealing.out.clear();
+        self.passes.disconnected();
         self.sealing.asked_who.clear();
     }
 
@@ -582,6 +589,7 @@ impl Outbox {
         self.sealing.told = before.told;
         self.sealing.told.extend(before.key);
         self.sealing.uploads = before.uploads;
+        self.passes.moved();
         CarriesNone
     }
 
@@ -892,12 +900,12 @@ mod tests {
         let servers = now.saturating_add_signed(ahead);
         let hour = tokens::period(servers);
         r.e.hear_server_clock(servers, now);
-        let first = r.e.read_pass(now_ms);
+        let first = r.e.read_pass(0, now_ms);
         if first != crate::ReadPass::Coming {
             return first;
         }
         answer(&mut r, &key, hour, rights);
-        r.e.read_pass(now_ms)
+        r.e.read_pass(0, now_ms)
     }
 
     /// Files open though a device's clock is a few minutes off and the hour

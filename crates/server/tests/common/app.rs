@@ -147,8 +147,8 @@ impl App {
                 let message = WsMessage::Binary(frame.into());
                 self.socket.send(message).await.unwrap();
             }
-            for (_, frame) in sealed {
-                self.post(frame).await;
+            for (id, frame) in sealed {
+                self.post(id, frame).await;
             }
         }
         let wait = Duration::from_millis(5);
@@ -172,7 +172,7 @@ impl App {
         }
     }
 
-    async fn post(&mut self, frame: Vec<u8>) {
+    async fn post(&mut self, id: u64, frame: Vec<u8>) {
         let decoded = pb::ClientFrame::decode(frame.as_slice()).unwrap();
         self.sent.extend(decoded.request);
         let answer = reqwest::Client::new()
@@ -182,7 +182,9 @@ impl App {
             .await
             .unwrap();
         let answer = answer.bytes().await.unwrap();
-        self.engine.receive(&answer, self.clock()).unwrap();
+        self.engine
+            .receive_sealed(id, &answer, self.clock())
+            .unwrap();
     }
 
     /// Hands its engine `entry` as if the server had announced it: a member

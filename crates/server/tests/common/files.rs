@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use moose_core::tokens::{Blinded, shared_input};
 
-use super::tokens::{Class, fetch_tokens, payment};
+use super::tokens::{Class, pass_of_class, payment};
 use super::*;
 
 /// A stored file of `space`, by its blob: as a message of before brought it,
@@ -65,10 +65,10 @@ pub async fn read(
     (status, answer.bytes().await.unwrap().to_vec())
 }
 
-/// The pass a member's app makes of a READ token it fetched in the community.
-pub async fn own_pass(client: &mut Client) -> Option<String> {
-    let (answer, tokens) = fetch_tokens(client, &[(Class::Read, 0, 1)]).await;
-    let pass = payment(&answer, tokens[0].get(..1)?);
+/// The pass a member's app makes of a READ token it fetched for `channel` of
+/// the community.
+pub async fn own_pass(client: &mut Client, channel: u64) -> Option<String> {
+    let pass = pass_of_class(client, Class::Read, channel).await?;
     Some(URL_SAFE_NO_PAD.encode(pass.encode_to_vec()))
 }
 

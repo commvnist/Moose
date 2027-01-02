@@ -51,17 +51,31 @@ pub enum Class {
     /// As [`Class::Mention`], in one channel, for who may mention everyone
     /// there: also @everyone and any role.
     MentionAll,
-    /// Reading files of the space (channel 0). It isn't spent: it is shown
-    /// with each until it ends or was used for so many bytes. In a
-    /// conversation all members are given the same ([`shared_input`]).
+    /// A pass to read a channel's messages of the last weeks, and files of the
+    /// space. It isn't spent: it is shown with each request until it ends or
+    /// was used for so many bytes. In a conversation it is for files alone
+    /// (channel 0), and all members are given the same ([`shared_input`]).
     Read,
+    /// As [`Class::Read`], for all of a channel's messages and not for files:
+    /// for who may read its history.
+    ReadOlder,
 }
 
 impl Class {
-    /// Whether a token of this class is for the whole space, not for one
-    /// channel: it names channel 0.
-    pub fn is_for_space(self) -> bool {
-        matches!(self, Class::Upload | Class::Mention | Class::Read)
+    /// Whether a token of this class in `space` is for the whole of it, not for
+    /// one channel: it names channel 0.
+    pub fn is_for_space(self, space: u64) -> bool {
+        match self {
+            Class::Upload | Class::Mention => true,
+            Class::Read => space != 0,
+            _ => false,
+        }
+    }
+
+    /// Whether a token of this class is a pass: shown with many requests, not
+    /// spent on one.
+    pub fn is_pass(self) -> bool {
+        matches!(self, Class::Read | Class::ReadOlder)
     }
 
     pub fn to_u32(self) -> u32 {
@@ -73,6 +87,7 @@ impl Class {
             Class::Mention => 5,
             Class::MentionAll => 6,
             Class::Read => 7,
+            Class::ReadOlder => 8,
         }
     }
 
@@ -85,6 +100,7 @@ impl Class {
             5 => Class::Mention,
             6 => Class::MentionAll,
             7 => Class::Read,
+            8 => Class::ReadOlder,
             _ => return None,
         })
     }

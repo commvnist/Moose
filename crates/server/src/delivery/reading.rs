@@ -1,5 +1,5 @@
 //! Reading what is stored: a channel's messages, its threads, pins and
-//! deletions.
+//! deletions. Nothing here knows who reads, only what they may ([`Reader`]).
 
 use moose_proto::v1 as pb;
 use sqlx::Row as _;
@@ -8,11 +8,55 @@ use super::{Delivery, i, page_limit, sp, u};
 use crate::account::steps::Session;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
+use crate::sealed::RECENT_SECONDS;
+
+/// What whoever asks may read: made from a pass, which names nobody
+/// ([`CommunityService::read_by`]), or in a conversation from being in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reader {
+    channel: u64,
+    /// Everything that is stored, and not what was sent in the last
+    /// [`RECENT_SECONDS`] alone.
+    older: bool,
+}
+
+impl Reader {
+    pub(crate) fn by_pass(channel: u64, older: bool) -> Self {
+        Self { channel, older }
+    }
+
+    /// Somebody on their connection, in a conversation: the community is read
+    /// by a pass alone, whoever asks.
+    pub(crate) fn in_conversation(
+        community: &CommunityService,
+        session: &Session,
+        h: &pb::GetHistory,
+    ) -> Result<Self, ApiError> {
+        if !community.is_conversation() || h.pass.is_some() {
+            return Err(ApiError::malformed());
+        }
+        if !community.is_reader(h.channel, &session.device) {
+            return Err(ApiError::not_permitted());
+        }
+        Ok(Self {
+            channel: h.channel,
+            older: true,
+        })
+    }
+}
 
 /// Messages one GetHistory may ask for by id (a channel's pins at most).
 pub const MAX_HISTORY_IDS: usize = 50;
 /// Messages looked through for one page of [`Delivery::last_answered`].
 const LOOKED_THROUGH: i64 = 2_000;
+
+/// The first message that may be read: by its number and by when it was stored,
+/// as a clock may have been set back in between.
+#[derive(Clone, Copy)]
+struct Start {
+    id: i64,
+    time: i64,
+}
 
 impl Delivery {
     /// Messages before `before`, newest first: of the channel itself, one
@@ -24,15 +68,24 @@ impl Delivery {
     pub async fn history(
         &self,
         community: &CommunityService,
-        session: &Session,
+        reader: &Reader,
         h: &pb::GetHistory,
+        now: u64,
     ) -> Result<pb::Messages, Failure> {
         if h.ids.len() > MAX_HISTORY_IDS || h.headlines_of.len() > MAX_HISTORY_IDS {
             return Err(ApiError::malformed().into());
         }
-        if !community.is_reader(h.channel, &session.device) {
+        if h.channel != reader.channel {
             return Err(ApiError::not_permitted().into());
         }
+        let recent_only = !reader.older;
+        let Some(from) = self.reads_from(reader, now).await? else {
+            return Ok(pb::Messages {
+                control_apart: h.control() != pb::ControlRows::With,
+                recent_only,
+                ..Default::default()
+            });
+        };
         let before = if h.before == 0 { i64::MAX } else { i(h.before) };
         // The roots of the threads whose headlines are asked for stand where
         // the ids would: every other filter is then ignored.
@@ -42,11 +95,12 @@ impl Delivery {
         let mut next = 0;
         if h.by_activity && !headlines {
             (ids, next) = self
-                .last_answered(community, i(h.channel), before, page_limit(h.limit))
+                .last_answered(community, i(h.channel), before, from, page_limit(h.limit))
                 .await?;
             if ids.is_empty() {
                 return Ok(pb::Messages {
                     next,
+                    recent_only,
                     ..Default::default()
                 });
             }
@@ -76,6 +130,7 @@ impl Delivery {
                            AND t.deletes IS NULL AND t.deleted_hash IS NULL AND NOT t.headline
                      ) r ON m.thread = 0
                      WHERE m.space = $4 AND m.channel = $1
+                       AND m.id >= $8 AND m.server_time >= $9
                        AND (m.deleted_hash IS NULL OR ($7 AND r.replies > 0)) AND ",
                     $($filter)+,
                     " LIMIT $3"
@@ -135,6 +190,8 @@ impl Delivery {
             .bind(&ids)
             .bind(i(h.thread))
             .bind(h.deleted_roots)
+            .bind(from.id)
+            .bind(from.time)
             .fetch_all(&self.pool)
             .await
             .map_err(ServerError::from)?;
@@ -163,7 +220,26 @@ impl Delivery {
                 .collect(),
             control_apart,
             next,
+            recent_only,
         })
+    }
+
+    /// Where what `reader` may read begins at `now`; `None` where nothing was
+    /// sent since.
+    async fn reads_from(&self, reader: &Reader, now: u64) -> Result<Option<Start>, Failure> {
+        if reader.older {
+            return Ok(Some(Start { id: 0, time: 0 }));
+        }
+        let time = i(now.saturating_sub(RECENT_SECONDS));
+        // Its number too, so that what lies before isn't gone through.
+        let id = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE server_time >= $1 ORDER BY server_time, id LIMIT 1",
+        )
+        .bind(time)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        Ok(id.map(|id| Start { id, time }))
     }
 
     /// The messages outside threads that were last answered, or sent where
@@ -176,6 +252,7 @@ impl Delivery {
         community: &CommunityService,
         channel: i64,
         before: i64,
+        from: Start,
         count: u32,
     ) -> Result<(Vec<i64>, u64), Failure> {
         let rows = sqlx::query(
@@ -185,6 +262,7 @@ impl Delivery {
                             AND deletes IS NULL AND deleted_hash IS NULL AS counts
                  FROM messages
                  WHERE space = $1 AND channel = $2 AND id < $3
+                   AND id >= $6 AND server_time >= $7
                  ORDER BY id DESC LIMIT $4
              )
              SELECT s.id, s.root FROM seen s
@@ -202,6 +280,8 @@ impl Delivery {
         .bind(before)
         .bind(LOOKED_THROUGH)
         .bind(i64::from(count) + 1)
+        .bind(from.id)
+        .bind(from.time)
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;

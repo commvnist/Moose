@@ -25,7 +25,7 @@ pub mod sealed;
 pub mod senders;
 pub mod slow;
 
-pub use reading::MAX_HISTORY_IDS;
+pub use reading::{MAX_HISTORY_IDS, Reader};
 
 use moose_crypto::keys::PublicKey;
 use moose_log::permissions::Permissions;

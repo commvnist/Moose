@@ -15,7 +15,12 @@ use crate::out::Out;
 use crate::{Event, Notice, Pending, random_below};
 
 /// Batches one fetch may ask for.
-const MAX_BATCHES: usize = 8;
+const MAX_BATCHES: usize = 256;
+/// Tokens it may ask for in all of them.
+const MAX_TOKENS: usize = 2048;
+/// Tokens that one text or file may take, a file so many MiB: what needs more
+/// goes signed in.
+const MOST_FOR_ONE: usize = 512;
 /// Tokens fetched for each channel at the hour and after rights narrow.
 const FIXED_BATCH: usize = 2;
 /// CONTROL tokens fetched then for each channel: a deletion takes one.
@@ -25,8 +30,6 @@ const FIXED_CONTROL_BATCH: usize = 1;
 const FIXED_RARE_BATCH: usize = 1;
 /// MENTION tokens fetched then.
 const FIXED_MENTION_BATCH: usize = 2;
-/// READ tokens fetched then: one lasts for the hour.
-const FIXED_READ_BATCH: usize = 1;
 /// UPLOAD tokens fetched then: one pays for a MiB.
 const FIXED_UPLOAD_BATCH: usize = 8;
 /// Tokens a channel is topped up with at least when it runs out.
@@ -102,10 +105,6 @@ pub(crate) struct Sealing {
     /// something else since ([`TOKENS_WAIT_MS`]).
     pub(super) asked_ms: u64,
     pub(super) overdue: bool,
-    /// When a READ token was last asked for by itself, Unix ms.
-    pub(super) read_asked_ms: u64,
-    /// When the server last gave none, Unix ms.
-    pub(super) read_refused_ms: Option<u64>,
     /// The server left a fetch unanswered, and none brought tokens since on
     /// this connection: what the wallet can't pay for goes signed in without
     /// waiting, in every channel. That is no more than a server gets by
@@ -229,7 +228,7 @@ impl Outbox {
             // The number asked for says less of the size that follows.
             missing = missing.next_power_of_two();
         }
-        if missing > MAX_BATCHES * tokens::MAX_BATCH {
+        if missing > MOST_FOR_ONE {
             return Some(false);
         }
         // An hour's refusal says nothing of the next.
@@ -284,6 +283,8 @@ impl Outbox {
                     output: t.output,
                 })
                 .collect(),
+            channel: if class.is_pass() { channel } else { 0 },
+            older: class == Class::ReadOlder,
         })
     }
 
@@ -292,8 +293,8 @@ impl Outbox {
         self.sealing.fetching.is_some()
     }
 
-    /// Asks for `count` tokens of each `(channel, class)`, at most 8
-    /// batches a request; one fetch at a time. Answers what is left to ask
+    /// Asks for `count` tokens of each `(channel, class)`, as many as one
+    /// request may; one fetch at a time. Answers what is left to ask
     /// for.
     pub(super) fn fetch_tokens(
         &mut self,
@@ -304,7 +305,12 @@ impl Outbox {
         if batches.is_empty() || self.sealing.fetching.is_some() {
             return batches;
         }
-        let left = batches.split_off(batches.len().min(MAX_BATCHES));
+        let mut tokens = 0;
+        let fits = batches.iter().take(MAX_BATCHES).take_while(|(.., n)| {
+            tokens += (*n).min(tokens::MAX_BATCH);
+            tokens <= MAX_TOKENS
+        });
+        let left = batches.split_off(fits.count());
         let space = around.session.space();
         let blinded: Vec<(Id, Class, Blinded)> = batches
             .into_iter()
@@ -337,13 +343,12 @@ impl Outbox {
 
     /// The fixed batches: for texts, of each channel this device may send
     /// sealed in; for deletions, of each it reads; for files and mentions,
-    /// wherever it may use them. All whether or not it ever does, so that
+    /// wherever it may use them; and a pass of each kind for each group it
+    /// reads. All whether or not it ever does, so that
     /// fetching says nothing.
     pub(super) fn fixed_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
-        let mut batches = vec![
-            (0, Class::Mention, FIXED_MENTION_BATCH),
-            (0, Class::Read, FIXED_READ_BATCH),
-        ];
+        let mut batches = self.pass_batches();
+        batches.push((0, Class::Mention, FIXED_MENTION_BATCH));
         batches.extend(self.text_batches(around));
         batches.extend(self.rare_batches(around));
         batches
@@ -403,10 +408,6 @@ impl Outbox {
     /// Schedules and makes the fixed fetches; called as time passes and
     /// as answers arrive.
     pub(crate) fn sealing_tick(&mut self, around: &Around<'_>, out: &mut Out) {
-        let conversation = around.session.space() != 0;
-        if !conversation && !self.fetches_tokens(around) {
-            return;
-        }
         if self
             .tokens_overdue_at()
             .is_some_and(|at| around.clock.now_ms >= at)
@@ -417,8 +418,11 @@ impl Outbox {
             let asked = Pending::TokensOverdue(self.sealing.asked_ms);
             out.ask(asked, Request::GetHead(pb::GetHead::default()));
         }
-        if conversation {
+        if around.session.space() != 0 {
             self.pass_tick(around, out);
+            return;
+        }
+        if !self.fetches_tokens(around) {
             return;
         }
         let period = tokens::period(around.clock.now);
@@ -470,6 +474,7 @@ impl Outbox {
                 self.sealing.fetch_at = Some(around.clock.now_ms + 1 + random_below(WINDOW_MS));
                 return;
             }
+            self.look_at_scopes(around);
             let left = std::mem::take(&mut self.sealing.left);
             let batches: Vec<(Id, Class, usize)> = self
                 .fixed_batches(around)
@@ -515,8 +520,11 @@ impl Outbox {
         };
         out.requests
             .retain_pending_requests(|pending| !matches!(pending, Pending::Tokens));
-        self.sealing.withheld = true;
-        self.fetch_later(around.clock.now_ms);
+        // By its passes alone no text was kept waiting.
+        if !asked.iter().all(|(_, class, _)| class.is_pass()) {
+            self.sealing.withheld = true;
+            self.fetch_later(around.clock.now_ms);
+        }
         self.not_paid(around, asked)
     }
 
@@ -537,7 +545,7 @@ impl Outbox {
             return pass.into_iter().chain(self.tokens_overdue_at()).min();
         }
         if !self.fetches_tokens(around) {
-            return None;
+            return self.tokens_overdue_at();
         }
         let next_hour = (tokens::period(around.clock.now) + 1) * tokens::PERIOD_SECONDS * 1000;
         let next_hour = around.clock.waits_until(next_hour);
@@ -559,7 +567,12 @@ impl Outbox {
     /// and for rights as new as its log's are taken: a server could
     /// otherwise give one member tokens of another hour than everyone else,
     /// and know their texts by it.
-    pub(crate) fn tokens_came(&mut self, around: &Around<'_>, answer: pb::SendTokens) -> Came {
+    pub(crate) fn tokens_came(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        answer: pb::SendTokens,
+    ) -> Came {
         let Some(asked) = self.sealing.fetching.take() else {
             return Came {
                 carry: None,
@@ -582,11 +595,8 @@ impl Outbox {
             carry: Some(key),
             waiting,
         };
-        let mut asked = asked;
-        if matches!(asked[..], [(_, Class::Read, _)])
-            && let Some((.., blinded)) = asked.pop()
-        {
-            self.pass_came(around, &key, blinded, answer);
+        if asked.iter().all(|(_, class, _)| class.is_pass()) {
+            self.passes_came(around, out, &key, asked, answer);
             return came(Waiting::GoOn);
         }
         let this_hour = answer.period == tokens::period(around.clock.now)
@@ -634,6 +644,8 @@ impl Outbox {
                 Err(_) => unpaid.push((channel, class)),
             }
         }
+        // Nothing is read in another way, so a pass is asked for again.
+        unpaid.retain(|(_, class)| !class.is_pass());
         // Said last: of several batches alike, one may have been too many.
         self.sealing.unpaid.extend(unpaid);
         came(Waiting::GoOn)
@@ -669,9 +681,9 @@ impl Outbox {
             self.sealing.period = period;
             self.sealing.rights = self.sealing.rights.max(rights);
         }
+        self.passes_refused(around.clock.now_ms, &asked);
         for (channel, class, _) in asked {
-            // Files aren't read in another way, so a pass is asked for again.
-            if class != Class::Read {
+            if !class.is_pass() {
                 self.sealing.unpaid.insert((channel, class));
             }
         }

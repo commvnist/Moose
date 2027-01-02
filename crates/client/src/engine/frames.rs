@@ -77,6 +77,30 @@ impl Engine {
         result
     }
 
+    /// Takes the answer to the request `id` that was posted
+    /// ([`Engine::take_sealed`]). One that can't be read is as none.
+    pub fn receive_sealed(
+        &mut self,
+        id: u64,
+        answer: &[u8],
+        now_ms: u64,
+    ) -> Result<(), ClientError> {
+        let frame = server_frame(answer).ok();
+        let frame = frame
+            .filter(|f| f.space == self.space())
+            .and_then(|f| f.frame);
+        let Some(Frame::Response(mut response)) = frame else {
+            self.sealed_unposted(id, now_ms);
+            return Ok(());
+        };
+        self.set_time(now_ms);
+        // The server was told no number.
+        response.request_id = id;
+        let result = self.take_frame(Some(Frame::Response(response)));
+        self.pump();
+        result
+    }
+
     fn receive_frame(&mut self, frame: &[u8]) -> Result<(), ClientError> {
         let frame = server_frame(frame)?;
         if frame.space != self.space() {
@@ -112,6 +136,20 @@ impl Engine {
                     }
                     pending => (pending, request),
                 };
+                if matches!(request, Request::GetHistory(_)) {
+                    self.outbox.read_answered();
+                    let refused = match &r.result {
+                        Some(Reply::Error(e)) => self.reads_by_pass() && pass_refused(e),
+                        _ => false,
+                    };
+                    self.outbox.pass_answered(r.request_id, !refused);
+                    if refused {
+                        // Asked again with another pass, by what the log says
+                        // then: the server tells no reason.
+                        self.queue_request_at(0, pending, request);
+                        return Ok(());
+                    }
+                }
                 match r.result {
                     Some(Reply::Error(e))
                         if e.code == ErrorCode::RateLimited as i32
@@ -152,6 +190,7 @@ impl Engine {
                         self.out.requests.request_succeeded(&request);
                         if let (Some(Reply::Messages(came)), Request::GetHistory(asked)) =
                             (&result, &request)
+                            && !came.recent_only
                         {
                             self.no_longer_there(asked.channel, &asked.ids, came);
                         }
@@ -386,4 +425,9 @@ impl Engine {
             Pending::Call(..) => self.call_refused(pending, e),
         }
     }
+}
+
+/// Whether `e` is about the pass shown, and not about what was asked.
+fn pass_refused(e: &pb::Error) -> bool {
+    [ErrorCode::StaleToken, ErrorCode::NotPermitted].contains(&e.code())
 }

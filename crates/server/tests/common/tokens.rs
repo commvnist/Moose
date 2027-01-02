@@ -13,9 +13,17 @@ pub async fn fetch_tokens(
     client: &mut Client,
     batches: &[(Class, u64, usize)],
 ) -> (pb::SendTokens, Vec<Vec<Token>>) {
+    asked_tokens(client, batches).await.unwrap()
+}
+
+/// The same, or why the server answers none.
+async fn asked_tokens(
+    client: &mut Client,
+    batches: &[(Class, u64, usize)],
+) -> Result<(pb::SendTokens, Vec<Vec<Token>>), pb::Error> {
     let blinded: Vec<Blinded> = batches.iter().map(|&(_, _, n)| Blinded::new(n)).collect();
     let reply = client
-        .request(Request::GetSendTokens(pb::GetSendTokens {
+        .ask(Request::GetSendTokens(pb::GetSendTokens {
             batches: batches
                 .iter()
                 .zip(&blinded)
@@ -26,8 +34,7 @@ pub async fn fetch_tokens(
                 })
                 .collect(),
         }))
-        .await
-        .unwrap();
+        .await?;
     let Reply::SendTokens(answer) = reply else {
         panic!("unexpected reply {reply:?}");
     };
@@ -46,7 +53,7 @@ pub async fn fetch_tokens(
                 .unwrap()
         })
         .collect();
-    (answer, tokens)
+    Ok((answer, tokens))
 }
 
 pub fn payment(answer: &pb::SendTokens, tokens: &[Token]) -> pb::TokenPayment {
@@ -61,7 +68,49 @@ pub fn payment(answer: &pb::SendTokens, tokens: &[Token]) -> pb::TokenPayment {
                 output: t.output.clone(),
             })
             .collect(),
+        channel: 0,
+        older: false,
     }
+}
+
+/// The best pass for `channel` of the community that `client` is given now;
+/// NOT_PERMITTED where it is given none.
+pub async fn pass_for(client: &mut Client, channel: u64) -> Result<pb::TokenPayment, pb::Error> {
+    for class in [Class::ReadOlder, Class::Read] {
+        let (answer, tokens) = asked_tokens(client, &[(class, channel, 1)]).await?;
+        if let Some(pass) = pass_from(&answer, &tokens[0], class, channel) {
+            return Ok(pass);
+        }
+    }
+    Err(pb::Error {
+        code: ErrorCode::NotPermitted.into(),
+        message: "no pass for it".into(),
+        ..Default::default()
+    })
+}
+
+/// A pass of `class` for `channel` of the community, where `client` is given
+/// one.
+pub async fn pass_of_class(
+    client: &mut Client,
+    class: Class,
+    channel: u64,
+) -> Option<pb::TokenPayment> {
+    let (answer, tokens) = fetch_tokens(client, &[(class, channel, 1)]).await;
+    pass_from(&answer, &tokens[0], class, channel)
+}
+
+fn pass_from(
+    answer: &pb::SendTokens,
+    tokens: &[Token],
+    class: Class,
+    channel: u64,
+) -> Option<pb::TokenPayment> {
+    Some(pb::TokenPayment {
+        channel,
+        older: class == Class::ReadOlder,
+        ..payment(answer, tokens.get(..1)?)
+    })
 }
 
 /// Posts `request` to `/v1/sealed` with no session.
@@ -74,13 +123,17 @@ pub async fn sealed_in(
     space: u64,
     request: Request,
 ) -> Result<Reply, pb::Error> {
+    post_to(server.addr, space, request).await
+}
+
+pub async fn post_to(addr: SocketAddr, space: u64, request: Request) -> Result<Reply, pb::Error> {
     let frame = pb::ClientFrame {
-        request_id: 5,
+        request_id: 0,
         space,
         request: Some(request),
     };
     let response = reqwest::Client::new()
-        .post(format!("http://{}/v1/sealed", server.addr))
+        .post(format!("http://{addr}/v1/sealed"))
         .body(frame.encode_to_vec())
         .send()
         .await

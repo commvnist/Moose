@@ -7,6 +7,7 @@ use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::out::{Clock, Out};
+use crate::outbox::passes::Reads;
 use crate::outbox::sealed::{NotServed, Signing};
 use crate::outbox::wallet::{CarriesNone, Waiting};
 use crate::outbox::{Around, Outbox};
@@ -37,7 +38,7 @@ fn around<'a>(
 
 impl Engine {
     /// What the outbox is read by.
-    pub(super) fn outbox_around(&self) -> Around<'_> {
+    pub(crate) fn outbox_around(&self) -> Around<'_> {
         around(
             &self.keys,
             &self.session,
@@ -73,7 +74,7 @@ impl Engine {
 
     /// Sealed requests for the app to post, each its request id and an
     /// encoded `ClientFrame`: POST each to `https://{server}/v1/sealed`
-    /// and pass the answer's body to [`Engine::receive`], or call
+    /// and pass the answer's body to [`Engine::receive_sealed`], or call
     /// [`Engine::sealed_unposted`] when it couldn't be posted.
     pub fn take_sealed(&mut self) -> Vec<(u64, Vec<u8>)> {
         self.outbox.take_sealed()
@@ -87,6 +88,7 @@ impl Engine {
         let Some((pending, request)) = self.out.requests.take_inflight_request(id) else {
             return;
         };
+        self.outbox.pass_unanswered(id);
         if !self.taken_back_since(&pending) {
             self.outbox.sealed_unposted(&mut self.out, pending, request);
         }
@@ -97,6 +99,11 @@ impl Engine {
     /// older server, or one rolled back to it), so request `id` stored
     /// nothing: it and every later text go signed in on this connection.
     pub fn sealed_not_served(&mut self, id: u64, now_ms: u64) {
+        let taken = self.out.requests.inflight_request(id);
+        if taken.is_some_and(|(_, request)| matches!(request, Request::GetHistory(_))) {
+            // There is no other way to read: it may be there again later.
+            return self.sealed_unposted(id, now_ms);
+        }
         self.set_time(now_ms);
         let taken = self
             .out
@@ -159,11 +166,53 @@ impl Engine {
         outbox.text_plan(&around, out, channel, files, wake, count)
     }
 
-    /// What files of this space are asked for with now.
-    pub fn read_pass(&mut self, now_ms: u64) -> ReadPass {
+    /// What a file of `channel` is asked for with now.
+    pub fn read_pass(&mut self, channel: Id, now_ms: u64) -> ReadPass {
         self.set_time(now_ms);
         let (outbox, around, out) = self.outbox_parts();
-        outbox.read_pass(&around, out)
+        outbox.read_pass(&around, out, channel)
+    }
+
+    /// The passes of the channels whose messages are asked for next, in the
+    /// community. What the log lets this device read no more is refused here,
+    /// as the server would say nothing of why.
+    pub(super) fn passes_to_read(&mut self) -> BTreeMap<Id, pb::TokenPayment> {
+        let mut passes = BTreeMap::new();
+        let mut closed = Vec::new();
+        for channel in self.out.requests.channels_read(self.out.clock.now_ms) {
+            let (outbox, around, out) = self.outbox_parts();
+            match outbox.reads_with(&around, out, channel) {
+                Reads::With(pass) => drop(passes.insert(channel, *pass)),
+                Reads::Later => {}
+                Reads::Never => closed.push(channel),
+            }
+        }
+        for (pending, _) in self.out.requests.take_reads(&closed) {
+            let e = pb::Error {
+                code: ErrorCode::NotPermitted.into(),
+                message: "You can't read this channel any more.".into(),
+                ..Default::default()
+            };
+            // Each way of reading takes a refusal.
+            let _ = self.failed(pending, e);
+        }
+        passes
+    }
+
+    pub(super) fn reads_by_pass(&self) -> bool {
+        self.outbox.reads_by_pass(&self.outbox_around())
+    }
+
+    /// When the queue is next looked at, and with it what waits for a pass.
+    pub(super) fn queue_wakeup(&self) -> Option<u64> {
+        if !self.reads_by_pass() {
+            return self.out.requests.wakeup(|_| true).0;
+        }
+        let around = self.outbox_around();
+        let may_read = |channel| self.outbox.may_read_now(&around, channel);
+        let (at, waits) = self.out.requests.wakeup(may_read);
+        let reads = waits.then(|| self.outbox.reads_wakeup(&around)).flatten();
+        at.into_iter().chain(reads).min()
     }
 
     /// The server answered 401 to `pass`: it ended or is used up.
@@ -206,8 +255,8 @@ impl Engine {
     /// and know their texts by it.
     pub(crate) fn tokens_came(&mut self, answer: pb::SendTokens) {
         self.tokens_ended(answer.ended);
-        let (outbox, around, _) = self.outbox_parts();
-        let came = outbox.tokens_came(&around, answer);
+        let (outbox, around, out) = self.outbox_parts();
+        let came = outbox.tokens_came(&around, out, answer);
         // Before anything goes on: what is sealed next names it.
         if let Some(key) = came.carry {
             self.device.carry_token_key(key);
@@ -241,13 +290,6 @@ impl Engine {
     pub(crate) fn sealed_deletion_refused(&mut self, channel: Id, code: ErrorCode) -> bool {
         let (outbox, around, _) = self.outbox_parts();
         outbox.sealed_deletion_refused(&around, channel, code)
-    }
-
-    /// Routes a request to the sealed outbox if it is one; gives it back
-    /// otherwise.
-    pub(crate) fn route_sealed(&mut self, id: u64, request: &Request) -> bool {
-        let space = self.space();
-        self.outbox.route_sealed(space, id, request)
     }
 
     /// The server went back to an older state, and its tokens of before ended.

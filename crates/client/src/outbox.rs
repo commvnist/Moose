@@ -74,11 +74,8 @@ pub(crate) struct Outbox {
     uploads: u64,
     /// Sealed sending: tokens and requests posted with no session.
     sealing: wallet::Sealing,
-    /// The pass this device reads files with.
-    pass: Option<pb::TokenPayment>,
-    /// When that of a conversation is fetched next, Unix ms, while it is due,
-    /// and after which change of who its members are.
-    pass_at: Option<(u64, u64)>,
+    /// The passes this device reads with.
+    passes: passes::Passes,
     /// When this identity's last text in each channel was stored, Unix
     /// seconds, by what this device saw.
     last_sent: BTreeMap<Id, u64>,
@@ -113,6 +110,7 @@ impl Outbox {
     pub(crate) fn goes_on_as(&mut self, before: &mut Self) {
         self.sent_with = std::mem::take(&mut before.sent_with);
         self.sealing = std::mem::take(&mut before.sealing);
+        self.passes = std::mem::take(&mut before.passes);
         self.uploads = self.uploads.max(before.uploads);
     }
 
