@@ -19,6 +19,15 @@ can't open the community's files with the new server.
   everybody who joined by their invites.
 - [What the server knows](docs/what-the-server-knows.md) lists everything the
   server stores, what it tells of whom, and for how long.
+- **The app asks now and then whether you still have your recovery key:** 30
+  days after you saved it, 90 days after that, then twice a year.
+
+### Removed
+
+- **Getting an account back through friends.** You get back in with another
+  device that is signed in, your password or your recovery key. If you chose
+  friends for this, they can't help any more: make sure you have your
+  recovery key.
 
 ### Changed
 

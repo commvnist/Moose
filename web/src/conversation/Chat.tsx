@@ -20,7 +20,6 @@ import { ask, withdraw } from "../ui/ask";
 import { Centered, Logo } from "../ui/Card";
 import { Dialog, DialogPart } from "../ui/Dialog";
 import { Notice, Told, orSay, quietly } from "../ui/Notice";
-import { HelpSetting } from "../HelpFromFriends";
 import { CategorySettings, ChannelSettings, CommunitySettings, CreateCategory, CreateChannel, MemberCard, takeOver } from "../Manage";
 import { can } from "../community";
 import { FlagIcon, FolderPlusIcon, PlusIcon, SettingsIcon, ShieldCheckIcon, UsersIcon } from "../icons/index";
@@ -535,12 +534,7 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
                 onClose={close}
                 profile={<MemberProfile member={m} me={screen.view?.me} />}
                 first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
-                between={
-                  <>
-                    {screen.home && <HelpSetting hex={m.identity} home={screen.home} />}
-                    <BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />
-                  </>
-                }
+                between={<BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />}
               />
             ) : null;
           })()}

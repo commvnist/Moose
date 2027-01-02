@@ -56,13 +56,12 @@ type HmacSha256 = Hmac<Sha256>;
 pub mod came_back;
 pub mod device_lock;
 pub mod doors;
-pub mod helpers;
 pub mod link;
 pub mod operator;
 pub mod places;
 pub(crate) mod records;
 pub mod signin;
-use signin::{note_removal, way_in_shown};
+use signin::{drop_password, note_removal};
 
 /// A session's token lasts this long from its making, so one that leaked
 /// ends however often it is used. The device's signature gets it a new one
@@ -114,8 +113,6 @@ pub struct Accounts {
     pub(crate) link: link::Relay,
     /// Remote-wipe unlock attempts per client network: 60 an hour.
     pub(crate) device_lock_limits: ClientLimiter,
-    /// What friends' apps and new devices ask of `helpers`, per client network.
-    pub(crate) helper_limits: ClientLimiter,
 }
 
 /// Failed password sign-ins. A site is `community::site`: an IPv6 /56, else
@@ -214,7 +211,6 @@ impl Accounts {
             open: OpenSignUps::default(),
             link: link::Relay::default(),
             device_lock_limits: ClientLimiter::new(60.0 / 3600.0, 60.0),
-            helper_limits: ClientLimiter::new(4.0 / 60.0, 60.0),
         })
     }
 }
@@ -715,14 +711,10 @@ pub(crate) async fn expire_others(pool: &PgPool) -> Result<(), ServerError> {
     ] {
         sqlx::query(lapsed).execute(pool).await?;
     }
-    sqlx::query(
-        "DELETE FROM account_notices
-         WHERE at < now() - make_interval(days => $1) AND kind <> $2",
-    )
-    .bind(NOTICE_DAYS)
-    .bind(crate::helpers::GIVEN)
-    .execute(pool)
-    .await?;
+    sqlx::query("DELETE FROM account_notices WHERE at < now() - make_interval(days => $1)")
+        .bind(NOTICE_DAYS)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -1511,12 +1503,9 @@ async fn create_account(
         ] {
             sqlx::query(delete).bind(name).execute(&mut *tx).await?;
         }
-        crate::helpers::forget(&mut tx, name).await?;
-        // Of passwords the key change ended; not of who may have the
-        // recovery key, which it kept.
-        sqlx::query("DELETE FROM account_notices WHERE name = $1 AND kind <> $2")
+        // Of passwords the key change ended.
+        sqlx::query("DELETE FROM account_notices WHERE name = $1")
             .bind(name)
-            .bind(crate::helpers::GIVEN)
             .execute(&mut *tx)
             .await?;
     }
@@ -2073,7 +2062,7 @@ pub async fn passkey_login_finish(
     }
     let token = new_session(&mut tx, &name, device).await?;
     let session = token_hash(&token)?;
-    way_in_shown(&mut tx, &name).await?;
+    drop_password(&mut tx, &name).await?;
     note_sign_in(&mut tx, &name, &session, device).await?;
     commit_sign_in(&app, tx, &name, &session).await?;
     remember_place(&app, peer, &headers, &name).await;
@@ -2344,7 +2333,7 @@ async fn password_finish(
     }
     let token = new_session(&mut tx, name, device).await?;
     let session = token_hash(&token)?;
-    way_in_shown(&mut tx, name).await?;
+    drop_password(&mut tx, name).await?;
     note_sign_in(&mut tx, name, &session, device).await?;
     commit_sign_in(app, tx, name, &session).await?;
     Ok(Json(SessionBody {
@@ -2417,7 +2406,7 @@ pub async fn password_change_finish(
         lock_account(&mut tx, &name, &headers).await?;
         let order = RecoveryOrder::Password(&sent);
         shown.check(&app, &mut tx, &name, order, &session).await?;
-        way_in_shown(&mut tx, &name).await?;
+        drop_password(&mut tx, &name).await?;
         signin::set_password(&mut tx, &name, &record, &wrapped).await?;
         note_password_change(&mut tx, &name, &session).await?;
         signin::end_unproved(&mut tx, &name, &session).await?;
@@ -2519,7 +2508,7 @@ pub async fn recovery_login_finish(
         })?;
     let token = new_session(&mut tx, &name, device).await?;
     let session = token_hash(&token)?;
-    way_in_shown(&mut tx, &name).await?;
+    drop_password(&mut tx, &name).await?;
     note_sign_in(&mut tx, &name, &session, device).await?;
     commit_sign_in(&app, tx, &name, &session).await?;
     remember_place(&app, peer, &headers, &name).await;
@@ -2591,9 +2580,7 @@ pub struct AccountNotice {
     pub id: i64,
     /// `password`: it was changed. `sign-in`: someone signed in, or a
     /// device was linked. `passkey-added`, `passkey-removed`: a passkey was.
-    /// `friends`: they were asked to give the account to a new device.
-    /// `friends-changed`: who can do that was changed. An app leaves out a
-    /// kind it doesn't know.
+    /// An app leaves out a kind it doesn't know.
     pub kind: String,
     /// The device that did it, as its sign-in named itself: a claim, which
     /// nothing proved.
@@ -2744,7 +2731,7 @@ pub async fn notices(
                     row_number() OVER (PARTITION BY n.kind ORDER BY n.id DESC) AS nth
              FROM account_notices n JOIN account_sessions own ON own.token_hash = $2
              WHERE n.name = $1 AND n.session <> $2 AND NOT n.asked
-               AND (n.at > now() - make_interval(days => $3) OR n.kind = $5)
+               AND n.at > now() - make_interval(days => $3)
                AND n.answered_by IS NULL
                AND (n.kind <> 'sign-in' OR n.at > own.signed_in_at OR EXISTS (
                    SELECT 1 FROM listed_devices l JOIN home_accounts a USING (identity_key)
@@ -2760,8 +2747,6 @@ pub async fn notices(
     .bind(bearer_hash(&headers)?)
     .bind(NOTICE_DAYS)
     .bind(NOTICES_LISTED)
-    // Until the recovery key is replaced.
-    .bind(crate::helpers::GIVEN)
     .fetch_all(&app.pool)
     .await?;
     Ok(Json(AccountNotices {
@@ -4177,12 +4162,6 @@ pub async fn identity_put(
     // A new recovery key is taken only with the change its predecessor
     // signed, which `offer_document` followed above.
     crate::identity::update_stored_document(&mut tx, &document, &presented).await?;
-    if document.recovery != current.recovery || document.address != current.address {
-        crate::helpers::forget(&mut tx, &name).await?;
-    }
-    if document.recovery != current.recovery {
-        crate::helpers::replaced(&mut tx, &name).await?;
-    }
     for listing in [&current, &document] {
         crate::identity::note_listed(&mut tx, listing).await?;
     }
@@ -4198,7 +4177,7 @@ pub async fn identity_put(
     // another is not it. A link or sign-in under way starts again.
     signin::take_off(&mut tx, &name, &revoked, asking.as_deref()).await?;
     if document.recovery != current.recovery {
-        way_in_shown(&mut tx, &name).await?;
+        drop_password(&mut tx, &name).await?;
     }
     let listed: Vec<Vec<u8>> = document
         .devices
@@ -4521,12 +4500,9 @@ pub async fn rotate_finish(
     .bind(record)
     .execute(&mut *tx)
     .await?;
-    crate::helpers::forget(&mut tx, &name).await?;
-    // New keys answer whatever was done with the old ones, but not who has
-    // the recovery key, which stays.
-    sqlx::query("DELETE FROM account_notices WHERE name = $1 AND kind <> $2")
+    // New keys answer whatever was done with the old ones.
+    sqlx::query("DELETE FROM account_notices WHERE name = $1")
         .bind(&name)
-        .bind(crate::helpers::GIVEN)
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM passkeys WHERE name = $1")
@@ -4577,7 +4553,7 @@ pub async fn rotate_finish(
         .bind(&asking)
         .execute(&mut *tx)
         .await?;
-    way_in_shown(&mut tx, &name).await?;
+    drop_password(&mut tx, &name).await?;
     note_removal(&mut tx, &name).await?;
     // Its new key is still to be shown.
     sqlx::query(

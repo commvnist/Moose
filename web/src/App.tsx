@@ -6,7 +6,6 @@ import "./Blocking";
 import "./calls/CallStage";
 import "./calls/Ringing";
 import { seedSteps } from "./steps";
-import "./HelpFromFriends";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { calls, useInCall } from "./calls/live";

@@ -6,7 +6,7 @@
 //! serves the gateway every device connects to.
 
 pub mod account;
-pub use account::{came_back, device_lock, doors, helpers, link, operator, places};
+pub use account::{came_back, device_lock, doors, link, operator, places};
 pub mod android;
 pub mod bus;
 pub mod calls;
@@ -283,8 +283,6 @@ pub struct App {
     /// Call tickets presented here per client network: 30 a minute, 30
     /// at once. Each costs reads, and may cost reading the issuer's card.
     pub ticket_limits: ClientLimiter,
-    /// Requests for accounts, before anything is looked up for them.
-    pub helper_inbox: helpers::Inbox,
     /// Probes per client network: 2 a second, 60 at once (an app times 5
     /// per server it weighs for a call).
     pub probe_limits: Limiter<String>,
@@ -461,7 +459,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         signing_in: Arc::default(),
         sockets: gateway::SocketPlaces::default(),
         ticket_limits: ClientLimiter::new(30.0 / 60.0, 30.0),
-        helper_inbox: helpers::Inbox::default(),
         probe_limits: Limiter::new(2.0, 60.0),
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
@@ -604,43 +601,6 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/account/delete", post(account::delete))
         .route("/v1/account/sessions/{id}", delete(account::session_end))
-        .route("/v1/account/helpers", get(helpers::get).put(helpers::put))
-        .route("/v1/account/helpers/drop", post(helpers::drop))
-        .route("/v1/account/helpers/undo", post(helpers::undo))
-        .route("/v1/account/helpers/stop", post(helpers::stop))
-        // Friends' apps come from their own servers.
-        .merge(
-            Router::new()
-                .route(
-                    "/v1/helpers/ask",
-                    post(helpers::ask).options(account::invite_preflight),
-                )
-                .route(
-                    "/v1/helpers/look",
-                    post(helpers::look).options(account::invite_preflight),
-                )
-                .route(
-                    "/v1/helpers/yes",
-                    post(helpers::yes).options(account::invite_preflight),
-                )
-                .route(
-                    "/v1/helpers/no",
-                    post(helpers::no).options(account::invite_preflight),
-                )
-                .route(
-                    "/v1/helpers/share",
-                    post(helpers::share).options(account::invite_preflight),
-                )
-                .route(
-                    "/v1/helpers/pass",
-                    post(helpers::pass).options(account::invite_preflight),
-                )
-                .layer(axum::middleware::from_fn_with_state(
-                    app.clone(),
-                    helpers::evened,
-                ))
-                .layer(axum::middleware::map_response(account::any_origin)),
-        )
         .route("/v1/account/device-lock", put(device_lock::put))
         .route("/v1/account/device-lock/{id}", delete(device_lock::delete))
         .route("/v1/device-lock/open", post(device_lock::open))
@@ -977,11 +937,6 @@ pub async fn serve(
                     )
                     .await;
                     step(
-                        "expiring what friends were asked for",
-                        helpers::expire(&expiring.pool),
-                    )
-                    .await;
-                    step(
                         "forgetting servers not met any more",
                         servers::expire(&expiring),
                     )
@@ -1221,9 +1176,6 @@ pub async fn serve(
         Box::pin(servers::read_keys(app))
     });
     let greeting = kept("greeting other servers", |app| Box::pin(doors::follow(app)));
-    let asked = kept("taking requests for accounts' friends", |app| {
-        Box::pin(helpers::take_requests(app))
-    });
     // Streams never finish by themselves: they end as the server stops,
     // so its graceful shutdown doesn't wait on them.
     let stopping = app.clone();
@@ -1273,7 +1225,6 @@ pub async fn serve(
     troubled.abort();
     reading.abort();
     greeting.abort();
-    asked.abort();
     pushing.abort();
     waking.abort();
     missing.abort();

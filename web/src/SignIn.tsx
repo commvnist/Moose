@@ -363,7 +363,7 @@ function AskPassword({ home, names, onDone, onClose }: { home: HomeScreen; names
 
 /// What someone can still do who can't sign in with a password, the easiest
 /// first, down to starting again.
-export function ForgotPassword({ passkey, onPasskey, onRecovery, onFriends, onBack }: { passkey: boolean; onPasskey: () => void; onRecovery: () => void; onFriends: () => void; onBack: () => void }) {
+export function ForgotPassword({ passkey, onPasskey, onRecovery, onBack }: { passkey: boolean; onPasskey: () => void; onRecovery: () => void; onBack: () => void }) {
   const [none, setNone] = useState(false);
   if (none) {
     return (
@@ -398,9 +398,6 @@ export function ForgotPassword({ passkey, onPasskey, onRecovery, onFriends, onBa
       )}
       <button type="button" className="wide" onClick={onRecovery}>
         Use your recovery key
-      </button>
-      <button type="button" className="wide" onClick={onFriends}>
-        Ask your friends
       </button>
       <button type="button" className="wide" onClick={() => setNone(true)}>
         I have none of these

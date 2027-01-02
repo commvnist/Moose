@@ -727,15 +727,6 @@ test("a file waits for a server that starts again, and is sent again where its c
     .toEqual({ puts: 3, files: [true], notice: null });
 });
 
-test("the recovery key used to get back in isn't kept once the account has new keys", async ({ context }) => {
-  await device(context, false, { cameBack: { recovery: "the old key", identity: "" } });
-  const app = await tab(context);
-  const kept = () => app.worker.evaluate(() => (globalThis as any).inside.saved().cameBack ?? null);
-  expect(await kept()).not.toBeNull();
-  await app.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: btoa("new keys") }), vaultKey: null }));
-  expect(await kept()).toBeNull();
-});
-
 for (const [code, again] of [["NOT_AUTHENTICATED", true], ["BAD_SIGNATURE", false]] as const) test(`a request that went as another tab renewed the sign-in goes ${again ? "again with the new one" : "once where its proof was refused"}`, async ({ context }) => {
   await device(context, false, { token: "the old", vaultKey: null });
   const app = await tab(context);

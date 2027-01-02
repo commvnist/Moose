@@ -7,7 +7,7 @@ import type { Unopened } from "./unopened";
 import type { Range } from "./ranges";
 import type { Change } from "./changes";
 import type { CleanCall } from "./cleaning";
-import type { HelperEntry, HelpersRequest, HelpersScreen } from "./helpers";
+import type { KeyAskEntry } from "./keyAsk";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
 import type { Source } from "./keyChecks";
@@ -67,8 +67,8 @@ export interface Handover {
   status?: StatusEntry[];
   /// Absent from a page of a release before stricter choices.
   strict?: StrictEntry[];
-  /// Absent from a page of a release before help from friends.
-  helpers?: HelperEntry[];
+  /// When the account last said that it has its recovery key.
+  keyasks?: KeyAskEntry[];
   conversations: ConversationEntry[];
   /// The key the account's profile is sealed with, and the profile itself
   /// as last read, to seal again for the new address.
@@ -544,8 +544,8 @@ export type Request =
   /// Makes or takes back choices of "Make this stricter", on all the
   /// account's devices.
   | { op: "strict"; choices: StrictChoice[]; on: boolean }
-  /// Getting an account back through friends (helpers.ts).
-  | { op: "helpers"; ask: HelpersRequest }
+  /// The person says that they still have their recovery key.
+  | { op: "keyAsked" }
   /// Chooses this account's state on all its devices, until then (Unix ms;
   /// null: until changed).
   | { op: "status"; choice: Choice; until: number | null }
@@ -2120,8 +2120,9 @@ export interface HomeScreen {
   noPassword?: true;
   /// Devices off the account that nobody told to delete what they kept.
   signedOut: { device: string; label: string }[];
-  /// The friends who can give the account back, and whom it helps.
-  helpers?: HelpersScreen;
+  /// When to ask whether the recovery key is still at hand (Unix ms); absent
+  /// where that isn't asked.
+  keyAskAt?: number;
   notice: string | null;
 }
 

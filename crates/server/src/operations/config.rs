@@ -16,10 +16,6 @@ pub(crate) const MOST_RELEASE_FILES: u32 = 1000;
 const MAX_ENDPOINT: usize = 2048;
 const INVITE_SCHEME: &str = "moose-network:";
 
-/// How long a friend's or device's answer waits at least (`helpers::evened`).
-/// A test that asks thousands of times shortens it in the configuration.
-pub(crate) const HELPER_STEP: std::time::Duration = std::time::Duration::from_millis(100);
-
 /// The addresses of a name.
 pub type LookUp = fn(&str) -> std::io::Result<Vec<std::net::IpAddr>>;
 
@@ -123,10 +119,6 @@ pub struct Config {
     /// How long a connection may send nothing before it is closed. Not read
     /// from the environment: clients are built around 120 seconds.
     pub idle_timeout: std::time::Duration,
-    /// How long an answer to a device or friend that isn't signed in takes at
-    /// least (`helpers::evened`). Not read from the environment: a test that
-    /// asks thousands of times shortens it.
-    pub helper_step: std::time::Duration,
     /// How long a device may take to answer a ping before what it was sent
     /// counts as missed, and to come back after its connection ended
     /// (missed.rs). Not read from the environment.
@@ -495,7 +487,6 @@ impl Config {
             listen,
             behind_proxy,
             idle_timeout: std::time::Duration::from_secs(120),
-            helper_step: HELPER_STEP,
             answer_within: std::time::Duration::from_secs(15),
             large_reply_timeout: std::time::Duration::from_secs(30),
             slowest_link_bytes_per_second: 131_072,

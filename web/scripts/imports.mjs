@@ -574,7 +574,6 @@ const PINS = {
   },
   "platformReads": {
     "App.tsx": 12,
-    "HelpFromFriends.tsx": 1,
     "HomeScreen.tsx": 1,
     "Passkeys.tsx": 1,
     "PlaceMenu.tsx": 1,

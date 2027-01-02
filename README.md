@@ -88,7 +88,7 @@ and Caddy (for HTTPS).
   password, or link one by QR code from a signed-in device. Remove a lost
   device, change your account's keys with your recovery key, replace the
   recovery key itself, and move your account to another server you belong
-  to. Friends you chose can get you back in if you lose everything.
+  to. The app asks now and then whether you still have your recovery key.
 - **One page for privacy and security.** Its first line says that you're
   protected, or names the one thing to do. "Make this stricter" there lists
   what people at higher risk can hold tighter, each choice with its cost.
@@ -180,8 +180,8 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 **Your account**
 
 - **Nobody can make you another recovery key,** whoever runs your server
-  included. If you forgot your password, have no signed-in device, no recovery
-  key and chose no friends who can get you back in, the account is lost. A
+  included. If you forgot your password, have no signed-in device and no
+  recovery key, the account is lost. A
   device that is still signed in, and has been on your account for 30 days,
   can set a new password, which counts after three days. It can't for 30 days
   after a device was removed, and a lost recovery key it can't bring back.
@@ -190,15 +190,6 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **Save the recovery key soon,** outside the device. In the first 30 days
   after you signed up, someone who has your unlocked phone can read it there
   and take the account.
-- **Friends who can get you back in** can also take your account, if most of
-  them agree: after 7 days if you don't stop it, or at once together with
-  whoever runs your server. Whoever runs that server can do so alone if
-  you ask for your account on its website, or if most of these friends use its
-  website or have a password there that can be guessed. So choose nobody who
-  runs it, and ask from the app for a computer or Android. You choose these
-  friends under Settings › Privacy and security, and only if you want to.
-- **A stolen phone that is still signed in** can stop your friends from
-  helping. It can remove them after 7 days if you're signed in nowhere else.
 - **A removed device still knows your account's keys** until you use "Change
   keys". Do that for a lost or stolen device.
 - **If your account's server is gone for good,** only a device that is still

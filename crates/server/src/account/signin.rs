@@ -683,18 +683,8 @@ fn waits(what: &str) -> Failure {
     )
 }
 
-/// Someone showed a way into the account of `name`: a password that waits
-/// is dropped, and what friends were asked for ends, as neither is needed.
-/// The caller holds the account's row.
-pub(crate) async fn way_in_shown(
-    conn: &mut sqlx::PgConnection,
-    name: &str,
-) -> Result<(), ServerError> {
-    drop_password(conn, name).await?;
-    crate::helpers::end_requests(conn, name).await
-}
-
-/// Drops the password that waits for `name`, if any.
+/// Drops the password that waits for `name`, if any: someone showed another
+/// way into the account. The caller holds the account's row.
 pub(crate) async fn drop_password(
     conn: &mut sqlx::PgConnection,
     name: &str,
@@ -809,19 +799,15 @@ pub(crate) async fn document_brought(
             .execute(&mut *conn)
             .await?;
     }
-    if before.recovery != after.recovery || before.address != after.address {
-        crate::helpers::forget(conn, &name).await?;
-    }
     if before.recovery != after.recovery {
-        crate::helpers::replaced(conn, &name).await?;
-        way_in_shown(conn, &name).await?;
+        drop_password(conn, &name).await?;
     }
     Ok(true)
 }
 
 /// Notes that this server runs. Where it didn't for a while, what waits for
 /// somebody to object waits so much longer, as nobody could meanwhile: a
-/// password, and what friends were asked for. It is noted each `every`.
+/// password. It is noted each `every`.
 async fn alive(pool: &PgPool, every: Duration) -> Result<(), ServerError> {
     let mut tx = pool.begin().await?;
     // Locked, so that of two at once only one counts the time.
@@ -835,7 +821,6 @@ async fn alive(pool: &PgPool, every: Duration) -> Result<(), ServerError> {
     .bind((every * MISSED).as_secs_f64())
     .execute(&mut *tx)
     .await?;
-    crate::helpers::wait_longer(&mut tx, every * MISSED).await?;
     sqlx::query(
         "INSERT INTO server_alive (id, at) VALUES (1, now())
          ON CONFLICT (id) DO UPDATE SET at = GREATEST(server_alive.at, now())",
