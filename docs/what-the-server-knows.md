@@ -54,12 +54,11 @@ such as your network address and who sends each message signed in.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `home_accounts` | `name`, `identity_key`, `user_handle`, `created_at`, `open_signup` | Who has an account here: the name, the person's public key, a random handle for passkeys, when it was made, and whether by open sign-up. | The account is deleted, also if the person has moved to another server. |
+| `home_accounts` | `name`, `identity_key`, `created_at`, `open_signup` | Who has an account here: the name, the person's public key, when it was made, and whether by open sign-up. | The account is deleted, also if the person has moved to another server. |
 | `home_accounts` | `opaque_record` | A record that checks the password. It isn't the password. Whoever has it and the server's secret can test guesses only of the password and the account code together, and the code can't be guessed. | The password is changed, or with the account. |
 | `home_accounts` | `suspended_at`, `suspended_by_ban` | Since when the account is suspended, and whether that came from a ban in the server's community. | The suspension ends, or with the account. |
 | `home_accounts` | `quiet_until` | Until when the person wants no notifications. | That time is over or the person ends it, or with the account. |
 | `home_accounts` | `device_removed_at` | When a device was last taken off the account. | The next one is, or with the account. |
-| `passkeys` | `credential_id`, `name`, `passkey`, `created_at` | The account's passkeys: each one's id, public key and use counter, and when it was added. | It is removed or the account's keys are changed, or with the account. |
 | `vault_items` | `name`, `item`, `ciphertext`, `version` | What an account's devices keep here for each other, such as its keys and saved lists. The content is sealed. The name of each item, its size and how often it changed can be seen. | It is replaced or removed, or with the account. |
 | `profiles` | `name`, `sealed`, `updated_at` | The person's picture, status line and description, sealed and padded to one size, and when they last changed them. | It is replaced, or with the account. |
 | `account_settings` | `name`, `friend_requests`, `dms_at_home` | Whether the person takes friend requests, and whether their direct conversations are to be on this server. | It is changed, or with the account. |
@@ -70,7 +69,7 @@ such as your network address and who sends each message signed in.
 | `sign_in_places` | `name`, `place`, `last_at`, `sealed` | The networks the account signed in from, each as a hash, with the day of the last sign-in. Part of the key to the hash is in a file outside the database and its backups. Whoever has both can find IPv4 addresses by trying them all. | 100 days after the last sign-in from there. Only the last 10 are kept. |
 | `ceremonies` | `id`, `kind`, `name`, `state`, `expires_at` | Sign-ups and sign-ins that are under way, and for which name. | It is finished, or 5 minutes. |
 | `password_requests` | `name`, `instead_of`, `device_key`, `record`, `wrapped`, `asked_at`, `due_at` | A new password asked for by a signed-in device without the old one: which device, when, and when it starts to count. The password itself isn't in it. | It counts, after 3 days, or someone stops it. |
-| `account_notices` | `id`, `name`, `kind`, `session`, `device_key`, `at`, `asked`, `answered_by` | What the account's devices are told of: a changed password, a new passkey, a sign-in. It tells what was done, when, by which device, and which device answered for all. | 180 days, or a change of keys. Only the last 20 sign-ins are kept. |
+| `account_notices` | `id`, `name`, `kind`, `session`, `device_key`, `at`, `asked`, `answered_by` | What the account's devices are told of: a changed password, a sign-in. It tells what was done, when, by which device, and which device answered for all. | 180 days, or a change of keys. Only the last 20 sign-ins are kept. |
 | `account_notices_seen` | `notice`, `session`, `device_key` | Which devices have answered a notice. | With the notice. |
 | `link_relays` | `id`, `created_at` | That a device is being linked, and since when, but not to which account. | 5 minutes. |
 | `link_messages` | `id`, `slot`, `message` | What the two devices tell each other for that, sealed. | The other device has fetched it, or 5 minutes. |

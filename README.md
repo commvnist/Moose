@@ -77,22 +77,21 @@ and Caddy (for HTTPS).
   the disk. Files in a library are published as they are. Songs (MP3, FLAC)
   keep their title, artist, album, track number and cover.
 - **Sign-up in one step.** A new user opens an invite link, types a display
-  name and chooses a password, or a passkey instead where the browser
-  supports one. A server's owner can also let anyone sign up without an
-  invite.
+  name and chooses a password. A server's owner can also let anyone sign up
+  without an invite.
 - **Profiles and statuses.** A picture and a description, end-to-end
   encrypted: only people who read your messages can see them. Be online,
   away, not to be disturbed or offline on all your devices at once, with a
   message that clears by itself. Your display name can change too.
-- **Devices and recovery.** Sign in on another device with your passkey, or
-  your password and account code, or link one by QR code from a signed-in device. Remove a lost
-  device, change your account's keys with your recovery key, replace the
+- **Devices and recovery.** Sign in on another device with your
+  password and account code, or link one by QR code from a signed-in device.
+  Remove a lost device, change your account's keys with your recovery key, replace the
   recovery key itself, and move your account to another server you belong
   to. The app asks now and then whether you still have your recovery key.
 - **One page for privacy and security.** Its first line says that you're
   protected, or names the one thing to do. "Make this stricter" there lists
   what people at higher risk can hold tighter, each choice with its cost.
-- **Device lock.** Lock what a device keeps with a PIN or a passkey, and on
+- **Device lock.** Lock what a device keeps with a PIN or a password, and on
   Android open it with your fingerprint or face.
   With remote wipe on, the device also needs your home server to unlock,
   so removing it from your account, or 10 wrong tries, leaves its data
@@ -141,8 +140,7 @@ is wrong, and every setting.
     your community and yourself. **Invite people** gives you a link that
     works for 7 days; **Options** has others, also one that doesn't expire.
   - As a new user, open an invite link, type what people should call you,
-    and choose a password (or **Use a passkey instead**). That server
-    becomes your home. On a server whose owner turned on open sign-up,
+    and choose a password. That server becomes your home. On a server whose owner turned on open sign-up,
     **Create an account** on its front page does the same with no invite.
   - **Settings** (the gear beside your name, or your picture at the top on a
     phone) edits your profile. **Privacy and security** there shows where
@@ -164,10 +162,8 @@ is wrong, and every setting.
   app icon for **Servers and invites**, where you also take a server off the
   list. See [android/README.md](android/README.md).
 
-The desktop app signs in with a password and account code, or with your passkey through the
-browser: choose "Use your passkey in the browser" there. The Android app takes
-passkeys from Android 14 on, and through the browser before that. On Android, on
-Windows and as an AppImage the app can get its own updates, if you let it
+On Android, on Windows and as an AppImage the app can get its own updates, if
+you let it
 ([record 0019](docs/adr/0019-updates-that-install-themselves.md)). Each release
 has both, except for macOS; their READMEs say how to install them, and how to
 build them from source.
@@ -270,9 +266,6 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 **Not there yet**
 
 - **iPhones** have no app; use the website there.
-- **Passkeys** don't work in the desktop app, in the Android app before Android
-  14, nor there with a [private server](docs/self-hosting.md#private-mode).
-  Those open the browser for them.
 - **macOS** has no ready app; build it from source.
 - **Servers with an ARM processor,** such as a Raspberry Pi, aren't supported.
 
@@ -425,8 +418,8 @@ machines they can run at once.
   other members' devices, not from the server.
 - **Calls** go through LiveKit, which forwards frames it can't decrypt: each
   device in a call makes its own key and gives it to each other one directly.
-- **Accounts** sign in with a passkey or an OPAQUE password, so the server
-  never learns either. Keys live only on your devices and in a vault
+- **Accounts** sign in with an OPAQUE password, so the server never
+  learns it. Keys live only on your devices and in a vault
   encrypted under them; a recovery key lets you replace keys a thief holds.
 - **App code.** A browser runs the code its server serves, so you trust
   your home server's web app. The desktop and Android apps carry their own

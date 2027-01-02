@@ -1,5 +1,7 @@
 # Moose architecture, services and user experience
 
+> **Passkeys removed since 0.19.0.** Passkeys are gone: their routes, the table `passkeys`, `user_handle`, and each way in by one. An account signs in with its name, password and account code, or with the recovery key, and every account has a password. What follows on passkeys is how it was.
+
 - **Status:** approved (2026-12-13, by the owner's standing delegation: build it autonomously, open questions settled by recommendation, then merge and release)
 - **Owner:** Nick (project owner)
 - **Approvers:** Nick
