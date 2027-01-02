@@ -791,14 +791,14 @@ impl World {
                 }
                 self.run([0, 200, 3_000, 40_000][c as usize % 4]).await;
                 self.host.start().await;
-                self.tell(format!("the server is back"));
+                self.tell("the server is back");
             }
             "nodb" => {
                 self.tell(format!("the server loses its database ({step})"));
                 self.host.database.set(false);
                 self.run([20, 500, 4_000, 15_000][c as usize % 4]).await;
                 self.host.database.set(true);
-                self.tell(format!("the server has its database again"));
+                self.tell("the server has its database again");
             }
             "backup" => {
                 self.tell(format!("the server is backed up ({step})"));

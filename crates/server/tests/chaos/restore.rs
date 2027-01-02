@@ -425,7 +425,7 @@ impl World {
             self.host.say_it_went_back(Some(numbered)).await;
         }
         self.host.start().await;
-        self.tell(format!("the server is what it was at its backup"));
+        self.tell("the server is what it was at its backup");
         if !declared {
             let written = self.sent.len();
             self.everyone_writes("before the owner says so").await;
@@ -437,7 +437,7 @@ impl World {
             self.promise_nothing(written);
             self.host.say_it_went_back(None).await;
             self.host.start().await;
-            self.tell(format!("the owner says that the server went back"));
+            self.tell("the owner says that the server went back");
         }
         // They make their accounts again.
         self.new_keys.extend(0..self.people.len());
@@ -655,7 +655,7 @@ impl World {
             }
         }
         self.wrong.extend(short);
-        self.tell(format!("the server has its record again"));
+        self.tell("the server has its record again");
     }
 
     fn is_setting_up(&self, places: &[usize]) -> bool {
